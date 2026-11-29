@@ -55,7 +55,7 @@ SCHEMA = 1
 
 # Thresholds follow models/flash-next/docs/reference.md.
 RAM_WARN_GIB = 96.0  # qualified allocation
-RAM_FLOOR_GIB = 69.0  # measured resident floor at four workers: below it the load OOMs
+RAM_FLOOR_GIB = 69.0  # resident floor at four workers (an earlier release's capped-host check, below)
 # Capped-host bisection (systemd scope memory.max, swap 0, tier off, fn-swift1.5-quad-3090, the reference host):
 # 64 GiB was OOM-killed at boot, 72 and 76 GiB booted and passed 262K identity + needle; the uncapped footprint was 68.4 GiB. The floor lies in (64, 72]; 72 is the
 # tested minimum. launch.py carries both (FN_RAM_FLOOR_KB, FN_RAM_TESTED_MIN_GIB) and refuses below the floor.
@@ -1142,10 +1142,12 @@ def effective_p2p(
 
 
 # Families whose rows are qualified per interconnect (a P2P-on row and a P2P-off row): preflight matches P2P exactly.
-STRICT_P2P_MODELS = ("flash-next", "ornith")
+STRICT_P2P_MODELS = ("flash-next", "ornith", "inkling2-mini")
 # merlin serve's checkpoint name and the placeholder directory a start line shows, per non-Flash-Next family
-CHECKPOINT_NAMES = {"flash-next": "flash-next", "27b": "27b", "svl": "nemotron-super-vl", "ornith": "ornith1.5"}
-CKPT_DIRS = {"27b": "Qwen3.8-27B-checkpoint", "svl": "Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin", "ornith": "Ornith-1.5-122B-A10B-W4A16-Merlin"}
+CHECKPOINT_NAMES = {"flash-next": "flash-next", "27b": "27b", "svl": "nemotron-super-vl", "ornith": "ornith1.5",
+                    "inkling2-mini": "inkling2-mini"}
+CKPT_DIRS = {"27b": "Qwen3.8-27B-checkpoint", "svl": "Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin", "ornith": "Ornith-1.5-122B-A10B-W4A16-Merlin",
+             "inkling2-mini": "Inkling-2-Mini"}
 
 
 def _gib(mib: float) -> float:
@@ -1160,8 +1162,8 @@ def explain_no_profile(
         return small
     if model == "ornith":
         return (
-            "the Ornith 1.5 profiles cover 4 cards of 24 GB sm_86 (RTX 3090 class), with peer-to-peer (ornith-quad-3090) or "
-            "without it (ornith-quad-3090-nop2p): TP2 x PP2 + EP with the byte-pinned KV pool (merlin list ornith1.5). "
+            "Ornith 1.5 uses four 24 GB sm_86 cards or four 48 GB sm_89 cards, "
+            "with TP2 x PP2 + EP and a byte-pinned KV pool (merlin list ornith1.5). "
             f"Found {n} card(s), arch {arch}, VRAM class {vclass}."
         )
     if model == "svl":
@@ -1202,7 +1204,7 @@ def explain_no_profile(
         )
     return (
         f"no profile for {n} x {vclass or '?'} GB {arch or 'unknown-arch'}. Profiles cover: 4/8 x 24 GB sm_86, "
-        "2/4 x 48 GB, 4 x 24/32 GB sm_80/sm_89, A100 80 GB x1/2/4, CMP 170HX 32/40/64 GB rows, and 4 x 20 GB rows with the static "
+        "2/4 x 48 GB and 8 x 48 GB sm_89, 4 x 24/32 GB sm_80/sm_89, A100 80 GB x1/2/4, CMP 170HX 32/40/64 GB rows, and 4 x 20 GB rows with the static "
         "cold-expert offload (see --list)."
     )
 
@@ -1282,6 +1284,8 @@ def kv_bytes_for_vram(
     """Per-card KV pin lowered by the VRAM a card lacks against what the pin was sized for: the row's class, or
     ``serve.pin_vram_gib`` where the row keeps a smaller class's pin (the sm_89 32 / 48 GB 27B and Super VL rows keep
     the 24 GB pin and treat the rest as headroom, so an L40S at 45 GiB loses nothing)."""
+    if profile["capacity"].get("engine_truth_pending"):
+        return None  # no measured pool to scale; proposed bytes remain unqualified
     nominal = min(nominal, int(profile["serve"].get("pin_vram_gib") or nominal))
     delta = nominal - actual_gib
     if delta < 0.05:
@@ -1861,13 +1865,13 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
                     "ram",
                     f"host RAM {ram:.0f} GiB (>= {warn:.0f} GiB {'qualified' if inv.ple_table_gib else 'floor + page cache'}{t})",
                 )
-    elif rep.model in ("27b", "ornith") and inv.kv_tier_gib > 0:
+    elif rep.model in ("27b", "ornith", "inkling2-mini") and inv.kv_tier_gib > 0:
         # The 27B and Ornith have no measured resident floor; the KV host tier's arenas (GiB per rank, pinned)
         # come on top of it. Ranks = TP x PP (Ornith: TP2 x PP2 = 4; the 27B is TP only)
         srv = (prof or {}).get("serve", {})
         ranks = int(srv.get("tensor_parallel") or n) * int(srv.get("pipeline_parallel") or 1)
         need = inv.kv_tier_gib * ranks
-        own = "Ornith's" if rep.model == "ornith" else "the 27B's"
+        own = {"ornith": "Ornith's", "inkling2-mini": "Inkling's"}.get(rep.model, "the 27B's")
         what = (f"the KV host tier needs {inv.kv_tier_gib} GiB x {ranks} ranks = {need} GiB of pinned host RAM on top of "
                 f"{own} own")
         if h.ram_mib is None:
@@ -2024,7 +2028,8 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
                 layout += f", layer partition {','.join(map(str, lay['partition']))}"
             out.append(
                 f"  layout    {layout}, max-num-seqs {srv['max_num_seqs']}, KV {srv['kv_cache_dtype']} "
-                f"{srv['kv_cache_memory'] / GIB:.2f} GiB per card, MTP K={srv['spec_k']}"
+                f"{srv['kv_cache_memory'] / GIB:.2f} GiB per card, "
+                f"{'DSpark' if rep.model == 'inkling2-mini' else 'MTP'} K={srv['spec_k']}"
             )
         basis = (
             "ESTIMATE, not measured on this hardware"
@@ -2035,10 +2040,14 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
             if rep.status == R.LABEL_TESTING
             else "measured on the reference host with RTX 3090s; this card is untested"
         )
-        out.append(
-            f"  capacity  {_fmt_tokens(cap['pool_tokens'])}-token pool = {cap['fit_262k']} x 262K or {cap['fit_131k']} x 131K "
-            f"resident sessions ({basis})"
-        )
+        if cap.get("engine_truth_pending"):
+            out.append("  capacity  unknown; engine-truth pin and residency measurements pending")
+            out.append(f"  target    {cap['target_fit_262k']} x 262K or {cap['target_fit_131k']} x 131K; unqualified")
+        else:
+            out.append(
+                f"  capacity  {_fmt_tokens(cap['pool_tokens'])}-token pool = {cap['fit_262k']} x 262K or {cap['fit_131k']} x 131K "
+                f"resident sessions ({basis})"
+            )
         if rep.adjusted:
             a = rep.adjusted
             out.append(
@@ -2179,7 +2188,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Exit codes: 0 ok; 1 a check failed (or warned with --strict); 2 usage/input error; "
         "3 no profile fits this hardware.",
     )
-    ap.add_argument("--model", choices=("flash-next", "27b", "svl", "ornith"), default="flash-next")
+    ap.add_argument("--model", choices=("flash-next", "27b", "svl", "ornith", "inkling2-mini"), default="flash-next")
     src = ap.add_mutually_exclusive_group()
     src.add_argument(
         "--dry-run",

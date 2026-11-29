@@ -206,8 +206,17 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         )
         self.on_multi_step_decode_end(self.max_num_reqs)
 
+    # propose() wraps the body so end_step()
+    # always runs, also when the body raises; end_step is idempotent.
+    def propose(self, *args, **kwargs) -> torch.Tensor:
+        try:
+            return self._merlin_propose_body(*args, **kwargs)
+        finally:
+            if getattr(self, "four_card_head", None) is not None:
+                self.four_card_head.end_step()
+
     @torch.inference_mode()
-    def propose(
+    def _merlin_propose_body(
         self,
         input_batch: InputBatch,
         attn_metadata: dict[str, Any],
@@ -241,6 +250,11 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         num_tokens = input_batch.num_tokens
         num_tokens_padded = input_batch.num_tokens_after_padding
         max_query_len = input_batch.num_scheduled_tokens.max()
+
+        if getattr(self, "four_card_head", None) is not None:
+            self.four_card_head.begin_step(
+                num_reqs, num_speculative_tokens, not (dummy_run or is_profile)
+            )
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
         self.draft_max_seq_len = min(
             max_seq_len + num_speculative_tokens, self.max_model_len
@@ -347,6 +361,9 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
                     prefill_batch_desc, cg_mode=CUDAGraphMode.NONE
                 )
                 note_event("draft-prefill FULL fallback to NONE", logger.info)
+
+        if getattr(self, "four_card_head", None) is not None:
+            prefill_batch_desc = self.four_card_head.graph_desc(prefill_batch_desc)
         self.on_prefill_begin(num_reqs)
         if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Replay the full graph for draft prefill.
@@ -374,6 +391,9 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
                 self.draft_tokens[:num_reqs].fill_(-1)
+
+            if getattr(self, "four_card_head", None) is not None:
+                self.four_card_head.end_step()
             return self.draft_tokens[:num_reqs]
 
         if self.pcp_manager is not None and not dummy_run:
@@ -428,6 +448,13 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             else None
         )
 
+
+        if getattr(self, "four_card_head", None) is not None:
+            decode_batch_desc = self.four_card_head.graph_desc(
+                decode_batch_desc,
+                getattr(decode_batch_desc, "num_speculative_tokens", 0)
+                or self.num_speculative_steps,
+            )
         self.on_multi_step_decode_begin(num_reqs)
         # Generate the remaining num_speculative_steps - 1 draft tokens.
         decode_fn = (
@@ -444,6 +471,9 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             num_speculative_tokens,
         )
         self.on_multi_step_decode_end(num_reqs)
+
+        if getattr(self, "four_card_head", None) is not None:
+            self.four_card_head.end_step()
 
         return self.draft_tokens[:num_reqs]
 

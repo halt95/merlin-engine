@@ -63,6 +63,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
+    SimpleCPUOffloadVerificationMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
 from vllm.v1.simple_kv_offload.metrics import (
@@ -309,6 +310,16 @@ class SimpleCPUOffloadScheduler:
                 if dcp_world_size > 1
                 else kv_host_tier.min_tier_rows(self.cpu_kv_cache_config)
             )
+            # The host coordinator follows the GPU one: tier on = tails on.
+            self.cpu_coordinator._hy4_complete_tails = (
+                self.cpu_coordinator._hy4_layout
+            )
+            if self.cpu_coordinator._hy4_complete_tails:
+                # Config flags miss DFly2's all-group fallback. Size from the
+                # actual managers, including every EAGLE proof source.
+                min_rows = kv_host_tier.restore_unit_blocks(
+                    self.cpu_kv_cache_config, coordinator=self.cpu_coordinator
+                )
             data_rows = self.num_cpu_blocks - 1  # the pool reserves its null row
             if data_rows < min_rows:
                 raise RuntimeError(
@@ -1140,6 +1151,35 @@ class SimpleCPUOffloadScheduler:
             transfer_leases=self.tier_runtime is not None,
             cache_epoch=self.cache_epoch,
         )
+        # Restore-verify labels
+        if self.tier_runtime is not None:
+            from vllm.merlin.envs import read_registered
+
+            # Workers inspect verification labels only when issuing a copy.
+            # Keep idle steps on the ordinary metadata path.
+            if (
+                read_registered("MERLIN_KV_HOST_TIER__VERIFY_RESTORE")
+                and (store_gpu or load_cpu)
+            ):
+                def label(pool, bid):
+                    block = pool.blocks[bid]
+                    if block.block_hash is None:
+                        raise RuntimeError("KV verify source is unkeyed")
+                    units = self.tier_runtime.units
+                    return (
+                        get_group_id(block.block_hash),
+                        tuple(sorted(u.uid for u in units.unit_of_block(block)))
+                        if units is not None else (),
+                    )
+                result = SimpleCPUOffloadVerificationMetadata(
+                    **{f.name: getattr(result, f.name) for f in fields(result)},
+                    verify_store_rows=[
+                        label(self._gpu_block_pool, bid) for bid in store_gpu
+                    ],
+                    verify_load_rows={
+                        bid: label(self.cpu_block_pool, bid) for bid in load_cpu
+                    },
+                )
         return result
 
     def prepare_store_specs(

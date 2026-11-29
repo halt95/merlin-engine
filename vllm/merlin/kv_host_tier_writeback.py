@@ -16,7 +16,10 @@ reset needs no reverse transition here. This module decides and issues copies:
   the running headroom plus the admission gate's ``demand_hint``. The first
   dirty member of a restore unit schedules the
   whole unit (``UnitTable.gpu_members``, endpoints last); members it cannot
-  issue this step wait in a backlog and go first next step. Only ready
+  issue this step wait in a backlog. For an idle waiting head, ready reserved
+  copies that return usable GPU blocks get one finite detour per wait record;
+  otherwise exact waiting-draw victims precede the backlog. Other work follows
+  it. Only ready
   content is copied (``BlockTierState.is_ready``: every rank retired its
   writer and no commit was masked). Copies are bounded by DMA credits (``P``)
   and by the running requests' allocation headroom: a copy pin never takes a
@@ -48,8 +51,9 @@ reset needs no reverse transition here. This module decides and issues copies:
   the keys snapshotted at issue (TierRuntime.keys_to_register). Published
   sources go to the FRONT of the GPU free queue (``end_demote``); anything
   else is released normally and stays dirty.
-* Admission gate (``WriteBack.admit``, installed on KVCacheManager). For
-  WAITING / PREEMPTED requests only: the gate simulates the allocation's pops
+* Admission gate (``WriteBack.admit``, installed on KVCacheManager). WAITING /
+  PREEMPTED allocations, plus running growth on Hy4's chunk-grid lane:
+  the gate simulates the allocation's pops
   (the next reclaims after the blocks it adopts) and, if they hold protected
   content (dirty and ready), returns a demotion wait (no blocks, shortfall 0,
   so no pin is yielded) and feeds ``demand_hint``. A real shortfall that
@@ -62,8 +66,9 @@ reset needs no reverse transition here. This module decides and issues copies:
   a re-copy of content already landed once in the current waiting episode,
   under no new key, is not progress for it.
   Dirty reclaims from escapes are counted ``demote_missed_escape``.
-  Running requests never wait: other dirty reclaims are
-  ``demote_missed_running``.
+  Hy4 running growth waits without preemption while preserving dependencies.
+  Other layouts retain bounded admission waits and running-miss accounting.
+  DMA leases survive either policy's escape; quiescence owns their release.
 
 Accounts. There is no retention account: admitted restores are bounded by a
 restores-in-flight cap in the planner, and the tier's minimum size is one
@@ -172,6 +177,7 @@ GATE_ENVS = (
     CREDITS_D_ENV, BYTES_D_ENV, STORE_PINS_ENV, FALLBACK_ENV, SHARED_LONE_ENV,
     DUP_FIRST_ENV,
     START_ANY_STEP_ENV, CREDITS_PER_SLOT_ENV, SEAT_HOLD_ENV,
+    "MERLIN_KV_HOST_TIER__VERIFY_RESTORE",
 )
 
 
@@ -542,6 +548,14 @@ class WriteBack:
         # (the previous progress value when unscoped), consecutive stalled
         # steps].
         self._waits: dict[str, list[int]] = {}
+        # Exact victims of waiting Hy4 draws, by request and generation,
+        # with the GPU hits the draw adopts. A retry replaces its draw;
+        # admission or cancellation withdraws it. GPU hits can expose victims
+        # beyond the ordinary queue lookahead.
+        self._demand_victims: dict[str, tuple[dict[int, int], frozenset[int]]] = {}
+        # A wait record's initial recyclable reservations, never replenished.
+        # Each selected source can extend that record's bounded wait once.
+        self._release_detours: dict[str, tuple[list[int], dict[int, int]]] = {}
         # Dirty reclaims escaped admissions are about to make.
         self._escape_pending = 0
         # Request id -> its preemption count when an
@@ -671,6 +685,18 @@ class WriteBack:
         assert self.gpu_pool is not None and self.gpu_pool.tier is not None
         return self.gpu_pool.tier
 
+    @property
+    def _preserve_units(self) -> bool:
+        """Hy4's chunk-grid lane preserves dependencies during running growth.
+
+        Other layouts retain bounded, best-effort admission and head floors.
+        """
+        return bool(
+            self.gpu_pool is not None
+            and self.gpu_pool.prefill_chunk_size
+            and self.units is not None
+        )
+
     def _tiny(self, block: "KVCacheBlock") -> bool:
         """Whether every unit ``block`` belongs to has fewer than
         ``TINY_FA_PAGES`` full-attention pages (no unit: not tiny)."""
@@ -724,7 +750,7 @@ class WriteBack:
         iterating (``iter_pool_reclaims``), which ended the walk there."""
         tier = self.tier
         pin = []
-        floor = headroom + self._last_head_need
+        floor = headroom + (0 if self._preserve_units else self._last_head_need)
         cap = self._hold_cap()
         charged = self._charged()
         for b in blocks:
@@ -773,7 +799,7 @@ class WriteBack:
         reclaimable: a reclaim before its copy is a missed copy. Counted in
         ``demote_held_released``."""
         cap = self._hold_cap()
-        floor = headroom + self._last_head_need
+        floor = headroom + (0 if self._preserve_units else self._last_head_need)
         charged = self._charged()
         gpu_free = self.gpu_pool.get_num_free_blocks()
         if charged <= cap and gpu_free >= floor:
@@ -1288,10 +1314,13 @@ class WriteBack:
         return out or [block]
 
     def _protected(self, block: "KVCacheBlock") -> bool:
-        """A reclaim of ``block`` destroys a restore point the walker could
-        save (ready, eligible, not backed)."""
+        """A reclaim destroys eligible content without current host backing."""
         tier = self.tier
-        return tier.is_dirty(block) and tier.is_ready(block)
+        # Hy4 must preserve a recorded dependency across a delayed writer ack.
+        # Other layouts gate only content the walker can copy.
+        return tier.is_dirty(block) and (
+            self._preserve_units or tier.is_ready(block)
+        )
 
     # -- accounts ------------------------------------------
     def account_running(
@@ -1600,7 +1629,23 @@ class WriteBack:
         walker selected nothing and nothing is in flight for IDLE_BREAK_STEPS
         steps. Waiting then only holds the waiters' pins against each other
         (seen as Running 0, Waiting 18, GPU KV 93-96 % held for an hour)."""
-        return self.idle_steps >= IDLE_BREAK_STEPS
+        return (
+            not (self._preserve_units and self.in_flight)
+            and self.idle_steps >= IDLE_BREAK_STEPS
+        )
+
+    def _gate_idle_for(self, rid: str) -> bool:
+        """Idle passes before this Hy4 demand are not a stalled admission.
+
+        Restore waits leave the engine with no running requests. Their idle
+        history must not let a later destination draw bypass preservation
+        before that draw has supplied its demand hint to the walker.
+        """
+        if self._preserve_units:
+            waited = self._waits.get(rid)
+            if waited is None or self.step - waited[1] > 1:
+                self.idle_steps = 0
+        return self.gate_idle()
 
     def _select(self, step: int, num_running: int) -> list["KVCacheBlock"]:
         self.host_rows = None
@@ -1613,6 +1658,23 @@ class WriteBack:
             self.units.step = step
         self._members_memo.clear()
         self._prune_memos(tier)
+        draws, self._demand_victims = self._demand_victims, {}
+        self._release_detours = {
+            rid: saved for rid, saved in self._release_detours.items()
+            if self._waits.get(rid) is saved[0]
+        }
+        draw_victims = {
+            bid: gen
+            for victims, _exclude in draws.values()
+            for bid, gen in victims.items()
+            if tier.generation[bid] == gen
+        }
+        demanded = [
+            self.gpu_pool.blocks[bid] for bid in draw_victims
+            if self.gpu_pool.blocks[bid].ref_cnt == 0
+            and tier.is_dirty(self.gpu_pool.blocks[bid])
+        ]
+        demand_ids = {b.block_id for b in demanded}
         # Lookahead: the reserve (the step's reuse) plus per-request edges
         # plus the largest waiting admission. Headroom is
         # what running requests may allocate this step: none without them.
@@ -1769,9 +1831,10 @@ class WriteBack:
                 # The pin takes the block out of the free queue: never below
                 # what running requests allocate this step. A held member was
                 # charged when its hold was decided.
-                if gpu_free - 1 < headroom:
+                urgent = self._preserve_units and self._last_head_need > 0
+                if gpu_free - 1 < headroom and not urgent:
                     return "headroom"
-                if bid not in whole and (
+                if bid not in whole and not urgent and (
                     gpu_free - 1 < headroom + self._last_head_need
                 ):
                     # A new source pin obeys the hold budget's floor too, or
@@ -1844,13 +1907,12 @@ class WriteBack:
 
         stopped = False
         step_seen: set[int] = set()
-        keep: list[KVCacheBlock] = []
         # Holds decided during the walk, pinned once it is over (``_hold``).
         pins: list[KVCacheBlock] = []
         # Members of units started whole this walk (``_issues_whole``):
         # their source pins are not charged the waiting head's need.
         whole: set[int] = set()
-        # The backlog is the rest of a unit already admitted: it goes first.
+        # Preserve existing reservations while servicing exact draw victims.
         self._sweep_held(tier)
         self._sweep_reserved(tier)
         self._release_stalled()
@@ -1868,25 +1930,106 @@ class WriteBack:
         if self.units is not None:
             protected = self._host_rows_of(self._active_units().values())
             self.units.protect(protected)
-        backlog = self.backlog
-        # Reserved members need no new row; one reservation for the rest.
-        unreserved = [b for b in backlog if b.block_id not in self._res_members]
-        if budget > 0 and unreserved:
-            room(min(budget, copies(unreserved)), evict=False)
-        for i, block in enumerate(backlog):
-            lone = block.block_id not in self._res_members and not self._in_unit(block)
-            if not take(block, lone=lone):
-                keep = backlog[i:]
+
+        def drain_backlog() -> None:
+            nonlocal stopped
+            backlog = self.backlog
+            keep: list[KVCacheBlock] = []
+            if demand_ids:
+                backlog = sorted(backlog, key=lambda b: b.block_id not in demand_ids)
+            # Reserved members need no new row; one reservation for the rest.
+            unreserved = [b for b in backlog if b.block_id not in self._res_members]
+            if budget > 0 and unreserved:
+                room(min(budget, copies(unreserved)), evict=False)
+            for i, block in enumerate(backlog):
+                lone = (
+                    block.block_id not in self._res_members
+                    and not self._in_unit(block)
+                )
+                if not take(block, lone=lone):
+                    keep = backlog[i:]
+                    stopped = True
+                    break
+            # Members still waiting to be ready stay (held) for the next step.
+            waiting = [
+                b for b in backlog[: len(backlog) - len(keep)]
+                if (b.block_id in self._held_gpu or b.block_id in self._res_members)
+                and b.block_id not in picked_ids
+                and tier.is_dirty(b) and not tier.is_ready(b)
+            ]
+            self.backlog = waiting + keep
+
+        if not demanded:
+            drain_backlog()
+        elif num_running == 0:
+            from vllm.merlin.kv_host_tier_iface import CopyLane
+
+            exclude = frozenset(
+                bid for _victims, adopted in draws.values() for bid in adopted
+            )
+
+            def returns_to_head(block) -> bool:
+                offer = self._offer_of.get(block.block_id)
+                return block.block_id not in exclude and (
+                    offer is None or offer.lane is CopyLane.REACTIVE
+                )
+
+            def recyclable(block) -> bool:
+                bid = block.block_id
+                return (
+                    bid in self._res_members and bid not in self.in_flight
+                    and returns_to_head(block)
+                    and block.ref_cnt == int(bid in self._held_gpu)
+                    and tier.is_dirty(block) and tier.is_ready(block)
+                )
+
+            # Snapshot once per wait record. New reservations and re-copies
+            # must not keep financing detours for a head that cannot advance.
+            detours = []
+            for rid in draws:
+                waited = self._waits.get(rid)
+                if waited is None:
+                    continue
+                saved = self._release_detours.get(rid)
+                if saved is None:
+                    saved = (waited, {
+                        b.block_id: tier.generation[b.block_id]
+                        for b in self.backlog if recyclable(b)
+                    })
+                    self._release_detours[rid] = saved
+                detours.append(saved)
+            eligible = {
+                bid: gen for _waited, todo in detours for bid, gen in todo.items()
+            }
+            pending = any(
+                t.block.ref_cnt == 1 and returns_to_head(t.block)
+                for t in self.in_flight.values()
+            )
+            for block in self.backlog:
+                bid = block.block_id
+                if eligible.get(bid) == tier.generation[bid] and recyclable(block):
+                    if not take(block, lone=False):
+                        break
+            if picked:
+                for waited, todo in detours:
+                    used = picked_ids.intersection(todo)
+                    if used:
+                        for bid in used:
+                            del todo[bid]
+                        # These sources release usable allocation blocks.
+                        # Raw dirty-victim counts can stay flat until enough
+                        # CLEAN sources have landed to cover the whole draw.
+                        # Grant a fresh bounded wait only for a new source in
+                        # this finite snapshot, never for a pending transfer.
+                        waited[0] = waited[4] = 0
+            if picked or pending:
+                self.backlog = [
+                    b for b in self.backlog if b.block_id not in picked_ids
+                ]
+                # No new unit may evict host content before admission sees
+                # these landings. Once the snapshot and DMA drain, an unmet
+                # exact draw resumes R5d priority with a fresh wait allowance.
                 stopped = True
-                break
-        # Members still waiting to be ready stay (held) for the next step.
-        waiting = [
-            b for b in backlog[: len(backlog) - len(keep)]
-            if (b.block_id in self._held_gpu or b.block_id in self._res_members)
-            and b.block_id not in picked_ids
-            and tier.is_dirty(b) and not tier.is_ready(b)
-        ]
-        self.backlog = waiting + keep
 
         # Units in progress and the host rows they take once complete: a new
         # unit starts only beside fewer than MAX_ASSEMBLING of them and when
@@ -1908,7 +2051,7 @@ class WriteBack:
                     c.demote_dropped_credits += 1
 
         forced = self._dup_first_forced()
-        if not stopped and window > 0:
+        if not stopped and (window > 0 or demanded):
             # Unready victims do not use up the window: reach
             # past them, by at most P more victims.
             limit = window
@@ -1919,9 +2062,18 @@ class WriteBack:
                 """Window victims, each followed by the session peers its
                 pop's destructive break would un-hash: they are
                 destroyed by the same pop, so they are victims too. The
-                forced re-copies come first;
-                they do not use up the window."""
+                exact waiting draws precede the backlog, then forced re-copies
+                and the ordinary window. Exact draws and forced copies do not
+                use up the window."""
                 nonlocal seen
+                yield from ((b, False) for b in demanded)
+                if demanded:
+                    # A newly threatened victim may not be in the backlog.
+                    # Give it the same priority as a threatened queued member;
+                    # unrelated copies must not spend its bounded wait.
+                    drain_backlog()
+                    if stopped:
+                        return
                 yield from ((f, False) for f in forced)
                 for victim, _keyed, destroyed in iter_pool_reclaims(
                     tier.pool, cap
@@ -2845,27 +2997,45 @@ class WriteBack:
             ):
                 return "assembly", start
         if fresh:
-            # Refuse before reserving any rows: no partially pinned unit.
-            if not self._store_pins_fit(fresh, picked_ids):
+            urgent = (
+                self._preserve_units and head_need > 0 and need > 0 and budget > 0
+            )
+            # Under pressure reserve the complete host manifest, but pin only
+            # the members the bounded copy/hold paths can accept this pass.
+            # Shared-prefix owners may have a union larger than one hold cap.
+            fits = self._store_pins_fit(fresh, picked_ids)
+            if not fits and not (
+                urgent and any(
+                    tier.is_ready(m) and self._store_pins_fit([m], picked_ids)
+                    for m in fresh
+                )
+            ):
                 return "held_capped", start
             free_members = sum(
                 1 for m in fresh
                 if m.ref_cnt == 0 and m.block_id not in self._held_gpu
             )
-            if gpu_free - free_members < headroom:
+            if gpu_free - free_members < headroom and not urgent:
                 return "gpu_tight", start
-            floor = headroom + head_need
+            # On the Hy4 lane every allocator checks dependency destruction.
+            # An urgent copy may temporarily borrow H_run; DMA releases its source
+            # refs, so preserving a unit is possible even when it fills the
+            # entire free queue. Holds below remain bounded by hold_cap.
+            floor = 0 if urgent else headroom + head_need
+            if urgent:
+                whole = True  # waive only the allocation floor, not credits
+                start = (node_units, rows, key, owned, fresh, whole)
             if gpu_free - free_members < floor and self._issues_whole(
                 fresh, need, budget, node_units=node_units
             ):
-                # The head floor binds, and the unit's fresh
-                # members all issue this walk: it is not charged the waiting
-                # head's need. Judged only when the floor binds (the probe's
-                # cost; the waiver is moot otherwise).
+                # The head waits for preservation, including a multi-batch
+                # unit. Reserve its host rows and allow bounded source holds;
+                # keeping the head's allocation floor here prevents the very
+                # copy that would make its draw safe. H_run and hold_cap remain.
                 floor = headroom
                 whole = True
                 start = (node_units, rows, key, owned, fresh, whole)
-            if (
+            if not urgent and (
                 gpu_free - free_members < floor
                 or charged + free_members > self._hold_cap()
             ):
@@ -3164,6 +3334,7 @@ class WriteBack:
         *,
         mirror: bool = True,
         refused: list[int] | None = None,
+        victims: list["KVCacheBlock"] | None = None,
     ) -> int:
         """Protected blocks among the ``num_new_blocks`` reclaims an
         allocation makes after adopting ``exclude`` (allocation simulation in
@@ -3172,7 +3343,8 @@ class WriteBack:
         every protected victim (what an escape is charged with).
         ``refused`` (mirror only): ``refused[0]`` is raised by the protected
         victims the walker refuses for want of a host row they may take
-        (lost on admission as on a full host)."""
+        (lost on admission as on a full host). ``victims`` collects the counted
+        blocks so a waiting draw can tell the walker exactly what to save."""
         if num_new_blocks <= 0:
             return 0
         n = 0
@@ -3191,6 +3363,8 @@ class WriteBack:
                 return 0
             counted.add(block.block_id)
             if self.units is None or not mirror:
+                if victims is not None:
+                    victims.append(block)
                 return 1
             owners = tuple(sorted(u.uid for u in self.units.unit_of_block(block)))
             ident = owners or ("block", block.block_id)
@@ -3206,6 +3380,8 @@ class WriteBack:
                 if why:
                     host_full.add(ident)
             if block.block_id in chosen:
+                if victims is not None:
+                    victims.append(block)
                 return 1
             if refused is not None and ident in host_full:
                 refused[0] += 1
@@ -3239,6 +3415,7 @@ class WriteBack:
         resets ``_head_need`` and the next admission overwrites it. The idle
         breaker is checked first, as in ``admit``. The need registered is the
         full sequence's (see ``_issues_whole``'s known limits, head size)."""
+        self._demand_victims.pop(request.request_id, None)
         if (
             self.gpu_pool is None
             or num_new_blocks <= 0
@@ -3248,7 +3425,7 @@ class WriteBack:
             return
         self._head_need = num_new_blocks
         rid = request.request_id
-        if self.gate_idle():
+        if self._gate_idle_for(rid):
             # The idle breaker first, as ``admit``: no wait
             # can make progress, so the record goes and the break is counted.
             self._waits.pop(rid, None)
@@ -3275,6 +3452,10 @@ class WriteBack:
         (``_dup_first_hold``) and an admission that draws is recorded
         (``note_draws``).
         """
+        # Only this poll's blocked draw may survive until the next walk.
+        # A successful retry (including a zero-block draw) invalidates the old
+        # prediction even when its blocks still have the same generation.
+        self._demand_victims.pop(request.request_id, None)
         df = (
             self.units is not None and getattr(self.units, "dup_first", False)
             and self.gpu_pool is not None and shortfall <= 0
@@ -3306,7 +3487,7 @@ class WriteBack:
         # latest admission since the last walk; admission is
         # in queue order and stops at the first request that cannot go.
         self._head_need = num_new_blocks
-        if self.gate_idle():
+        if self._gate_idle_for(rid):
             # Idle breaker: no wait can make progress. Release this
             # request's wait and let the allocator (and the scheduler's pin
             # yield, which a demotion wait suppresses) act on the real
@@ -3321,8 +3502,13 @@ class WriteBack:
             return shortfall, False
         if shortfall > 0:
             # Soon-free only for the real-shortfall test.
-            if shortfall <= self._soon_free() and not self._escaping(rid):
-                # Progress is the request's own deficit shrinking.
+            if (
+                shortfall <= self._soon_free()
+                or (self._preserve_units and self.in_flight)
+            ) and not self._escaping(rid):
+                # A multi-batch unit may hold sources beyond this DMA batch.
+                # Completion plus the next hold sweep can satisfy the deficit;
+                # it need not all become free in this one acknowledgement.
                 return 0, self._wait(rid, num_new_blocks, scope=shortfall)
             # The wait record stays (an admission, an escape, the idle
             # breaker or the request's end drops it). The scheduler yields a
@@ -3338,13 +3524,15 @@ class WriteBack:
         exclude = frozenset(
             b.block_id for group in adopted for b in group if not b.is_null
         )
-        # A walker that cannot progress (no credits, or the host full, with
-        # nothing in flight) saves nothing: the mirror would admit silently
-        # and the dirty reclaims would count as running misses. Count every
-        # protected victim instead; ``_escaping`` then escapes at once.
+        # Hy4 judges the raw destructive draw even when this pass has no
+        # credits. Other layouts mirror the walker's feasibility and keep the
+        # bounded refusal/escape policy (including destroyed peers).
         refused = [0]
+        victims = [] if self._preserve_units else None
         dirty = self.protected_victims(
-            num_new_blocks, exclude, mirror=self.can_progress(), refused=refused
+            num_new_blocks, exclude,
+            mirror=not self._preserve_units and self.can_progress(),
+            refused=refused, victims=victims,
         )
         # A unit-less victim the walker refuses
         # (no row it may take) waits like any demotion wait, but only
@@ -3369,6 +3557,11 @@ class WriteBack:
         # opportunity justifies it), so it drops only when a victim is saved
         # or taken, never because an opportunity went away (that was a new
         # low and reset the stalled count).
+        if victims is not None:
+            self._demand_victims[rid] = (
+                {b.block_id: self.tier.generation[b.block_id] for b in victims},
+                exclude,
+            )
         return 0, self._wait(rid, num_new_blocks, scope=dirty + refused[0])
 
     def _escaping(self, rid: str) -> bool:
@@ -3378,6 +3571,10 @@ class WriteBack:
         A total-wait bound scaled by the batches the demand needs
         (``cdiv(need, P)``, doubled) is the backstop. Also escapes when
         ``can_progress`` is false."""
+        # Scheduler passes are not a DMA deadline. A transfer keeps its
+        # sources and destinations leased until every rank has quiesced.
+        if self._preserve_units and self.in_flight:
+            return False
         capacity = self._d_capacity()
         if capacity <= 0:
             return True
@@ -3406,12 +3603,18 @@ class WriteBack:
         escape counter, so progress on other units, or a scope swinging back
         down to a level it already reached, cannot extend a
         stalled wait past ESCAPE_STEPS. A pass without a counted wait starts
-        a new run (the total-wait backstop keeps counting). Without a scope,
-        any demotion issued or completed counts as progress."""
+        a new run (the total-wait backstop keeps counting). The idle
+        reserved-release detour separately restarts both bounds once per
+        source in its fixed snapshot. Without a scope, any demotion issued or
+        completed counts as progress."""
         self.demand_hint = max(self.demand_hint, num_new_blocks)
         self._escaped.pop(rid, None)  # a later escape is a new one
         cur = self._progress if scope is None else scope
         waited = self._waits.setdefault(rid, [0, -1, num_new_blocks, cur, 0])
+        if self._preserve_units and self.in_flight:
+            # Do not bank a timeout during healthy async work, then spend it
+            # on the first allocation after the final completion.
+            waited[0], waited[3], waited[4] = 0, cur, 0
         waited[2] = max(waited[2], num_new_blocks)
         if waited[1] != self.step:
             if self.step - waited[1] > 1:
@@ -3434,6 +3637,8 @@ class WriteBack:
         return True
 
     def forget_request(self, rid: str) -> None:
+        self._demand_victims.pop(rid, None)
+        self._release_detours.pop(rid, None)
         self._waits.pop(rid, None)
         self._escaped.pop(rid, None)
         self._df_holds.pop(rid, None)
@@ -3451,6 +3656,8 @@ class WriteBack:
         self.idle_steps = 0
         self.demand_hint = 0
         self._waits.clear()
+        self._demand_victims.clear()
+        self._release_detours.clear()
         self._escape_pending = 0
         self._escaped.clear()
         self._dropped.clear()

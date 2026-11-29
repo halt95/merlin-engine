@@ -2,6 +2,14 @@
 
 Release notes of the Ornith 1.5 recipe, newest first. See the [README](README.md).
 
+## Merlin 3.0.2.3
+
+The recipe runs on **vLLM 0.33.0**, as in 3.0.2.2; the recipe version stays 3.0.0. See the
+[engine changelog](../../docs/CHANGELOG.md#merlin-3023) for the full release. This lane was not re-measured on 3.0.2.3.
+
+- **New untested row** for four 48 GB Ada cards (`ornith-quad-sm89-48g`, TP2 x PP2 + EP); its pool is an estimate and
+  no 48 GB row has run on hardware.
+
 ## Merlin 3.0.2.2
 
 The recipe runs on **vLLM 0.33.0**, as in 3.0.2.1; the recipe version stays 3.0.0. See the

@@ -65,6 +65,15 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
 
 
 @dataclass
+class SimpleCPUOffloadVerificationMetadata(SimpleCPUOffloadMetadata):
+    """Opt-in debug payload; keep the ordinary metadata schema unchanged."""
+
+    # (group id, unit owners), snapshotted while row leases exist.
+    verify_store_rows: list[tuple[int, tuple[int, ...]]] = field(default_factory=list)
+    verify_load_rows: dict[int, tuple[int, tuple[int, ...]]] = field(default_factory=dict)
+
+
+@dataclass
 class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
     """Worker -> Scheduler metadata for completed store events.
 

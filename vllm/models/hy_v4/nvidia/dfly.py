@@ -550,6 +550,26 @@ class HYV4DFlyForCausalLM(nn.Module):
             )
         return self.logits_processor(self.lm_head, hidden_states)
 
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Opted into by speculative_config.use_local_argmax_reduction.
+        # The full BF16 vocabulary projection remains unchanged.
+        if self.lm_head is None:
+            raise RuntimeError(
+                "DFly requires the target LM head before computing logits"
+            )
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
+    # The same full BF16 projection, k ids.
+    def get_top_k_tokens(self, hidden_states: torch.Tensor, k: int) -> torch.Tensor:
+        if self.lm_head is None:
+            raise RuntimeError(
+                "DFly requires the target LM head before computing logits"
+            )
+        return self.logits_processor.get_top_k_tokens(
+            self.lm_head, hidden_states, k
+        )[0]
+
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.mla_attn.layer_name for layer in self.model.dfly_layers]
 

@@ -82,6 +82,10 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
 
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = getattr(config, "mtp_num_hidden_layers", 1)
+        # Explicit checkpoint types must match this implementation.
+        from vllm.merlin.qwen4_contract import check_mtp_layer_types
+
+        check_mtp_layer_types(config, ("full_attention",))
 
         self.embed_tokens = VocabParallelEmbedding(
             self.vocab_size,

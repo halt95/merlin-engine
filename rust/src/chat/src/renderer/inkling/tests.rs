@@ -13,15 +13,14 @@ use crate::EffortValue;
 use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
 
 use super::{
-    AUDIO_END, CONTENT_AUDIO_INPUT, CONTENT_IMAGE, CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT,
-    CONTENT_THINKING, CONTENT_XML, END_MESSAGE, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM,
-    MESSAGE_TOOL, MESSAGE_USER,
+    CONTENT_IMAGE, CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT, CONTENT_THINKING, CONTENT_XML, END_MESSAGE,
+    InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM, MESSAGE_TOOL, MESSAGE_USER,
 };
 use crate::event::{AssistantContentBlock, AssistantToolCall};
-use crate::request::{ChatMessage, ChatRequest, GenerationPromptMode};
+use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
 use crate::{ChatRenderer, Error};
 
-struct FixtureTokenizer;
+pub(super) struct FixtureTokenizer;
 
 impl Tokenizer for FixtureTokenizer {
     fn encode(
@@ -58,9 +57,7 @@ impl Tokenizer for FixtureTokenizer {
             "<|content_model_end_sampling|>" => Some(200006),
             "<|content_thinking|>" => Some(200008),
             "<|end_message|>" => Some(200010),
-            "<|content_audio_input|>" => Some(200020),
             CONTENT_XML => Some(200024),
-            "<|audio_end|>" => Some(200043),
             "<|content_invoke_tool_json|>" => Some(200049),
             _ => None,
         }
@@ -77,9 +74,7 @@ impl Tokenizer for FixtureTokenizer {
             200006 => "<|content_model_end_sampling|>",
             200008 => "<|content_thinking|>",
             200010 => "<|end_message|>",
-            200020 => "<|content_audio_input|>",
             200024 => CONTENT_XML,
-            200043 => "<|audio_end|>",
             200049 => "<|content_invoke_tool_json|>",
             _ => return None,
         };
@@ -125,7 +120,7 @@ fn assert_fixture(input_name: &str, expected: ExpectFile) {
     expected.assert_eq(&rendered);
 }
 
-fn render_symbolic_tokens(token_ids: &[u32]) -> String {
+pub(super) fn render_symbolic_tokens(token_ids: &[u32]) -> String {
     let mut out = String::new();
     let mut text_bytes = Vec::new();
     for token_id in token_ids {
@@ -154,7 +149,7 @@ fn flush_text_bytes(out: &mut String, text_bytes: &mut Vec<u8>) {
     text_bytes.clear();
 }
 
-fn symbolic_tokens() -> [(&'static str, u32); 13] {
+fn symbolic_tokens() -> [(&'static str, u32); 11] {
     [
         (MESSAGE_USER, 200000),
         (MESSAGE_MODEL, 200001),
@@ -165,9 +160,7 @@ fn symbolic_tokens() -> [(&'static str, u32); 13] {
         (super::CONTENT_MODEL_END_SAMPLING, 200006),
         (CONTENT_THINKING, 200008),
         (END_MESSAGE, 200010),
-        (CONTENT_AUDIO_INPUT, 200020),
         (CONTENT_XML, 200024),
-        (AUDIO_END, 200043),
         (CONTENT_INVOKE_TOOL_JSON, 200049),
     ]
 }
@@ -181,11 +174,25 @@ fn renders_text_and_image_as_inkling_tokens() {
 }
 
 #[test]
-fn renders_audio_marker_only_blocks() {
-    assert_fixture(
-        "text_audio_input.json",
-        expect_file!["fixtures/text_audio_output.txt"],
-    );
+fn rejects_audio_content() {
+    for renderer in [
+        renderer(),
+        InklingChatRenderer::new_inkling2(Arc::new(FixtureTokenizer), Default::default()).unwrap(),
+    ] {
+        for (part, expected) in [
+            (ChatContentPart::input_audio("", None), "input_audio"),
+            (ChatContentPart::audio_url("data:audio/wav;base64,"), "audio_url"),
+        ] {
+            let request = ChatRequest {
+                messages: vec![ChatMessage::user(vec![part])],
+                ..ChatRequest::for_test()
+            };
+            assert!(matches!(
+                renderer.render(&request),
+                Err(Error::UnsupportedMultimodalContent(kind)) if kind == expected
+            ));
+        }
+    }
 }
 
 #[test]

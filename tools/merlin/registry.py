@@ -38,6 +38,8 @@ LAUNCHERS_DIR = HERE / "launchers"
 
 LABEL_TESTED = "tested"
 LABEL_UNTESTED = "untested"
+# serve.kv_tier_seqs only: a cap no row of the family has qualified (borrowed, unmeasured); --swarm refuses it.
+SWARM_PROVISIONAL = "provisional"
 # Full-model serving runs passed on cloud-hosted hardware; kernel parity qualification
 # still to run. Shown as 🟡 in human output. Layout picking treats it exactly like
 # untested: it never satisfies a tested gate (tested_label, match.tested_gpu_names,
@@ -49,10 +51,10 @@ REFERENCE_ID = "fn-quad-3090"
 # The only archs the Merlin 3.x engine line targets: Ampere sm_80 + sm_86, Lovelace sm_89.
 SUPPORTED_ARCHS = ("sm_80", "sm_86", "sm_89")
 # Archs on which the engine admits fp8_e4m3 KV (qsa.py _validated_qsa_fp8_dtype):
-# sm_80/sm_86 via the byte decoder, sm_89+ via the native cast; Flash-Next sm_80 FP8 is opt-in and untested.
+# sm_80/sm_86 via the byte decoder, sm_89+ via the native cast; Flash-Next sm_80 rows default to FP8, untested.
 FP8_KV_ARCHS = frozenset({"sm_80", "sm_86", "sm_89"})
 KV_TAG = {"fp8_e4m3": "fp8", "bfloat16": "bf16"}
-SM80_FP8_WARNING = "sm_80 FP8 KV: untested by us (no sm_80 run yet); BF16 is the default"
+SM80_FP8_WARNING = "sm_80 FP8 KV: Flash-Next rows serve fp8_e4m3 KV by default; untested by us (no sm_80 run yet)"
 SM80_27B_FP8_WARNING = (
     "sm_80 FP8 KV: 27B rows serve fp8_e4m3 KV; only CMP 170HX 64 GB runs are recorded, "
     "with kernel parity qualification still pending; other sm_80 rows are untested"
@@ -94,8 +96,8 @@ def _dflash2_pool(kv_blocks: int) -> int:
 # The hy4flash TP x PP2 x DCP2 geometry (21/21 split, block 64, fp8_ds_mla, prefix
 # caching on): one KV block is 6 sparse layers x 656 B x 64 tokens per card, and a request holds, per rank, the
 # length-proportional MLA + indexer blocks (2,516 at 262,144 tokens) plus 9 sliding-window groups of
-# cdiv(511 + chunk, 64) blocks each. Solved from two measured boots on the same 1.75 GiB pin (7,459 blocks):
-# 715,714 tokens at chunk 1024 and 679,879 at chunk 2048 (2026-11-20); other lengths scale the first part linearly.
+# cdiv(511 + chunk, 64) blocks each. Solved from two engine boots on the same 1.75 GiB pin (7,459 blocks), at
+# chunk 1024 and chunk 2048; other lengths scale the first part linearly.
 HY4_KV_BLOCK_BYTES = 251904
 HY4_LINEAR_BLOCKS_262K = 2516
 HY4_SWA_GROUPS = 9
@@ -181,10 +183,11 @@ def load_registry(
         "svl": "nemotron-super-vl.json",
         "ornith": "ornith.json",
         "hy4flash": "hy4flash.json",  # (launch.py-only lane)
+        "inkling2-mini": "inkling2-mini.json",
     }.get(model)
     if name is None:
         raise ProfileError(
-            f"unknown model {model!r} (flash-next, 27b, svl, ornith or hy4flash)"
+            f"unknown model {model!r} (flash-next, 27b, svl, ornith, hy4flash or inkling2-mini)"
         )
     path = (profiles_dir or PROFILES_DIR) / name
     with open(path, encoding="utf-8") as f:
@@ -255,7 +258,23 @@ ROW_HY4_SPEED = (
     "MERLIN_HY4_INDEXER_FAST", "MERLIN_HY4_SWA_WINDOW_REUSE", "MERLIN_LATENT_IPC",
     "MERLIN_HY4_DFLY_GRAPHS", "MERLIN_HY4_SPARSE_DECODE", "MERLIN_HY4_FUSED_ROUTER",
     "MERLIN_HY4_INDEXER_SELECT", "MERLIN_COLD_EXPERTS_ADAPTIVE",
+) + (
+    # The quad profile enables these eight switches by default.
+    # Explicit caller values override the profile defaults.
+    "MERLIN_HY4_ENGRAM_EPILOGUE", "MERLIN_HY4_ENGRAM_LOOKUP_NORM", "MERLIN_HY4_ATTN_GATE",
+    "MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR", "MERLIN_HY4_ADAPTIVE_GATHER_COPY", "MERLIN_HY4_SNAPSHOT_GATHER_COPY",
+    "MERLIN_HY4_DCP_IPC", "MERLIN_HY4_DCP_IPC_INDEXER",
+) + (
+    # 3.0.2.3 SE stack (each 0/1, bit-identical or GEMM-qualified, a caller's NAME=0 turns one off). The quad row
+    # defaults on all of them except MERLIN_HY4_ROUTER_DOWN_OVERLAP, which is opt-in; a row may carry it.
+    "MERLIN_HY4_ENGRAM_EARLY", "MERLIN_HY4_BF16_GEMM", "MERLIN_HY4_GATE_FP32",
+    "MERLIN_HY4_SELECT_TOPK_UNSORTED", "MERLIN_HY4_INDEXER_CAST_REUSE",
+    "MERLIN_HY4_ENGRAM_QUERY_PACK", "MERLIN_HY4_ROUTER_DOWN_OVERLAP",
+    "MERLIN_HY4_MLA_OUTPUT_BUFFER", "MERLIN_HY4_PAIR_REDUCE",
 )
+# The Inkling speed word an inkling2-mini row may default on (3.0.2.3): a 0/1 engine knob, a caller's export
+# wins (NAME=0 = off). inkling2_lane applies it only where it acts (P2P on, TP2/TP4).
+ROW_INK_SPEED = ("MERLIN_INKLING2_PCIE_IPC_AR",)
 # Variables a row's env may not set: the layout / interconnect / GPU set decide them, and the memstats knobs are
 # instrumentation, never a serving setting.
 ROW_ENV_RESERVED = frozenset({
@@ -289,8 +308,15 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
         bad = sorted(k for k in env if k in ROW_HY4_SPEED and env[k] not in ("0", "1"))
         if bad:
             return [f"{pid}: a hy4flash row's speed flags must be \"0\" or \"1\": {', '.join(bad)}"]
+    elif reg.get("model") == "inkling2-mini":
+        extra = sorted(k for k in env if k not in ROW_INK_SPEED)
+        if extra:
+            return [f"{pid}: an inkling2-mini row's env may set only {', '.join(ROW_INK_SPEED)}, not {', '.join(extra)}"]
+        bad = sorted(k for k in env if env[k] not in ("0", "1"))
+        if bad:
+            return [f"{pid}: an inkling2-mini row's speed words must be \"0\" or \"1\": {', '.join(bad)}"]
     elif reg.get("model") != "flash-next":
-        return [f"{pid}: env is for Flash-Next rows only"]
+        return [f"{pid}: env is for Flash-Next rows only (and the inkling2-mini speed word)"]
     if not isinstance(env, dict) or not env:
         return [f"{pid}: env must be a non-empty object of NAME: string value"]
     errs = []
@@ -299,7 +325,7 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
             errs.append(f"{pid}: env {k!r} must be an upper-case name with a non-empty string value")
         elif k in ROW_ENV_RESERVED:
             errs.append(f"{pid}: env may not set {k} (the layout / interconnect / launcher decides it, or it is instrumentation)")
-        elif k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS and not (hy4 and k in ROW_HY4_SPEED):
+        elif k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS and not (hy4 and k in ROW_HY4_SPEED) and k not in ROW_INK_SPEED:
             errs.append(f"{pid}: env may set only {', '.join(ROW_COLD_EXPERTS)} among the MERLIN_ knobs, not {k}")
     prof = env.get(ROW_COLD_EXPERTS[0])
     if any(k in env for k in ROW_COLD_EXPERTS[1:]) and not prof:
@@ -370,17 +396,19 @@ def spec_tick_costs(reg: dict[str, Any], spec: str) -> tuple[int, tuple[float, f
 
 def _check_swarm_gate(p: dict[str, Any]) -> list[str]:
     """``serve.kv_tier_seqs`` (the swarm cap, merlin serve --swarm) on any family: the cap above the row's default,
-    the KV RAM cache GiB per rank it needs, ``status`` tested (a qualification run covered this row at the cap) or untested (the notes then
-    say so), and a basis."""
+    the KV RAM cache GiB per rank it needs, ``status`` tested (a qualification run covered this row at the cap), untested (qualified
+    on a sibling row only; the notes then say so) or provisional (no row of the family has measured it: --swarm refuses it), and a
+    basis."""
     srv = p.get("serve") or {}
     gate = srv.get("kv_tier_seqs")
     if gate is None:
         return []
     pid = p.get("id")
     if (not isinstance(gate, dict) or not all(isinstance(gate.get(k), int) and gate[k] > 0 for k in ("max_num_seqs", "min_gib_per_rank"))
-            or gate.get("status") not in (LABEL_TESTED, LABEL_UNTESTED) or not isinstance(gate.get("basis"), str)):
+            or gate.get("status") not in (LABEL_TESTED, LABEL_UNTESTED, SWARM_PROVISIONAL)
+            or not isinstance(gate.get("basis"), str)):
         return [f"{pid}: serve.kv_tier_seqs needs positive integer max_num_seqs and min_gib_per_rank, a status of "
-                f"{LABEL_TESTED} or {LABEL_UNTESTED}, and a basis"]
+                f"{LABEL_TESTED}, {LABEL_UNTESTED} or {SWARM_PROVISIONAL}, and a basis"]
     if gate["max_num_seqs"] <= srv.get("max_num_seqs", 0):
         return [f"{pid}: serve.kv_tier_seqs.max_num_seqs must be above the default max_num_seqs"]
     return []
@@ -428,7 +456,9 @@ def _ipc_mode_errors(pid: str, p: dict[str, Any]) -> list[str]:
     return errs
 
 
-def _check_flash_next_profile(p: dict[str, Any], labels: dict[str, Any]) -> list[str]:
+def _check_flash_next_profile(
+    p: dict[str, Any], labels: dict[str, Any], n_layers: int = N_LAYERS,
+) -> list[str]:
     errs: list[str] = []
     pid = p.get("id", "?")
     for key in (
@@ -468,9 +498,9 @@ def _check_flash_next_profile(p: dict[str, Any], labels: dict[str, Any]) -> list
         errs.append(f"{pid}: tp*pp = {lay['tp'] * lay['pp']} != cards {cards}")
     part = lay.get("partition")
     if lay["pp"] > 1:
-        if not part or len(part) != lay["pp"] or sum(part) != N_LAYERS:
+        if not part or len(part) != lay["pp"] or sum(part) != n_layers:
             errs.append(
-                f"{pid}: partition {part} must have pp={lay['pp']} entries summing to {N_LAYERS}"
+                f"{pid}: partition {part} must have pp={lay['pp']} entries summing to {n_layers}"
             )
     elif part:
         errs.append(f"{pid}: pp=1 but a partition is set")
@@ -516,8 +546,8 @@ def _check_flash_next_profile(p: dict[str, Any], labels: dict[str, Any]) -> list
             errs.append(f"{pid}: serve.dflash2 needs {', '.join(keys)}")
         else:
             dpart = dfl["partition"]
-            if lay["pp"] < 2 or not isinstance(dpart, list) or len(dpart) != lay["pp"] or sum(dpart) != N_LAYERS:
-                errs.append(f"{pid}: serve.dflash2 partition {dpart} must have pp={lay['pp']} (>= 2) entries summing to {N_LAYERS}")
+            if lay["pp"] < 2 or not isinstance(dpart, list) or len(dpart) != lay["pp"] or sum(dpart) != n_layers:
+                errs.append(f"{pid}: serve.dflash2 partition {dpart} must have pp={lay['pp']} (>= 2) entries summing to {n_layers}")
             if not all(isinstance(dfl[k], int) and dfl[k] > 0 for k in keys[1:6]):
                 errs.append(f"{pid}: serve.dflash2 sizes must be positive integers")
             elif dfl["kv_cache_memory"] // DFLASH2_KV_BLOCK_BYTES != dfl["kv_blocks"]:
@@ -628,6 +658,10 @@ def validate_registry(reg: dict[str, Any]) -> list[str]:
         errs.append(
             "labels must be exactly " + " and ".join(repr(a) for a in sorted(allowed))
         )
+    n_layers = reg.get("base", {}).get("n_layers", N_LAYERS)
+    if type(n_layers) is not int or n_layers <= 0:
+        errs.append("base.n_layers must be a positive integer")
+        return errs
     if reg["model"] == "flash-next" and "spec_tick_costs" in (reg.get("base") or {}):
         errs.extend(_check_spec_tick_costs(reg["base"]["spec_tick_costs"]))
     for p in reg["profiles"]:
@@ -666,7 +700,11 @@ def validate_registry(reg: dict[str, Any]) -> list[str]:
         if (p.get("match") or {}).get("vram_gib") not in VRAM_CLASSES:
             errs.append(f"{pid}: match.vram_gib must be one of the VRAM classes {VRAM_CLASSES}")
         if reg["model"] == "flash-next":
-            errs.extend(_check_flash_next_profile(p, labels))
+            checkpoint_layers = reg.get("checkpoints", {}).get(p.get("checkpoint"), {}).get("n_layers", n_layers)
+            if type(checkpoint_layers) is not int or checkpoint_layers <= 0:
+                errs.append(f"{pid}: checkpoint n_layers must be a positive integer")
+            else:
+                errs.extend(_check_flash_next_profile(p, labels, checkpoint_layers))
             checkpoint = p.get("checkpoint")
             if checkpoint:
                 entry = reg.get("checkpoints", {}).get(checkpoint)
@@ -696,6 +734,10 @@ def validate_registry(reg: dict[str, Any]) -> list[str]:
                 errs.extend(_check_qwen27b_capacity(p))
             if reg["model"] == "hy4flash":
                 errs.extend(_check_hy4_capacity(p))
+    if reg["model"] == "inkling2-mini":
+        from inkling2_lane import validate_registry as validate_inkling
+
+        errs.extend(validate_inkling(reg))
     if reg["model"] == "flash-next" and REFERENCE_ID not in seen:
         errs.append(f"reference profile {REFERENCE_ID} is missing")
     if "launch" not in reg:
@@ -741,6 +783,9 @@ def with_kv_dtype(reg: dict[str, Any], value: str | None) -> dict[str, Any]:
 def sm80_fp8_warning(model: str, p: dict[str, Any]) -> str | None:
     """The FP8 qualification warning, without changing the selected profile."""
     if p.get("fp8_opt_in"):
+        return SM80_FP8_WARNING
+    if (model == "flash-next" and p["match"]["arch"] == ["sm_80"]
+            and p["serve"].get("kv_cache_dtype") == "fp8_e4m3"):
         return SM80_FP8_WARNING
     if (model == "27b" and "sm_80" in p["match"]["arch"]
             and p["serve"].get("kv_cache_dtype") == "fp8_e4m3"):
@@ -839,6 +884,9 @@ def restore_unit_rows(model: str | None, p: dict[str, Any] | None) -> int | None
 def restore_unit_min_gib_per_rank(model: str | None, p: dict[str, Any] | None, ranks: int) -> int:
     """Whole GiB per rank the engine needs for one 262K restore unit on ``p``: the unit's rows plus the arena's null
     row, at the row's size. Rows without a recorded block count fall back to 4 GiB per server."""
+    # Never apply the GDN restore-row formula to Inkling.
+    if model == "inkling2-mini" and p:
+        return p["serve"]["kv_ram_cache_min_gib_per_rank"]
     rows = restore_unit_rows(model, p) if model in RESTORE_UNIT_PAGE_TOKENS else None
     row = host_row_bytes(p)
     if rows and row:

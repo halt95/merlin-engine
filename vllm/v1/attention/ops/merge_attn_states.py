@@ -6,6 +6,20 @@ import torch
 from vllm.platforms import current_platform
 
 
+def _merge_layout_supported(output, prefix, suffix) -> bool:
+    return prefix.stride(1) == suffix.stride(1) and all(
+        tensor.stride(2) == 1
+        and tensor.stride(0) == tensor.shape[1] * tensor.stride(1)
+        for tensor in (output, prefix, suffix)
+    )
+
+
+def _merge_packed(*args) -> None:
+    # merge_attn_states binds its own name locally (backend imports in its
+    # body), so the staged re-entry resolves the module-level function here.
+    merge_attn_states(*args)
+
+
 def _merge_attn_states_torch(
     output: torch.Tensor,
     prefix_output: torch.Tensor,
@@ -108,13 +122,22 @@ def merge_attn_states(
             When provided, output must be FP8 dtype.
 
     """
-    # Both the CUDA and Triton kernels derive the suffix head stride from
-    # prefix_output, so suffix_output must share the same head stride.
-    assert prefix_output.stride(1) == suffix_output.stride(1), (
-        "merge_attn_states requires prefix_output and suffix_output to have "
-        f"matching head strides, got {prefix_output.stride(1)} and "
-        f"{suffix_output.stride(1)}"
-    )
+
+    # The kernels derive token pitch from the head pitch. Repack views that
+    # violate that contract, including the destination, before either backend.
+    if not _merge_layout_supported(output, prefix_output, suffix_output):
+        packed_output = torch.empty(
+            output.shape, dtype=output.dtype, device=output.device
+        )
+        _merge_packed(
+            packed_output,
+            prefix_output.clone(memory_format=torch.contiguous_format), prefix_lse,
+            suffix_output.clone(memory_format=torch.contiguous_format), suffix_lse,
+            output_lse,
+            prefill_tokens_with_context, output_scale,
+        )
+        output.copy_(packed_output)
+        return
 
     # NOTE(DefTruth): Currently, custom merge_attn_states CUDA kernel
     # does not support FP8 dtype for inputs, fallback to use Triton kernel.

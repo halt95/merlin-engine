@@ -3,6 +3,7 @@
 # Modified by the Merlin project; see NOTICE.
 """Adapted from #68296 nvidia/moe.py:1-87."""
 
+from vllm import envs
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward, HYV4MoEFused
@@ -49,6 +50,8 @@ class HYV4FlashMoE(HYV4MoEFused):
                 quant_config=quant_config,
                 prefix=f"{prefix}.routed_expert_up_proj",
             )
+
+            up.merlin_pair_reduce = envs.MERLIN_HY4_PAIR_REDUCE
         super().__init__(
             config,
             quant_config=quant_config,
@@ -75,8 +78,27 @@ class HYV4FlashMoE(HYV4MoEFused):
             else None
         )
 
+        from vllm.merlin.hy4_bf16_gemm import install
+
+        install(self)
+        # Same gate and latent GEMMs.
+        self._router_down_overlap = None
+        if envs.MERLIN_HY4_ROUTER_DOWN_OVERLAP:
+            from vllm.merlin.hy4_router_overlap import make_overlap
+
+            self._router_down_overlap = make_overlap(self)
+
     def forward(self, hidden, skip_norm=False):
-        out = super().forward(hidden)
+        # The runner skips a supplied latent.
+        overlap = self._router_down_overlap
+        x = hidden.view(-1, hidden.shape[-1])
+        if overlap is not None and overlap.accepts(x):
+            logits, latent = overlap(self, x)
+            out = self.experts(
+                hidden_states=latent, router_logits=logits, shared_experts_input=x
+            ).view(hidden.shape)
+        else:
+            out = super().forward(hidden)
         if skip_norm:  # the fused iHC post applies combine_output_norm
             return out
         return (

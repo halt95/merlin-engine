@@ -233,6 +233,9 @@ def warm_num_accepted_kernels(runner: Any) -> bool:
     # The GDN in_proj_ba split-K kernel has the same boot gap (see below); the
     # worker calls this function once, after every warm-up and capture.
     warm_gdn_ba_splitk_kernels(runner)
+    # Flash-Next PP0 compiled _post_update_kernel after READY in serving.
+    warm_post_update_kernel(runner)
+    warm_inkling2_combine_kernel()
     state = getattr(runner, "model_state", None)
     accepted = getattr(state, "num_accepted_tokens_gpu", None)
     if accepted is None:
@@ -250,6 +253,110 @@ def warm_num_accepted_kernels(runner: Any) -> bool:
         "Warmed Mamba-hybrid fill/scatter num_accepted kernels at boot."
     )
     return True
+
+
+def _post_update_warmup_cases(runner):
+    """Scratch post_update arguments for this rank's serving signatures.
+
+    Every row has idx_mapping -1, so the kernel returns before any load or
+    store beyond its own index. Non-last PP ranks pass no bin counts and no
+    query_start_loc; their num_rejected is the second row of one [2, n]
+    int32 receive buffer (16-byte aligned only for n % 4 == 0); the token
+    width is 1 without drafts and K + 1 with them; drafts may be absent.
+    The last rank passes its sampler's bin counts and query_start_loc.
+    """
+    import torch
+
+    states = getattr(runner, "req_states", None)
+    handler = getattr(runner, "pp_handler", None)
+    if states is None or handler is None:
+        return  # only pipeline-parallel ranks were seen compiling it while serving
+    device = runner.device
+
+    def like(t):
+        t = getattr(t, "gpu", t)
+        return torch.empty_strided(
+            (1,) * t.dim(), t.stride(), dtype=t.dtype, device=t.device
+        )
+
+    computed = like(states.num_computed_tokens)
+    last = like(states.last_sampled_tokens)
+    tokens = like(states.all_token_ids)
+    total = like(states.total_len)
+    drafts_out = getattr(states, "draft_tokens", None)
+    steps = int(drafts_out.shape[1]) if drafts_out is not None else 0
+    last_rank = handler.is_last_rank
+    sampler = getattr(runner, "sampler", None)
+    bins = None
+    if last_rank and sampler is not None:
+        counts = getattr(getattr(sampler, "penalties_state", None),
+                         "output_bin_counts", None)
+        bins = like(counts) if counts is not None else None
+    for n in (1, 2, 3, 4):
+        idx = torch.full((n,), -1, dtype=torch.int64, device=device)
+        combined = torch.zeros((2, n), dtype=torch.int32, device=device)
+        num_sampled, num_rejected = combined.unbind(0)
+        for width in sorted({1, steps + 1}):
+            sampled = torch.zeros((n, width), dtype=torch.int64, device=device)
+            if last_rank:
+                qsl = torch.zeros(n + 1, dtype=torch.int32, device=device)
+                yield (idx, computed, last, bins, sampled, num_sampled.clone(),
+                       num_rejected.clone(), qsl, tokens, total, None, drafts_out)
+                continue
+            draft_options = [None]
+            if steps and drafts_out is not None:
+                draft_options.append(sampled.new_zeros((n, steps)))
+            for drafts in draft_options:
+                out = (torch.empty((1, steps), dtype=drafts_out.dtype, device=device)
+                       if drafts is not None else drafts_out)
+                yield (idx, computed, last, None, sampled, num_sampled,
+                       num_rejected, None, tokens, total, drafts, out)
+
+
+def warm_post_update_kernel(runner: Any) -> int:
+    """Compile _post_update_kernel's serving variants at boot (fail-soft)."""
+    import torch
+
+    try:
+        from vllm.v1.worker.gpu.input_batch import post_update
+    except Exception:
+        return 0
+    count = 0
+    try:
+        with torch.inference_mode():
+            for args in _post_update_warmup_cases(runner):
+                post_update(*args)
+                count += 1
+        if count:
+            torch.cuda.synchronize(runner.device)
+    except Exception as exc:
+        logger.warning(
+            "post_update warm-up failed (%s: %s); _post_update_kernel compiles "
+            "on first use.", type(exc).__name__, exc,
+        )
+    return count
+
+
+def warm_inkling2_combine_kernel() -> int:
+    """Inkling 2 split-decode combine: every boot launch configuration with
+    every padding class pair. Fail-soft; no-op unless the
+    Inkling 2 attention ops were imported (only that lane launches them)."""
+    import sys
+
+    ops = sys.modules.get("vllm.models.inkling2.nvidia.ops.attention")
+    if ops is None or not hasattr(ops, "warm_combine_padding_classes"):
+        return 0
+    try:
+        count = ops.warm_combine_padding_classes()
+    except Exception as exc:
+        logger.warning(
+            "Inkling 2 combine warm-up failed (%s: %s); its padding variants "
+            "compile on first use.", type(exc).__name__, exc,
+        )
+        return 0
+    if count:
+        logger.info("Warmed %d Inkling 2 combine padding variant(s) at boot.", count)
+    return count
 
 
 def warm_gdn_ba_splitk_kernels(runner: Any) -> int:
@@ -311,6 +418,232 @@ def warm_gdn_ba_splitk_kernels(runner: Any) -> int:
     return len(seen)
 
 
+# Scratch-only launches before serving.
+def _hy4_indexer_warmup_cases(device, heads, budget, ratio, stride, sharded):
+    """Serving signatures, including every chunk-start alignment modulo 16.
+
+    Scalar scorer sizes/strides are unspecialized. Expansion has a fixed K/R
+    and row strides. Only pointer alignment varies with the chunk start.
+    DCP creates a fresh int64 upper bound; DCP1 slices the int32 metadata.
+    No model weight, cache, output buffer or collective is touched.
+    """
+    import torch
+
+    width = (budget + 1) * ratio
+    groups = torch.full((1, budget), -1, dtype=torch.int32, device=device)
+    positions = torch.full((16,), -1, dtype=torch.int64, device=device)
+    active = torch.zeros(16, dtype=torch.bool, device=device)
+    output = torch.empty_strided(
+        (16, width), (stride, 1), dtype=torch.int32, device=device
+    )
+    q = torch.zeros((16, heads, 128), dtype=torch.uint8, device=device)
+    weights = torch.zeros((16, heads), dtype=torch.float32, device=device)
+    owners = torch.full((16,), -1, dtype=torch.int64, device=device)
+    upper = torch.zeros(16, dtype=torch.int32, device=device)
+    local_upper = torch.zeros(1, dtype=torch.int64, device=device)
+    cache = torch.zeros((1, 64, 132), dtype=torch.uint8, device=device)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    for begin in range(16):
+        row = slice(begin, begin + 1)
+        expand = (groups, positions[row], ratio, active[row])
+        score = (
+            q[row], cache, weights[row], owners[row],
+            local_upper if sharded else upper[row], table, 64,
+        )
+        yield expand, output[row], score
+
+
+def _hy4_select_warmup_cases(device, budget):
+    """Group-selection inputs whose Triton specializations serving can reach.
+
+    The fused chain (_mask, _pack, _merge, _pick, _finish) specializes its
+    integer sizes on ==1 and %16: the scoring width W (eager steps size it
+    from the batch's longest context, so any W occurs), the candidate count
+    min(budget, W) and the chunk's token count T. ``upper`` is a slice of the
+    int32 per-token bound, so its pointer is 16-byte aligned only for chunk
+    starts that are multiples of 4. The logits are a fresh float32 [T, W].
+    """
+    import torch
+
+    wide = (budget // 16 + 2) * 16
+    upper = torch.zeros(4 + 17, dtype=torch.int32, device=device)
+    for width in (1, 16, 17, wide, wide + 1):
+        for tokens in (1, 16, 17):
+            logits = torch.full(
+                (tokens, width), float("-inf"), dtype=torch.float32, device=device
+            )
+            for begin in (0, 1):  # aligned and misaligned bound slices
+                yield logits, upper[begin:begin + tokens]
+
+
+def _post_update_warmup_cases(runner):
+    """Scratch post_update arguments for this rank's serving signatures.
+
+    Every row has idx_mapping -1, so the kernel returns before any load or
+    store beyond its own index. Non-last PP ranks pass no bin counts and no
+    query_start_loc; their num_rejected is the second row of one [2, n]
+    int32 receive buffer (16-byte aligned only for n % 4 == 0); the token
+    width is 1 without drafts and K + 1 with them; drafts may be absent.
+    The last rank passes its sampler's bin counts and query_start_loc.
+    """
+    import torch
+
+    states = getattr(runner, "req_states", None)
+    handler = getattr(runner, "pp_handler", None)
+    if states is None or handler is None:
+        return  # only pipeline-parallel ranks were seen compiling it while serving
+    device = runner.device
+
+    def like(t):
+        t = getattr(t, "gpu", t)
+        return torch.empty_strided(
+            (1,) * t.dim(), t.stride(), dtype=t.dtype, device=t.device
+        )
+
+    computed = like(states.num_computed_tokens)
+    last = like(states.last_sampled_tokens)
+    tokens = like(states.all_token_ids)
+    total = like(states.total_len)
+    drafts_out = getattr(states, "draft_tokens", None)
+    steps = int(drafts_out.shape[1]) if drafts_out is not None else 0
+    last_rank = handler.is_last_rank
+    sampler = getattr(runner, "sampler", None)
+    bins = None
+    if last_rank and sampler is not None:
+        counts = getattr(getattr(sampler, "penalties_state", None),
+                         "output_bin_counts", None)
+        bins = like(counts) if counts is not None else None
+    for n in (1, 2, 3, 4):
+        idx = torch.full((n,), -1, dtype=torch.int64, device=device)
+        combined = torch.zeros((2, n), dtype=torch.int32, device=device)
+        num_sampled, num_rejected = combined.unbind(0)
+        for width in sorted({1, steps + 1}):
+            sampled = torch.zeros((n, width), dtype=torch.int64, device=device)
+            if last_rank:
+                qsl = torch.zeros(n + 1, dtype=torch.int32, device=device)
+                yield (idx, computed, last, bins, sampled, num_sampled.clone(),
+                       num_rejected.clone(), qsl, tokens, total, None, drafts_out)
+                continue
+            draft_options = [None]
+            if steps and drafts_out is not None:
+                draft_options.append(sampled.new_zeros((n, steps)))
+            for drafts in draft_options:
+                out = (torch.empty((1, steps), dtype=drafts_out.dtype, device=device)
+                       if drafts is not None else drafts_out)
+                yield (idx, computed, last, None, sampled, num_sampled,
+                       num_rejected, None, tokens, total, drafts, out)
+
+
+def warm_post_update_kernel(runner: Any) -> int:
+    """Compile _post_update_kernel's serving variants at boot (fail-soft)."""
+    import torch
+
+    try:
+        from vllm.v1.worker.gpu.input_batch import post_update
+    except Exception:
+        return 0
+    count = 0
+    try:
+        with torch.inference_mode():
+            for args in _post_update_warmup_cases(runner):
+                post_update(*args)
+                count += 1
+        if count:
+            torch.cuda.synchronize(runner.device)
+    except Exception as exc:
+        logger.warning(
+            "post_update warm-up failed (%s: %s); _post_update_kernel compiles "
+            "on first use.", type(exc).__name__, exc,
+        )
+    return count
+
+
+def warm_hy4_indexer_kernels(runner: Any) -> int:
+    """Reach _expand, _paged_mqa_skip and the group-selection kernels on every
+    participating PP/TP rank."""
+    import sys
+
+    # Do not import a model (or evaluate its environment flags) on other lanes.
+    module = sys.modules.get("vllm.models.hy_v4_flash.nvidia.compressed_indexer")
+    if module is None or not module._INDEXER_FAST:
+        return 0
+    get_model = getattr(runner, "get_model", None)
+    model = get_model() if callable(get_model) else getattr(runner, "model", None)
+    if model is None:
+        return 0
+    import torch
+
+    from vllm.merlin.hy4_indexer_glue import expand_groups_fused
+    from vllm.merlin.hy4_kernels import paged_mqa_logits
+    from vllm.merlin.hy4_kvshard import sharded_select_groups
+
+    seen = set()
+    failed: dict[str, BaseException] = {}
+    for indexer in model.modules():
+        if not isinstance(indexer, module.FlashCompressedIndexer):
+            continue
+        output = indexer.topk_indices_buffer
+        if output.device.type != "cuda":
+            continue
+        key = (
+            output.device, indexer.num_heads, indexer.group_budget,
+            indexer.ratio, output.stride(0), indexer.layout.sharded,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        # Fail soft: a warm-up error never aborts boot. One WARNING names the
+        # kernel; the serving-time JIT monitor still reports its first compile.
+        with torch.inference_mode():
+            for expand, scratch, score in _hy4_indexer_warmup_cases(*key):
+                if scratch.shape[1] <= 8192 and "_expand" not in failed:
+                    try:  # same fast-path limit as indexpool_ops
+                        expand_groups_fused(*expand, out=scratch)
+                    except Exception as exc:
+                        failed["_expand"] = exc
+                if "_paged_mqa_skip" not in failed:
+                    try:
+                        paged_mqa_logits(*score, early_exit=True)
+                    except Exception as exc:
+                        failed["_paged_mqa_skip"] = exc
+            # Group selection exactly as the indexer calls it (fused or not,
+            # per MERLIN_HY4_INDEXER_SELECT); the DCP all-gather is replaced
+            # by a local stack of this rank's candidates (same shape/strides).
+            layout = indexer.layout
+            if layout.sharded:
+                size = int(layout.dcp_size)
+
+                def gather(packed, size=size):
+                    return torch.stack([packed] * size)
+
+            for logits, upper in _hy4_select_warmup_cases(
+                output.device, indexer.group_budget
+            ):
+                if "group select" in failed:
+                    break
+                try:
+                    if layout.sharded:
+                        sharded_select_groups(
+                            logits, upper, layout, indexer.group_budget, gather
+                        )
+                    else:
+                        module.select_groups(logits, upper, indexer.group_budget)
+                except Exception as exc:
+                    failed["group select"] = exc
+        try:
+            torch.cuda.synchronize(output.device)
+        except Exception as exc:
+            failed.setdefault("synchronize", exc)
+    for kernel, exc in failed.items():
+        logger.warning(
+            "Hy4 indexer warm-up of %s failed (%s: %s); it compiles on first use.",
+            kernel, type(exc).__name__, exc,
+        )
+    if seen:
+        logger.info("Warmed Hy4 indexer kernels at boot: %d signature(s).", len(seen))
+    return len(seen)
+
+
 # --- Every boot compile loaded at boot -------------------------------------
 
 
@@ -357,9 +690,13 @@ def _log_serving_compile(kwargs: dict) -> None:
     if ident in _serving_compiles_seen:
         return
     _serving_compiles_seen.add(ident)
+    # The launch repr carries each argument's specialised type (alignment,
+    # ==1, %16 classes) and the key the full specialisation, so a serving log names
+    # the exact variant a warm-up must add.
     logger.warning(
         "Triton kernel first compiled while serving: %s (no warm-up "
-        "produced this specialization; it loads in this forward)", name,
+        "produced this specialization; it loads in this forward) repr=%s key=%s",
+        name, str(kwargs.get("repr"))[:1500], str(kwargs.get("key"))[:1500],
     )
 
 
@@ -416,6 +753,10 @@ def arm_serving_recorder(enabled: bool) -> None:
     or only record it (JIT warm-up off)."""
     global _serving_record
     _serving_record = bool(enabled)
+
+    from vllm.merlin.serving_jit import arm
+
+    arm()
 
 
 def preload_boot_kernels() -> int:

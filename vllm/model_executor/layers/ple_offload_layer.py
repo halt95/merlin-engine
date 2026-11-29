@@ -245,8 +245,14 @@ def _ple_offload_wait_copy_raw(
     row_bytes: int,
     num_tokens: int,
     layer_name: str,
+    *,
+    record_geometry: bool = True,
 ) -> None:
-    """Wait for the host-side result, then DMA it into the GPU buffer."""
+    """Wait for the host-side result, then DMA it into the GPU buffer.
+
+    Hy4 supplies its hashes inside the graph and owns its slots locally; its
+    copies must not enter the Qwen external-producer coverage census.
+    """
     if not 0 <= int(num_tokens) <= gpu_output_buffer.shape[0] or int(row_bytes) != (
         gpu_output_buffer.shape[1] * gpu_output_buffer.element_size()
     ):
@@ -255,7 +261,8 @@ def _ple_offload_wait_copy_raw(
             f"GPU buffer {tuple(gpu_output_buffer.shape)} {gpu_output_buffer.dtype}"
         )
     nbytes = int(num_tokens) * int(row_bytes)
-    _record_ple_copy_geometry(layer_name, num_tokens, row_bytes)
+    if record_geometry:
+        _record_ple_copy_geometry(layer_name, num_tokens, row_bytes)
     stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
     _cuda_check(
         cuda_driver.cuStreamWaitValue32(

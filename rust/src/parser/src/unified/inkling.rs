@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::cell::Cell;
+
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, seq};
 use winnow::error::ModalResult;
@@ -9,8 +11,12 @@ use winnow::stream::Partial;
 use winnow::token::literal;
 
 use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::ToolChoice;
+use xgrammar_structural_tag::format::{Format, TokenFormat, TokenValue};
+use xgrammar_structural_tag::tool::ToolChoiceValue;
 
 use super::{Result, UnifiedParser, UnifiedParserOutput, token_id};
+use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, OutputGrammarError};
 use crate::tool::json::{
     JsonToolCallConfig, JsonToolCallEvent, JsonToolCallWhitespace, JsonToolInput,
     tool_call_header_event,
@@ -29,6 +35,14 @@ const CONTENT_MODEL_END_SAMPLING: &str = "<|content_model_end_sampling|>";
 const CONTENT_TOOL_ERROR: &str = "<|content_tool_error|>";
 const MESSAGE_MODEL: &str = "<|message_model|>";
 const END_MESSAGE: &str = "<|end_message|>";
+const CONTENT_XML: &str = "<|content_xml|>";
+const CONTENT_AUDIO_INPUT: &str = "<|content_audio_input|>";
+const CONTROL_MARKERS: &[&str] = &[
+    "<|endoftext|>", "<|message_user|>", MESSAGE_MODEL, "<|message_system|>",
+    "<|message_tool|>", CONTENT_TEXT, "<|content_image|>",
+    CONTENT_MODEL_END_SAMPLING, CONTENT_THINKING, END_MESSAGE,
+    CONTENT_TOOL_ERROR, CONTENT_XML, CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_TEXT,
+];
 
 const IDLE_MARKERS: &[&str] = &[
     MESSAGE_MODEL,
@@ -41,6 +55,12 @@ const IDLE_MARKERS: &[&str] = &[
     END_MESSAGE,
 ];
 const BLOCK_END_MARKERS: &[&str] = &[END_MESSAGE, CONTENT_MODEL_END_SAMPLING];
+// Match Python's defensive reasoning-to-tool handoff without changing text blocks.
+const REASONING_MARKERS: &[&str] = &[
+    END_MESSAGE,
+    CONTENT_MODEL_END_SAMPLING,
+    CONTENT_INVOKE_TOOL_JSON,
+];
 
 const INKLING_TOOL_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
     parser_name: "Inkling",
@@ -64,6 +84,7 @@ enum InklingEvent {
     MessageStart,
     Header,
     ToolJsonStart,
+    LiteralToolEnd,
     ToolJsonHeader { name: String },
     ToolJsonArgs { complete: bool },
     BlockEnd,
@@ -77,7 +98,11 @@ enum InklingMode {
         pending: DecodedText,
     },
     Text,
-    Reasoning,
+    Reasoning {
+        quoted: bool,
+        escape_next: bool,
+    },
+    LiteralTool,
     ToolJsonHeader,
     ToolJsonArgs {
         json_scan: JsonObjectScanState,
@@ -95,6 +120,11 @@ pub struct InklingUnifiedParser {
     message_model_token_id: u32,
     content_text_token_id: u32,
     content_thinking_token_id: u32,
+    end_message_token_id: u32,
+    inkling2: bool,
+    nonempty_text_prefix: bool,
+    // The chat output processor supplies policy before parsing, even without a grammar.
+    literal_tools: Cell<bool>,
 }
 
 impl InklingUnifiedParser {
@@ -103,6 +133,9 @@ impl InklingUnifiedParser {
         let message_model_token_id = token_id(tokenizer.as_ref(), MESSAGE_MODEL)?;
         let content_text_token_id = token_id(tokenizer.as_ref(), CONTENT_TEXT)?;
         let content_thinking_token_id = token_id(tokenizer.as_ref(), CONTENT_THINKING)?;
+        let end_message_token_id = token_id(tokenizer.as_ref(), END_MESSAGE)?;
+        let inkling2 = tokenizer.token_to_id(CONTENT_XML).is_some()
+            && tokenizer.token_to_id(CONTENT_AUDIO_INPUT).is_none();
 
         Ok(Self {
             buffer: DecodedText::default(),
@@ -113,12 +146,17 @@ impl InklingUnifiedParser {
             message_model_token_id,
             content_text_token_id,
             content_thinking_token_id,
+            end_message_token_id,
+            inkling2,
+            nonempty_text_prefix: false,
+            literal_tools: Cell::new(false),
         })
     }
 
     fn initialize_mode(&mut self, prompt_token_ids: &[u32]) {
         self.mode = InklingMode::Idle;
-        for token_id in prompt_token_ids.iter().rev().copied() {
+        self.nonempty_text_prefix = false;
+        for (index, token_id) in prompt_token_ids.iter().rev().copied().enumerate() {
             if token_id == self.message_model_token_id {
                 self.mode = InklingMode::MessageHeader {
                     pending: DecodedText::default(),
@@ -126,11 +164,15 @@ impl InklingUnifiedParser {
                 return;
             }
             if token_id == self.content_thinking_token_id {
-                self.mode = InklingMode::Reasoning;
+                self.mode = InklingMode::Reasoning {
+                    quoted: false,
+                    escape_next: false,
+                };
                 return;
             }
             if token_id == self.content_text_token_id {
                 self.mode = InklingMode::Text;
+                self.nonempty_text_prefix = index > 0;
                 return;
             }
             if self.tokenizer.is_special_id(token_id) {
@@ -147,7 +189,20 @@ impl InklingUnifiedParser {
     ) -> Result<()> {
         match event {
             InklingEvent::Text => output.push_text(piece.text),
-            InklingEvent::Reasoning => output.push_reasoning(piece),
+            InklingEvent::Reasoning => {
+                if let InklingMode::Reasoning { quoted, escape_next } = &mut self.mode {
+                    for ch in piece.text.chars() {
+                        if *escape_next {
+                            *escape_next = false;
+                        } else if ch == '\\' && *quoted {
+                            *escape_next = true;
+                        } else if ch == '"' {
+                            *quoted = !*quoted;
+                        }
+                    }
+                }
+                output.push_reasoning(piece);
+            }
             InklingEvent::MessageStart => {
                 self.mode = InklingMode::MessageHeader {
                     pending: DecodedText::default(),
@@ -162,7 +217,20 @@ impl InklingUnifiedParser {
                 pending.append(piece);
             }
             InklingEvent::TextStart => self.mode = InklingMode::Text,
-            InklingEvent::ReasoningStart => self.mode = InklingMode::Reasoning,
+            InklingEvent::ReasoningStart => {
+                self.mode = InklingMode::Reasoning {
+                    quoted: false,
+                    escape_next: false,
+                };
+            }
+            InklingEvent::ToolJsonStart if self.literal_tools.get() => {
+                output.push_text(piece.text);
+                self.mode = InklingMode::LiteralTool;
+            }
+            InklingEvent::LiteralToolEnd => {
+                output.push_text(piece.text);
+                self.mode = InklingMode::Idle;
+            }
             InklingEvent::ToolJsonStart => self.mode = InklingMode::ToolJsonHeader,
             InklingEvent::ToolJsonHeader { name } => {
                 let tool_index = self.emitted_tool_count;
@@ -235,6 +303,58 @@ impl UnifiedParser for InklingUnifiedParser {
         true
     }
 
+    fn build_output_grammar(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
+        self.literal_tools.set(matches!(
+            ctx.tool_choice,
+            ToolChoice::Value(ToolChoiceValue::None)
+        ));
+        let Some(answer) = ctx.answer.filter(
+            |answer| self.inkling2 && matches!(answer, Format::JsonSchema(_)),
+        ) else {
+            return Ok(None);
+        };
+        if !ctx.tools.is_empty()
+            && !matches!(
+                ctx.tool_choice,
+                ToolChoice::Value(ToolChoiceValue::Auto | ToolChoiceValue::None)
+            )
+        {
+            return Err(OutputGrammarError::UnsupportedRequest(
+                "Inkling JSON response formats require auto or none tool choice",
+            ));
+        }
+        let token = |id: u32| Format::Token(TokenFormat {
+            token: TokenValue::Id(id.into()),
+        });
+        let model = token(self.message_model_token_id);
+        let end = token(self.end_message_token_id);
+        let format = match self.mode {
+            InklingMode::Idle => {
+                let thinking = Format::sequence(vec![
+                    model.clone(), token(self.content_thinking_token_id),
+                    Format::any_text_excluding(CONTROL_MARKERS), end.clone(),
+                ]);
+                Format::sequence(vec![
+                    Format::star(thinking), model, token(self.content_text_token_id),
+                    answer.clone(), end,
+                ])
+            }
+            InklingMode::Text if self.nonempty_text_prefix => {
+                return Err(OutputGrammarError::UnsupportedRequest(
+                    "Inkling JSON response formats cannot continue a nonempty assistant message",
+                ));
+            }
+            InklingMode::Text => Format::sequence(vec![answer.clone(), end]),
+            _ => return Err(OutputGrammarError::UnsupportedRequest(
+                "Inkling JSON response formats require a closed prompt or empty text continuation",
+            )),
+        };
+        Ok(Some(BuiltOutputGrammar::from_token_zero(format)))
+    }
+
     fn parse_into(&mut self, delta: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
         self.buffer.append(delta);
 
@@ -252,12 +372,18 @@ impl UnifiedParser for InklingUnifiedParser {
         let mut output = UnifiedParserOutput::default();
 
         match &mut self.mode {
-            InklingMode::Idle | InklingMode::Text => output.push_text(self.buffer.take().text),
+            InklingMode::Idle | InklingMode::Text | InklingMode::LiteralTool => {
+                output.push_text(self.buffer.take().text);
+            }
+            // Complete JSON may end without a block marker.
+            InklingMode::ToolJsonClose if self.buffer.text.trim() == "}" => {
+                self.buffer.clear();
+            }
             InklingMode::MessageHeader { pending } => {
                 pending.append(self.buffer.take());
                 output.push_text(std::mem::take(pending).text);
             }
-            InklingMode::Reasoning => output.push_reasoning(self.buffer.take()),
+            InklingMode::Reasoning { .. } => output.push_reasoning(self.buffer.take()),
             InklingMode::ToolJsonHeader
             | InklingMode::ToolJsonArgs { .. }
             | InklingMode::ToolJsonClose => {
@@ -283,7 +409,10 @@ fn parse_next_inkling_event(
         InklingMode::Idle => parse_idle_event(input),
         InklingMode::MessageHeader { .. } => parse_message_header_event(input),
         InklingMode::Text => parse_text_event(input),
-        InklingMode::Reasoning => parse_reasoning_event(input),
+        InklingMode::Reasoning { quoted, .. } => parse_reasoning_event(input, *quoted),
+        InklingMode::LiteralTool => alt((
+            block_end_event.value(InklingEvent::LiteralToolEnd), safe_text_event,
+        )).parse_next(input),
         InklingMode::ToolJsonHeader => parse_tool_json_header_event(input),
         InklingMode::ToolJsonArgs { json_scan } => parse_tool_json_args_event(input, json_scan),
         InklingMode::ToolJsonClose => parse_tool_json_close_event(input),
@@ -328,8 +457,20 @@ fn parse_text_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
 }
 
 /// Parse an event inside a Inkling reasoning block.
-fn parse_reasoning_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
-    alt((block_end_event, safe_reasoning_event)).parse_next(input)
+fn parse_reasoning_event(
+    input: &mut InklingInput<'_>,
+    quoted: bool,
+) -> ModalResult<InklingEvent> {
+    alt((
+        block_end_event,
+        literal(CONTENT_INVOKE_TOOL_JSON).value(if quoted {
+            InklingEvent::Reasoning
+        } else {
+            InklingEvent::ToolJsonStart
+        }),
+        safe_reasoning_event,
+    ))
+    .parse_next(input)
 }
 
 /// Parse a Inkling text start marker.
@@ -383,7 +524,7 @@ fn safe_text_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
 
 /// Parse safe reasoning before the end of a Inkling reasoning block.
 fn safe_reasoning_event(input: &mut InklingInput<'_>) -> ModalResult<InklingEvent> {
-    safe_text_len_mul(input, BLOCK_END_MARKERS).map(|_| InklingEvent::Reasoning)
+    safe_text_len_mul(input, REASONING_MARKERS).map(|_| InklingEvent::Reasoning)
 }
 
 /// Parse a Inkling JSON tool-call header.
@@ -413,7 +554,7 @@ fn parse_tool_json_close_event(input: &mut InklingInput<'_>) -> ModalResult<Inkl
         _: ws0,
         _: literal("}"),
         _: ws0,
-        _: literal(END_MESSAGE),
+        _: alt((literal(END_MESSAGE), literal(CONTENT_MODEL_END_SAMPLING))),
     )
     .value(InklingEvent::BlockEnd)
     .parse_next(input)
@@ -429,7 +570,9 @@ mod tests {
     use thiserror_ext::AsReport;
     use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution, Tokenizer};
 
-    struct FakeTokenizer;
+    struct FakeTokenizer {
+        inkling2: bool,
+    }
 
     impl Tokenizer for FakeTokenizer {
         fn encode(
@@ -457,6 +600,7 @@ mod tests {
 
         fn token_to_id(&self, token: &str) -> Option<u32> {
             match token {
+                "<|content_xml|>" if self.inkling2 => Some(200024),
                 MESSAGE_MODEL => Some(200001),
                 "<|content_text|>" => Some(200004),
                 "<|content_model_end_sampling|>" => Some(200006),
@@ -562,7 +706,7 @@ mod tests {
     }
 
     fn test_parser() -> InklingUnifiedParser {
-        InklingUnifiedParser::new(&test_tools(), Arc::new(FakeTokenizer)).unwrap()
+        InklingUnifiedParser::new(&test_tools(), Arc::new(FakeTokenizer { inkling2: false })).unwrap()
     }
 
     fn collect_stream(chunks: &[&str]) -> UnifiedParserOutput {
@@ -656,6 +800,56 @@ mod tests {
 
         assert_eq!(output.reasoning_text(), "reason");
         assert_eq!(output.normal_text(), "answer");
+    }
+
+    #[test]
+    fn inkling_unclosed_reasoning_hands_off_to_tools_character_by_character() {
+        let call = concat!(
+            "<|content_invoke_tool_json|>",
+            "{\"name\":\"get_weather\",\"args\":{\"city\":\"Seattle\"}}"
+        );
+        for inkling2 in [false, true] {
+            for none in [false, true] {
+                for thought in [
+                    "thinkingget_weather",
+                    "say \"<|content_invoke_tool_json|>\"; get_weather",
+                    "say \"escaped \\\"<|content_invoke_tool_json|>\"; get_weather",
+                ] {
+                    for end in ["", "<|end_message|>", "<|content_model_end_sampling|>"] {
+                        let text = format!("<|content_thinking|>{thought}{call}{end}");
+                        // Width 1 splits every marker; full width is non-streaming.
+                        for width in [1, text.len()] {
+                            let mut parser = InklingUnifiedParser::new(
+                                &[], Arc::new(FakeTokenizer { inkling2 }),
+                            ).unwrap();
+                            parser.initialize(&[200001]).unwrap();
+                            configure_choice(&parser, none);
+                            let mut output = UnifiedParserOutput::default();
+                            for chunk in text.as_bytes().chunks(width) {
+                                output.append(parser.parse_chunk(
+                                    std::str::from_utf8(chunk).unwrap(),
+                                ).unwrap());
+                            }
+                            output.append(parser.finish().unwrap());
+                            assert_eq!(output.reasoning_text(), thought);
+                            if none {
+                                assert_eq!(output.normal_text(), format!("{call}{end}"));
+                                assert!(output.calls().is_empty());
+                            } else {
+                                assert_eq!(output.normal_text(), "");
+                                let calls = output.calls();
+                                assert_eq!(calls.iter().filter_map(
+                                    |call| call.name.as_deref()
+                                ).collect::<Vec<_>>(), ["get_weather"]);
+                                assert_eq!(calls.iter().map(
+                                    |call| call.arguments.as_str()
+                                ).collect::<String>(), "{\"city\":\"Seattle\"}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -836,6 +1030,176 @@ mod tests {
             .unwrap_err();
 
         assert!(error.as_report().to_string().contains("JSON object argument"));
+    }
+
+    fn test_inkling2_parser() -> InklingUnifiedParser {
+        InklingUnifiedParser::new(&test_tools(), Arc::new(FakeTokenizer { inkling2: true }))
+            .unwrap()
+    }
+
+    fn configure_choice(parser: &InklingUnifiedParser, none: bool) {
+        let tools = test_tools();
+        let choice = if none {
+            xgrammar_structural_tag::ToolChoice::none()
+        } else {
+            xgrammar_structural_tag::ToolChoice::auto()
+        };
+        assert!(parser.build_output_grammar(&crate::output_grammar::OutputGrammarContext {
+            tools: &tools, tool_choice: &choice, tool_strict_level: Default::default(),
+            parallel_tool_calls: true, answer: None,
+        }).unwrap().is_none());
+    }
+
+    #[test]
+    fn inkling2_replays_every_character_split_and_eof() {
+        let call = concat!(
+            "<|content_invoke_tool_json|>",
+            "{\"name\":\"get_weather\",\"args\":{\"city\":\"SF\"}}"
+        );
+        for none in [false, true] {
+            for end in ["", "<|end_message|>", "<|content_model_end_sampling|>"] {
+                let text = format!(
+                    "<|message_model|><|content_thinking|>plan<|end_message|>\
+                     <|message_model|>{call}{end}"
+                );
+                for split in 0..=text.len() {
+                    let mut parser = test_inkling2_parser();
+                    parser.initialize(&[200000, 200004, 113, 200010]).unwrap();
+                    configure_choice(&parser, none);
+                    let mut output = parser.parse_chunk(&text[..split]).unwrap();
+                    output.append(parser.parse_chunk(&text[split..]).unwrap());
+                    output.append(parser.finish().unwrap());
+                    assert_eq!(output.reasoning_text(), "plan");
+                    if none {
+                        assert_eq!(output.normal_text(), format!("{call}{end}"));
+                        assert!(output.calls().is_empty());
+                    } else {
+                        assert_eq!(output.normal_text(), "");
+                        let calls = output.calls();
+                        assert_eq!(calls.iter().filter_map(
+                            |call| call.name.as_deref()
+                        ).collect::<Vec<_>>(), ["get_weather"]);
+                        assert_eq!(calls.iter().map(
+                            |call| call.arguments.as_str()
+                        ).collect::<String>(), "{\"city\":\"SF\"}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inkling2_omitted_tools_parse_native_calls_at_every_split() {
+        let call = concat!(
+            "<|content_invoke_tool_json|>",
+            "{\"name\":\"get_weather\",\"args\":{\"city\":\"SF\"}}"
+        );
+        for configure in [false, true] {
+            for end in ["", "<|end_message|>", "<|content_model_end_sampling|>"] {
+                let text = format!("<|message_model|>get_weather{call}{end}");
+                for split in 0..=text.len() {
+                    let mut parser = InklingUnifiedParser::new(
+                        &[], Arc::new(FakeTokenizer { inkling2: true }),
+                    ).unwrap();
+                    parser.initialize(&[200000, 200004, 113, 200010]).unwrap();
+                    if configure {
+                        let choice = xgrammar_structural_tag::ToolChoice::auto();
+                        assert!(parser.build_output_grammar(
+                            &crate::output_grammar::OutputGrammarContext {
+                                tools: &[], tool_choice: &choice,
+                                tool_strict_level: Default::default(),
+                                parallel_tool_calls: true, answer: None,
+                            },
+                        ).unwrap().is_none());
+                    }
+                    let mut output = parser.parse_chunk(&text[..split]).unwrap();
+                    output.append(parser.parse_chunk(&text[split..]).unwrap());
+                    output.append(parser.finish().unwrap());
+                    assert_eq!(output.reasoning_text(), "");
+                    assert_eq!(output.normal_text(), "");
+                    let calls = output.calls();
+                    assert_eq!(calls.iter().filter_map(
+                        |call| call.name.as_deref()
+                    ).collect::<Vec<_>>(), ["get_weather"]);
+                    assert_eq!(calls.iter().map(
+                        |call| call.arguments.as_str()
+                    ).collect::<String>(), "{\"city\":\"SF\"}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inkling2_none_keeps_truncated_tools_and_plain_closers_are_structural() {
+        for tail in [
+            "<|content_invoke_tool_json|>",
+            "<|content_invoke_tool_json|>{\"name\":",
+            "<|content_inv",
+        ] {
+            let text = format!(
+                "<|content_text|>A<|end_message|><|message_model|>\
+                 <|content_text|>B<|end_message|><|message_model|>{tail}"
+            );
+            for split in 0..=text.len() {
+                let mut parser = test_inkling2_parser();
+                configure_choice(&parser, true);
+                let mut output = parser.parse_chunk(&text[..split]).unwrap();
+                output.append(parser.parse_chunk(&text[split..]).unwrap());
+                output.append(parser.finish().unwrap());
+                assert_eq!(output.normal_text(), format!("AB{tail}"));
+                assert!(output.calls().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn inkling2_none_keeps_quoted_reasoning_opener_at_eof() {
+        let text = concat!(
+            "<|message_model|><|content_thinking|>",
+            "say \"<|content_invoke_tool_json|>\" <|end_mes"
+        );
+        for split in 0..=text.len() {
+            let mut parser = test_inkling2_parser();
+            configure_choice(&parser, true);
+            let mut output = parser.parse_chunk(&text[..split]).unwrap();
+            output.append(parser.parse_chunk(&text[split..]).unwrap());
+            output.append(parser.finish().unwrap());
+            assert_eq!(output.reasoning_text(),
+                "say \"<|content_invoke_tool_json|>\" <|end_mes");
+            assert_eq!(output.normal_text(), "");
+            assert!(output.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn inkling2_json_grammar_and_continuation_are_framed() {
+        use crate::output_grammar::{GrammarCoverage, OutputGrammarContext};
+        use xgrammar_structural_tag::format::{Format, TokenFormat, TokenValue};
+        let tools = test_tools();
+        let choice = xgrammar_structural_tag::ToolChoice::none();
+        let answer = Format::json_schema(serde_json::json!({"type": "object"}));
+        let ctx = OutputGrammarContext {
+            tools: &tools, tool_choice: &choice, tool_strict_level: Default::default(),
+            parallel_tool_calls: true, answer: Some(&answer),
+        };
+        let mut parser = test_inkling2_parser();
+        parser.initialize(&[200000, 200004, 113, 200010]).unwrap();
+        let actual = parser.build_output_grammar(&ctx).unwrap().unwrap();
+        assert_eq!(actual.coverage, GrammarCoverage::FromTokenZero);
+        let token = |id| Format::Token(TokenFormat { token: TokenValue::Id(id) });
+        assert_eq!(actual.format, Format::sequence(vec![
+            Format::star(Format::sequence(vec![
+                token(200001), token(200008),
+                Format::any_text_excluding(super::CONTROL_MARKERS), token(200010),
+            ])),
+            token(200001), token(200004), answer.clone(), token(200010),
+        ]));
+        parser.initialize(&[200001, 200004]).unwrap();
+        assert_eq!(parser.build_output_grammar(&ctx).unwrap().unwrap().format,
+            Format::sequence(vec![answer.clone(), token(200010)]));
+        parser.initialize(&[200001, 200004, 123]).unwrap();
+        assert!(matches!(parser.build_output_grammar(&ctx),
+            Err(crate::output_grammar::OutputGrammarError::UnsupportedRequest(_))));
     }
 
     #[test]

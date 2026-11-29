@@ -124,6 +124,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "HYV4MTPModel",
         "InklingForCausalLM",
         "InklingForConditionalGeneration",
+
+        "Inkling2ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK3MTPModel",
         "KimiLinearForCausalLM",
@@ -1528,6 +1531,19 @@ class VllmConfig:
                 "DeepSeek V4.1 Engram does not support DBO or microbatching. "
                 "Disable --enable-dbo and set --ubatch-size to 0."
             )
+        # Hy4 Flash's Engram hash also reads lookback
+        # rows by microbatch-local request index: refuse DBO / --ubatch-size too.
+        if (
+            model_config is not None
+            and model_config.architecture
+            in ("HYV4FlashForCausalLM", "HYV4FlashForConditionalGeneration")
+            and getattr(model_config.hf_text_config, "engram_layer_ids", None)
+            and self.parallel_config.use_ubatching
+        ):
+            raise ValueError(
+                "Hy4 Flash Engram does not support DBO or microbatching. "
+                "Disable --enable-dbo and set --ubatch-size to 0."
+            )
         if self.engram_config is None:
             if not model_has_engram_layers(model_config):
                 return
@@ -1555,6 +1571,20 @@ class VllmConfig:
             return
         model_dtype = str(self.model_config.dtype).removeprefix("torch.")
         if model_dtype == cache_dtype:
+            return
+
+        if (
+            cache_dtype == "float16"
+            and model_dtype == "bfloat16"
+            and current_platform.is_device_capability_family(120)
+            and getattr(self.model_config, "architecture", None)
+            in (
+                "Inkling2ForConditionalGeneration",
+                "Inkling2LoopForConditionalGeneration",
+            )
+            and self.speculative_config is None
+        ):
+            # Inkling2's SM12 kernel converts stored KV to the query dtype.
             return
         allowed = (
             f"`auto` or `{model_dtype}`"

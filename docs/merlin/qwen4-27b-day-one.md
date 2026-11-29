@@ -14,8 +14,8 @@ Read `config.json` (and `generation_config.json`, `chat_template*`, `tokenizer_c
 
 - `architectures` and `model_type` (top level and `text_config.model_type`);
 - `text_config.layer_types`: only `linear_attention` and `full_attention`. Any other kind (for example
-  `indexed_attention`, or QSA/HC/PLE fields such as `hc_*`, `ple_*`, `ngram_*`, `indexer_*`) means the Qwen4Exp
-  lineage. That is out of scope here: it needs a dense FFN in the Qwen4Exp model;
+  `indexed_attention`, or QSA/HC/PLE fields such as `hc_*`, `ple_*`, `ngram_*`, `indexer_*`) needs
+  separate classification against the Qwen4Exp candidate described below.
 - no `num_experts` (dense); `mtp_num_hidden_layers` (MTP head present);
 - `vocab_size`, `max_position_embeddings`, `rope_parameters`, `vision_config`, `quantization_config`;
 - the tensor index: `mtp.*` and `model.language_model.*` names as in Qwen3.8-27B. A renamed tensor fails the load or
@@ -112,9 +112,8 @@ First boot on the target GPUs: TP4, `SERVED=qwen4-27b`, and `KV_BYTES=auto` (vLL
 - Load must pass, then a short chat, a tool call and a thinking-on and thinking-off reply.
 - Diff the rendered prompt against Froggeric v22.5. Keep Froggeric (`USE_CKPT_TEMPLATE=0`) only if the checkpoint
   template is unchanged in substance.
-- The structured-decisions API (`vllm/entrypoints/openai/decisions/strategies.py`) picks its
-  `READ_STRATEGIES` entry by the served architecture, which stays the checkpoint's own name. An aliased Qwen 4 name is
-  not in that table, so the API refuses it; chat, completions and tool calls are unaffected.
+- The structured-decisions API resolves explicit Qwen3.5-lineage aliases to their canonical capability.
+  A candidate name without an explicit alias stays unsupported.
 
 ## 4. MTP only
 
@@ -161,3 +160,30 @@ Run them on the target GPUs at the pinned row, T=0 unless stated, against the ba
 6. Decode tok/s against Qwen3.8-27B on the same cards (same-card A/B only).
 
 The row goes `tested` only with a recorded run of these gates.
+
+## Artifact preparation before hardware qualification
+
+`tools/merlin/qwen4_day0.py prepare SOURCE OUT --family qwen35|qwen4exp --repo Qwen/NAME --revision REV`
+creates a separate, unqualified checkpoint. It preserves the source, converts only the explicitly selected lineage's
+config names, checks safetensors headers and the MTP projection/module inventory, and writes an integrity manifest and
+a bootstrap launch proposal. `verify OUT` checks hashes, index/header agreement and extra files. It never launches,
+downloads, runs remote code or quantises the body. Optional `--ple-fp8` converts floating-point PLE tables with one
+global scale per logical table across every shard. Body quantisation and head/MTP quantisation remain separate gates.
+
+Use the proposal's `env` and `argv` for the target-only control. For a verified single-module layout,
+`mtp_argv` gives the separate native-MTP comparison. With a canonicalized directory and the recipe launcher,
+set `USE_CKPT_TEMPLATE=1` to retain the checkpoint's template and generation settings. For a text-only QSA
+checkpoint, use `qsa_calibrate.py traffic --text-only`. Multimodal calibration includes the image requests.
+
+The dense Qwen4Exp branch reuses the existing Qwen dense MLP and the HC/GDN/attention backbone. It requires explicit
+`num_experts=0` and `intermediate_size`; EP and HC/MoE sequence parallelism are refused. This is a candidate variant,
+not evidence that an unreleased Qwen 4 checkpoint implements it. Final model names are not registered automatically.
+
+For a new Flash-family profile registry, `base.n_layers` replaces the historical 48-layer validation default.
+A `checkpoints.NAME.n_layers` override applies only to rows naming that checkpoint. Pins and capacities still require
+measurement. Bootstrap proposals stay outside the auto-selected registry.
+
+Run the tokenizer-only day-zero gate before serving:
+`python -m vllm.merlin.parser_selftest --model OUT --reasoning-parser qwen3 --tool-call-parser qwen3_coder --require-complete`.
+Run it again with the chosen served template and kwargs, including thinking off. Split markers remain warnings;
+incomplete coverage, timeout or a parse mismatch fails this explicit gate. Boot remains warn-only.

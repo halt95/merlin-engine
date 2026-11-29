@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING
 import vllm.envs as envs
 from vllm.triton_utils.importing import (
     HAS_TRITON,
+
+    GluonPlaceholder,
     TritonLanguagePlaceholder,
     TritonPlaceholder,
 )
@@ -13,15 +15,31 @@ if TYPE_CHECKING or HAS_TRITON:
     import triton
     import triton.language as tl
     import triton.language.extra.libdevice as tldevice
-    from triton.experimental import gluon
-    from triton.experimental.gluon import language as gl
+
     from triton.language.core import _aggregate as aggregate  # noqa: E501
+
+
+    try:
+        from triton.experimental import gluon
+        from triton.experimental.gluon import language as gl
+    except ImportError:
+        # A Triton without gluon must not
+        # break importing modules that only define gluon kernels.
+        from vllm.logger import init_logger
+
+        init_logger(__name__).warning(
+            "Triton is available but triton.experimental.gluon is not; "
+            "gluon kernels will not be available."
+        )
+        gluon = GluonPlaceholder()  # type: ignore[assignment]
+        gl = gluon.language  # type: ignore[assignment]
 else:
     triton = TritonPlaceholder()
     tl = TritonLanguagePlaceholder()
     tldevice = TritonLanguagePlaceholder()
-    gluon = TritonLanguagePlaceholder()
-    gl = TritonLanguagePlaceholder()
+    # @gluon.jit must work as a decorator.
+    gluon = GluonPlaceholder()
+    gl = gluon.language
     aggregate = TritonLanguagePlaceholder()
 
 from vllm.triton_utils.tensor_descriptor import use_tensor_descriptor

@@ -17,7 +17,30 @@ import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from vllm.merlin.inkling2_draft_policy import parse_mode
+
 if TYPE_CHECKING:
+    # Runtime lookup is outside graphs. Logging adds captured diagnostic ops;
+    # its on-only factor is below. Both values are frozen at construction.
+    MERLIN_HY4_DFLY_LOOKUP: bool = False
+    MERLIN_HY4_ACCEPT_LOG: bool = False
+    # Startup-only scratch warmups; AOT: no. CAPTURE: no. Default off.
+    MERLIN_PREFILL_JIT_WARMUP: bool = False
+    # AOT/CAPTURE: draft graphs include the kernel and pair exchange.
+    # Both switches are strict 0/1, default off, and hashed (not ignored).
+    VLLM_MERLIN_DRAFT_HEAD_KERNEL: bool = False
+    VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD: bool = False
+    # Inkling2 sm86 dense projections. Strict 0/1, default off.
+    # AOT/CAPTURE: yes -- changes projection dispatch; keep in compile factors.
+    MERLIN_INKLING2_SM86_GEMV: bool = False
+    # Inkling2 PCIe IPC all-reduce on
+    # P2P-capable TP2/TP4 rows. Strict 0/1, default off. AOT: no -- all-reduce
+    # runs inside opaque custom ops; CAPTURE: yes -- swaps the captured
+    # collective, so it is in MERLIN_IGNORED and added to compile factors only
+    # while on (off keeps the stock key).
+    MERLIN_INKLING2_PCIE_IPC_AR: bool = False
+    # graph/sampler identity, conservatively hashed.
+    MERLIN_INKLING2_DRAFT: str = "off"
     # API-server request limits only. AOT: no. CAPTURE: no.
     MERLIN_GENERATIVE_SCORING_MAX_ITEMS: int = 32
     MERLIN_GENERATIVE_SCORING_MAX_TOKENS: int = 32768
@@ -190,6 +213,8 @@ if TYPE_CHECKING:
     # store batch, with no extra synchronisation.
     # Runtime-only: AOT: no. CAPTURE: no.
     MERLIN_KV_HOST_TIER_CENSUS: bool = False
+    # Debug copy-thread synchronization and hashing only. AOT: no. CAPTURE: no.
+    MERLIN_KV_HOST_TIER__VERIFY_RESTORE: bool = False
     # DEBUG ONLY: KV tier diagnosis log lines (FGPC junction publish / pop,
     # first-turn cached tokens, host eviction victims with the host row
     # split); 0/unset = off, and nothing else changes. Runtime-only: AOT: no.
@@ -354,11 +379,10 @@ if TYPE_CHECKING:
     # changes. Read once at import by vllm/v1/worker/gpu/model_runner.py.
     # AOT: no. CAPTURE: no. Strict "0"/"1", default off.
     VLLM_E2_PLE_EARLY_REQUEST: bool = False
-    # PLE offload process only: where the table lives, "ram" (default) or "disk"
-    # (read from the checkpoint's safetensors files); whether a disk table
-    # is warmed after READY; and the threads that take its page faults. Read once
-    # at import by vllm/models/qwen4_exp/nvidia/ple_pull.py. AOT: no. CAPTURE: no --
-    # the offload process has no CUDA context, and the rows are the same bytes.
+    # PLE / Hy4 Engram: "ram" (default) or read-only checkpoint maps ("disk").
+    # Hy4 selects a different captured pull op, so disk is a derived compile
+    # factor below; ram keeps the existing cache key. WARM and DISK_THREADS
+    # remain Qwen producer settings (Hy4 warms through ordinary requests).
     VLLM_E2_PLE_STORE: str = "ram"
     VLLM_E2_PLE_WARM: bool = True
     VLLM_E2_PLE_DISK_THREADS: int = 32
@@ -481,6 +505,12 @@ if TYPE_CHECKING:
     # parser; this entry is a passthrough). Syntax and the exactness classes are
     # documented there. IGNORED as a compile factor, see MERLIN_IGNORED.
     MERLIN_MARLIN_MOE_CFG: str | None = None
+    # Direct Inkling experts. AOT/CAPTURE: yes; both remain compile factors.
+    # Inline JSON table (unset = native auto), and strict 0/1 route fusion.
+    MERLIN_INKLING2_MARLIN_CFG: str | None = None
+    MERLIN_INKLING2_FUSED_ROUTE: bool = False
+    # NVFP4 TP1 verify routing/initialization. AOT/CAPTURE: yes; restart to change.
+    MERLIN_INKLING2_VERIFY: bool = False
     # Exact-shape W8A16 tiles; default OFF.
     MERLIN_MARLIN_DENSE_CFG: str | None = None
     # Static cold-expert offload: profile path (unset, blank or 0 = OFF), optional
@@ -523,6 +553,17 @@ if TYPE_CHECKING:
     # as FULL CUDA graphs (vllm/models/hy_v4/nvidia/dfly_speculator.py);
     # unset, blank or 0 = eager (default); anything else is a boot error.
     MERLIN_HY4_DFLY_GRAPHS: str | None = None
+    # 1 = skip clearing unused draft-index
+    # rows after preparation; the prepared live/padded prefix is fully written.
+    # Unset or 0 = stock behavior; anything else (blank too) is a boot error.
+    # Strict 0/1 switch, frozen at speculator construction; in MERLIN_IGNORED
+    # and added to the compile factors only while on.
+    MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR: bool = False
+    # Fixed-buffer copies, strict 0/1, off.
+    # AOT/CAPTURE: in MERLIN_IGNORED, a compile factor only while on; freeze
+    # before graph capture.
+    MERLIN_HY4_ADAPTIVE_GATHER_COPY: bool = False
+    MERLIN_HY4_SNAPSHOT_GATHER_COPY: bool = False
     # 1 = compute the Hy4 SWA causal window
     # rows once per forward and copy them into later SWA layers; unset/blank/0 = stock.
     MERLIN_HY4_SWA_WINDOW_REUSE: str | None = None
@@ -531,6 +572,20 @@ if TYPE_CHECKING:
     # (+ the next stage1), bit-identical to the stock kernels; unset/blank/0 =
     # stock. Hashed: it changes the captured kernels.
     MERLIN_HY4_FUSE_IHC: str | None = None
+    # Strict 0/1, off; captured graph factors only while enabled.
+    MERLIN_HY4_CHAIN_INDEXER: bool = False
+    MERLIN_HY4_CHAIN_IHC: bool = False
+    MERLIN_HY4_CHAIN_MOE: bool = False
+    # Small-row pointwise trains only.
+    # AOT/CAPTURE: yes; frozen at layer construction; in MERLIN_IGNORED and a
+    # compile factor only while on, so an all-off boot keeps the stock key.
+    # Each strict 0/1 flag defaults off. All reductions retain stock ATen order.
+    MERLIN_HY4_ENGRAM_EPILOGUE: bool = False
+    MERLIN_HY4_ENGRAM_LOOKUP_NORM: bool = False
+    MERLIN_HY4_ATTN_GATE: bool = False
+    # Experimental sm86 BF16 M=4/6 table. Default off.
+    # AOT/CAPTURE: yes; the derived on-only factor preserves the off key.
+    MERLIN_HY4_BF16_GEMM: bool = False
     # 1 = fused FWHT/FP8 kernel (bitwise) and
     # tile-skipping IndexPool scoring, stable expansion and RoPE.
     MERLIN_HY4_INDEXER_FAST: str | None = None
@@ -556,6 +611,65 @@ if TYPE_CHECKING:
     # width on the FlashInfer PCIe IPC all-reduce (the early latent reduce stops
     # falling back to NCCL); unset/blank/0 = stock.
     MERLIN_LATENT_IPC: str | None = None
+    # 1 = the Hy4 DCP2 decode query all-gather and
+    # out/LSE combine (gather + stock correction + reduce-scatter) on fixed CUDA
+    # IPC peer buffers (vllm/merlin/hy4_dcp_ipc.py), bit-identical to the NCCL
+    # path; unset or 0 = stock. Strict 0/1. CAPTURE: yes (other kernels in the
+    # graphs), so it is in MERLIN_IGNORED and added to the compile factors only
+    # while on (off keeps the existing key).
+    MERLIN_HY4_DCP_IPC: bool = False
+    # S3b: 1 = the compressed-indexer DCP candidate
+    # gather on peer buffers too; needs MERLIN_HY4_DCP_IPC=1 (else a boot error at
+    # model build). Strict 0/1, IGNORED, a compile factor only while on.
+    MERLIN_HY4_DCP_IPC_INDEXER: bool = False
+    # Pack independent TP2 sums; off keeps the compile key.
+    MERLIN_HY4_PAIR_REDUCE: bool = False
+    # 1 = the Hy4 router gate keeps its FP32 weight resident (stock
+    # GateLinear storage) instead of upcasting the BF16 weight on every forward
+    # (vllm/merlin/hy4_router_gate.py). Same operands, same GEMM, bit-identical;
+    # +3 MiB per MoE layer per rank. Strict 0/1, IGNORED, a compile factor only
+    # while on (it removes one captured copy kernel per layer).
+    MERLIN_HY4_GATE_FP32: bool = False
+    # 1 = the merge top-k of the fused IndexPool group select
+    # (vllm/merlin/hy4_group_select.py) is taken unsorted: its picks are mapped
+    # elementwise and then sorted by group id, so the value sort is redundant.
+    # One radix sort less per sparse layer. Strict 0/1, IGNORED, a compile factor
+    # only while on. Needs MERLIN_HY4_INDEXER_SELECT=1 to have any effect.
+    MERLIN_HY4_SELECT_TOPK_UNSORTED: bool = False
+    # Reuse copies without changing GEMMs or norm arithmetic.
+    MERLIN_HY4_INDEXER_CAST_REUSE: bool = False
+    MERLIN_HY4_ENGRAM_QUERY_PACK: bool = False
+    # Unchanged operators; opt-in scheduling and output storage.
+    MERLIN_HY4_ROUTER_DOWN_OVERLAP: bool = False
+    MERLIN_HY4_MLA_OUTPUT_BUFFER: bool = False
+    # 1 = a non-first PP stage computes the token-only half of Flash
+    # Engram (hashes, table rows, key/value projections and TP sums, key norms,
+    # value signal) before it waits for the previous stage, and its FULL decode
+    # graphs read the staged results (vllm/merlin/hy4_engram_early.py). Same
+    # operations and operands, bit-identical. Strict 0/1, IGNORED, a compile
+    # factor only while on (the captured graph loses those kernels).
+    MERLIN_HY4_ENGRAM_EARLY: bool = False
+    # 1 = the first PP stage predicts its next four-row input from
+    # committed history and counts exact hits (vllm/merlin/hy4_pp0_look.py). A
+    # probe for untimed runs: small eager kernels per step and one host read of
+    # the counters every 256 steps; no graph, cache or token changes. Strict
+    # 0/1, IGNORED (outside every graph).
+    MERLIN_HY4_PP0_LOOK_PROBE: bool = False
+    # The first PP stage runs its predicted next four-row step
+    # while the last stage works (vllm/merlin/hy4_pp_lookahead.py). 0 = off;
+    # shadow = run it, always send the ordinary result and count exact hits and
+    # byte parity (untimed runs); 1 = after PROVE_HITS parity-checked hits an
+    # exact hit sends the predicted step's output instead of running the forward.
+    # Read as "off" / "shadow" / "reuse". IGNORED (outside every graph: the same
+    # captured graphs are replayed).
+    MERLIN_HY4_PP_LOOKAHEAD: str = "off"
+    # 1 = a single-request greedy K=3 DFly query reads the vocabulary
+    # head twice (2 rows, then 1 + 3 candidate rows) and a third time only when
+    # draft 2 was not a candidate (vllm/merlin/hy4_dfly_head_batch.py). Every
+    # draft is still the full-vocabulary BF16 argmax on the real previous draft;
+    # emitted tokens do not depend on it. Strict 0/1, IGNORED, a compile factor
+    # only while on (the draft graph changes).
+    MERLIN_HY4_DFLY_HEAD_BATCH: bool = False
     # Boot-memory helpers, both around post-load weight processing:
     # MERLIN_REPACK_RELEASE (default on, 0 = stock) empty_caches the allocator
     # after a module's repack (vllm/merlin/repack_release.py);
@@ -691,6 +805,12 @@ def _e2_strict_switch(
     raise ValueError(msg)
 
 
+def _hy4_pp_lookahead_mode() -> str:
+    from vllm.merlin.hy4_pp_lookahead import parse_mode
+
+    return parse_mode(os.getenv("MERLIN_HY4_PP_LOOKAHEAD"))
+
+
 def _qsa_scratch_mode() -> str:
     raw = os.getenv("VLLM_MERLIN_QSA_SCRATCH", "off").strip().lower()
     if raw not in ("off", "reserve", "workspace"):
@@ -810,14 +930,15 @@ def _e2_positive_int(name: str, default: int) -> int:
 # on the host itself (the Flash-Next family, DFlash drafters) asks
 # host_embed_table_setting() and gets them only on an explicit 1.
 def host_embed_archs() -> tuple[str, ...]:
-    """Architectures whose embedding shards may live on the host: the Qwen3.5 lineage
-    (vllm/qwen35_family.py, dense and MoE) and Nemotron 3.5 Super VL."""
+    """Architectures whose embedding shards may live on the host: Qwen3.5,
+    Nemotron 3.5 Super VL, Hy4 Flash and Inkling 2 Mini."""
     from vllm import qwen35_family
 
     return (
         *qwen35_family.gdn_archs(),
         "NemotronH_Omni_Reasoning_V3",  # Nemotron 3.5 Super VL
         "HYV4FlashForCausalLM",
+        "Inkling2LoopForConditionalGeneration",
     )
 
 
@@ -861,6 +982,27 @@ SHIPPED_KERNEL_TOGGLE_DEFAULTS: dict[str, str] = {
 }
 
 MERLIN_ENV: dict[str, Callable[[], Any]] = {
+    "MERLIN_HY4_DFLY_LOOKUP": lambda: _e2_strict_switch("MERLIN_HY4_DFLY_LOOKUP"),
+    "MERLIN_HY4_ACCEPT_LOG": lambda: _e2_strict_switch("MERLIN_HY4_ACCEPT_LOG"),
+    "MERLIN_PREFILL_JIT_WARMUP": lambda: _e2_strict_switch(
+        "MERLIN_PREFILL_JIT_WARMUP"
+    ),
+    "VLLM_MERLIN_DRAFT_HEAD_KERNEL": lambda: _e2_strict_switch(
+        "VLLM_MERLIN_DRAFT_HEAD_KERNEL", default=False
+    ),
+    "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD": lambda: _e2_strict_switch(
+        "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD", default=False
+    ),
+    "MERLIN_INKLING2_SM86_GEMV": lambda: _e2_strict_switch(
+        "MERLIN_INKLING2_SM86_GEMV", default=False
+    ),
+
+    "MERLIN_INKLING2_PCIE_IPC_AR": lambda: _e2_strict_switch(
+        "MERLIN_INKLING2_PCIE_IPC_AR", default=False
+    ),
+    "MERLIN_INKLING2_DRAFT": lambda: parse_mode(
+        os.getenv("MERLIN_INKLING2_DRAFT", "off")
+    ),
     # Per-request scoring limits; zero cannot disable either guard.
     "MERLIN_GENERATIVE_SCORING_MAX_ITEMS": lambda: _e2_positive_int(
         "MERLIN_GENERATIVE_SCORING_MAX_ITEMS", 32
@@ -1054,7 +1196,7 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "VLLM_E2_PLE_EARLY_REQUEST": lambda: _e2_strict_switch(
         "VLLM_E2_PLE_EARLY_REQUEST", default=False
     ),
-    # PLE offload process: where the table lives. Strict ram|disk.
+    # PLE and Hy4 Engram table storage. Strict ram|disk.
     "VLLM_E2_PLE_STORE": lambda: _ple_store_value(),
     "VLLM_E2_PLE_WARM": lambda: _e2_strict_switch("VLLM_E2_PLE_WARM", default=True),
     "VLLM_E2_PLE_DISK_THREADS": lambda: _ple_disk_threads(),
@@ -1114,6 +1256,13 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     # Marlin MoE per-shape block size / thread config. Raw
     # passthrough; marlin_moe_cfg.py parses it.
     "MERLIN_MARLIN_MOE_CFG": lambda: os.getenv("MERLIN_MARLIN_MOE_CFG", None),
+    "MERLIN_INKLING2_MARLIN_CFG": lambda: os.getenv("MERLIN_INKLING2_MARLIN_CFG"),
+    "MERLIN_INKLING2_FUSED_ROUTE": lambda: _e2_strict_switch(
+        "MERLIN_INKLING2_FUSED_ROUTE", default=False
+    ),
+    "MERLIN_INKLING2_VERIFY": lambda: _e2_strict_switch(
+        "MERLIN_INKLING2_VERIFY", default=False
+    ),
     # Blank/unset is preserved as OFF.
     "MERLIN_MARLIN_DENSE_CFG": lambda: os.getenv("MERLIN_MARLIN_DENSE_CFG", None),
     # Static cold-expert offload: raw passthroughs; cold_experts_plan.py parses them.
@@ -1136,14 +1285,44 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
 
     "MERLIN_HY4_DFLY_GRAPHS": lambda: os.getenv("MERLIN_HY4_DFLY_GRAPHS", None),
 
+    "MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR": lambda: _e2_strict_switch(
+        "MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR"
+    ),
+
+    "MERLIN_HY4_ADAPTIVE_GATHER_COPY": lambda: _e2_strict_switch(
+        "MERLIN_HY4_ADAPTIVE_GATHER_COPY"
+    ),
+    "MERLIN_HY4_SNAPSHOT_GATHER_COPY": lambda: _e2_strict_switch(
+        "MERLIN_HY4_SNAPSHOT_GATHER_COPY"
+    ),
+
     "MERLIN_HY4_SWA_WINDOW_REUSE": lambda: os.getenv("MERLIN_HY4_SWA_WINDOW_REUSE", None),
 
     "MERLIN_HY4_FUSE_IHC": lambda: os.getenv("MERLIN_HY4_FUSE_IHC", None),
+    "MERLIN_HY4_CHAIN_INDEXER": lambda: _e2_strict_switch("MERLIN_HY4_CHAIN_INDEXER"),
+    "MERLIN_HY4_CHAIN_IHC": lambda: _e2_strict_switch("MERLIN_HY4_CHAIN_IHC"),
+    "MERLIN_HY4_CHAIN_MOE": lambda: _e2_strict_switch("MERLIN_HY4_CHAIN_MOE"),
+
+    "MERLIN_HY4_ENGRAM_EPILOGUE": lambda: _e2_strict_switch(
+        "MERLIN_HY4_ENGRAM_EPILOGUE"
+    ),
+    "MERLIN_HY4_ENGRAM_LOOKUP_NORM": lambda: _e2_strict_switch(
+        "MERLIN_HY4_ENGRAM_LOOKUP_NORM"
+    ),
+    "MERLIN_HY4_ATTN_GATE": lambda: _e2_strict_switch("MERLIN_HY4_ATTN_GATE"),
+    "MERLIN_HY4_BF16_GEMM": lambda: _e2_strict_switch("MERLIN_HY4_BF16_GEMM"),
 
     "MERLIN_HY4_INDEXER_FAST": lambda: os.getenv("MERLIN_HY4_INDEXER_FAST", None),
     "MERLIN_HY4_INDEXER_FAST2": lambda: os.getenv("MERLIN_HY4_INDEXER_FAST2", None),
 
     "MERLIN_HY4_FUSED_ROUTER": lambda: os.getenv("MERLIN_HY4_FUSED_ROUTER", None),
+    # Both default off; workspace is hashed.
+    "MERLIN_HY4_MEMORY_READBACK": lambda: _e2_strict_switch(
+        "MERLIN_HY4_MEMORY_READBACK", default=False
+    ),
+    "MERLIN_HY4_PREFILL_WORKSPACE": lambda: _e2_strict_switch(
+        "MERLIN_HY4_PREFILL_WORKSPACE", default=False
+    ),
 
     "MERLIN_HY4_INDEXER_SELECT": lambda: os.getenv("MERLIN_HY4_INDEXER_SELECT", None),
 
@@ -1153,6 +1332,36 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     ),
 
     "MERLIN_LATENT_IPC": lambda: os.getenv("MERLIN_LATENT_IPC", None),
+    "MERLIN_HY4_PAIR_REDUCE": lambda: _e2_strict_switch("MERLIN_HY4_PAIR_REDUCE"),
+    "MERLIN_HY4_GATE_FP32": lambda: _e2_strict_switch("MERLIN_HY4_GATE_FP32"),
+    "MERLIN_HY4_SELECT_TOPK_UNSORTED": lambda: _e2_strict_switch(
+        "MERLIN_HY4_SELECT_TOPK_UNSORTED"
+    ),
+    "MERLIN_HY4_INDEXER_CAST_REUSE": lambda: _e2_strict_switch(
+        "MERLIN_HY4_INDEXER_CAST_REUSE"
+    ),
+    "MERLIN_HY4_ENGRAM_QUERY_PACK": lambda: _e2_strict_switch(
+        "MERLIN_HY4_ENGRAM_QUERY_PACK"
+    ),
+    "MERLIN_HY4_ENGRAM_EARLY": lambda: _e2_strict_switch("MERLIN_HY4_ENGRAM_EARLY"),
+    "MERLIN_HY4_PP0_LOOK_PROBE": lambda: _e2_strict_switch(
+        "MERLIN_HY4_PP0_LOOK_PROBE"
+    ),
+    "MERLIN_HY4_PP_LOOKAHEAD": lambda: _hy4_pp_lookahead_mode(),
+    "MERLIN_HY4_DFLY_HEAD_BATCH": lambda: _e2_strict_switch(
+        "MERLIN_HY4_DFLY_HEAD_BATCH"
+    ),
+    "MERLIN_HY4_ROUTER_DOWN_OVERLAP": lambda: _e2_strict_switch(
+        "MERLIN_HY4_ROUTER_DOWN_OVERLAP"
+    ),
+    "MERLIN_HY4_MLA_OUTPUT_BUFFER": lambda: _e2_strict_switch(
+        "MERLIN_HY4_MLA_OUTPUT_BUFFER"
+    ),
+
+    "MERLIN_HY4_DCP_IPC": lambda: _e2_strict_switch("MERLIN_HY4_DCP_IPC"),
+    "MERLIN_HY4_DCP_IPC_INDEXER": lambda: _e2_strict_switch(
+        "MERLIN_HY4_DCP_IPC_INDEXER"
+    ),
     # Boot-memory helpers and the Qwen3 parser literal spans: the
     # one parse for their readers (repack_release.py, load_peak_log.py,
     # parser/qwen3.py). Strict: a value other than "0" or "1" raises.
@@ -1245,6 +1454,9 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_KV_HOST_TIER_GIB": lambda: _e2_nonneg_int("MERLIN_KV_HOST_TIER_GIB"),
     # Host admission policy flag; None when unset.
     "MERLIN_KV_HOST_TIER__ADMISSION": kv_host_tier_admission,
+    "MERLIN_KV_HOST_TIER__VERIFY_RESTORE": lambda: _e2_strict_switch(
+        "MERLIN_KV_HOST_TIER__VERIFY_RESTORE", default=False
+    ),
     "MERLIN_KV_HOST_TIER_CENSUS": lambda: _e2_strict_switch(
         "MERLIN_KV_HOST_TIER_CENSUS", default=False
     ),
@@ -1316,6 +1528,28 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
 
 MERLIN_IGNORED: frozenset[str] = frozenset(
     {
+    # Lookup changes eager dispatch only; logging has an on-only factor.
+    "MERLIN_HY4_DFLY_LOOKUP",
+    "MERLIN_HY4_ACCEPT_LOG",
+    # Off preserves the stock cache key; on is added below.
+    "MERLIN_HY4_CHAIN_INDEXER",
+    "MERLIN_HY4_CHAIN_IHC",
+    "MERLIN_HY4_CHAIN_MOE",
+    # Boot-only work on scratch tensors, outside compiled/captured forwards.
+    "MERLIN_PREFILL_JIT_WARMUP",
+    # Preserve the flag-off cache key; enabled
+    # values are added in add_merlin_compile_factors.
+    "MERLIN_HY4_ENGRAM_EPILOGUE",
+    "MERLIN_HY4_ENGRAM_LOOKUP_NORM",
+    "MERLIN_HY4_ATTN_GATE",
+    "MERLIN_HY4_BF16_GEMM",  # on-only compile factor, below
+    # Preserve the flag-off cache key; the
+    # enabled value is added in add_merlin_compile_factors.
+    "MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR",
+    # Preserve the flag-off cache key; enabled
+    # values are added in add_merlin_compile_factors.
+    "MERLIN_HY4_ADAPTIVE_GATHER_COPY",
+    "MERLIN_HY4_SNAPSHOT_GATHER_COPY",
     # API-server admission limits; no compiled or captured operations.
     "MERLIN_GENERATIVE_SCORING_MAX_ITEMS",
     "MERLIN_GENERATIVE_SCORING_MAX_TOKENS",
@@ -1346,6 +1580,26 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # back as a compile factor by add_merlin_compile_factors; unset and 0 leave
     # the key exactly as it is without the knob (knob-off parity).
     "MERLIN_FLASHINFER_WORKLOAD_TILE",
+    # Same rule: off keeps the key, on is added back
+    # by add_merlin_compile_factors.
+    "MERLIN_HY4_DCP_IPC",
+    "MERLIN_HY4_DCP_IPC_INDEXER",
+    # Same rule: off keeps the key, on is
+    # added back by add_merlin_compile_factors.
+    "MERLIN_INKLING2_PCIE_IPC_AR",
+    "MERLIN_HY4_PAIR_REDUCE",
+    "MERLIN_HY4_GATE_FP32",  # on-only compile factor, below
+    "MERLIN_HY4_SELECT_TOPK_UNSORTED",  # on-only compile factor, below
+    "MERLIN_HY4_INDEXER_CAST_REUSE",  # on-only compile factor, below
+    "MERLIN_HY4_ENGRAM_QUERY_PACK",  # on-only compile factor, below
+    "MERLIN_HY4_ENGRAM_EARLY",  # on-only compile factor, below
+    # Eager host-side probe on the first PP stage; outside every graph.
+    "MERLIN_HY4_PP0_LOOK_PROBE",
+    # Host-side PP0 lookahead: replays the stage's captured graphs, outside them.
+    "MERLIN_HY4_PP_LOOKAHEAD",
+    "MERLIN_HY4_DFLY_HEAD_BATCH",  # on-only compile factor, below
+    "MERLIN_HY4_ROUTER_DOWN_OVERLAP",  # on-only compile factor, below
+    "MERLIN_HY4_MLA_OUTPUT_BUFFER",  # on-only compile factor, below
     # AOT: no -- eager tower path only. CAPTURE: no -- encoder graphs keep the plain
     # path.
     "VLLM_MERLIN_VISION_ROTARY_INPLACE",
@@ -1416,6 +1670,8 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # or captured artifact.
     "VLLM_SPEC_PROFILE_SHAPES",
     "MERLIN_ALLOW_PROFILING_KV_RETENTION",
+    # Host telemetry, no graph operations.
+    "MERLIN_HY4_MEMORY_READBACK",
     # Host-RAM KV tier size: adds a scheduler/worker-side connector whose
     # per-layer hooks are no-ops; the forward, its compiled artifacts and
     # captured graphs are the same with the tier on or off.
@@ -1424,6 +1680,8 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_KV_HOST_TIER__ADMISSION",
     # Debug census of the tier (scheduler-side bookkeeping and log lines).
     "MERLIN_KV_HOST_TIER_CENSUS",
+    # Copy-thread diagnostics only, outside compiled forwards and graph capture.
+    "MERLIN_KV_HOST_TIER__VERIFY_RESTORE",
     # Debug diagnosis log lines of the KV tiers (scheduler-side only).
     "MERLIN_KV_TIER_DIAG",
     # Debug copy-thread errors only; no compiled/captured operations.
@@ -1476,8 +1734,8 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # dummy forwards keep the late issue, so the compiled artifact and
     # every captured graph are the same with it on or off.
     "VLLM_E2_PLE_EARLY_REQUEST",
-    # PLE offload process only: where its table bytes come from, never what
-    # any kernel or graph runs.
+    # Raw STORE is replaced by a derived disk-only factor below: Hy4 changes
+    # its captured op in disk mode; unset/ram retain the release cache key.
     "VLLM_E2_PLE_STORE",
     "VLLM_E2_PLE_WARM",
     "VLLM_E2_PLE_DISK_THREADS",
@@ -1594,9 +1852,58 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
 
 def add_merlin_compile_factors(factors: dict[str, object]) -> None:
     """Add the fork's derived compile factors to ``factors`` (in place)."""
+    if MERLIN_ENV["MERLIN_HY4_ACCEPT_LOG"]():
+        factors["MERLIN_HY4_ACCEPT_LOG"] = True
+    if MERLIN_ENV["MERLIN_HY4_PAIR_REDUCE"]():
+        factors["MERLIN_HY4_PAIR_REDUCE"] = True
+    if MERLIN_ENV["MERLIN_HY4_GATE_FP32"]():
+        factors["MERLIN_HY4_GATE_FP32"] = True
+    if MERLIN_ENV["MERLIN_HY4_SELECT_TOPK_UNSORTED"]():
+        factors["MERLIN_HY4_SELECT_TOPK_UNSORTED"] = True
+    for name in ("MERLIN_HY4_INDEXER_CAST_REUSE", "MERLIN_HY4_ENGRAM_QUERY_PACK"):
+        if MERLIN_ENV[name]():
+            factors[name] = True
+    if MERLIN_ENV["MERLIN_HY4_ENGRAM_EARLY"]():
+        factors["MERLIN_HY4_ENGRAM_EARLY"] = True
+    if MERLIN_ENV["MERLIN_HY4_DFLY_HEAD_BATCH"]():
+        factors["MERLIN_HY4_DFLY_HEAD_BATCH"] = True
+    for name in ("MERLIN_HY4_ROUTER_DOWN_OVERLAP", "MERLIN_HY4_MLA_OUTPUT_BUFFER"):
+        if MERLIN_ENV[name]():
+            factors[name] = True
+    if MERLIN_ENV["MERLIN_HY4_BF16_GEMM"]():
+        factors["MERLIN_HY4_BF16_GEMM"] = True
+    # Swaps the captured DCP collectives; only when on.
+    if MERLIN_ENV["MERLIN_HY4_DCP_IPC"]():
+        factors["MERLIN_HY4_DCP_IPC"] = True
+    if MERLIN_ENV["MERLIN_HY4_DCP_IPC_INDEXER"]():
+        factors["MERLIN_HY4_DCP_IPC_INDEXER"] = True
+    # Swaps captured TP all-reduces; only when on.
+    if MERLIN_ENV["MERLIN_INKLING2_PCIE_IPC_AR"]():
+        factors["MERLIN_INKLING2_PCIE_IPC_AR"] = True
+    if MERLIN_ENV["VLLM_E2_PLE_STORE"]() == "disk":
+        factors["VLLM_E2_PLE_STORE"] = "disk"
     # Workload tile: a conservative capture factor only when on.
     if MERLIN_ENV["MERLIN_FLASHINFER_WORKLOAD_TILE"]():
         factors["MERLIN_FLASHINFER_WORKLOAD_TILE"] = True
+    # Changes captured kernels; off keeps the key.
+    for name in (
+        "MERLIN_HY4_CHAIN_INDEXER",
+        "MERLIN_HY4_CHAIN_IHC",
+        "MERLIN_HY4_CHAIN_MOE",
+        "MERLIN_HY4_ENGRAM_EPILOGUE",
+        "MERLIN_HY4_ENGRAM_LOOKUP_NORM",
+        "MERLIN_HY4_ATTN_GATE",
+    ):
+        if MERLIN_ENV[name]():
+            factors[name] = True
+    # Changes the captured draft step.
+    # Off preserves the existing cache key.
+    if MERLIN_ENV["MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR"]():
+        factors["MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR"] = True
+    # Changes captured copies; off keeps the key.
+    for name in ("MERLIN_HY4_ADAPTIVE_GATHER_COPY", "MERLIN_HY4_SNAPSHOT_GATHER_COPY"):
+        if MERLIN_ENV[name]():
+            factors[name] = True
 
 
 # Retired MERLIN_* knobs a published release read and this one ignores

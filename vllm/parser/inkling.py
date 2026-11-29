@@ -27,19 +27,30 @@ from __future__ import annotations
 import functools
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from xgrammar import StructuralTag
+from xgrammar.structural_tag import AnyTextFormat, SequenceFormat, StarFormat, TokenFormat
+
 from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
-from vllm.parser.engine.events import EventType
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.merlin.tool_none import set_mode
+from vllm.parser.abstract_parser import structured_outputs_to_format
+from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
     ParserEngineConfig,
     ParserState,
     Transition,
 )
+from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 from vllm.parser.utils import extract_json_member_object
+from vllm.sampling_params import StructuredOutputsParams
 
 if TYPE_CHECKING:
+
+    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
     from vllm.tokenizers import TokenizerLike
     from vllm.tool_parsers.abstract_tool_parser import Tool
 
@@ -216,8 +227,63 @@ def inkling_config() -> ParserEngineConfig:
     )
 
 
+class InklingStreamingParserEngine(StreamingParserEngine):
+    """Keep literal tool blocks without neutralizing shared block closers."""
+
+    literal_tool_markup = False
+    keep_think_tags = False
+    offered_tools = None
+    grammar_calls = False
+
+    def reset(self, initial_state=None):
+        self._literal_tool_open = False
+        self._payload_quote = False
+        self._payload_escape = False
+        super().reset(initial_state)
+        self._plain_block = False
+
+    def _emit_for_state(self, text, token_count=0):
+        if self.state in (ParserState.CONTENT, ParserState.REASONING):
+            for char in text:
+                if self._payload_escape:
+                    self._payload_escape = False
+                elif char == "\\" and self._payload_quote:
+                    self._payload_escape = True
+                elif char == '"':
+                    self._payload_quote = not self._payload_quote
+        return super()._emit_for_state(text, token_count)
+
+    def _on_terminal(self, terminal, value, token_count=0):
+        if self._literal_tool_open:
+            events = self._emit_for_state(value, token_count)
+            if terminal in ("THINK_END", "END_SAMPLING"):
+                self._literal_tool_open = False
+            return events
+        if terminal == "TOOL_START" and (self._plain_block or self._payload_quote):
+            # Text payload and quoted reasoning markers stay literal. Unquoted
+            # TOOL_START in reasoning must reach the defensive handoff transition.
+            return self._emit_for_state(value, token_count)
+        if terminal == "TOOL_START" and self.literal_tool_markup:
+            self._message_header_buffer = ""
+            self._message_header_token_count = 0
+            self.state = ParserState.CONTENT
+            self._literal_tool_open = True
+            return [
+                SemanticEvent(EventType.REASONING_END),
+                *self._emit_for_state(value, token_count),
+            ]
+        if terminal in ("TEXT_START", "THINK_START"):
+            self._plain_block = terminal == "TEXT_START"
+        elif terminal in ("THINK_END", "END_SAMPLING", "MSG_MODEL"):
+            self._plain_block = False
+            self._payload_quote = False
+            self._payload_escape = False
+        return super()._on_terminal(terminal, value, token_count)
+
+
 class InklingParser(ParserEngine):
     CONFIG_NAME = "inkling"
+    engine_cls = InklingStreamingParserEngine
 
     def __init__(
         self,
@@ -225,8 +291,84 @@ class InklingParser(ParserEngine):
         tools: list[Tool] | None = None,
         **kwargs,
     ) -> None:
-        kwargs.setdefault("parser_engine_config", inkling_config())
+
+        vocab = tokenizer.get_vocab()
+        self._is_inkling2 = (
+            "<|content_xml|>" in vocab and "<|content_audio_input|>" not in vocab
+        )
+        config = inkling_config()
+        if self._is_inkling2:
+            config = replace(config, initial_state=ParserState.CONTENT)
+        kwargs.setdefault("parser_engine_config", config)
         super().__init__(tokenizer, tools, **kwargs)
+
+
+    def _check_skip_tool_parsing(self, request):
+        set_mode(self._engine, request)
+        self._suppress_tool_calls = self._engine.literal_tool_markup
+        super()._check_skip_tool_parsing(request)
+
+    def extract_reasoning(self, model_output, request):
+        self._check_skip_tool_parsing(request)
+        return super().extract_reasoning(model_output, request)
+
+
+    def adjust_request(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> ChatCompletionRequest | ResponsesRequest:
+        """Constrain the JSON payload while framing thinking from token zero."""
+        request = super().adjust_request(request)
+        self._check_skip_tool_parsing(request)
+        if not self._is_inkling2:
+            return request
+        params = request.extract_structured_outputs()
+        if params is None or (params.json is None and not params.json_object):
+            return request
+        if request.tools and request.tool_choice not in ("auto", "none", None):
+            raise ValueError("Inkling JSON response formats require auto or none tool choice")
+        prefix = None
+        if isinstance(request, ChatCompletionRequest) and request.continue_final_message:
+            # The renderer owns continuation validation and spelling.
+            from vllm.renderers.inkling_encoding import continuation_prefix
+
+            if request.messages:
+                prefix = continuation_prefix(request.messages[-1])
+        if prefix:
+            raise ValueError(
+                "Inkling JSON response formats cannot continue a nonempty assistant message."
+            )
+        vocab = self.vocab
+        model, text, thinking, end = (
+            TokenFormat(token=vocab[marker])
+            for marker in (MESSAGE_MODEL, CONTENT_TEXT, CONTENT_THINKING, END_MESSAGE)
+        )
+        answer = structured_outputs_to_format(params)
+        if prefix is None:
+            control = (
+                *INKLING_SPECIAL_TOKENS,
+                "<|endoftext|>", "<|message_user|>", "<|message_system|>",
+                "<|message_tool|>", "<|content_image|>", "<|content_xml|>",
+            )
+            thought = SequenceFormat(elements=[
+                model, thinking,
+                AnyTextFormat(excludes=[marker for marker in control if marker in vocab]),
+                end,
+            ])
+            output = SequenceFormat(elements=[
+                StarFormat(content=thought), model, text, answer, end,
+            ])
+        else:
+            output = SequenceFormat(elements=[answer, end])
+        grammar = StructuredOutputsParams(
+            structural_tag=json.dumps(StructuralTag(format=output).model_dump())
+        )
+        if isinstance(request, ChatCompletionRequest):
+            request.structured_outputs = grammar
+            request.response_format = None
+        else:
+            request._parser_structured_outputs = grammar
+        request._grammar_from_parser = True
+        return request
 
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
         """Seed the initial parsing state from the prompt tail.
@@ -248,6 +390,7 @@ class InklingParser(ParserEngine):
                 return
             if token_id == text_id:
                 self._engine.reset(initial_state=ParserState.CONTENT)
+                self._engine._plain_block = True
                 self._streaming_initialized = True
                 return
             if token_id == model_id:
@@ -255,9 +398,34 @@ class InklingParser(ParserEngine):
                 self._streaming_initialized = True
                 return
             if token_id in special_ids:
+                # A closed prompt is between blocks.
+                if self._is_inkling2:
+                    self._engine.reset(initial_state=ParserState.CONTENT)
+                    self._streaming_initialized = True
                 break
 
     def is_reasoning_end(self, input_ids: list[int]) -> bool:
+        # A user's text block is not an answer.
+        if self._is_inkling2:
+            vocab = self.vocab
+            text_id = vocab.get(CONTENT_TEXT)
+            blocks = {
+                text_id, vocab.get(CONTENT_THINKING),
+                vocab.get(CONTENT_MODEL_END_SAMPLING),
+            }
+            roles = {
+                vocab.get(marker) for marker in (
+                    MESSAGE_MODEL, "<|message_user|>", "<|message_system|>",
+                    "<|message_tool|>",
+                ) if marker in vocab
+            }
+            latest = None
+            for token_id in reversed(input_ids):
+                if token_id in roles:
+                    return latest == text_id and token_id == vocab.get(MESSAGE_MODEL)
+                if latest is None and token_id in blocks:
+                    latest = token_id
+            return latest == text_id
         vocab = self.vocab
         thinking_id = vocab.get(CONTENT_THINKING)
         text_id = vocab.get(CONTENT_TEXT)

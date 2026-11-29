@@ -1495,6 +1495,10 @@ class MLADCPManager:
                 query_dtype,
             )
         )
+        # MERLIN_HY4_DCP_IPC=1 wraps the stock query gather and combine (vllm/merlin/hy4_dcp_ipc.py)
+        from vllm.merlin.hy4_dcp_ipc import install
+
+        install(self, vllm_config, num_heads=num_heads, query_head_dim=query_head_dim, output_head_dim=output_head_dim, query_dtype=query_dtype, output_dtype=output_dtype, is_lse_base_on_e=is_lse_base_on_e, use_pcp=use_pcp)  # noqa: E501
 
     def _init_combine(
         self,

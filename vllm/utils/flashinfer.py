@@ -28,6 +28,14 @@ from vllm.utils.torch_utils import PIN_MEMORY
 logger = init_logger(__name__)
 
 
+# Backport: https://github.com/vllm-project/vllm/blob/eb7981b5f9/vllm/utils/flashinfer.py#L31-L35  # noqa: E501
+def is_flashinfer_autotuning() -> bool:
+    """Whether a FlashInfer autotune(True) context is active."""
+    from flashinfer.autotuner import AutoTuner
+
+    return AutoTuner.get().is_tuning_mode
+
+
 def flashinfer_bf16_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -1272,6 +1280,8 @@ def is_flashinfer_cudnn_fp8_prefill_attn_supported() -> bool:
 
 __all__ = [
     "has_flashinfer",
+
+    "is_flashinfer_autotuning",
     "flashinfer_bf16_mm",
     "has_flashinfer_bf16_gemm",
     "is_flashinfer_bf16_gemm_supported",

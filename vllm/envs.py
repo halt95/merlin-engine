@@ -20,6 +20,8 @@ from vllm.merlin.envs import (
 )
 
 if TYPE_CHECKING:
+
+    VLLM_INKLING2_SCONV_TAIL: bool = True
     VLLM_HOST_IP: str = ""
     VLLM_PORT: int | None = None
     VLLM_RPC_BASE_PATH: str = tempfile.gettempdir()
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
+    VLLM_INKLING2_VOCAB_PARALLEL_ARGMAX: bool = False
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = 0
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -627,6 +630,11 @@ def _resolve_rust_cli_path() -> str | None:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+
+    # Inkling2 sm8x: retain readable conv tails and sparse prefix boundaries.
+    "VLLM_INKLING2_SCONV_TAIL": lambda: env_with_choices(
+        "VLLM_INKLING2_SCONV_TAIL", "1", ["0", "1"]
+    )() == "1",
     # ================== Installation Time Env Vars ==================
     # Target device of vLLM, supporting [cuda (by default),
     # rocm, cpu]
@@ -891,6 +899,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set to 1, vllm will trace function calls
     # Useful for debugging
     "VLLM_TRACE_FUNCTION": lambda: int(os.getenv("VLLM_TRACE_FUNCTION", "0")),
+    # Inkling2 winner-only collectives, fixed per process:
+    # DSpark captures its sampling path in FULL CUDA graphs.
+    "VLLM_INKLING2_VOCAB_PARALLEL_ARGMAX": lambda: env_with_choices(
+        "VLLM_INKLING2_VOCAB_PARALLEL_ARGMAX", "0", ["0", "1"]
+    )() == "1",
     # Whether to use the FlashInfer top-k / top-p sampler on CUDA. Enabled
     # by default when the hardware supports it — set to 0 to opt out
     # explicitly, which forces the PyTorch-native (Triton for bs>=8) path.

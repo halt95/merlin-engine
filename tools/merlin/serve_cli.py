@@ -859,7 +859,11 @@ def _plan_from_report(
     elif model == "ornith":
         env["GPUS"] = env["CUDA_VISIBLE_DEVICES"]
         if p["match"]["cards"] > 1:
-            env["P2P"] = p["match"]["p2p"]  # the row was qualified on exactly this interconnect
+            env["P2P"] = rep.effective_p2p if p["match"]["p2p"] == "any" else p["match"]["p2p"]
+    elif model == "inkling2-mini":
+        # An "any" row (48 GB Ada TP2/TP4) follows the cards' peer access; the 3090 rows stay P2P-on only.
+        if p["match"]["cards"] > 1 and p["match"]["p2p"] == "any" and rep.effective_p2p in ("on", "off"):
+            env["P2P"] = rep.effective_p2p
     else:
         if rep.p2p_mode and (R.auto_p2p_switch(p) or rep.p2p_mode == "ipc"):
             env["P2P"] = rep.p2p_mode
@@ -1086,7 +1090,7 @@ def plan_instances(
                 names = (e.get("MODEL_NAME") or ck.get("served_names") or reg["base"]["served_names"]).split()
                 e["MODEL_NAME"] = " ".join(f"{x}-{i}" for x in names)
             else:
-                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith") else reg["launch"]["checkpoints"][name]["served"]
+                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith", "inkling2-mini") else reg["launch"]["checkpoints"][name]["served"]
                 e["SERVED"] = f"{e.get('SERVED') or default_served}-{i}"
         plan = resolve(name, path, p["id"], inv, extra, repo, e, tp)
         plan.env.update({k: e[k] for k in ("PORT", "MASTER_PORT", "VLLM_PORT", "CACHE_ROOT", "VLLM_CACHE_ROOT", "TRITON_CACHE_DIR",
@@ -1224,16 +1228,18 @@ KV_TIER_FAMILY = "flash-next"  # the Flash-Next family (PLE table, DFlash2)
 # The families whose RecoverSSM path the tier is qualified for (vllm/merlin/kv_host_tier.py): Flash-Next and the
 # dense 27B lanes, where the cache is experimental, and Ornith 1.5 (Qwen3.5 MoE), whose hardware qualification has not
 # run yet, so its plans say untested.
-KV_TIER_FAMILIES = ("flash-next", "27b", "ornith")
+KV_TIER_FAMILIES = ("flash-next", "27b", "ornith", "inkling2-mini")
 # --swarm: the families that have rows with a qualified high-concurrency cap (profile ``serve.kv_tier_seqs``:
 # Flash-Next 4 x 3090 24 sessions, 27B TP4 32). A row without that block refuses --swarm and names the rows that have it.
+# inkling2-mini joins when a row qualifies its provisional cap (its --swarm is refused until then).
 SWARM_FAMILIES = ("flash-next", "27b")
 # The plan note per family besides Flash-Next (whose experimental note the launcher adds): 27B experimental, Ornith
 # untested.
 KV_TIER_UNTESTED = {"27b": "KV RAM cache on the 27B: experimental (RecoverSSM path only; a "
                            "session evicted under heavy concurrent prefill may recompute, output identical)",
                     "ornith": "KV RAM cache on Ornith 1.5: untested ⚫ (the engine accepts it on the RecoverSSM path; "
-                              "its hardware qualification has not run yet)"}
+                              "its hardware qualification has not run yet)",
+                    "inkling2-mini": "Inkling KV RAM cache and swarm: untested; restore qualification pending"}
 # Above this --kv-ram-cache total (GiB per server) the plan adds an untested note. 48 GiB is the largest size with a
 # recorded run; raise it only when a larger size has been run.
 KV_RAM_CACHE_TESTED_GIB = 48
@@ -1507,8 +1513,8 @@ def _serve_flags(args: argparse.Namespace, name: str, path: str | None) -> int |
         return None
     total = parse_kv_ram_cache(args.kv_ram_cache)
     if total and CHECKPOINTS[name] not in KV_TIER_FAMILIES:
-        raise CliError("--kv-ram-cache: the KV RAM cache is available for the Flash-Next family, the 27B and Ornith 1.5 "
-                       f"only, not {name}. Nothing started.")
+        raise CliError("--kv-ram-cache: the KV RAM cache is available for the Flash-Next family, the 27B, Ornith 1.5 and "
+                       f"Inkling 2 Mini only, not {name}. Nothing started.")
     return total
 
 
@@ -1552,6 +1558,8 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
         if total is None:
             total = need * sizes[0]
             swarm_note = swarm_cache_set_text(total, need, sizes[0], cap)
+            if plans[0].vllm.model == "inkling2-mini":
+                swarm_note = f"Inkling swarm: provisional {total}g host cache; cap {cap}, untested"
         elif total // sizes[0] < need:
             raise CliError(L.swarm_cache_refusal(prof, total // sizes[0]) + ". Nothing started.")
         env[L.SWARM_ENV] = "1"
@@ -1580,8 +1588,11 @@ def _swarm_env(args: argparse.Namespace, name: str) -> dict[str, str]:
     cache sizing and the hand-over to the launcher all read this and nothing else); otherwise {}. A bad exported value is
     refused here. Refused where the checkpoint's family has no swarm cap at all, naming the rows that have one (a row of a
     swarm family without one is refused by the launcher, which knows the row)."""
+    count = getattr(args, "swarm", False)
+    if type(count) is int and (count != 24 or CHECKPOINTS[name] != "inkling2-mini"):
+        raise CliError("--swarm=24 is the Inkling comparison cap; use --swarm for other lanes", 2)
     try:
-        wanted = bool(getattr(args, "swarm", False)) or L.swarm_requested(os.environ)
+        wanted = bool(count) or L.swarm_requested(os.environ)
     except L.LaunchError as e:
         raise CliError(str(e), e.code) from None
     if not wanted:
@@ -2257,6 +2268,9 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
                    "at the size that cap was qualified at (48g per server): without --kv-ram-cache the cache is set to that size, a smaller "
                    "--kv-ram-cache is refused. Refused on rows with no swarm cap (the error names the rows that have one). An exported SEQS still "
                    "wins over every cap; the plan and the boot log say which cap applies (default, --swarm or SEQS)")
+    # Exact alias preserves the positional-argument behavior of bare --swarm.
+    s.add_argument("--swarm=24", dest="swarm", action="store_const", const=24,
+                   default=argparse.SUPPRESS, help="Inkling: untested 24-session swarm cap")
     s.add_argument("--dry-run", action="store_true", help="print the resolved command and env; start nothing")
     s.add_argument("--simulate", metavar="SPEC", help="preflight's hardware spec, e.g. 4x3090 or 8x4090+8x4090-48g:numa=2 (--dry-run only)")
     ls = sub.add_parser("list", help="checkpoint -> profile -> status -> hardware -> launcher table")

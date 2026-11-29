@@ -95,8 +95,22 @@ def flag_dflash_draft_groups(
     return flagged
 
 
+def write_dspark_kv(key: Any, value: Any, cache: Any, slots: Any) -> None:
+    """Write BF16 DSpark K/V into logical (blocks, heads, page, 2*D).
+
+    The writer uses the tensors' actual strides, including hybrid page padding.
+    Negative slots are inert. Inputs may include graph padding past len(slots).
+    Slots must be unique for live rows and must name allocated physical pages.
+    """
+    # Lazy: CPU group planning needs no Triton.
+    from vllm.merlin.inkling2_dspark_kv import write_kv
+
+    write_kv(key, value, cache, slots)
+
+
 __all__ = [
     "dflash_draft_layer_names",
     "flag_dflash_draft_groups",
     "layer_index",
+    "write_dspark_kv",
 ]

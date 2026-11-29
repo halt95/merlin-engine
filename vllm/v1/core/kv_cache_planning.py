@@ -532,6 +532,14 @@ def _get_kv_cache_groups_uniform_page_size(
         # layers while accommodating speculative decoding drafters that add
         # extra layers to one attention type.
         group_size = max_num_layers
+
+    if any(
+        isinstance(spec, SlidingWindowSpec) and spec.sconv_tail is not None
+        for spec in kv_cache_spec.values()
+    ):
+        # Inkling's loop visits and BF16 draft can give 9:42:48 layers.
+        # GCD grouping backs every layer exactly once, without padded lanes.
+        group_size = math.gcd(*(len(layers) for layers in layer_buckets))
     grouped_layers = []
     for layers in layer_buckets:
         num_padding_layers = group_size - len(layers) % group_size
@@ -833,7 +841,8 @@ def _promote_local_kv_cache_specs(
                 target_cls,
                 # Promoted specs allocate blocks for all tokens and never free
                 # below the window, so the trailing-edge extension is moot.
-                drop=("extra_retained_tokens",),
+
+                drop=("extra_retained_tokens", "sconv_tail"),
                 block_size=block_size,
                 page_size_padded=promoted_page_size_padded(spec, block_size),
             )
@@ -1858,6 +1867,20 @@ def get_kv_cache_configs(
     for groups, avail_mem in zip(projected_groups_per_worker, check_memory):
         if not groups:
             continue
+
+        if any(
+            isinstance(spec, SlidingWindowSpec) and spec.sconv_tail is not None
+            for group in groups
+            for name in group.layer_names
+            for spec in (_get_per_layer_spec(group, name),)
+        ):
+            length = vllm_config.model_config.max_model_len
+            needed = _max_memory_usage_bytes_from_groups(builder, vllm_config, groups)
+            logger.info(
+                "Inkling KV admission: mml=%d groups=%d bytes=%d "
+                "effective_B_per_token=%.3f usable_bytes=%d (null excluded)",
+                length, len(groups), needed, needed / length, avail_mem,
+            )
         _check_enough_kv_cache_memory(
             avail_mem,
             partial(_max_memory_usage_bytes_from_groups, builder, vllm_config, groups),

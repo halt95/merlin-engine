@@ -22,6 +22,7 @@ from typing import ClassVar
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -129,26 +130,37 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         hidden_size: int,
         kernel_size: int,
         prefix: str,
+
+        replicate_hidden: bool = False,
+        tail_only: bool = False,
     ) -> None:
         super().__init__()
         self.prefix = prefix
+
+        self.tail_only = tail_only
         # Bound to the manager-allocated paged cache by bind_kv_cache; a
         # placeholder until then. Read out-of-band by InklingShortConv.
         self.kv_cache = torch.tensor([])
         tp_size = get_tensor_model_parallel_world_size()
         # Guardrails for the conv-state layout below; only these are exercised.
         # tp_size <= num_kv_heads keeps >=1 whole KV head per rank (no
-        # replication/clamping), so the per-head width stays TP-invariant.
+
+        # replication/clamping).
         assert tp_size <= num_kv_heads, (
             f"sconv SWA cache supports tp_size <= num_kv_heads ({num_kv_heads}), "
             f"got {tp_size}"
         )
-        # Per-rank head count; D is TP-invariant (K/V heads and the hidden
-        # chunk both scale 1/TP together). The attn-/mlp-output sconv streams
-        # are hidden-sharded: each rank owns its H/tp chunk (the sublayer
-        # outputs are reduce-scattered / all-gathered around the conv).
+
+        # By default the attn-/mlp-output sconv streams are hidden-sharded:
+        # each rank owns its H/tp chunk (the sublayer outputs are
+        # reduce-scattered / all-gathered around the conv), so D is
+        # TP-invariant. With ``replicate_hidden``, each rank spreads the full
+        # hidden width over its local heads, so D grows with TP.
         self.num_kv_heads = num_kv_heads // tp_size
-        hidden_per_head = hidden_size // num_kv_heads
+
+        hidden_per_head = hidden_size // (
+            self.num_kv_heads if replicate_hidden else num_kv_heads
+        )
         # Packed per-head width: K + V + attn-output chunk + mlp-output chunk,
         # padded to a power of two so every layer's conv page is the same size
         # and an exact multiple of the attention page (the page unifier then
@@ -166,6 +178,22 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             (2 * head_dim + hidden_per_head, hidden_per_head),  # _MLP
         )
         vllm_config = get_current_vllm_config()
+
+        options = vllm_config.additional_config
+        if replicate_hidden and isinstance(options, dict):
+            cache_block_size = options.get("inkling2_conv_block_size", kernel_size)
+            if (
+                type(cache_block_size) is not int
+                or cache_block_size < kernel_size
+                or cache_block_size % kernel_size
+            ):
+                raise ValueError(
+                    "inkling2_conv_block_size must be a positive multiple "
+                    "of sconv_kernel_size"
+                )
+            # Page geometry is independent of the convolution's tap count.
+            # additional_config participates in VllmConfig.compute_hash.
+            self.block_size = cache_block_size
         self._dtype = vllm_config.model_config.dtype
         assert self._dtype == torch.bfloat16, (
             f"sconv SWA cache supports bfloat16 only, got {self._dtype}"
@@ -183,6 +211,28 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         return InklingSconvBackend
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+
+        tail = None
+        if self.tail_only and envs.VLLM_INKLING2_SCONV_TAIL:
+            cache = vllm_config.cache_config
+            parallel = vllm_config.parallel_config
+            # Dense/periodic checkpoints, sub-block hits and external restores
+            # retain the ordinary allocator. Their read sets are larger.
+            if (
+                vllm_config.kv_transfer_config is None
+                and parallel.decode_context_parallel_size == 1
+                and parallel.prefill_context_parallel_size == 1
+                and cache.prefix_match_unit is None
+                and (
+                    not cache.enable_prefix_caching
+                    or cache.prefix_cache_retention_interval == 0
+                )
+            ):
+                tail = (
+                    vllm_config.max_concurrent_batches,
+                    vllm_config.num_speculative_tokens,
+                    vllm_config.num_lookahead_tokens,
+                )
         return SlidingWindowSpec(
             block_size=self.block_size,
             num_kv_heads=self.num_kv_heads,
@@ -190,4 +240,6 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             head_size_v=0,  # all 4 streams packed into head_size
             dtype=self._dtype,
             sliding_window=self.sliding_window,
+
+            sconv_tail=tail,
         )

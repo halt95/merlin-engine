@@ -19,10 +19,15 @@ from vllm.v1.core.cache_thrash import SessionYield
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
+
+    replay_boundaries,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    InklingSconvTailManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     CrossAttentionSpec,
@@ -627,6 +632,22 @@ class KVCacheManager:
         )
         watermark_blocks += restore_tails
 
+        # Conv prefix checkpoints must be backed before their producer runs,
+        # including a shared-prefix junction inside the very first chunk.
+        for manager in self.coordinator.single_type_managers:
+            if isinstance(manager, InklingSconvTailManager):
+                manager.set_prefix_boundaries(
+                    request.request_id,
+                    (
+                        *replay_boundaries(
+                            request.num_prompt_tokens,
+                            self.coordinator.scheduler_block_size,
+                            bool(self.coordinator.drop_eagle_group_ids),
+                        ),
+                        request.shared_prefix_boundary,
+                    ),
+                )
+
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
@@ -792,15 +813,18 @@ class KVCacheManager:
             )
             if check[0] > 0
         )
-        # New requests never reclaim un-copied
-        # blocks; running requests are never gated.
+        # Hy4's chunk-grid lane also preserves dependencies during running
+        # growth. Other layouts keep the WAITING / PREEMPTED admission policy.
         self.last_alloc_demotion_wait = False
         # Inspect the raw need before cached-free
         # adoption can mask a same-step CoW refusal as ordinary demand.
         if (
             self.admission_gate is not None
             and num_blocks_to_allocate <= self.block_pool.num_gpu_blocks
-            and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and (
+                request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                or self.block_pool.prefill_chunk_size > 0
+            )
         ):
             shortfall, self.last_alloc_demotion_wait = self.admission_gate(
                 # The fresh pops: restore

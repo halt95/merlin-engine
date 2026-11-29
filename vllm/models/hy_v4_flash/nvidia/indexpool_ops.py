@@ -180,10 +180,16 @@ def write_index_pool(cache, slots, quant, scales):
     return write_index_pool_torch(cache, slots, quant, scales)
 
 
-def paged_mqa_logits(q, cache, weights, owners, upper, table, max_groups, early_exit=False):
+def paged_mqa_logits(
+    q, cache, weights, owners, upper, table, max_groups, early_exit=False, *, out=None
+):
     if q.is_cuda:
         from vllm.merlin.hy4_kernels import paged_mqa_logits as kernel
 
         # early_exit: same scores, skipped tiles
-        return kernel(q, cache, weights, owners, upper, table, max_groups, early_exit=early_exit)
-    return paged_mqa_logits_torch(q, cache, weights, owners, upper, table, max_groups)
+        return kernel(
+            q, cache, weights, owners, upper, table, max_groups,
+            early_exit=early_exit, out=out,
+        )
+    result = paged_mqa_logits_torch(q, cache, weights, owners, upper, table, max_groups)
+    return result if out is None else out.copy_(result)

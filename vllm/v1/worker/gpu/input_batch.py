@@ -144,15 +144,22 @@ class InputBatch:
         input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+
+        num_logits_per_req: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
+
+        if num_logits_per_req is not None:
+            assert 0 < num_logits_per_req <= num_tokens // num_reqs
         device = input_buffers.device
 
         req_ids = [f"req_{i}_{random_uuid()}" for i in range(num_reqs)]
         idx_mapping_np = np.arange(num_reqs, dtype=np.intp)
         idx_mapping = torch.arange(num_reqs, dtype=torch.int64, device=device)
-        expanded_idx_mapping = idx_mapping
-        expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+
+        if num_logits_per_req is None:
+            expanded_idx_mapping = idx_mapping
+            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=device)
 
         # Distribute the remainder evenly so that no dummy request exceeds
         # ceil(num_tokens / num_reqs) <= max_model_len tokens. Varlen graphs
@@ -190,9 +197,22 @@ class InputBatch:
         input_buffers.is_padding[:num_tokens].fill_(is_padding)
         is_padding = input_buffers.is_padding[:num_tokens]
 
-        logits_indices = query_start_loc[1:] - 1
-        cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
-        cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+
+        if num_logits_per_req is None:
+            logits_indices = query_start_loc[1:] - 1
+            cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
+            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+            num_logits_per_req = 1
+        else:
+            offsets = torch.arange(num_logits_per_req, dtype=torch.int32, device=device)
+            logits_indices = (
+                query_start_loc[1:, None] - num_logits_per_req + offsets[None, :]
+            ).flatten()
+            expanded_idx_mapping = idx_mapping.repeat_interleave(num_logits_per_req)
+            expanded_local_pos = offsets.repeat(num_reqs)
+
+            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32) * num_logits_per_req
+            cu_num_logits = torch.from_numpy(cu_num_logits_np).to(device)
         # Copy so set_dummy_context can add context in place without touching
         # num_scheduled_tokens.
         seq_lens_cpu_upper_bound = torch.from_numpy(num_scheduled_tokens.copy())
@@ -207,8 +227,12 @@ class InputBatch:
             num_scheduled_tokens=num_scheduled_tokens,
             num_tokens=num_tokens,
             num_tokens_after_padding=num_tokens,
-            num_draft_tokens=0,
-            num_draft_tokens_per_req=None,
+
+            num_draft_tokens=num_reqs * (num_logits_per_req - 1),
+            num_draft_tokens_per_req=(
+                np.full(num_reqs, num_logits_per_req - 1, dtype=np.int32)
+                if num_logits_per_req > 1 else None
+            ),
             query_start_loc=query_start_loc,
             query_start_loc_np=query_start_loc_np,
             seq_lens=seq_lens,

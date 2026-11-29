@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Hy4 MoE router gate held at the checkpoint's dtype (
-hy4-gate-ckpt-dtype).
+"""Hy4 MoE router gate held at the checkpoint's dtype.
 
 The Hy4 gate is a ``GateLinear`` with fp32 parameters and fp32 logits. The
 checkpoint stores it BF16 (``mlp.gate.weight`` is BF16 in the tencent/Hy4-flash
@@ -17,6 +16,14 @@ at the dtype the checkpoint delivers and runs that same tier-7 GEMM on
 A checkpoint that delivers fp32 is stored fp32. Where a specialized fp32-weight
 tier is eligible the layer is the stock ``GateLinear``.
 
+That upcast is a captured copy kernel: [512, 3072] BF16 -> FP32 on
+every MoE layer of every decode step (about 12 us each on a 3090, 41 layers).
+With MERLIN_HY4_GATE_FP32=1 the layer keeps the fp32 parameter ``GateLinear``
+built (the stock loader's exact upcast, once, at load), so the forward's
+``weight.to(float32)`` returns the parameter itself and launches nothing: the
+same fp32 operands and the same GEMM, at +3 MiB per MoE layer per rank. Default
+off (the BF16-held weight above).
+
 with MERLIN_HY4_FUSED_ROUTER=1, supported
 decode inputs use a single Triton GEMV instead of the casts and GEMM. This
 opt-in changes the FP32 reduction order; the stock selection kernel still
@@ -24,6 +31,8 @@ follows it in the MoE runner.
 """
 
 from __future__ import annotations
+
+import logging
 
 import torch
 from torch.nn import Parameter
@@ -37,7 +46,16 @@ from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
+logger = logging.getLogger("vllm.merlin.hy4_router_gate")
+
 _STORABLE = (torch.bfloat16, torch.float16, torch.float32)
+_logged_fp32_resident = False
+_logged_fp32_stand_down = False
+
+
+def fp32_resident_requested() -> bool:
+    """MERLIN_HY4_GATE_FP32, read through vllm.envs (strict 0/1)."""
+    return bool(envs.MERLIN_HY4_GATE_FP32)
 
 
 def stores_checkpoint_dtype(gate: GateLinear) -> bool:
@@ -62,8 +80,35 @@ class CheckpointDtypeGate(GateLinear):
     def __init__(self, *args, storage_dtype: torch.dtype = torch.bfloat16, **kwargs):
         super().__init__(*args, **kwargs)
         self._fused_router_enabled = fused_router_requested()
+        self.fp32_resident = False
         self.stores_checkpoint_dtype = stores_checkpoint_dtype(self)
         if not self.stores_checkpoint_dtype:
+            if fp32_resident_requested():
+                global _logged_fp32_stand_down
+                if not _logged_fp32_stand_down:
+                    _logged_fp32_stand_down = True
+                    logger.warning(
+                        "HY4 router gate INERT (MERLIN_HY4_GATE_FP32=1 is set "
+                        "but gate stands down): gate does not use tier-7 "
+                        "checkpoint-dtype storage"
+                    )
+            return
+        if fp32_resident_requested():
+            if self._fused_router_enabled:
+                raise ValueError(
+                    "MERLIN_HY4_GATE_FP32 conflicts with MERLIN_HY4_FUSED_ROUTER "
+                    "(the fused GEMV reads the BF16 weight)"
+                )
+            # Keep GateLinear's fp32 parameter and its stock loader: forward's
+            # weight.to(float32) is then the parameter itself (no copy kernel).
+            self.fp32_resident = True
+            global _logged_fp32_resident
+            if not _logged_fp32_resident:
+                _logged_fp32_resident = True
+                logger.info(
+                    "HY4 router gate: FP32 weight resident (MERLIN_HY4_GATE_FP32=1), "
+                    "no per-step upcast"
+                )
             return
         old = self.weight
         new = Parameter(

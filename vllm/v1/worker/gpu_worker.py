@@ -64,6 +64,7 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.merlin import hy4_memory_readback
 from vllm.model_executor.layers.quantization.online.lm_head import (
     restore_quantized_lm_heads,
     share_source_lm_heads,
@@ -342,8 +343,8 @@ class Worker(WorkerBase):
             unsupported.append("model runner V1")
         if not current_platform.is_cuda():
             unsupported.append(f"device={current_platform.device_type}")
-        if parallel_config.nnodes != 1:
-            unsupported.append(f"nnodes={parallel_config.nnodes}")
+        from vllm.merlin.ple_pull_nodes import ple_pull_node_refusals
+        unsupported.extend(ple_pull_node_refusals(parallel_config, self.rank))
         if parallel_config.data_parallel_backend != "mp":
             unsupported.append(f"DP backend={parallel_config.data_parallel_backend}")
         if (
@@ -802,6 +803,7 @@ class Worker(WorkerBase):
             raise RuntimeError(f"Unsupported device type: {self.device_config.device}")
 
         self._init_workspace_and_model_runner()
+        hy4_memory_readback.start(self)
 
     def _init_workspace_and_model_runner(self) -> None:
         """Set up the workspace manager, build the model runner, report usage."""
@@ -959,9 +961,24 @@ class Worker(WorkerBase):
             by adjusting the `gpu_memory_utilization` parameter.
 
         """
-        maybe_apply_startup_plan(self)
+        hy4_memory_readback.mark(self, "profile")
 
-        if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
+        runtime_profile = (
+            getattr(self, "use_v2_model_runner", False)
+            and getattr(
+                getattr(self.model_runner, "speculative_config", None), "method", None
+            ) == "dspark"
+            and self.parallel_config.tensor_parallel_size == 1
+            and getattr(getattr(self.model_config, "hf_config", None), "model_type",
+                        None) in ("inkling2", "inkling2_loop")
+        )
+        if not runtime_profile:
+            maybe_apply_startup_plan(self)
+
+
+        kv_cache_memory_bytes = self.cache_config.kv_cache_memory_bytes
+        # A TP1 DSpark pin still needs the safety profile.
+        if kv_cache_memory_bytes and not runtime_profile:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
             with (
@@ -1019,7 +1036,9 @@ class Worker(WorkerBase):
         cudagraph_memory_estimate = 0
         compilation_config = self.vllm_config.compilation_config
         if (current_platform.is_cuda_alike() or current_platform.is_xpu()) and (
-            compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+
+            runtime_profile
+            or compilation_config.cudagraph_mode != CUDAGraphMode.NONE
             or (
                 self.use_v2_model_runner
                 and compilation_config.cudagraph_mm_encoder
@@ -1031,14 +1050,15 @@ class Worker(WorkerBase):
         # Respect the opt-in flag as originally designed.
         cudagraph_memory_estimate_applied = (
             cudagraph_memory_estimate
-            if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+
+            if runtime_profile or envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
             else 0
         )
         # initialize_kv_cache's non-KV buffers: neither
         # profile_run nor the graph estimate holds them (see the module).
         kv_init_overhead_applied = (
             int(getattr(self.model_runner, "kv_init_overhead_bytes", 0) or 0)
-            if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+            if runtime_profile or envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
             else 0
         )
         if kv_init_overhead_applied:
@@ -1081,6 +1101,28 @@ class Worker(WorkerBase):
             - cudagraph_memory_estimate_applied
             - kv_init_overhead_applied
         )
+
+
+        if runtime_profile:
+            from vllm.merlin.dspark_memory import kv_budget
+
+            peak = self.model_runner.spec_runtime_peak_bytes
+            persistent = self.model_runner.spec_late_persistent_bytes
+            self.model_runner.spec_peak_activation_bytes = max(
+                peak, profile_result.transient_peak_headroom
+            )
+            self.available_kv_cache_memory_bytes = kv_budget(
+                self.requested_memory, self.init_snapshot.free_memory,
+                profile_result.non_kv_cache_memory,
+                profile_result.transient_peak_headroom, peak, persistent,
+                cudagraph_memory_estimate_applied, kv_init_overhead_applied,
+                pin=kv_cache_memory_bytes,
+            )
+            logger.info(
+                "DSpark TP1: runtime transient=%s GiB, late persistent=%s GiB; "
+                "KV budget retains 524 MiB free plus 256 MiB slack",
+                format_gib(peak), format_gib(persistent),
+            )
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
@@ -1248,6 +1290,7 @@ class Worker(WorkerBase):
             self.model_runner, "_init_kv_zero_meta"
         ):
             self.model_runner._init_kv_zero_meta()
+        hy4_memory_readback.mark(self, "kv")
 
     def get_simple_cpu_offload_num_cpu_blocks(self) -> int | None:
         from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
@@ -1322,6 +1365,7 @@ class Worker(WorkerBase):
                         self.model_runner, self.execute_model, self.sample_tokens
                     )
 
+        hy4_memory_readback.mark(self, "cap")
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             with self._get_cudagraph_capture_context():
@@ -1455,7 +1499,16 @@ class Worker(WorkerBase):
         # fill/scatter num_accepted kernels first.
         from vllm.merlin import triton_preload
         triton_preload.warm_num_accepted_kernels(self.model_runner)
+        # compile/load before either monitor.
+        triton_preload.warm_hy4_indexer_kernels(self.model_runner)
+        triton_preload.warm_post_update_kernel(self.model_runner)
         triton_preload.preload_boot_kernels()
+
+        if hasattr(self.model_runner, "spec_peak_activation_bytes"):
+            from vllm.merlin.dspark_memory import check_headroom
+
+            room = check_headroom(self.model_runner.spec_peak_activation_bytes)
+            logger.info("DSpark TP1 post-warmup peak headroom: %s GiB", format_gib(room))
         self._maybe_activate_jit_monitor()
         # From here on, log Triton loads.
         triton_preload.install_kernel_load_monitor(
@@ -1480,6 +1533,7 @@ class Worker(WorkerBase):
         if _e2_memstats.enabled():
             _e2_memstats.ensure_started(self)
 
+        hy4_memory_readback.mark(self, "ready")
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
@@ -1710,7 +1764,13 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        # PP0 runs its guessed next step after
+        # this step's send, while the last stage works.
+        output = self.model_runner.sample_tokens(grammar_output)
+        look = getattr(self.model_runner, "_pp_look", None)
+        if look is not None:
+            look.launch(self.model_runner, self._pp_send_work)
+        return output
 
     @guard_telemetry.engine_call
     @fail_ple_execute_model
@@ -1872,6 +1932,20 @@ class Worker(WorkerBase):
     def check_health(self) -> None:
         # worker will always be healthy as long as it's running.
         return
+
+    # Call only at idle request boundaries.
+    def hy4_memory_phase(self, name: str, release_cache: bool = False):
+        if type(release_cache) is not bool:
+            raise ValueError("release_cache must be a JSON boolean")
+        if getattr(self, "_hy4_memory_sampler", None) is None:
+            raise RuntimeError("MERLIN_HY4_MEMORY_READBACK=1 is required")
+        torch.cuda.synchronize(self.device)
+        row = hy4_memory_readback.mark(self, name)
+        if release_cache:
+            # Diagnostic after the ratchet test, never the production fix.
+            torch.cuda.empty_cache()
+            row = hy4_memory_readback.mark(self, name + ".after_trim")
+        return row
 
     def set_recoverssm_commit_mode(self, mode: str) -> dict[str, Any]:
         """Switch the RecoverSSM post-sampling commit between eager, staged and
@@ -2061,6 +2135,7 @@ class Worker(WorkerBase):
             self.model_runner.reset_lora_state()
 
     def shutdown(self) -> None:
+        hy4_memory_readback.close(self)
         self._ple_offload_stopping = True
         gc.unfreeze()
 

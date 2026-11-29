@@ -601,6 +601,9 @@ class UnitTable:
         host_pool: BlockPool,
         groups: Sequence[GroupInfo],
         hash_block_size: int,
+        *,
+        sliding_boundary_alignment: int | None = None,
+        allow_eagle_sliding: bool = False,
     ) -> None:
         from vllm.merlin.envs import read_registered
 
@@ -614,6 +617,24 @@ class UnitTable:
             self._diag = False
         self.groups = list(groups)
         self.hash_block_size = hash_block_size
+        self.replay_records: dict[str, dict[int, int]] = {}
+        # The same zero-origin grid is used to retain, record and resolve.
+        if gpu_pool.prefill_chunk_size:
+            sliding_boundary_alignment = gpu_pool.prefill_chunk_size
+
+        if sliding_boundary_alignment is not None:
+            if (
+                sliding_boundary_alignment <= 0
+                or sliding_boundary_alignment % hash_block_size
+                or any(
+                    sliding_boundary_alignment % g.block_size
+                    or (g.eagle and not allow_eagle_sliding)
+                    or g.kind is GroupKind.RECURRENT
+                    for g in self.groups
+                )
+            ):
+                raise ValueError("Invalid Inkling loop restore alignment")
+        self._sliding_boundary_alignment = sliding_boundary_alignment
         self._recurrent = [g for g in self.groups if g.kind is GroupKind.RECURRENT]
         self._full = [g for g in self.groups if g.kind is GroupKind.FULL]
         assert self._full, "a restore unit needs a full-attention group"
@@ -994,7 +1015,10 @@ class UnitTable:
     def _find_boundary(self, block_hashes: Sequence, limit: int) -> int:
         hbs = self.hash_block_size
         anchor = self._recurrent or self._full[:1]
-        for tokens in range(limit, 0, -hbs):
+
+        step = self._sliding_boundary_alignment or hbs
+        limit -= limit % step
+        for tokens in range(limit, 0, -step):
             if all(
                 self._present(unit_key(block_hashes, hbs, tokens, g.group_id))
                 for g in anchor
@@ -1033,7 +1057,10 @@ class UnitTable:
         return eagle_proof_margin(g.block_size, self.hash_block_size, fine)
 
     def _required_keys(
-        self, block_hashes: Sequence, boundary: int
+        self,
+        block_hashes: Sequence,
+        boundary: int,
+        groups: Sequence[GroupInfo] | None = None,
     ) -> tuple[set, set, set]:
         """Every key a restore at the ACCEPTED boundary reads, from the one
         geometry capacity sizing uses (``group_dependency_pages``): FA pages
@@ -1050,7 +1077,7 @@ class UnitTable:
         # as ``order``. Callers that only test membership are fine.
         required: dict[BlockHashWithGroupId, None] = {}
         endpoints: dict[BlockHashWithGroupId, None] = {}
-        for g in self.groups:
+        for g in (self.groups if groups is None else groups):
             gid, size = g.group_id, g.block_size
             if g.kind is GroupKind.RECURRENT:
                 key = unit_key(block_hashes, hbs, boundary, gid)
@@ -1082,7 +1109,42 @@ class UnitTable:
                     required[self._covering_key(block_hashes, reach, size, gid)] = None
         return required.keys(), endpoints.keys(), {}.keys()
 
-    def manifest(self, request: Request) -> UnitManifest | Incomplete | None:
+
+    def _find_complete_sliding_boundary(
+        self, block_hashes: Sequence, boundary: int
+    ) -> int:
+        """Find an older complete tail without rescanning the full prefix.
+
+        Enabled for recognized Inkling/Hy4 caches at a common page boundary.
+        EAGLE dependencies include their proof pages. A complete full prefix
+        plus proof at B covers every earlier aligned full prefix plus proof.
+        Missing full pages retain the existing conservative failure behavior.
+        """
+        step = self._sliding_boundary_alignment
+        if step is None:
+            return 0
+        full, _, _ = self._required_keys(block_hashes, boundary, self._full)
+        if not all(self._present(key) for key in full):
+            return 0
+        # Small conv tails first: an absent pass rejects a candidate cheaply.
+        sliding = sorted(
+            self._sliding,
+            key=lambda g: g.sliding_window + g.extra_retained_tokens,
+        )
+        for candidate in range(boundary - step, 0, -step):
+            for group in sliding:
+                tail, _, _ = self._required_keys(
+                    block_hashes, candidate, (group,)
+                )
+                if not all(self._present(key) for key in tail):
+                    break
+            else:
+                return candidate
+        return 0
+
+    def manifest(
+        self, request: Request, *, limit: int | None = None
+    ) -> UnitManifest | Incomplete | None:
         """The manifest of ``request``'s deepest restore boundary as the
         directory proves it now: what ``record_finished`` records. Read-only:
         no flush, no counter, nothing recorded (the census reads it).
@@ -1090,7 +1152,8 @@ class UnitTable:
         proof lies past the hash chain or a required key is absent."""
         block_hashes = request.block_hashes
         hbs = self.hash_block_size
-        limit = min(request.num_computed_tokens, len(block_hashes) * hbs)
+        computed = request.num_computed_tokens if limit is None else limit
+        limit = min(computed, len(block_hashes) * hbs)
         # An EAGLE group proves B + margin: the accepted boundary leaves room
         # for its proof inside the keyed chain.
         limit -= max((self.group_margin(g) for g in self.groups), default=0)
@@ -1107,7 +1170,13 @@ class UnitTable:
         except _ProofBeyondChain:
             return INCOMPLETE
         if not all(self._present(k) for k in required):
-            return INCOMPLETE
+
+            boundary = self._find_complete_sliding_boundary(block_hashes, boundary)
+            if boundary == 0:
+                return INCOMPLETE
+            required, endpoints, optional = self._required_keys(
+                block_hashes, boundary
+            )
         present_optional = [k for k in optional if self._present(k)]
         order = (*required, *(k for k in present_optional if k not in required))
         required = frozenset(required)
@@ -1132,15 +1201,41 @@ class UnitTable:
                 return uid
         return None
 
-    def record_finished(self, request: Request) -> RestoreUnit | None:
-        """Record the unit of ``request``'s deepest restore boundary."""
+    def record_replay_tails(self, request, boundaries, computed):
+        recorded = self.replay_records.setdefault(request.request_id, {})
+        margin = max((self.group_margin(g) for g in self.groups), default=0)
+        for boundary in boundaries:
+            if boundary <= 0 or boundary + margin > computed:
+                continue
+            if recorded.get(boundary) in self.units:
+                continue
+            unit = self.record_finished(request, limit=boundary + margin)
+            if unit is not None and unit.boundary == boundary:
+                recorded[boundary] = unit.uid
+
+    def record_finished(
+        self, request: Request, *, limit: int | None = None
+    ) -> RestoreUnit | None:
+        """Record a complete boundary before its sources can be reclaimed.
+
+        An explicit limit also permits registration at a prefill publication;
+        all-rank writer readiness is still required before any copy or hit.
+        """
         self.flush()
-        found = self.manifest(request)
+        found = self.manifest(request, limit=limit)
         if found is None:
             return None
         if isinstance(found, Incomplete):
             self.counters.units_incomplete += 1
             return None
+        # Reuse this request's early replay publication at finish. A separate
+        # finished turn (including an identical retry) creates a successor.
+        replay_uid = self.replay_records.get(request.request_id, {}).get(
+            found.boundary
+        )
+        if found.uid is not None and (limit is not None or found.uid == replay_uid):
+            self.touch(found.uid, self.step)
+            return self.units[found.uid]
         unit = RestoreUnit(
             self._next_uid,
             found.boundary,
@@ -3928,6 +4023,7 @@ class UnitTable:
         self._reclaiming = None
         self._pending_unhashed.clear()
         self.units.clear()
+        self.replay_records.clear()
         self._key_order.clear()
         self._ordered_cache.clear()
         self._key_units.clear()
@@ -4004,6 +4100,28 @@ def mount(
     (``gpu_pool.tier``) with the unit table as listener."""
     from vllm.v1.core.kv_tier_state import BlockTierState
 
+
+    from vllm.merlin.inkling2_kv_groups import loop_cache_alignment
+
+    alignment = loop_cache_alignment(kv_cache_config)
+    allow_eagle_sliding = False
+    if alignment is not None:
+        from vllm.merlin.inkling2_sm86 import is_sm86_path
+
+        if not is_sm86_path():
+            alignment = None
+        elif set(group_ids) != set(range(len(kv_cache_config.kv_cache_groups))):
+            raise ValueError("Inkling host tier must include every pass cache")
+    # Reuse the Inkling complete-tail policy.
+    if alignment is None:
+        from vllm.merlin.hy4_kv_tier import restore_alignment
+
+        alignment = restore_alignment(kv_cache_config, group_block_sizes)
+        allow_eagle_sliding = alignment is not None
+        if alignment is not None and set(group_ids) != set(
+            kv_cache_config.prefix_cacheable_group_ids
+        ):
+            raise ValueError("Hy4 host tier must include every cacheable group")
     assert gpu_pool.tier is None
     units = UnitTable(
         gpu_pool,
@@ -4013,6 +4131,8 @@ def mount(
             fine_group_ids,
         ),
         hash_block_size,
+        sliding_boundary_alignment=alignment,
+        allow_eagle_sliding=allow_eagle_sliding,
     )
     tier = BlockTierState(gpu_pool, group_ids, host_pool=host_pool)
     tier.listener = units

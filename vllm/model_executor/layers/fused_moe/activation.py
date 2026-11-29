@@ -346,6 +346,10 @@ def apply_moe_activation(
 
     _validate_moe_activation_shapes(activation, output, input, expected_dim=2)
 
+    if activation.is_gated:
+        assert input.is_contiguous(), "Activation input must be contiguous"
+        assert output.is_contiguous(), "Activation output must be contiguous"
+
     # Activations with gated multiplication (gate × activation(up))
     if activation == MoEActivation.SILU:
         if config.clamp_limit is not None:

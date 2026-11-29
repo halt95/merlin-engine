@@ -6,6 +6,7 @@ from typing import Literal, overload
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.merlin import hy4_chain_fuse as _chain_fuse
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import round_up
 
@@ -125,6 +126,10 @@ def moe_align_block_size(
         by block_size for proper block matrix operations.
 
     """
+
+    if (_chain_fuse.MOE and num_experts == 512 and ignore_invalid_experts
+            and not pad_sorted_ids and not return_scatter_idx):
+        return _chain_fuse.align(topk_ids, expert_map, block_size)
     if return_scatter_idx and expert_map is not None and not ignore_invalid_experts:
         raise ValueError("scatter_idx with expert_map requires ignore_invalid_experts")
     scatter_idx = None

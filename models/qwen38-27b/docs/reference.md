@@ -3,7 +3,7 @@
 > **Recipe 3.0.0 / Merlin 3.0.2:** vLLM **0.33.0**, FlashInfer **0.7.2.post1** with the ported tile,
 > **FGPC ON**, RecoverSSM on every layout, pools **826,689 / 2,012,105 tokens** (TP2 / TP4),
 > and an **8 MP** release cap.
-> The [2026-11-21 card](../benchmarks/2026-11-21/BENCH-CARD.md) has the current Merlin 3.0.2.2 four-card results and the [2026-11-12 card](../benchmarks/2026-11-12/BENCH-CARD.md) the 3.0.2.1 results carried for one and two cards; the [2026-11-02 card](../benchmarks/2026-11-02/BENCH-CARD.md) has the 3.0.1 results; the [2026-10-20 card](../benchmarks/2026-10-20/BENCH-CARD.md) has the 3.0.0 results; the [2026-10-15 card](../benchmarks/2026-10-15/BENCH-CARD.md) records the 0.32 tile reclaim.
+> The [2026-11-21 card](../benchmarks/2026-11-21/BENCH-CARD.md) has the latest four-card results (Merlin 3.0.2.2; 3.0.2.3 did not re-measure this lane) and the [2026-11-12 card](../benchmarks/2026-11-12/BENCH-CARD.md) the 3.0.2.1 results carried for one and two cards; the [2026-11-02 card](../benchmarks/2026-11-02/BENCH-CARD.md) has the 3.0.1 results; the [2026-10-20 card](../benchmarks/2026-10-20/BENCH-CARD.md) has the 3.0.0 results; the [2026-10-15 card](../benchmarks/2026-10-15/BENCH-CARD.md) records the 0.32 tile reclaim.
 > Unless explicitly marked 0.32 or 3.0.0, numerical results, boot logs and patch-series descriptions below are
 > historical v1.3.x **vLLM 0.30** evidence. They have not been revalidated for the assembled release.
 > The old bundle route is archived at tag `v1.3.1` of halt95/qwen38-27b-3090s; use the shared [release tooling](../../../release/README.md).
@@ -40,7 +40,8 @@ and drafter, FP8 E4M3 KV, MTP with **K=4** draft tokens per step, fp16 SSM state
   95 % Newcombe CI **[−5.89, +1.61] pp**, within CI and not significantly worse.
 - 27B TP2 serves images up to 8 MP. With the vision-peak option on (`VLLM_MERLIN_VISION_PEAK=1`, the TP2 launcher default), the 50-item TP2 stress sweep's worst minimum free was 806 MiB per card (2026-10-15), above the 524 MiB floor. A separate knob OFF/ON identity check matched tokens and logprobs on 6/6 prompts. Flash-Next (902 MiB) meets the target. 27B TP4 left 690 MiB free on the retired RecoverSSM-off pin; at the shipped chunk 4096 with RecoverSSM on, the 2026-10-20 bench card measured 862 MiB lowest free (one 8 MP image, two at once, and four in one prompt; 2 cards: 886 MiB), above the 524 MiB floor.
 
-The release engine is **Merlin 3.0.2.2 on vLLM 0.33.0**. The
+The release engine is **Merlin 3.0.2.3 on vLLM 0.33.0**; 3.0.2.3 did not re-measure this lane. The
+[2026-11-21 bench card](../benchmarks/2026-11-21/BENCH-CARD.md) holds the 3.0.2.2 four-card results, the
 [3.0.2.1 bench card](../benchmarks/2026-11-12/BENCH-CARD.md) holds the 3.0.2.1 results, the
 [3.0.2 bench card](../benchmarks/2026-11-04/BENCH-CARD.md) the 3.0.2 results, the
 [2026-11-02 bench card](../benchmarks/2026-11-02/BENCH-CARD.md) the 3.0.1 results and the
@@ -154,7 +155,7 @@ See the [CUDA driver requirements](../../../release/install-0.33.md). On the 3.0
 | | Required | Reference host |
 |---|---|---|
 | GPUs | 2× (dual card) or 4× (quad card) 24 GB sm_86 cards, with no other process on them | RTX 3090 |
-| OS | Linux x86_64 with glibc 2.38 or newer (the compiled engine libraries need it) | Debian 13, glibc 2.41 |
+| OS | Linux x86_64 with glibc 2.34 or newer (the compiled engine libraries need it) | Debian 13, glibc 2.41 |
 | NVIDIA driver | one that supports CUDA 13.0 | 610.43.02, P2P-enabled |
 | CUDA toolkit | none on 3.0.x: the 0.33 environment carries CUDA 13.0 (nvcc 13.0.88) for FlashInfer's JIT; an inherited `CUDA_HOME` must pass the release's toolkit check ([install-0.33.md](../../../release/install-0.33.md)). The 0.30 install needed a system `nvcc` | 13.3 (0.30 install) |
 | Python | 3.13, with `venv` | 3.13 |

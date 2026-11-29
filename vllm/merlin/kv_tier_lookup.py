@@ -346,6 +346,13 @@ def _resolve(
     cap = min(max(0, max_length), len(view.hashes) * view.hash_block_size)
     # The boundary closes every compression group (QSA target/MTP).
     closure = closure_alignment(coordinator, alignment)
+    # Re-run every finder at the lower candidate: slicing a previous layout
+    # would retain the wrong SWA window or omit an EAGLE witness.
+    chunk = coordinator.block_pool.prefill_chunk_size
+    if chunk:
+        if chunk % closure:
+            raise ValueError("prefill chunk does not close restore dependencies")
+        closure = chunk
     cap -= cap % closure
     longest = 0
     groups: list[tuple[PrefixSource | None, ...]] = [()] * len(managers)

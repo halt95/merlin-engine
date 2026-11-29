@@ -53,9 +53,10 @@ CHECKPOINTS: dict[str, tuple[str, str]] = {
     "27b-thinkingcap": ("27b", "models/thinkingcap"),
     "nemotron-super-vl": ("svl", "models/nemotron-super-vl"),
     "ornith1.5": ("ornith", "models/ornith1.5"),
+    "inkling2-mini": ("inkling2-mini", "models/inkling2-mini"),
 }
 FAMILY = {"flash-next": "flash-next", "27b": "27b", "svl": "svl", "ornith": "ornith",
-          "hy4flash": "hy4flash"}
+          "hy4flash": "hy4flash", "inkling2-mini": "inkling2-mini"}
 # launch.py-only checkpoints: boot attempts by --profile, not
 # listed by merlin serve / setup (which enumerate CHECKPOINTS) until the lane has a
 # measured fit and a pinned public checkpoint.
@@ -82,9 +83,9 @@ ORN_KERNEL_CONFIG = '{"reuse_gdn_prefill_warmup":true,"persist_triton_autotune":
 # Flash-Next host memory: the ~48 GiB n-gram table + ~4.2 GiB pinned embeddings per server.
 FN_RAM_QUALIFIED_KB = 96468992  # 92 GiB MemTotal floor for the qualified 96 GB class, allowing kernel reservations
 FN_RAM_FLOOR_KB = 72351744  # ~69 GiB resident floor (its PLE-table term is the FP8 one: preflight.FN_PLE_TABLE_GIB)
-# Measured on the reference host under a memory cap (systemd scope memory.max, swap 0, KV RAM cache off):
-# 64 GiB OOM-killed at boot, 72 and 76 GiB booted and passed 262K identity + needle, so the floor lies in (64, 72];
-# 72 GiB is the tested minimum.
+# From a capped-host check on the reference host for an earlier release (systemd scope memory.max, swap 0, KV RAM
+# cache off): 64 GiB was killed at boot, 72 and 76 GiB booted and passed 262K identity + needle, so the floor lies in
+# (64, 72]; 72 GiB is the tested minimum. Re-check after changes that move host memory.
 FN_RAM_TESTED_MIN_GIB = 72
 # The FP8 table term inside FN_RAM_FLOOR_KB (preflight.FN_PLE_TABLE_GIB): a checkpoint with a PLE_OPT_IN_TABLES table
 # (INT6 g32, --ple int6) swaps it for that table's size; the floor and its other terms are unchanged.
@@ -98,6 +99,7 @@ FN_KV_TIER_EXPERIMENTAL = ("WARNING: KV RAM cache on Flash-Next is experimental:
 KV_TIER_EXPERIMENTAL_27B = ("WARNING: KV RAM cache on the 27B is experimental: a session evicted under heavy "
                             "concurrent prefill may recompute (output identical)")
 FN_MARLIN_MOE_CFG = "MERLIN_MARLIN_MOE_CFG"  # per-shape Marlin MoE kernel choice; the engine parses it (vllm/merlin/marlin_moe_cfg.py)
+FN_PREFILL_JIT_WARMUP = "MERLIN_PREFILL_JIT_WARMUP"  # prefill/serving-shape JIT warm-up registry; the engine reads it
 FN_LPT_DEFAULT = "512"  # Flash-Next --long-prefill-token-threshold default; LPT=0 = off
 # Flash-Next prefill runs (vllm/merlin/prefill_runs.py), on by default; PREFILL_RUNS=0 = off. The decode share and the
 # per-step cost constants were measured on fn-quad-3090 (A/B runs, 2026-11-11); the other rows use the same values, except
@@ -110,6 +112,8 @@ FN_PREFILL_RUNS_TUNABLES = ("VLLM_MERLIN_PREFILL_RUNS_DECODE_SHARE", "VLLM_MERLI
                             FN_PREFILL_RUNS_TICK_COSTS)  # an exported value passes through, with a note
 # Static cold-expert offload: profile path + optional layer / hot-fraction overrides; vllm/merlin/cold_experts_plan.py
 FN_COLD_EXPERTS = ("MERLIN_COLD_EXPERTS", "MERLIN_COLD_EXPERTS_LAYERS", "MERLIN_COLD_EXPERTS_HOT_FRAC")
+# Row words that drive the MTP drafter only (four-card draft head)
+FN_MTP_ONLY_ENV = ("VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD", "VLLM_MERLIN_DRAFT_HEAD_KERNEL")
 # MERLIN_COLD_EXPERTS values that mean off: the engine's OFF_VALUES (cold_experts_plan.py), held here so turning the
 # offload off never needs the engine's sources; a CPU test keeps the two equal.
 COLD_EXPERTS_OFF = ("", "0")
@@ -133,6 +137,8 @@ FN_KV_HOST_TIER_GATES = ("MERLIN_KV_HOST_TIER__COPY_CREDITS", "MERLIN_KV_HOST_TI
                          "MERLIN_KV_HOST_TIER__FALLBACK_BOUNDARY",
                          # Shared row copied alone: 0 or 1 (unset = off).
                          "MERLIN_KV_HOST_TIER__SHARED_ROW_LONE",
+                         # Debug raw-byte restore verification: exactly 0 or 1.
+                         "MERLIN_KV_HOST_TIER__VERIFY_RESTORE",
                          # Duplicates-first host eviction: 0 or 1 (unset = on).
                          "MERLIN_KV_HOST_TIER__EVICT_DUPLICATES_FIRST",
                          # Waiting-last host eviction: 0 or 1 (unset = on).
@@ -245,7 +251,7 @@ PLE_TEST_TABLES = {"bfloat16": 95.37, "int8_row": 48.28}
 
 
 def ple_store_of(env: dict[str, str]) -> str:
-    """PLE_STORE (``--ple-store``): where the Flash-Next PLE table lives, ram (default) or disk."""
+    """PLE_STORE (``--ple-store``): PLE / Hy4 Engram storage, ram (default) or disk."""
     store = env.get(PS.STORE_ENV) or "ram"
     if store not in PS.STORES:
         raise LaunchError(f"{PS.STORE_ENV}={store!r}: use ram or disk", 2)
@@ -313,7 +319,8 @@ def distributed_ports(port: str) -> tuple[int, int]:
 FN_KV_HOST_TIER_GATES_NONNEG = ("MERLIN_KV_HOST_TIER__COPY_BYTES_D_MIB",
                                 "MERLIN_KV_HOST_TIER__MAX_PENDING_STORE_BLOCKS")
 # On/off gate knobs: exactly 0 or 1, as the engine's _e2_strict_switch takes them.
-FN_KV_HOST_TIER_GATES_SWITCH = ("MERLIN_KV_HOST_TIER__FALLBACK_BOUNDARY",
+FN_KV_HOST_TIER_GATES_SWITCH = ("MERLIN_KV_HOST_TIER__VERIFY_RESTORE",
+                                "MERLIN_KV_HOST_TIER__FALLBACK_BOUNDARY",
                                 "MERLIN_KV_HOST_TIER__SHARED_ROW_LONE",
                                 "MERLIN_KV_HOST_TIER__EVICT_DUPLICATES_FIRST",
                                 "MERLIN_KV_HOST_TIER__EVICT_WAITING_LAST",
@@ -618,6 +625,7 @@ def default_checkpoint(model: str, profile: dict[str, Any]) -> str:
         "svl": "nemotron-super-vl",
         "ornith": "ornith1.5",
         "hy4flash": "hy4flash",
+        "inkling2-mini": "inkling2-mini",
     }[model]
 
 
@@ -665,9 +673,10 @@ def build(
                 raise LaunchError(f"{name} is unsupported by Merlin: tokenizer initialization is required "
                                   "to validate prompt token IDs; remove this flag from the extra arguments", 2)
     if model == "hy4flash":
-        _hy4_refuse_kv_tier(env)
+        _hy4_validate_kv_tier(env)
     # --swarm (SWARM=1): checked before any builder runs, on every family; sets the KV RAM cache when unset
-    swarm_note = _swarm_prepare(p, env) if swarm_requested(env) else None
+    swarm_note = (_swarm_prepare(p, env)
+                  if model != "inkling2-mini" and swarm_requested(env) else None)
     # The other families pass the caller's MERLIN_ exports to the engine as they are, the cold-expert knobs included:
     # read them with the Flash-Next rules (off = unset, blank or 0, with leftover overrides ignored and noted; a profile
     # must parse and match this checkpoint's config.json) so a Flash-Next profile fails here, not at weight load.
@@ -681,8 +690,15 @@ def build(
         _cold_experts_env(ce_knobs, env, ce_notes, ckpt, repo)
         if ce_row_note and env.get(FN_COLD_EXPERTS[0]):
             ce_notes.append(ce_row_note)
+        # A tested or testing hy4flash row's own default set is the measured one
+        # (the bench card's figures); a set the caller names, or an untested row's default, is not
         if env.get(FN_COLD_EXPERTS[0]):
-            ce_notes.append(f"{FN_COLD_EXPERTS[0]}: static cold-expert offload has not been measured on the {model} lane")
+            if model != "hy4flash":
+                ce_notes.append(f"{FN_COLD_EXPERTS[0]}: static cold-expert offload has not been measured on the {model} lane")
+            elif not (ce_row_note and p.get("status") in ("tested", "testing")):
+                whose = (f"the {p['id']} row's default set" if ce_row_note else "this cold-expert set")
+                ce_notes.append(f"{FN_COLD_EXPERTS[0]}: {whose} has not been measured (only a tested or testing "
+                                "row's default set has)")
         if model == "hy4flash":
             _row_hy4_speed_defaults(p, environ, env, ce_notes)
     if model == "flash-next":
@@ -691,6 +707,10 @@ def build(
         plan = _build_27b(reg, p, checkpoint, ckpt, env, extra, repo)
     elif model == "ornith":
         plan = _build_ornith(reg, p, checkpoint, ckpt, env, extra, repo)
+    elif model == "inkling2-mini":
+        import inkling2_lane
+
+        plan = inkling2_lane.build(sys.modules[__name__], reg, p, checkpoint, ckpt, env, extra, repo)
     elif model == "hy4flash":
         plan = _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo)
     else:
@@ -722,7 +742,10 @@ def build(
     plan.args += ["--sse-keep-alive-interval", str(SSE_KEEP_ALIVE_S)]
     try:
         default_length = p["serve"].get("max_model_len") or (reg.get("base") or reg.get("launch", {})).get("max_model_len", 0)
-        C.apply(plan, _flag_values(plan.args + plan.extra), _flag_values(plan.extra), default_length)
+        if model == "inkling2-mini":  # (no RoPE)
+            inkling2_lane.validate_plan(sys.modules[__name__], plan)
+        else:
+            C.apply(plan, _flag_values(plan.args + plan.extra), _flag_values(plan.extra), default_length)
     except ValueError as e:
         raise LaunchError(str(e), 2) from None
     _note_extra_overrides(plan)
@@ -968,14 +991,25 @@ def swarm_tested(p: dict) -> bool:
 
 
 def swarm_gate(p: dict) -> dict | None:
-    """The row's swarm cap block (``max_num_seqs``, ``min_gib_per_rank``), or None when the row has no qualified swarm cap."""
-    return p["serve"].get("kv_tier_seqs") or None
+    """The row's swarm cap block (``max_num_seqs``, ``min_gib_per_rank``), or None when the row has no qualified swarm cap
+    (none, or a provisional one: unmeasured on its family)."""
+    gate = p["serve"].get("kv_tier_seqs") or None
+    if gate and gate.get("status") == R.SWARM_PROVISIONAL:
+        return None
+    return gate
+
+
+def swarm_provisional(p: dict) -> bool:
+    """True when the row carries a provisional swarm cap: borrowed and unmeasured on this family, so --swarm refuses it."""
+    gate = p["serve"].get("kv_tier_seqs") or {}
+    return gate.get("status") == R.SWARM_PROVISIONAL
 
 
 def swarm_rows() -> list[tuple[str, int, int, int]]:
     """(profile id, swarm cap, GiB per rank of KV RAM cache it needs, ranks) of every row with a qualified swarm cap."""
     out = []
-    for model in ("flash-next", "27b", "svl", "ornith"):
+    # Hy4's launch/setup-only candidates have not passed hardware qualification.
+    for model in ("flash-next", "27b", "svl", "ornith", "inkling2-mini"):
         for p in R.load_registry(model)["profiles"]:
             gate = swarm_gate(p)
             if gate:
@@ -983,13 +1017,30 @@ def swarm_rows() -> list[tuple[str, int, int, int]]:
     return out
 
 
+def _swarm_provisional_names() -> set[str]:
+    """Profile ids with a provisional swarm cap, and the models whose every swarm cap is provisional."""
+    names: set[str] = set()
+    for model in ("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash"):
+        gated = [p for p in R.load_registry(model)["profiles"] if p["serve"].get("kv_tier_seqs")]
+        prov = {p["id"] for p in gated if swarm_provisional(p)}
+        names |= prov
+        if gated and len(prov) == len(gated):
+            names.add(model)
+    return names
+
+
 def swarm_not_qualified(pid: str) -> str:
-    """The refusal for --swarm on a row with no swarm cap, naming the rows that have one."""
+    """The refusal for --swarm on a row (or model) with no qualified swarm cap, naming only the rows that have one."""
     groups: dict[tuple[int, int], list[str]] = {}
     for r, cap, need, ranks in swarm_rows():
         groups.setdefault((cap, need * ranks), []).append(r)
     rows = "; ".join(f"{', '.join(ids)} ({cap} sessions with the KV RAM cache at {total}g)" for (cap, total), ids in groups.items())
-    return (f"--swarm (SWARM=1): {pid} has no qualified swarm cap. Rows that have one: {rows}. Drop --swarm to serve "
+    if pid in _swarm_provisional_names():
+        why = (f"the swarm cap on {pid} is provisional: it is unmeasured on this family (a starting allocation "
+               "borrowed from another lane, not a qualified cap)")
+    else:
+        why = f"{pid} has no qualified swarm cap"
+    return (f"--swarm (SWARM=1): {why}. Rows that have one: {rows}. Drop --swarm to serve "
             f"{pid} at its default cap, or choose one of those rows (--profile / --tp)")
 
 
@@ -1553,6 +1604,23 @@ def _row_hy4_speed_defaults(p: dict, environ_in: dict, env: dict, notes: list[st
             notes.append(f"note: {k}={mine!r} from your environment overrides the {p['id']} row's {k}={v}")
         env[k] = mine or v
 
+    # Disabling the parent drops its inherited child.
+    ipc = "MERLIN_HY4_DCP_IPC"
+    indexer_ipc = "MERLIN_HY4_DCP_IPC_INDEXER"
+    for name in (ipc, indexer_ipc):
+        if name in env:
+            value = env[name].strip()
+            if not value:
+                del env[name]
+            elif value in ("0", "1"):
+                env[name] = value
+            else:
+                raise LaunchError(f"{name} must be 0 or 1, got {env[name]!r}", 2)
+    if env.get(ipc, "0") == "0" and env.get(indexer_ipc) == "1":
+        if (environ_in.get(indexer_ipc) or "").strip():
+            raise LaunchError(f"{indexer_ipc}=1 requires {ipc}=1", 2)
+        env[indexer_ipc] = "0"
+
 
 def _row_cold_experts(p: dict, environ_in: dict, repo: Path) -> tuple[dict, str | None]:
     """The cold-expert knobs for ``_cold_experts_env``: the caller's, over the row's ``env`` defaults (the row's profile
@@ -1789,6 +1857,13 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     moe_cfg = (environ_in.get(FN_MARLIN_MOE_CFG) or "").strip()
     if moe_cfg:
         env[FN_MARLIN_MOE_CFG] = moe_cfg
+    # The JIT warm-up registry switch (default off) is a deliberate MERLIN_ knob: 0 or 1 passes through,
+    # blank is not exported (the engine default, off), anything else fails before the boot.
+    jit_warm = (environ_in.get(FN_PREFILL_JIT_WARMUP) or "").strip()
+    if jit_warm not in ("", "0", "1"):
+        raise LaunchError(f"{FN_PREFILL_JIT_WARMUP}={jit_warm!r}: use 1 (on) or 0 (off, the default)", 2)
+    if jit_warm:
+        env[FN_PREFILL_JIT_WARMUP] = jit_warm
     # The Qwen3 parser literal spans (default on) are a deliberate MERLIN_ knob too: 0 or 1 passes through,
     # blank is not exported (the parser default, on), anything else fails before the boot (stripped silently, a
     # user's 0 would serve on).
@@ -1912,6 +1987,12 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         if mine and mine != v:
             notes.append(f"note: {k}={mine!r} from your environment overrides the {p['id']} row's {k}={v}")
         env[k] = mine or v
+    # The four-card draft head needs the MTP drafter: under SPEC=dflash2 or
+    # SPEC=none the row's MTP-only words are dropped (the engine refuses them without MTP); a caller's own value still wins.
+    if spec_method != "mtp":
+        for k in FN_MTP_ONLY_ENV:
+            if not (environ_in.get(k) or "").strip():
+                env.pop(k, None)
     env.pop("VLLM_DRAFT_VOCAB_FILE", None)
     env.pop("VLLM_DRAFT_VOCAB_SHA256", None)
     names = (env.get("MODEL_NAME") or base["served_names"]).split()
@@ -2367,9 +2448,10 @@ def _build_ornith(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
                      "(the profile default unless UV is set); set UV instead")
     env["CUDA_VISIBLE_DEVICES"] = gpus
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    row_p2p = "off" if p["match"].get("p2p") == "off" else "on"
+    required = p["match"]["p2p"]
+    row_p2p = "off" if required == "any" else required
     p2p_mode = _knob(env, "P2P", row_p2p, True)
-    if p2p_mode in ("on", "off") and p2p_mode != row_p2p:
+    if required != "any" and p2p_mode in ("on", "off") and p2p_mode != row_p2p:
         other = "ornith-quad-3090" if p2p_mode == "on" else "ornith-quad-3090-nop2p"
         raise LaunchError(f"P2P={p2p_mode} does not match {p['id']} (qualified with P2P {row_p2p}; its KV pin was measured on that "
                           f"interconnect): use --profile {other}", 2)
@@ -2472,13 +2554,6 @@ HY4_LAYERS = 42  # HYV4FlashConfig.num_hidden_layers; PP_PARTITION must sum to i
 HY4_ENGRAM_CONFIG = '{"cpu_offload":true,"dp_shared_memory":false}'
 # the text lane of a checkpoint naming the VL class
 HY4_ARCH_OVERRIDE = '{"architectures":["HYV4FlashForCausalLM"]}'
-# The KV RAM cache is refused on every hy4flash row: on
-# 4 x RTX 3090 its host copies were written but never restored, so it gave no hits
-HY4_KV_TIER_UNSUPPORTED = (
-    "the KV RAM cache is not supported on Hy4 Flash yet (--kv-ram-cache, --swarm, "
-    "SWARM=1 or MERLIN_KV_HOST_TIER_GIB above 0): unset it, or set "
-    "MERLIN_KV_HOST_TIER_GIB=0"
-)
 # DFly2 is on by default: the drafter's weights ship in
 # the target checkpoint (BF16 draft head; no int8 drafter variant), K from SPEC_K within
 # the engine's range (DFlyConfig resolve_num_speculative_tokens). DFLY=0 turns it off.
@@ -2511,9 +2586,9 @@ HY4_EXPERT_SCALE_BYTES = (1536 // 128) * (3072 + 1536) * 2
 HY4_ROUTED_LATENT = 1536
 # Two Hy4 Flash packs: FP8 Engram tables (the default)
 # and BF16 Engram tables. ENGRAM=fp8|bf16 names the one served; the checkpoint's
-# config.json must agree (engram_fp8_embedding true = FP8; false or absent = BF16). The
-# engine loads the tables in the checkpoint's own dtype (hy_v4_flash/nvidia/engram.py),
-# so the knob is a launcher check and never reaches the engine.
+# safetensors table dtype must agree. Config is only a pre-download fallback.
+# Match the engine's dtype-based allocation;
+# the knob is a launcher check and never reaches the engine.
 HY4_ENGRAM_ENV = "ENGRAM"
 HY4_ENGRAM_DEFAULT = "fp8"
 # GiB of Engram tables pinned in host RAM, all four tables over every rank's part:
@@ -2538,10 +2613,91 @@ def hy4_ram_need_gib(engram: str = HY4_ENGRAM_DEFAULT, tier_total_gib: int = 0) 
     return max(measured, tables + HY4_ENGINE_PROCS_GIB) + tier_total_gib
 
 
+# Inspect metadata, never load table payloads.
+def _hy4_tensor_engram(ckpt) -> str | None:
+    if not ckpt:
+        return None
+    root = Path(ckpt)
+    index = root / "model.safetensors.index.json"
+
+    def is_table(name):
+        return re.fullmatch(
+            r"model\.layers\.\d+\.(?:engram|engram_layer)\."
+            r"multi_head_embedding\.embedding\.weight", name
+        ) is not None
+
+    def fallback(why):
+        # Partial download / planning: table metadata is absent or incomplete,
+        # so the config.json flag decides until the weights are present.
+        print(f"WARN engram: {why} in {ckpt}; judging the Engram pack by "
+              "config.json engram_fp8_embedding until the table weights are "
+              "present", file=sys.stderr)
+        return None
+
+    try:
+        if index.exists():
+            weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+            if not isinstance(weight_map, dict):
+                raise ValueError("weight_map must be an object")
+            files = {}
+            for name, filename in weight_map.items():
+                if is_table(name):
+                    # Bare file names only: never follow an index outside the
+                    # checkpoint (paths are not resolved: HF snapshot files are
+                    # symlinks into ../../blobs and stay valid).
+                    if (not isinstance(filename, str)
+                            or not filename.endswith(".safetensors")
+                            or "/" in filename or "\\" in filename
+                            or filename.startswith(".")):
+                        raise ValueError(
+                            f"invalid Engram shard name {filename!r} for {name}")
+                    files.setdefault(root / filename, set()).add(name)
+            if not files:
+                return fallback("the index names no Engram table weights")
+            missing = sorted(p.name for p in files if not p.exists())
+            if missing:
+                return fallback(
+                    f"Engram table shard(s) {', '.join(missing)} not downloaded yet")
+        else:
+            files = {path: None for path in sorted(root.glob("*.safetensors"))}
+            if not files:
+                return None  # pre-download planning: retain the config fallback
+
+        dtypes = set()
+        for path, names in files.items():
+            with path.open("rb") as f:
+                prefix = f.read(8)
+                size = int.from_bytes(prefix, "little")
+                if len(prefix) != 8 or not 0 < size <= 100_000_000:
+                    raise ValueError(f"{path.name}: invalid safetensors header length")
+                raw = f.read(size)
+                if len(raw) != size:
+                    raise ValueError(f"{path.name}: truncated safetensors header")
+            header = json.loads(raw)
+            if not isinstance(header, dict):
+                raise ValueError(f"{path.name}: header must be an object")
+            if names is None:
+                names = {name for name in header if is_table(name)}
+            for name in names:
+                dtype = header[name]["dtype"]
+                if dtype not in ("BF16", "F8_E4M3"):
+                    raise ValueError(f"{name}: unsupported Engram dtype {dtype!r}")
+                dtypes.add(dtype)
+        if not dtypes:
+            return fallback("no Engram table weights in the safetensors headers")
+        if len(dtypes) != 1:
+            raise ValueError("mixed Engram table dtypes")
+        return "bf16" if dtypes == {"BF16"} else "fp8"
+    except (OSError, ValueError, KeyError, TypeError, RecursionError,
+            MemoryError) as exc:
+        raise LaunchError(f"Cannot inspect Engram safetensors in {ckpt}: {exc}", 2) from exc
+
+
 def hy4_ckpt_engram(ckpt) -> str | None:
-    """The Engram variant the checkpoint's config.json declares: ``fp8`` when
-    engram_fp8_embedding is true (top level or text_config), else ``bf16``; None when
-    there is no readable config.json (nothing downloaded yet)."""
+    """Table dtype from safetensors; config is a pre-download fallback only."""
+    have = _hy4_tensor_engram(ckpt)
+    if have is not None:
+        return have
     cfg = _read_config(str(ckpt)) if ckpt else None
     if cfg is None:
         return None
@@ -2552,7 +2708,7 @@ def hy4_ckpt_engram(ckpt) -> str | None:
 
 def hy4_engram(environ: dict[str, str], ckpt) -> str:
     """ENGRAM (unset or blank = fp8), checked against
-    the checkpoint's config.json when there is one. Refuses (rc 2) any other value and a
+    the checkpoint's table dtype (config fallback before download). Refuses (rc 2) any other value and a
     variant the checkpoint does not carry."""
     raw = (environ.get(HY4_ENGRAM_ENV) or "").strip()
     want = raw.lower() or HY4_ENGRAM_DEFAULT
@@ -2566,17 +2722,16 @@ def hy4_engram(environ: dict[str, str], ckpt) -> str:
     have = hy4_ckpt_engram(ckpt)
     if have is not None and have != want:
         said = f"{HY4_ENGRAM_ENV}={want}" + ("" if raw else " (the default)")
-        flag = "true" if have == "fp8" else "false or absent"
         raise LaunchError(
             f"{said} serves the {want.upper()} Engram pack, but {ckpt} is the "
-            f"{have.upper()} Engram pack (config.json engram_fp8_embedding {flag}): "
+            f"{have.upper()} Engram pack (checkpoint metadata): "
             f"set {HY4_ENGRAM_ENV}={have}, or point at the {want.upper()} pack",
             2,
         )
     return want
 
 
-def _hy4_memory_warnings(engram: str, read=None) -> list[str]:
+def _hy4_memory_warnings(engram: str, read=None, *, store="ram") -> list[str]:
     """the host RAM and memlock checks sized for the
     variant served, as warnings (the installer's checks are the refusals): MemAvailable
     under hy4_ram_need_gib, and a memlock limit under the variant's Engram tables."""
@@ -2588,6 +2743,8 @@ def _hy4_memory_warnings(engram: str, read=None) -> list[str]:
             return None
 
     read = read or _read
+    if store == "disk":
+        return [PS.EXPERIMENTAL_NOTE]  # no measured disk boot floor yet
     out: list[str] = []
     need = hy4_ram_need_gib(engram)
     tables = HY4_ENGRAM_GIB[engram]
@@ -2656,10 +2813,9 @@ def hy4_cold_freed_bytes(n_layers: int, hot_frac: float, local_experts: int, chu
     return n_layers * (cold * HY4_EXPERT_PACKED_BYTES - hot * HY4_EXPERT_SCALE_BYTES) - rows
 
 
-def _hy4_refuse_kv_tier(env: dict[str, str]) -> None:
-    """refuse the KV RAM cache on hy4flash before --swarm
-    sets it: SWARM=1, or MERLIN_KV_HOST_TIER_GIB above 0. Blank or 0 is off; a value
-    that is not a whole number is refused as on the other families."""
+def _hy4_validate_kv_tier(env: dict[str, str]) -> None:
+    """Validate the host-tier size and swarm spelling before sizing the row."""
+    swarm_requested(env)
     tier = (env.get(FN_KV_HOST_TIER) or "").strip()
     if tier and not (tier.isascii() and tier.isdigit() and len(tier) <= 6):
         shown = tier if len(tier) <= 40 else f"{tier[:20]}...({len(tier)} characters)"
@@ -2668,8 +2824,6 @@ def _hy4_refuse_kv_tier(env: dict[str, str]) -> None:
             f"got {shown!r}",
             2,
         )
-    if swarm_requested(env) or (tier and int(tier) > 0):
-        raise LaunchError(HY4_KV_TIER_UNSUPPORTED, 2)
 
 
 def _hy4_cold_experts(environ_in, env, parts, pp, tp, ep, chunk, ckpt, repo, notes) -> None:
@@ -2727,8 +2881,8 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     launch.py --profile lane: hy4flash-quad-3090 is testing (full-model runs passed, pool
     measured), the TP4 and 8-card rows are untested (pool estimates). DFly2
     (method dfly, K = SPEC_K, default HY4_DFLY_K) is on by default; DFLY=0 turns it
-    off. The KV RAM cache and --swarm are refused before the builder runs
-    (_hy4_refuse_kv_tier). An extra --speculative-config merges into the lane's
+    off. The KV RAM cache and --swarm preserve the same DFly2 settings.
+    An extra --speculative-config merges into the lane's
     (_merge_speculative_config: no method or K change)."""
     environ_in = dict(env)
     notes: list[str] = []
@@ -2759,15 +2913,34 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # the engine reads the tables' dtype from the checkpoint
     engram = hy4_engram(environ_in, ckpt)
     env.pop(HY4_ENGRAM_ENV, None)
-    if engram != HY4_ENGRAM_DEFAULT:
+    store = ple_store_of(environ_in)
+    env.pop("VLLM_E2_PLE_STORE", None)
+    if store == "disk":
+        env["VLLM_E2_PLE_STORE"] = "disk"
+        notes.append(
+            "note: Hy4 Engram disk maps: no pinned table copy; cold page faults "
+            "can increase TTFT/decode until requests warm the page cache"
+        )
+    if engram != HY4_ENGRAM_DEFAULT and store == "ram":
         notes.append(
             f"note: {HY4_ENGRAM_ENV}={engram}: the {engram.upper()} Engram tables, "
             f"~{HY4_ENGRAM_GIB[engram]:.0f} GiB pinned in host RAM (~"
             f"{hy4_ram_need_gib(engram):.0f} GiB available needed); not benched yet"
         )
-    # The tier is refused before the builder runs
-    # (_hy4_refuse_kv_tier); an exported 0 is off and not passed on
-    env.pop(FN_KV_HOST_TIER, None)
+    # Preserve the per-rank arena request.
+    tier_gib = int((environ_in.get(FN_KV_HOST_TIER) or "0").strip() or "0")
+    if tier_gib:
+        if not p["serve"].get("kv_tier_seqs"):
+            tier_rows = ", ".join(q["id"] for q in reg["profiles"] if q["serve"].get("kv_tier_seqs"))
+            raise LaunchError(
+                f"{FN_KV_HOST_TIER}={tier_gib}: the host-RAM KV tier is not available on {p['id']} "
+                f"(the row carries no KV tier cap, kv_tier_seqs). Set it to 0 or unset it, or use a Hy4 row "
+                f"that carries one: {tier_rows}.", 1)
+        _restore_unit_gate("hy4flash", p, tier_gib)
+        env[FN_KV_HOST_TIER] = str(tier_gib)
+        notes.append("note: Hy4 KV RAM cache: hardware qualification pending")
+    else:
+        env.pop(FN_KV_HOST_TIER, None)
     # DFly2 on unless DFLY=0
     user_spec = any(_speculative_config_arg(a) is not None for a in extra)
     spec_k_set = (environ_in.get("SPEC_K") or "") != ""
@@ -2835,10 +3008,12 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     cache_root = _knob(env, "CACHE_ROOT", f"{root}/.vllm-cache", True)
     kv_bytes = _knob(env, "KV_BYTES", str(srv["kv_cache_memory"]), True)
     chunk = _int_knob(env, "CHUNK", True, str(srv["max_num_batched_tokens"]), 2)
-    # The row's cap (no swarm cap: --swarm is refused)
-    seqs, maxlen = _shape_knobs(
-        env, _session_cap(p, environ_in, notes), str(srv["max_model_len"]), 2, notes
-    )
+    # Per-row long-prefill cap; unset/blank uses the row, LPT=0 disables it.
+    # This does not enable Flash-Next's prefill runs or change the DCP chunk budget.
+    lpt = _int_knob(env, "LPT", False, str(srv.get("long_prefill_token_threshold", 0)), 2)
+    # Report the candidate cap only on tier boots.
+    cap = _session_cap(p, environ_in, notes) if tier_gib else str(srv["max_num_seqs"])
+    seqs, maxlen = _shape_knobs(env, cap, str(srv["max_model_len"]), 2, notes)
     capture = _seqs_capture(L["capture_sizes"], seqs, str(srv["max_num_seqs"]), 0)
     # The row's list is sized spec-off: cover SEQS x (K
     # + 1) decode tokens
@@ -2903,20 +3078,18 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         )
     env["CUDA_VISIBLE_DEVICES"] = gpus
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    p2p_mode = _knob(env, "P2P", "on", True)
-    if p2p_mode != "on":
-        raise LaunchError(
-            f"P2P={p2p_mode}: the hy4flash rows are P2P-on only (no no-P2P twin yet)",
-            2,
-        )
-    # The mode decides the set
+    required = p["match"]["p2p"]
+    p2p_mode = _knob(env, "P2P", "off" if required == "any" else required, True)
+    if required == "on" and p2p_mode != "on":
+        raise LaunchError(f"P2P={p2p_mode}: {p['id']} is P2P-on only", 2)
     comm_inherited = _clear_comm_env(env)
-    env["VLLM_SKIP_P2P_CHECK"], env["NCCL_P2P_LEVEL"], env["NCCL_PROTO"] = (
-        "1",
-        "SYS",
-        "Simple",
-    )
-    env["VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"] = "1"
+    if p2p_mode == "on":
+        env["VLLM_SKIP_P2P_CHECK"], env["NCCL_P2P_LEVEL"], env["NCCL_PROTO"] = "1", "SYS", "Simple"
+        env["VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"] = "1"
+    elif p2p_mode == "off":
+        env["NCCL_P2P_DISABLE"] = "1"
+    else:
+        raise LaunchError(f"P2P must be on or off (got {p2p_mode!r})", 2)
     comm_note = _comm_note(comm_inherited, env, p2p_mode)
     if comm_note:
         notes.append(comm_note)
@@ -2994,10 +3167,18 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # Extra speculative settings merge into it
     # (_merge_speculative_config)
     if dfly:
+        # The row's extra DFly2 settings (3.0.2.3
+        # quad: use_local_argmax_reduction) after method
+        # and K; a caller's --speculative-config still merges over them.
+        row_spec = dict(srv.get("dfly_spec") or {})
+        if {"method", "num_speculative_tokens"} & row_spec.keys():
+            raise LaunchError(
+                f"{p['id']}: serve.dfly_spec may not set the method or K", 2
+            )
         args += [
             "--speculative-config",
             json.dumps(
-                {"method": "dfly", "num_speculative_tokens": dfly_k},
+                {"method": "dfly", "num_speculative_tokens": dfly_k, **row_spec},
                 separators=(",", ":"),
             ),
         ]
@@ -3012,14 +3193,18 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
             "--compilation-config",
             '{"cudagraph_capture_sizes":[' + ",".join(map(str, capture)) + "]}",
         ]
+    if lpt is not None and int(lpt) > 0:
+        args += ["--long-prefill-token-threshold", lpt]
     args += ["--host", host, "--port", port]
 
-    notes.append(
-        f"note: {p['id']} is "
-        + ("testing (KV pool measured); " if p.get("status") == "testing"
-           else "untested on hardware (KV pool is an estimate); ")
-        + (f"DFly2 on, K={dfly_k}" if dfly else "DFly2 off")
-    )
+    if p.get("status") == "testing":
+        fit = f"{p['id']} is testing (KV pool measured); "
+    elif "pool_tokens" in p["capacity"]:
+        fit = f"{p['id']} is untested on hardware (KV pool is an estimate); "
+    else:
+        fit = f"{p['id']}: {p['capacity']['basis']} "
+    draft = f"DFly2 on, K={dfly_k}" if dfly else "DFly2 off"
+    notes.append(f"note: {fit}{draft}")
     plan = Plan(
         "hy4flash",
         checkpoint,
@@ -3037,6 +3222,10 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         notes=notes,
         engram=engram,
     )
+    if srv.get("vision", False):
+        _vision_prefill_guard(plan)  # includes the final extra-argument threshold
+    # build() applies _fn_prefill_runs_final after the speculative-config merge:
+    # when runs are enabled, CHUNK and nonzero LPT must meet its 256-token floor.
     plan.caller_env = environ_in
     return plan
 
@@ -3924,9 +4113,10 @@ def host_phase(plan: Plan) -> None:
         if refusal and os.environ.get("MERLIN_SKIP_RAM_CHECK") != "1":  # =1 keeps the warning only
             raise LaunchError(refusal, 1)
     if fam == "hy4flash":  # sized for the variant served
-        for w in _hy4_memory_warnings(plan.engram or HY4_ENGRAM_DEFAULT):
+        for w in _hy4_memory_warnings(plan.engram or HY4_ENGRAM_DEFAULT,
+                                      store=env.get("VLLM_E2_PLE_STORE", "ram")):
             print(w, file=sys.stderr)
-    if fam in ("svl", "ornith", "hy4flash"):
+    if fam in ("svl", "ornith", "hy4flash", "inkling2-mini"):
         os.makedirs(env["VLLM_CACHE_ROOT"], exist_ok=True)
         os.makedirs(env["TRITON_CACHE_DIR"], exist_ok=True)
 
@@ -4556,11 +4746,13 @@ def main(argv: list[str] | None = None) -> int:
 
     ap.add_argument(
         "--model",
-        choices=("flash-next", "27b", "svl", "ornith", "hy4flash"),
+        choices=("flash-next", "27b", "svl", "ornith", "hy4flash", "inkling2-mini"),
         help="registry (default: the profile's)",
     )
     ap.add_argument("--profile", required=True, help="profile id (tools/merlin/profiles/*.json)")
     ap.add_argument("--kv", choices=("fp8", "bf16"), help="KV variant of the profile")
+    ap.add_argument("--ple-store", choices=PS.STORES,
+                    help="PLE / Hy4 Engram table storage (default: ram)")
     ap.add_argument("--checkpoint", choices=list(CHECKPOINTS), help="checkpoint name (default: the profile's)")
     ap.add_argument("--status",
                     choices=(R.LABEL_TESTED, R.LABEL_TESTING, R.LABEL_UNTESTED),
@@ -4574,6 +4766,7 @@ def main(argv: list[str] | None = None) -> int:
                         else "ornith" if a.profile.startswith("ornith-")
 
                         else "hy4flash" if a.profile.startswith("hy4flash-")
+                        else "inkling2-mini" if a.profile.startswith("inkling2-mini-")
                         else "flash-next")
     # <checkpoint-dir> positional, or MODEL= from the environment (then every argument is an extra vllm arg)
     if rest and not rest[0].startswith("-"):
@@ -4594,7 +4787,12 @@ def main(argv: list[str] | None = None) -> int:
         if a.p2p_probe:
             profile, why = select_p2p_twin(profile, dict(os.environ))
             print(why, file=sys.stderr)
-        plan = build(model, profile, ckpt, dict(os.environ), extra, a.kv, a.checkpoint, status=a.status)
+        launch_env = dict(os.environ)
+        if a.ple_store is not None:
+            if model not in ("flash-next", "hy4flash"):
+                raise LaunchError("--ple-store applies to Flash-Next and Hy4 Flash", 2)
+            launch_env[PS.STORE_ENV] = a.ple_store
+        plan = build(model, profile, ckpt, launch_env, extra, a.kv, a.checkpoint, status=a.status)
         return run(plan)
     except LaunchError as e:
         if str(e):

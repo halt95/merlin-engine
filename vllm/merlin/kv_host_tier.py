@@ -138,6 +138,30 @@ def refuse_model_runner_v1(vllm_config: "VllmConfig") -> None:
         )
 
 
+def validate_hy4_kv_transfer(vllm_config: "VllmConfig") -> None:
+    """Hy4 Flash's LoRA / KV-transfer gate.
+
+    LoRA and every KV connector stay refused, except the exact config this
+    module generates (``is_active``). The tier's restore covers the sparse
+    latent and IndexPool groups (DCP-sharded: each rank stores and restores its
+    own shard under the same row ids) and the SWA window; the IndexPool tail
+    ring is per-request scratch. DFly2 aliases target latent KV; restoration
+    uses the resolved lookup's EAGLE proof pages and an aligned fresh ring.
+    """
+    if vllm_config.lora_config is not None:
+        raise ValueError("This Flash port does not support LoRA")
+    if vllm_config.kv_transfer_config is None:
+        return
+    if not is_active(vllm_config):
+        raise ValueError(
+            "This Flash port does not support KV transfer: the host-RAM KV tier "
+            f"({KNOB}) is the only KV connector it accepts"
+        )
+    spec = vllm_config.speculative_config
+    if spec is not None and getattr(spec, "method", None) != "dfly":
+        raise ValueError("Hy4 host tier supports speculative method 'dfly' only")
+
+
 def refuse_prefix_replay(kv_cache_config) -> None:
     """Refuse the tier on a KV layout with bounded prefix replay (DeepSeek-V4.1
     SWA): the host restore (``PrefixHitPlan``) does not model the replay
@@ -235,6 +259,9 @@ def check_gate_envs(gib: int) -> None:
         wb.restore_start_any_step()
         wb.restore_credits_per_slot()
         wb.restore_seat_hold()
+        from vllm.merlin.envs import read_registered
+
+        read_registered("MERLIN_KV_HOST_TIER__VERIFY_RESTORE")
 
 
 # --- Host memory bounds ----------------------------------------------------
@@ -577,13 +604,10 @@ ARENA_LOCK_PATH = "/tmp/merlin-kv-host-tier.lock"
 # Seconds a rank waits for that lock before it stops with an error naming the
 # file (MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S overrides it). One rank holds
 # the lock for its own allocate + mlock only, and the ranks of a boot take it in
-# turn, so the wait of the last rank is the sum of every earlier hold. Measured
-# holds (log line "SimpleCPUOffloadWorker [CPU]" to "host-RAM KV tier: rank",
-# whole seconds, 4 x RTX 3090 and a one-rank 27B): 14 to 18 s at 24 GiB per rank
-# (4 ranks in turn: 64 s for the 96 GiB tier), 37 s for the largest single
-# arena (52 GiB), about 0.7 s per GiB. 900 s is 14 times the 4-rank queue, 24
-# times the largest single hold and about 6 times 4 ranks of 52 GiB at that
-# rate, and still a clean error instead of a hang when a holder is stuck.
+# turn, so the wait of the last rank is the sum of every earlier hold, which
+# grows with the arena size. 900 s leaves a wide margin over that queue for the
+# largest arenas and is still a clean error instead of a hang when a holder is
+# stuck.
 ARENA_LOCK_TIMEOUT_S = 900
 ARENA_LOCK_TIMEOUT_ENV = "MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S"
 ARENA_LOCK_POLL_S = 0.2

@@ -7,8 +7,8 @@ bundle, applies an engine patch series, or installs a stock vLLM wheel.
 The dependency lock is complete: 223 exact pins with artifact SHA-256 hashes for
 CPython 3.13 on Linux x86_64 with glibc 2.31 or newer (llguidance 1.7.6 ships its x86_64
 wheel only as manylinux_2_31; every other locked wheel needs glibc 2.28 or older), resolved with uv.
-The lock alone resolves on glibc 2.31; the release engine wheel's compiled library needs glibc 2.38,
-so running Merlin from the wheel needs glibc 2.38 or newer. A dry-run
+The lock alone resolves on glibc 2.31; the release engine wheel's compiled libraries need glibc 2.34,
+so running Merlin from the wheel needs glibc 2.34 or newer. A dry-run
 `--require-hashes` install resolves; the installer uses that same hash check.
 The lock includes serving and build dependencies: torch 2.14.0, triton 3.8.0,
 FlashInfer 0.7.2.post1, humming-kernels 0.1.19 and instanttensor 0.2.2.
@@ -40,7 +40,8 @@ gate Flash-Next, Qwen3.8-27B (1, 2 and 4 GPUs), Nemotron 3.5 Super VL and Ornith
 fresh install from the 3.0.2 release wheel was not done; on 3.0.2.1 a fresh install from the release wheel passed on the
 reference host (2026-11-12: install, verify and identity checks); on 3.0.2.2 a fresh install from the release wheel passed
 on a 4× RTX 3090 host (2026-11-21: clean clone of tag `merlin-v3.0.2.2`, setup with no Hugging Face token,
-ENVIRONMENT VERIFIED, boot and requests OK). The ReplaySSM `checkpointing_ssu` module does not compile for sm_86 on any toolkit; it needs sm_90.
+ENVIRONMENT VERIFIED, boot and requests OK);
+on 3.0.2.3 a fresh install from the release wheel passed on a CPU-only host (2026-11-28: the release wheel installed on the CPU-only build host, `--verify` printed ENVIRONMENT VERIFIED, and `ldd` and import checks on Ubuntu 22.04 (glibc 2.35) passed; no GPU, no model boot). The ReplaySSM `checkpointing_ssu` module does not compile for sm_86 on any toolkit; it needs sm_90.
 For the previous route (vLLM 0.32.0, FlashInfer 0.7.0.post1), a CPU-only venv built from its lock with
 `--require-hashes` compiled the served configurations' FlashInfer JIT modules for sm_80, sm_86 and sm_89 (2026-10-17),
 and release-wheel installs were then served on it (2026-10-20).
@@ -56,7 +57,15 @@ limits build concurrency. With `MERLIN_WHEEL` set to the release wheel the insta
 compiles nothing: it checks the wheel against `release/merlin-wheel.sha256` and takes the
 compiled engine from it.
 
-The FlashInfer 0.7.2.post1 tile tooling is integrated. From the repository root:
+The FlashInfer 0.7.2.post1 tile tooling is integrated. From the repository root, install with the prebuilt
+release wheel (about 1.5 minutes; the installer checks it against `release/merlin-wheel.sha256`):
+
+```bash
+curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.3/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
+```
+
+Without `MERLIN_WHEEL` the installer compiles the engine instead (about 1.5 hours on 8 cores):
 
 ```bash
 release/install-env.sh "$PWD/venv"
@@ -127,4 +136,4 @@ The proof checker requires one complete planner selection line per device in the
 current boot. This proves tile selection; it is not a numerical correctness test
 or proof that a kernel completed. Capture the log after a successful request.
 
-A fresh install from the 3.0.0 release wheel (vLLM 0.32.0) was verified on the reference host and on a second host with 4× RTX 4090 (2026-10-20); on vLLM 0.33.0, fresh installs from the 3.0.2.1 and 3.0.2.2 release wheels passed (2026-11-12 and 2026-11-21) and the 3.0.2 wheel was not fresh-installed; the container image is not yet qualified.
+A fresh install from the 3.0.0 release wheel (vLLM 0.32.0) was verified on the reference host and on a second host with 4× RTX 4090 (2026-10-20); on vLLM 0.33.0, fresh installs from the 3.0.2.1 and 3.0.2.2 release wheels passed (2026-11-12 and 2026-11-21), the 3.0.2.3 wheel installed and verified on a CPU-only host (2026-11-28, no GPU, no model boot), and the 3.0.2 wheel was not fresh-installed; the container image is not yet qualified.

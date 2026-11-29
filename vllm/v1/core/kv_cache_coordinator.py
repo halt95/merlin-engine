@@ -65,7 +65,9 @@ def _validate_prefix_cache_retention_interval(
 
 
 def replay_boundaries(
-    num_prompt_tokens: int, scheduler_block_size: int, use_eagle: bool
+    # Optional aligned tails (Hy4)
+    num_prompt_tokens: int, scheduler_block_size: int, use_eagle: bool,
+    *, include_extension: bool = False, prefill_chunk_size: int = 0,
 ) -> tuple[int, ...]:
     """Positions a later request replaying a prompt can resume at.
 
@@ -80,12 +82,18 @@ def replay_boundaries(
     resend's hit to 0. The alignment is the scheduler block size, not the
     finer hash granularity, which would over-estimate the reach.
     """
-    if not use_eagle:
+    # Keep the legacy raw non-EAGLE boundary for other
+    # models/connectors; Hy4 opts into both aligned tails (GPU + host).
+    if not use_eagle and not include_extension:
         return (num_prompt_tokens - 1,)
     block = scheduler_block_size
-    resend = (num_prompt_tokens - 1) // block * block
+    resend = max(0, num_prompt_tokens - 1) // block * block
     extension = num_prompt_tokens // block * block
-    return tuple(sorted({max(resend - block, 0), max(extension - block, 0)}))
+    # EAGLE drops a block; Hy4 aligns to the chunk grid
+    if use_eagle:
+        resend, extension = max(resend - block, 0), max(extension - block, 0)
+    grid = prefill_chunk_size or block
+    return tuple(sorted({resend // grid * grid, extension // grid * grid}))
 
 
 class KVCacheCoordinator(ABC):
@@ -196,6 +204,8 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        # Only tier setup enables aligned replay tails.
+        self._hy4_complete_tails = False
 
         # A positive retention interval must be a multiple of the base hit granularity
         # (``scheduler_block_size``) to land on real cache-hit boundaries.
@@ -216,6 +226,13 @@ class KVCacheCoordinator(ABC):
             self, block_hashes, max_cache_hit_length, host_pool,
             version=version, epoch=epoch,
         )
+
+    # Check restore geometry only when requested.
+    @property
+    def _hy4_layout(self) -> bool:
+        from vllm.merlin.hy4_kv_tier import restore_alignment
+
+        return restore_alignment(self.kv_cache_config, self.group_block_sizes) is not None
 
 
     @property
@@ -432,6 +449,9 @@ class KVCacheCoordinator(ABC):
             request.num_prompt_tokens,
             self.scheduler_block_size,
             use_eagle=bool(self.drop_eagle_group_ids),
+
+            include_extension=self._hy4_complete_tails,
+            prefill_chunk_size=self.block_pool.prefill_chunk_size,
         )
         for group_id, manager in enumerate(self.single_type_managers):
             if not manager.enable_caching:
@@ -442,6 +462,14 @@ class KVCacheCoordinator(ABC):
                 retention_interval=self.retention_interval,
                 replay_boundaries=boundaries,
             )
+        # Record both reachable tails while their
+        # table/checkpoint references still exist. Hashing alone does not
+        # give a SWA page a tier owner.
+        tier = self.block_pool.tier
+        if self.block_pool.prefill_chunk_size and tier is not None:
+            units = tier.listener
+            if units is not None:
+                units.record_replay_tails(request, boundaries, num_computed_tokens)
 
     def emit_cached_block_events(
         self,
@@ -480,6 +508,10 @@ class KVCacheCoordinator(ABC):
             request_id: The request ID.
 
         """
+        # Drop this request's replay records
+        tier = self.block_pool.tier
+        if tier is not None and tier.listener is not None:
+            tier.listener.replay_records.pop(request_id, None)
         retained: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
             retained.extend(manager.pop_retained_checkpoints(request_id))
@@ -917,6 +949,24 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                   sparse-retention group has not cached yet (0 unless hybrid).
 
         """
+        # Chunk-grid union lookup for the Hy4 host tier
+        if self.block_pool.prefill_chunk_size:
+            from vllm.merlin.kv_tier_lookup import (
+                find_longest_union_hit, tier_version,
+            )
+
+            plan = find_longest_union_hit(
+                self, block_hashes, max_cache_hit_length, None,
+                version=tier_version, epoch=0,
+            )
+            blocks = tuple([
+                source.block if source is not None else self.block_pool.null_block
+                for source in group
+            ] for group in plan.groups)
+            return (
+                blocks, plan.boundary,
+                max(0, plan.shared_prefix_boundary - plan.boundary),
+            )
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         hit_length = max_cache_hit_length
         longest_hit_length = 0

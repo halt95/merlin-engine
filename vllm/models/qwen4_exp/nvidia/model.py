@@ -109,7 +109,8 @@ logger = init_logger(__name__)
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # The qwen_sparse_attention alias can go once Transformers 5.18.0 is the minimum.
-_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+# Also accept the raw config spelling.
+_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention", "full_attention")
 
 
 def without_modelopt_fp4(
@@ -351,7 +352,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
         self.ple: Qwen4ExpPLELayer | None = None
-        ple_layer_ids = config.ple_layer_ids
+        # A dense variant may have no PLE.
+        ple_layer_ids = getattr(config, "ple_layer_ids", None) or []
         if (self.layer_idx + 1) in ple_layer_ids:
             ple_layer_ids_sorted = sorted(set(ple_layer_ids))
             ple_dense_layer_id_map = {
@@ -398,11 +400,19 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
 
-        self.mlp = Qwen4ExpSparseMoeBlock(
-            vllm_config=vllm_config,
-            prefix=f"{prefix}.mlp",
-            reduce_results=not self.use_hc_sequence_parallel,
-        )
+        # Reuse the Qwen3.5 dense MLP with shared HC/GDN/attention.
+        from vllm.merlin.qwen4_contract import dense_mlp_kwargs
+        from vllm.model_executor.models.qwen3_next import Qwen3NextMLP
+
+        dense = dense_mlp_kwargs(config, vllm_config.parallel_config, self.use_hc_sequence_parallel)
+        if dense is None:
+            self.mlp = Qwen4ExpSparseMoeBlock(
+                vllm_config=vllm_config,
+                prefix=f"{prefix}.mlp",
+                reduce_results=not self.use_hc_sequence_parallel,
+            )
+        else:
+            self.mlp = Qwen3NextMLP(**dense, quant_config=quant_config, prefix=f"{prefix}.mlp")
 
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
@@ -1166,19 +1176,24 @@ class Qwen4ExpForCausalLM(
         The PLE layer uses a separate short_conv MambaSpec whose page_size_bytes
         may exceed the GDN spec; callers should take the maximum.
         """
-        return (
+        # Absent PLE needs neither its config nor its state.
+        specs = (
             MambaSpec(
                 shapes=cls.get_gdn_mamba_state_shape_from_config(vllm_config),
                 dtypes=cls.get_gdn_mamba_state_dtype_from_config(vllm_config),
                 block_size=-1,
             ),
-            MambaSpec(
-                shapes=cls.get_ple_mamba_state_shape_from_config(vllm_config),
-                dtypes=cls.get_ple_mamba_state_dtype_from_config(vllm_config),
-                block_size=-1,
-                tp_replicated=True,
-            ),
+
         )
+
+        if not getattr(vllm_config.model_config.hf_text_config, "ple_layer_ids", None):
+            return specs
+        return (*specs, MambaSpec(
+            shapes=cls.get_ple_mamba_state_shape_from_config(vllm_config),
+            dtypes=cls.get_ple_mamba_state_dtype_from_config(vllm_config),
+            block_size=-1,
+            tp_replicated=True,
+        ))
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)

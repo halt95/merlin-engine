@@ -9,6 +9,8 @@ import regex as re
 import torch
 from torch import nn
 
+import vllm.envs as envs
+
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import (
     get_pp_group,
@@ -17,6 +19,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context
 
+from vllm.merlin import hy4_chain_fuse as _chain_fuse
 from vllm.merlin.hy4_kvshard import validate_hy4_dcp
 from vllm.merlin.hy4flash_pp import (
     check_dfly_stage,
@@ -85,11 +88,11 @@ def validate_runtime(vllm_config):
         raise NotImplementedError("HYV4 Flash serving requires NVIDIA CUDA")
     if vllm_config.model_config.dtype != torch.bfloat16:
         raise ValueError("HYV4 Flash requires bfloat16 compute")
-    if (
-        vllm_config.lora_config is not None
-        or vllm_config.kv_transfer_config is not None
-    ):
-        raise ValueError("This Flash port does not support LoRA or KV transfer")
+    # LoRA and KV transfer stay refused; the host-RAM KV
+    # tier's own connector also supports the DFly2 target-KV aliases.
+    from vllm.merlin.kv_host_tier import validate_hy4_kv_transfer
+
+    validate_hy4_kv_transfer(vllm_config)
     speculative = vllm_config.speculative_config
     # DFly2 is the one speculative method wired for Flash.
     if speculative is not None and speculative.method != "dfly":
@@ -157,6 +160,11 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
     def forward(self, positions, hidden_states, residual):
         from vllm.merlin import hy4_ihc_fuse
 
+        if _chain_fuse.IHC and hidden_states.is_cuda:
+            x3 = self.hc_attn_layer.prepare_input(hidden_states)
+            if (x3.dtype == torch.bfloat16 and x3.shape[1:] == (4, 3072)
+                    and hy4_ihc_fuse.layer_supported(self, x3)):
+                return _chain_fuse.forward_layer(self, positions, x3)
         if hy4_ihc_fuse.fuse_requested() and hidden_states.is_cuda:
             x3 = self.hc_attn_layer.prepare_input(hidden_states)
             if hy4_ihc_fuse.layer_supported(self, x3):
@@ -182,8 +190,21 @@ class HYV4FlashModel(HYV4Model):
                 self.end_layer,
                 self.config.num_hidden_layers,
             )
+        disk = envs.VLLM_E2_PLE_STORE == "disk"
+        if disk:
+            from .engram_file import validate_disk_load
+
+            validate_disk_load(vllm_config.load_config)
         if self.engram_rows:
             dummy = vllm_config.load_config.load_format == "dummy"
+            max_tokens = max(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                vllm_config.scheduler_config.max_num_seqs * (
+                    1 + (getattr(vllm_config.speculative_config,
+                                 "num_speculative_tokens", 0) or 0)
+                ),
+                max(vllm_config.compilation_config.cudagraph_capture_sizes or [0]),
+            ) if disk else 0
             self.engram_hash = FlashNgramHashState(
                 self.config, dummy=dummy, rows=[row for _, row in self.engram_rows]
             )
@@ -191,6 +212,18 @@ class HYV4FlashModel(HYV4Model):
             # dtype, as in #68296 engram.py:367-371 (FP8 when engram_fp8_embedding).
             for layer_id, _ in self.engram_rows:
                 layer = self.layers[layer_id - 1]
+                table = None
+                if disk:
+                    from .engram_file import FlashFileTable
+
+                    sizes = self.engram_hash.layout.primes[
+                        self.engram_hash.layout.layer_ids.index(layer_id)
+                    ]
+                    table = FlashFileTable(
+                        vllm_config.model_config.model, layer_id - 1,
+                        sum(sum(order) for order in sizes),
+                        self.engram_hash.layout.head_dim,
+                    )
                 layer.engram_layer = FlashEngram(
                     self.config,
                     self.engram_hash.layout,
@@ -199,10 +232,27 @@ class HYV4FlashModel(HYV4Model):
                     rank=get_tensor_model_parallel_rank(),
                     cpu_offload=True,
                     dummy_dtype=dummy_table_dtype(self.config) if dummy else None,
+                    disk_table=table,
+                    max_tokens=max_tokens,
                 )
         self.token_lookback_depth = (
             self.config.engram_max_ngram_size - 1 if self.engram_hash is not None else 0
         )
+        # MERLIN_HY4_ENGRAM_EARLY=1: a non-first
+        # stage computes the token-only half of Engram while it waits for the
+        # previous stage (vllm/merlin/hy4_engram_early.py). Frozen here, before
+        # any capture.
+        self.engram_early = None
+        if self.config.engram_layer_ids:
+            from vllm.merlin import hy4_engram_early
+
+            if hy4_engram_early.requested():
+                hy4_engram_early.check_supported(vllm_config, disk=disk)
+                if self.engram_rows and not get_pp_group().is_first_rank:
+                    self.engram_early = hy4_engram_early.EngramEarly(
+                        len(self.engram_rows),
+                        hy4_engram_early.staged_token_cap(vllm_config),
+                    )
         # #68296 hy_v4/nvidia/model.py:268-271
         speculative = vllm_config.speculative_config
         self.dfly_enabled = speculative is not None and speculative.method == "dfly"
@@ -266,34 +316,95 @@ class HYV4FlashModel(HYV4Model):
             if intermediate_tensors is None:
                 raise ValueError("Missing Flash pipeline intermediate tensors")
             hidden = intermediate_tensors["hidden_states"]
-        hashes = torch.empty(
-            (
-                len(self.engram_rows),
-                input_ids.numel(),
-                self.engram_hash.offsets.shape[1],
-            ),
-            dtype=torch.int32,
-            device=input_ids.device,
-        )
-        self._prepare_hashes(
-            input_ids,
-            positions,
-            lookback_token_ids,
-            self.layers[self.start_layer].self_attn.layer_name,
-            hashes,
-        )
+        # A FULL graph captured for a decode
+        # batch reads the hashes, key norms and value signals the stage wrote
+        # before the PP receive; every other pass runs the stock code below.
+        early = self.engram_early
+        tokens = input_ids.numel()
+        staged = early is not None and early.reads_staged(input_ids)
+        if staged:
+            early.note_capture(tokens)
+            hashes = early.hashes[:, :tokens]
+        else:
+            if early is not None and early.covers(tokens):
+                self._allocate_engram_early(input_ids.device)
+            hashes = torch.empty(
+                (
+                    len(self.engram_rows),
+                    input_ids.numel(),
+                    self.engram_hash.offsets.shape[1],
+                ),
+                dtype=torch.int32,
+                device=input_ids.device,
+            )
+            self._prepare_hashes(
+                input_ids,
+                positions,
+                lookback_token_ids,
+                self.layers[self.start_layer].self_attn.layer_name,
+                hashes,
+            )
         by_layer = {
             layer_id - 1: slot for slot, (layer_id, _) in enumerate(self.engram_rows)
         }
         for index in range(self.start_layer, self.end_layer):
             layer = self.layers[index]
             if index in by_layer:
+                slot = by_layer[index]
                 hidden = layer.hc_attn_layer.prepare_input(hidden)
-                hidden = layer.engram_layer(hidden, hashes[by_layer[index]])
+                if staged:
+                    hidden = layer.engram_layer.finish(
+                        hidden, hashes[slot], *early.load(slot, tokens)
+                    )
+                else:
+                    hidden = layer.engram_layer(hidden, hashes[slot])
             hidden, _ = layer(positions, hidden, None)
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": hidden.flatten(1)})
         return self.norm(self.hc_head(hidden))
+
+
+    def _allocate_engram_early(self, device):
+        """The staging buffers; a no-op once they exist or while capturing."""
+        early = self.engram_early
+        if early.allocated or (
+            torch.device(device).type == "cuda"
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        first = self.layers[self.engram_rows[0][0] - 1].engram_layer
+        early.allocate(
+            device,
+            first.value_proj.weight.dtype,
+            self.engram_hash.offsets.shape[1],
+            first.hc_mult,
+            first.hidden_size,
+        )
+
+    def stage_engram(self, input_ids, positions, lookback, query_start_loc, tokens):
+        """Token-only Engram work of this stage for the batch about to run.
+
+        Eager, from ``ModelState.prepare_inputs``: after the lookback window is
+        gathered and before the runner waits for the previous stage. The hash
+        call is the stock one (``_prepare_hashes``) with the arguments of the
+        FULL graph: ``tokens`` padded rows and the padded request offsets.
+        """
+        early = self.engram_early
+        self._allocate_engram_early(input_ids.device)
+        if not early.allocated:
+            raise RuntimeError("Engram staging buffers unavailable before FULL replay")
+        hashes = self.engram_hash(
+            input_ids,
+            batch_lookback_rows(lookback, query_start_loc),
+            query_start_loc,
+            positions,
+            tokens,
+        )
+        early.hashes[:, :tokens].copy_(hashes)
+        for slot, (layer_id, _) in enumerate(self.engram_rows):
+            engram = self.layers[layer_id - 1].engram_layer
+            keys, signal = engram.prepare(hashes[slot], early.keys[slot].dtype)
+            early.store(slot, tokens, keys, signal)
 
     def _record_part(self, name, part):
         parts = self.loaded_parts.setdefault(name, set())
@@ -456,7 +567,18 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
     def get_model_state_cls():
         from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 
-        return DeepseekV41ModelState
+        # The same state plus the staging call.
+        from vllm.merlin import hy4_engram_early
+
+        state_cls = DeepseekV41ModelState
+        if hy4_engram_early.requested():
+            state_cls = hy4_engram_early.early_model_state_cls(state_cls)
+        # Untimed diagnostic runs only; off = this class.
+        from vllm.merlin import hy4_pp0_look
+
+        if hy4_pp0_look.requested():
+            state_cls = hy4_pp0_look.probe_model_state_cls(state_cls)
+        return state_cls
 
     def forward(
         self,

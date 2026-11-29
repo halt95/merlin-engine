@@ -4,6 +4,7 @@
 """Pipeline Parallelism utils for V2 Model Runner."""
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -238,13 +239,25 @@ class PPHandler:
                 )
                 draft_tokens.record_stream(self.broadcast_stream)
 
-    def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
-        """Returns True iff sampled tokens need to be gathered from *all*
-        requests in the batch. `recv_drafts` must match whether the last rank
-        calls `broadcast_drafts` for this step."""
+
+    def receive(
+        self,
+        input_batch: InputBatch,
+        recv_drafts: bool,
+        before_drafts: Callable[[], None] | None = None,
+    ) -> bool:
+        """Receive samples/counts, run before_drafts, then receive drafts.
+
+        Returns True iff all requests need sampled tokens. The callback also
+        runs when no sampled outputs are relayed: PP1 still runs its drafter.
+        `recv_drafts` must match PP1's `broadcast_drafts` call.
+        """
         assert not self.is_last_rank
         need_sampled_mask = compute_need_sampled_mask(input_batch)
         if need_sampled_mask is None:
+
+            if before_drafts is not None:
+                before_drafts()
             # Leave this step's reserved slot as None.
             return False
 
@@ -270,12 +283,13 @@ class PPHandler:
             # Counts-only receive event (None unless
             # split receives are on)
             counts_event = None
-            if recv_drafts:
-                # Record the counts event before the
-                # draft receive
-                if self.split_recv_events:
 
-                    counts_event = self.broadcast_stream.record_event()
+            # Keep the counts-only event ahead of both the head and drafts.
+            if recv_drafts and self.split_recv_events:
+                counts_event = self.broadcast_stream.record_event()
+            if before_drafts is not None:
+                before_drafts()
+            if recv_drafts:
                 draft_tokens = sampled_tokens.new_empty(
                     num_reqs, self.num_speculative_steps
                 )

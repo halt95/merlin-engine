@@ -1468,7 +1468,11 @@ def select_read_strategy(
     model_config: ModelConfig, supported_tasks: Sequence[SupportedTask]
 ) -> type[ReadStrategy]:
     """Raise ValueError when the model cannot serve structured decisions."""
-    strategy = READ_STRATEGIES.get(model_config.architecture)
+    # Only explicit aliases inherit a canonical capability.
+    from vllm import qwen35_family
+
+    architecture = qwen35_family.aliases().get(model_config.architecture, model_config.architecture)
+    strategy = READ_STRATEGIES.get(architecture)
     if strategy is None:
         raise ValueError(
             "The structured decisions API does not support "

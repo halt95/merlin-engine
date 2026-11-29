@@ -114,6 +114,18 @@ class RecoverSSMState:
             state_indices=state_indices,
             num_accepted_tokens=num_accepted_tokens,
         )
+        from vllm.merlin.serving_jit_profiles import contiguous_commit_step
+
+        # Also the contiguous [n, 1] state-index variant (stride 1, see there).
+        contiguous = contiguous_commit_step(step)
+        if contiguous is not None:
+            self._commit_groups(
+                contiguous,
+                num_sampled,
+                idx_mapping,
+                state_indices=state_indices,
+                num_accepted_tokens=num_accepted_tokens,
+            )
         warmed.add(key)
 
     def reset(self) -> None:

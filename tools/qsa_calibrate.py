@@ -196,7 +196,7 @@ def cmd_serve(a, extra):
     dump = Path(a.dump_dir)
     if not dump.is_dir() or any(dump.iterdir()):
         sys.exit(f"--dump-dir must be an existing EMPTY dir: {dump}")
-    write_source(dump, a.model, a.max_model_len, extra)
+    text_config = write_source(dump, a.model, a.max_model_len, extra)
     hookdir = Path(tempfile.mkdtemp(prefix="qsa-calib-hook-"))
     (hookdir / "sitecustomize.py").write_text(
         "import importlib.util as u\n"
@@ -222,7 +222,7 @@ def cmd_serve(a, extra):
         "--max-num-batched-tokens", "1024", "--kv-cache-dtype", "fp8_e4m3",
         "--enforce-eager", "--no-enable-prefix-caching",
         "--no-enable-flashinfer-autotune", "--shutdown-timeout", "60",
-        *(["--enable-expert-parallel"] if a.tp * a.pp > 1 else []),
+        *(["--enable-expert-parallel"] if a.tp * a.pp > 1 and text_config.get("num_experts") != 0 else []),
         *extra,
     ]
     print("QSA-CALIBRATE serve:", " ".join(cmd), flush=True)
@@ -256,7 +256,7 @@ def _config_rope_is_yarn(cfg: Path) -> bool:
     return False
 
 
-def write_source(dump: Path, model: str, max_model_len: int, extra: list[str]) -> None:
+def write_source(dump: Path, model: str, max_model_len: int, extra: list[str]) -> dict:
     """What the dumps were calibrated on: the checkpoint's config.json hash and the RoPE the boot served."""
     import hashlib
 
@@ -267,7 +267,15 @@ def write_source(dump: Path, model: str, max_model_len: int, extra: list[str]) -
         "max_model_len": max_model_len,
         "rope": "yarn" if any("yarn" in x for x in extra) or _config_rope_is_yarn(cfg) else "native",
     }
+    from runpy import run_path
+
+    contract = run_path(str(Path(__file__).resolve().parents[1] / "vllm/merlin/qwen4_contract.py"))
+    config = json.loads(cfg.read_text(encoding="utf-8"))
+    src["qsa_layers"] = sorted(contract["qsa_layer_names"](config))
+    if not src["qsa_layers"]:
+        raise ValueError("no QSA layers in this checkpoint; use the full-attention KV calibrator")
     (dump / SOURCE).write_text(json.dumps(src, indent=1), encoding="utf-8")
+    return contract["text_config"](config)
 
 
 # -------------------------------------------------------------------- traffic
@@ -278,10 +286,11 @@ def cmd_traffic(a, _extra):
     import time
     import urllib.request
 
-    try:
-        from PIL import Image
-    except ImportError:
-        sys.exit("Pillow is required: refusing to calibrate without the image arm")
+    if not a.text_only:
+        try:
+            from PIL import Image
+        except ImportError:
+            sys.exit("Pillow is required: refusing to calibrate without the image branch")
     base = f"http://127.0.0.1:{a.port}/v1"
     words = (
         "harbour dawn quiet boats rest still granite ledger crimson orbit velvet "
@@ -337,9 +346,10 @@ def cmd_traffic(a, _extra):
     for label, t in (("2k", 2000), ("8k", 8000), ("32k", 32000)):
         print(f"[{label}]", flush=True)
         completion(text(w(t)))
-    print("[image x2]", flush=True)
-    image_chat(w(2000))
-    image_chat(w(8000))
+    if not a.text_only:
+        print("[image x2]", flush=True)
+        image_chat(w(2000))
+        image_chat(w(8000))
     deepest = 0
     for label, t in (("128k", 128000), ("200k", 200000), ("255k", 255000)):
         print(f"[{label}]", flush=True)
@@ -367,6 +377,11 @@ def cmd_merge(a, _extra):
     if not (math.isfinite(a.margin) and 1.0 <= a.margin <= 2.0):
         die(f"margin {a.margin} outside [1.0, 2.0]")
     d_dir, out = Path(a.dump_dir), Path(a.out)
+    src_file = d_dir / SOURCE
+    source = json.loads(src_file.read_text(encoding="utf-8")) if src_file.is_file() else {}
+    layers = set(source.get("qsa_layers", LAYERS))  # legacy dumps retain the historical geometry
+    if not layers or any(not isinstance(n, str) for n in layers):
+        die("invalid QSA layer inventory in calibration provenance")
     files = sorted(d_dir.glob("qsa_absmax_*.json"))
     want = (
         {f"qsa_absmax_pp{p}_rank{r}.json" for p in range(a.pp) for r in range(a.tp)}
@@ -390,8 +405,8 @@ def cmd_merge(a, _extra):
         m = re.fullmatch(r"qsa_absmax_(?:pp(\d+)_)?rank(\d+)\.json", f.name)
         stage = int(m.group(1) or 0)
         names = set(d)
-        if names - LAYERS:
-            die(f"{f.name}: unexpected layers {sorted(names - LAYERS)} (draft QSA layer? MTP must be off)")
+        if names - layers:
+            die(f"{f.name}: unexpected layers {sorted(names - layers)} (draft QSA layer? MTP must be off)")
         if per_stage.setdefault(stage, names) != names:
             die(f"{f.name}: layer set differs from the other TP rank(s) of stage {stage}")
         for name, st in d.items():
@@ -405,8 +420,8 @@ def cmd_merge(a, _extra):
         for j in range(i + 1, len(stages)):
             if stages[i] & stages[j]:
                 die(f"PP stages overlap on {sorted(stages[i] & stages[j])}")
-    if set(merged) != LAYERS:
-        die(f"merged layers != the 12 QSA layers (missing {sorted(LAYERS - set(merged))})")
+    if set(merged) != layers:
+        die(f"merged layers != checkpoint QSA layers (missing {sorted(layers - set(merged))})")
     sidecar = {
         n: {
             "k_scale": m["k_absmax"] * a.margin / E4M3_MAX,
@@ -418,7 +433,7 @@ def cmd_merge(a, _extra):
     # no trailing newline: byte-compatible with the shipped sidecars
     with open(out, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(sidecar, indent=1, allow_nan=False))
-    if set(json.loads(out.read_text(encoding="utf-8"))) != LAYERS:
+    if set(json.loads(out.read_text(encoding="utf-8"))) != layers:
         die("re-read of the written sidecar failed")
     src = d_dir / SOURCE
     if src.is_file():
@@ -457,6 +472,7 @@ def main(argv=None):
     t.add_argument("--model-name", default="qsa-calib")
     t.add_argument("--ratio", type=float, default=1.26)
     t.add_argument("--mark", help="write the epoch time after the deepest request (before the flush requests) here, for `merge --after`")
+    t.add_argument("--text-only", action="store_true", help="omit image requests for a text-only checkpoint")
     t.set_defaults(fn=cmd_traffic)
     m = sub.add_parser("merge")
     m.add_argument("dump_dir")

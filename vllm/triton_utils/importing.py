@@ -137,3 +137,33 @@ class TritonLanguagePlaceholder(types.ModuleType):
         self.exp2 = None
         self.log = None
         self.log2 = None
+
+
+
+def _passthrough_decorator(*args, **kwargs):
+    # Bare use (`@jit`) gets the function; called use (`@jit(...)`) gets
+    # keyword arguments and must return a decorator. Either way the function
+    # comes back unchanged.
+    if len(args) == 1 and not kwargs and callable(args[0]):
+        return args[0]
+    return lambda f: f
+
+
+# Modules define @gluon.jit kernels and read
+# gl.nvidia.* at module level; without these, importing them fails where
+# Triton (or its gluon package) is unavailable, e.g. CPU-only triton builds.
+class GluonLanguagePlaceholder(TritonLanguagePlaceholder):
+    def __init__(self):
+        super().__init__()
+        self.__name__ = "triton.experimental.gluon.language"
+        nvidia = types.ModuleType("triton.experimental.gluon.language.nvidia")
+        nvidia.blackwell = TritonLanguagePlaceholder()
+        nvidia.hopper = TritonLanguagePlaceholder()
+        self.nvidia = nvidia
+
+
+class GluonPlaceholder(types.ModuleType):
+    def __init__(self):
+        super().__init__("triton.experimental.gluon")
+        self.jit = _passthrough_decorator
+        self.language = GluonLanguagePlaceholder()

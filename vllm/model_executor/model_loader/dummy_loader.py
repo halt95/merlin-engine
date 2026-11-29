@@ -33,7 +33,14 @@ class DummyModelLoader(BaseModelLoader):
         pass  # Nothing to download
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
+
+        from vllm.merlin.inkling2_marlin_experts import Inkling2MarlinExperts
+
         for layer in model.modules():
+
+            if isinstance(layer, Inkling2MarlinExperts):
+                layer.initialize_dummy_weights()
+                continue
             info = get_layerwise_info(layer)
             if info.can_load():
                 self._process_online_quant_layer(layer, info)

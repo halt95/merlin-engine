@@ -153,6 +153,22 @@ def _is_compatible(
     )
 
 
+def normalize_capture_inputs(
+    model_inputs: dict[str, Any], is_first_pp_rank: bool, model: object
+) -> dict[str, Any]:
+    """Capture the inputs serving passes: on the first PP rank, embeddings
+    replace raw IDs unless the model requires them (model_runner.py, the
+    ``inputs_embeds is not None and not requires_raw_input_tokens`` rule).
+    Otherwise replay drops ``input_ids`` and fails the address assertion."""
+    if (
+        is_first_pp_rank
+        and model_inputs.get("inputs_embeds") is not None
+        and not requires_raw_input_tokens(model)
+    ):
+        model_inputs["input_ids"] = None
+    return model_inputs
+
+
 def has_compiled_submodule(model: nn.Module) -> bool:
     """Whether any submodule is an active @support_torch_compile module."""
     return any(
@@ -206,6 +222,10 @@ class CudaGraphManager:
         # Only the target-model manager is allowed to capture PLE operations.
         self._allow_ple_full_graph = False
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
+
+        # Only share this between managers whose replays cannot overlap and
+        # whose outputs live outside the graph pool.
+        self.capture_stream: torch.cuda.Stream | None = None
 
         self._graphs_captured = False
 
@@ -464,7 +484,14 @@ class CudaGraphManager:
             progress_bar_desc: Description shown on the capture progress bar.
 
         """
-        with graph_capture(device=self.device), ExitStack() as stack:
+
+        capture_stream = getattr(self, "capture_stream", None)
+        capture_context = (
+            graph_capture(device=self.device)
+            if capture_stream is None
+            else graph_capture(device=self.device, stream=capture_stream)
+        )
+        with capture_context, ExitStack() as stack:
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)
@@ -840,6 +867,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 "intermediate_tensors": None,
                 **model_state.prepare_dummy_inputs(num_reqs, num_tokens),
             }
+
+            normalize_capture_inputs(model_inputs, self.is_first_pp_rank, model)
             if not self.is_first_pp_rank:
                 # Update for non-first PP ranks.
                 if not requires_raw_input_tokens(model):
@@ -1089,9 +1118,15 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
     partition reclaims the storages of earlier cudagraph recordings once the
     real capture records new ones, leading to use-after-free crashes).
     """
+
+    from vllm.merlin.dspark_memory import needs_runtime_profile, profile_runtime
+
+    runtime_profile = needs_runtime_profile(runner)
     if (
         runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
         and not runner.needs_cudagraph_capture()
+
+        and not runtime_profile
     ):
         return 0
 
@@ -1135,6 +1170,13 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         speculator = getattr(runner, "speculator", None)
         spec_manager_names: list[str] = []
         try:
+
+            if runtime_profile:
+                # KV-init buffers already exist; capture has not started.
+                with set_current_vllm_config(runner.vllm_config):
+                    peak, persistent = profile_runtime(runner)
+                runner.spec_runtime_peak_bytes = peak
+                runner.spec_late_persistent_bytes = persistent
             if not runner.needs_cudagraph_capture():
                 return 0
             manager.pool = throwaway_pool
@@ -1156,7 +1198,18 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
                     for name, value in vars(speculator).items()
                     if isinstance(value, CudaGraphManager)
                 ]
-            manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
+
+            # The two-largest-graph extrapolation underestimated the
+            # Inkling2/DSpark pool (INKTP r2: 0.48 vs 0.64
+            # GiB). Measure every descriptor before committing memory to KV.
+            from vllm.merlin.inkling2_marlin_experts import (
+                has_inkling2_marlin_experts,
+            )
+
+            profile_all = has_inkling2_marlin_experts(getattr(runner, "model", None))
+            manager._max_full_descs_to_capture = (
+                None if profile_all else _FULL_GRAPH_PROFILING_SAMPLES
+            )
             mem_samples: list[int] = []
             manager._capture_mem_samples = mem_samples
 
@@ -1169,6 +1222,9 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
             num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
+
+            if profile_all:
+                return max(measured, 0)
             full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
             return max(measured - sum(mem_samples) + full_estimate, 0)
         finally:

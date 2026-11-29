@@ -1,4 +1,4 @@
-# Swift1.5-Huihui · Merlin 3.0.2.2
+# Swift1.5-Huihui · Merlin 3.0.2.3
 
 The launcher serves Froggeric's fixed Qwen3.8 template,
 [`froggeric-qwen-v22.5.jinja`](../qwen38-27b/templates/froggeric-qwen-v22.5.jinja), the same template as the
@@ -97,11 +97,11 @@ Set `VENV` to the environment in which this checkout was installed. Reference ho
 
 The layout and engine settings follow [Swift](../swift1.5/README.md#launcher-defaults): 4× RTX 3090 with P2P, TP2 × PP2 + EP (25,23), 262,144-token per-request limit, 8 sequences, FP8 E4M3 KV at 4.1e9 bytes per card, 42 images with an 8 MP cap, MTP K=3 and FGPC on (since 3.0.2.1). Thinking defaults to `medium` (`xhigh` per request). The MTP head scores the full vocabulary (`DRAFT_HEAD` default `bf16`); reduced draft vocabulary was removed in 3.0.1, and `REDUCED_DRAFT_VOCAB` or `DRAFT_VOCAB` set in the environment stops the launch (an empty value, or `REDUCED_DRAFT_VOCAB=0`, is accepted).
 
-Huihui uses its own [dense-recalibrated scale sidecar](scales/qsa_kv_scales_swift_huihui_dense.json), distinct served names and checkpoint marker. The [checksum list](checkpoint.sha256) covers its 38 checkpoint files. `SCALES` can override the sidecar; other environment defaults are documented in the [Swift reference](../swift1.5/docs/reference.md#build-and-serve). Select the Huihui profile explicitly; automatic hardware selection continues to choose Flash-Next.
+Huihui uses its own [dense-recalibrated scale sidecar](scales/qsa_kv_scales_swift_huihui_dense.json), distinct served names and checkpoint marker. The [checksum list](checkpoint.sha256) covers its 38 checkpoint files. `SCALES` can override the sidecar; other environment defaults are documented in the [Swift reference](../swift1.5/docs/reference.md#build-and-serve). Run `merlin serve swift1.5-huihui <dir>` to select among the Huihui hardware profiles.
 
 ## Known limitations
 
-A boot-and-check run (2026-10-16) and the Merlin 3.0.0 release bench card (2026-10-20) ran this generated launcher on the release wheel. Swift's measured 8 MP margin and inherited heavy results do not establish Huihui-specific quality, refusal, cache, MTP or capacity results on this release. Other hardware and no-P2P operation need separate qualification; the Huihui profile is a P2P-on 4 x RTX 3090 row and preflight refuses it on hosts without P2P (see the [hardware matrix](../../docs/merlin/hardware-matrix.md)). The repository-wide [container route](../../container/README.md) and LXC serving with this recipe are untested here.
+A boot-and-check run (2026-10-16) and the Merlin 3.0.0 release bench card (2026-10-20) ran this generated launcher on the release wheel. Swift's measured 8 MP margin and inherited heavy results do not establish Huihui-specific quality, refusal, cache, MTP or capacity results on this release. Huihui also has a no-P2P 3090 profile and untested 48 GB Ada profiles for two, four and eight cards. See the [hardware matrix](../../docs/merlin/hardware-matrix.md). The repository-wide [container route](../../container/README.md) and LXC serving with this recipe are untested here.
 
 ## Credits
 

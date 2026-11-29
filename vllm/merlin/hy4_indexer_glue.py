@@ -42,6 +42,13 @@ def _expand(G, P, ACTIVE, OUT, G0, G1, P0, A0, O0,
     tl.store(OUT + row * O0 + destination, candidate, column < width)
 
 
+def check_expand_out(out, rows, width):
+    """The fused expansion's output contract (plain Python; CPU-testable)."""
+    _require(tuple(out.shape) == (rows, width) and out.dtype == torch.int32
+             and out.stride(1) == 1 and out.stride(0) >= width,
+             "out must be nonoverlapping int32 [T,(K+1)*ratio]")
+
+
 def expand_groups_fused(group_ids, positions, ratio, active=None, *, out=None):
     _require(ratio >= 1, "ratio must be positive")
     _require(group_ids.ndim == 2 and group_ids.dtype in (torch.int32, torch.int64),
@@ -57,9 +64,7 @@ def expand_groups_fused(group_ids, positions, ratio, active=None, *, out=None):
     _require(width <= 8192, "fused expansion supports at most 8192 columns")
     if out is None:
         out = torch.empty((rows, width), dtype=torch.int32, device=group_ids.device)
-    _require(out.shape == (rows, width) and out.dtype == torch.int32
-             and out.stride(1) == 1 and out.stride(0) >= width,
-             "out must be nonoverlapping int32 [T,(K+1)*ratio]")
+    check_expand_out(out, rows, width)
     _cuda_tensors(group_ids, out)
     if rows:
         _expand[(rows,)](
@@ -190,7 +195,7 @@ def _pool(V, G, APE, W, OUT, V0, V1, V2, G0, G1, G2, A0, A1, W0,
 
 
 def gated_pool_fused(values, gates, ape, norm_weight, eps):
-    """Experimental ratio-four pool; strict bitwise qualification is required."""
+    """Experimental ratio-four pool; qualified vs FP64 oracle (ATen reduction trees vary)."""
     _require(values.ndim == 3 and values.shape[1:] == (4, 128)
              and gates.shape == values.shape and ape.shape == (4, 128)
              and norm_weight.shape == (128,), "invalid gated-pool geometry")

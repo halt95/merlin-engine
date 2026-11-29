@@ -98,15 +98,26 @@ fi
 if [ "$MODE" = install ]; then
   command -v uv >/dev/null || die "uv is required"
   [ ! -e "$VENV" ] && [ ! -L "$VENV" ] || die "$VENV already exists; choose a new venv path"
-  # The native CUDA ops need GCC/G++ >= 13 and C++20 (the reference host uses GCC 14). Check before the long install.
+  # A source build compiles the native CUDA ops (C++20) and needs GCC/G++ >= 13 (the reference host uses GCC 14).
+  # A MERLIN_WHEEL install compiles none of them: serving still JIT-compiles FlashInfer modules (nvcc with this host
+  # compiler, C++17 / C++20) and Triton's C launcher, which needs GCC/G++ >= 11; 11 and 12 are accepted with a warning
+  # (untested). Check before the long install.
+  GCC_FIX="Ubuntu 24.04: sudo apt install gcc-13 g++-13; Ubuntu 22.04: sudo add-apt-repository ppa:ubuntu-toolchain-r/test, then sudo apt install gcc-13 g++-13; RHEL 9: sudo dnf install gcc-toolset-13-gcc gcc-toolset-13-gcc-c++, then CC=/opt/rh/gcc-toolset-13/root/usr/bin/gcc CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++; Debian 12 packages no GCC 13 (Debian 13 ships GCC 14). Then run again with CC/CXX set to the new pair (CC=gcc-13 CXX=g++-13)"
+  MIN_GCC=13
+  [ -z "$WHEEL" ] || MIN_GCC=11
   export CC="${CC:-cc}" CXX="${CXX:-c++}"
   export CUDAHOSTCXX="${CUDAHOSTCXX:-$CXX}"
   for t in "$CC" "$CXX"; do command -v "$t" >/dev/null || die "the install needs $t"; done
   [ -n "$WHEEL" ] || command -v cargo >/dev/null || die "source build needs cargo"
   for t in "$CC" "$CXX"; do
     v="$("$t" -dumpversion 2>/dev/null | cut -d. -f1)"
-    case "$v" in ''|*[!0-9]*) die "cannot read the version of $t (GCC/G++ >= 13 required)" ;; esac
-    [ "$v" -ge 13 ] || die "$t is version $v; the CUDA ops need GCC/G++ >= 13 (set CC/CXX to a newer compiler)"
+    case "$v" in ''|*[!0-9]*) die "cannot read the version of $t (GCC/G++ >= $MIN_GCC required)" ;; esac
+    if [ -z "$WHEEL" ]; then
+      [ "$v" -ge 13 ] || die "$t is version $v; a source build of the CUDA ops needs GCC/G++ >= 13 ($GCC_FIX)"
+    else
+      [ "$v" -ge 11 ] || die "$t is version $v; serving from the release wheel JIT-compiles FlashInfer and Triton code with it and needs GCC/G++ >= 11 ($GCC_FIX)"
+      [ "$v" -ge 13 ] || echo "install-env: WARN: $t is GCC $v: the release wheel needs no GCC 13 (only a source build does), and the FlashInfer / Triton JIT accepts GCC 11 or newer, but serving is untested below GCC 13 (the reference host uses GCC 14). For a tested compiler: $GCC_FIX" >&2
+    fi
   done
   uv venv --python 3.13 "$VENV"
   # One lock covers the frozen dependencies and the no-isolation build tools.

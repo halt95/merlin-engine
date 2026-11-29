@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import torch
 
+from vllm.merlin import hy4_gather_copy as _gather_copy
+
 
 def snapshot_rows(scheduler_config, width: int) -> int:
     """Snapshot rows: ``max_num_seqs x width`` (width = K + 1), at most the step budget."""
@@ -37,6 +39,12 @@ def copy_tail_rows(
 ) -> None:
     """Copy each request's last ``width`` rows of ``topk`` into ``snapshot`` (-1 where a
     tail row falls before the request)."""
+    # gather/mask into the persistent consumer;
+    # the flag is frozen at first use, so off costs one bool check.
+    if _gather_copy.snapshot_enabled() and _gather_copy.try_snapshot_copy(
+        snapshot, topk, query_start_loc, width
+    ):
+        return
     cap = snapshot.shape[0] // width
     n = min(query_start_loc.shape[0] - 1, cap)
     if n <= 0:

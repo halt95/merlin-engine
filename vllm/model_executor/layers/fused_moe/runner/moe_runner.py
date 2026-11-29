@@ -763,6 +763,22 @@ class MoERunner(MoERunnerInterface):
             fused_output = fused_output[..., :og_hidden_dim_pre_xform]
 
         fused_output_is_reduced = self._fused_output_is_reduced
+        # Hy4 TP2+EP (MoE TP1/EP2): routed and shared
+        # sums in one all-reduce when MERLIN_HY4_PAIR_REDUCE marked the transform.
+        paired = False
+        if getattr(self.routed_output_transform, "merlin_pair_reduce", False):
+            from vllm.merlin import hy4_pair_reduce as pr
+
+            if pr.pair_reduce_eligible(
+                self.moe_config, self.routed_output_transform,
+                fused_output, shared_output, fused_output_is_reduced,
+            ):
+                packed = tensor_model_parallel_all_reduce(
+                    pr.pack_pair(fused_output, shared_output)
+                )
+                fused_output, shared_output = pr.unpack_pair(packed)
+                fused_output_is_reduced = paired = True
+                pr.note_paired()
 
         # Latent routed output has to be reduced before output transform,
         # because the transform may include non-linear normalization.
@@ -775,9 +791,11 @@ class MoERunner(MoERunnerInterface):
 
         # If routed output is already reduced, reduce shared to match.
         # See note above re: the two all-reduce points.
-        shared_output = self._maybe_reduce_shared_expert_output(
-            shared_output, fused_output_is_reduced
-        )
+        # The paired collective already summed shared.
+        if not paired:
+            shared_output = self._maybe_reduce_shared_expert_output(
+                shared_output, fused_output_is_reduced
+            )
 
         shared_output, fused_output = self._maybe_apply_routed_scale_to_output(
             shared_output, fused_output

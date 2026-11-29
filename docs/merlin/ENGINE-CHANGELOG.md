@@ -1,5 +1,59 @@
 # Changelog
 
+## Merlin 3.0.2.3
+
+The engine-side subset; the full 3.0.2.3 list is in the [main changelog](../CHANGELOG.md#merlin-3023).
+The engine stays on vLLM 0.33.0 (torch 2.14.0, Triton 3.8.0, FlashInfer 0.7.2.post1, Transformers 5.20.2), built for
+sm_80, sm_86 and sm_89 on CUDA 13.0. The CUDA sources of every lane other than Inkling 2 Mini are the ones 3.0.2.2
+shipped; Inkling 2 Mini adds `csrc/inkling2`, and the Rust frontend gains an Inkling renderer. Linux wheels need glibc 2.34
+or newer. Compiled files embed their build date, so a rebuild of the same sources is not byte-identical: check a wheel by
+its published sha256 (`release/merlin-wheel.sha256`), not by rebuilding it.
+
+The wheel is `vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl` (sha256
+`92def9ab93cd1824b01631e25f1d7e15e57aaf199c77e589bdf720721b0ab566`); its version, `0.33.0+merlin3.0.2.3.9c24ea31fe`, carries the release, and the last
+part names the commit the compiled libraries were built from.
+
+- **Flash-Next four-card draft head:** the draft decode unpads its batch when a padded CUDA graph falls back to eager,
+  and the draft's end-of-step runs in a `finally`; 5 or 7 requests mixing prefill and decode with MTP no longer stop the
+  engine. `fn-quad-3090` turns the head on (`VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD`, `VLLM_MERLIN_DRAFT_HEAD_KERNEL`), the same
+  tokens and acceptance at the same pool. The launcher exports the two switches only when `--spec` is `mtp`, so
+  `--spec dflash2` boots on that row again.
+- **Inkling 2 Mini:** the model port for sm_86 with Marlin NVFP4/MXFP8 experts, software-E4M3 attention, loop KV
+  groups with a per-GPU budget and a host tier for sliding-window and convolution tails, a host embedding table, the
+  vision tower, and DSpark drafting. The served image cap is 8,388,608 px on every row and bounds the patch grid; the
+  encoder cache is sized from it; a non-square image at the cap is scaled to fit. Vision projections add their bias in the
+  GEMM epilogue (no 648 MiB FP32 copy per 8 MP image). `inkling2-mini-tp1-spec-3090` pins the DSpark guard budget in whole
+  pool blocks (3,193,176,064 B, 138,982 tokens). `inkling2-mini-tp2-3090` and `inkling2-mini-tp4-3090` pin 12,100,000,000 and
+  16,000,000,000 B per card (pools 1,052,074 and 2,747,953 tokens), serve a long-prefill threshold of 512 and up to four images
+  per prompt, and take the FlashInfer PCIe all-reduce by default (`MERLIN_INKLING2_PCIE_IPC_AR=0` opts out); the native
+  1,048,576-token context is an opt-in at a lower pin (`MAXLEN=1048576` with `KV_BYTES` 11,350,000,000 and 14,950,000,000).
+  The target and DSpark graph captures share one stream, and the lane's
+  memory accounting, warm-up and dense history apply to Inkling 2 only.
+- **Inkling parser:** reasoning hands off to a tool call, an omitted-tools replay and `tool_choice: none` work, and the framed
+  JSON tool grammar is parsed (Python and Rust).
+- **Hy4 Flash:** padded vocabulary ids (120,818 to 120,831) read the Engram pad; dual-batch overlap and `--ubatch-size`
+  are refused with Engram layers; the boot warms the indexer kernels (expansion, paged MQA logits, group selection,
+  pipeline post-update) and never stops on a warm-up error; the Engram dtype is read from the safetensors headers;
+  `gated_pool_fused` qualifies against an FP64 oracle with bitwise graph replay; Merlin Triton kernels take no unused
+  specialisable input (a repo-wide test). New decode switches, all strict `0` or `1`: eight on by default on
+  `hy4flash-quad-3090`, eight more on that row, and opt-in fusions and diagnostics (table in the main changelog).
+  The row also uses calibrated cold experts on layers 28, 30 and 33 at hot fraction 0.375 and DFly2's
+  `use_local_argmax_reduction`. `PLE_STORE=disk` keeps the Engram tables on disk.
+- **Hy4 Flash KV RAM cache (candidate):** with DFly2 on the three RTX 3090 rows; sliding-window tails restore at the
+  full-attention boundary, restores resume at the chunk grid and verify hashes, lost units are handled; the swarm caps
+  are provisional and `--swarm` refuses them; rows without a tier cap refuse the tier. Prefill/decode disaggregation is
+  still refused.
+- **Boot JIT warm-up:** a serving-shape warm-up pass before ready, a log line for any Triton compile after ready (with its
+  specialisation) and a compile count at ready, on Flash-Next, the 27B and Inkling; `MERLIN_PREFILL_JIT_WARMUP=1` adds the
+  Mamba2 and GDN prefill warm-ups (opt-in; needs the JIT kernel warm-up).
+- **KV RAM cache write-back:** demand-victim predictions are per request and dropped on cancel, predicted victims are copied
+  before the backlog drains, a demotion no longer escapes the six-session trace, and transfer-free decode steps skip idle
+  tier work. `MERLIN_KV_HOST_TIER__VERIFY_RESTORE=1` (debug, off) verifies restores.
+- **Profiles:** sm_80 Flash-Next-family rows default to FP8 KV (pools are engine-fit estimates); untested 48 GB Ada rows;
+  the Hy4 Flash TP4 diagnostic row no longer claims a 696,249-token pool (graph capture ran out of memory at
+  1,900,000,000 B per card).
+- **Multi-node PLE pull:** allowed when the PLE ranks are on node 0.
+
 ## Merlin 3.0.2.2
 
 The engine-side subset; the full 3.0.2.2 list is in the [main changelog](../CHANGELOG.md#merlin-3022).

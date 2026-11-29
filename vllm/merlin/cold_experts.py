@@ -53,6 +53,8 @@ from dataclasses import dataclass
 import torch
 
 from vllm.merlin import cold_experts_plan as P
+from vllm.merlin import hy4_chain_fuse as _chain_fuse
+from vllm.merlin import hy4_gather_copy as _gather_copy
 
 logger = logging.getLogger("vllm.merlin.cold_experts")
 
@@ -122,6 +124,9 @@ class ColdSplit:
             got = None if expert_map is None else expert_map.data_ptr()
             if got != self.expert_map_ptr:
                 raise RuntimeError(f"cold experts {self.name}: the expert map is not the layer's")
+            if (_chain_fuse.MOE and num_experts == 512 and not args
+                    and kwargs == {"ignore_invalid_experts": True}):
+                return _chain_fuse.split_align(self, topk_ids, block_size)
             if self.counts is not None:
                 count_decode(self, topk_ids)
             hot = (align(topk_ids, block_size, num_experts, self.hot_map, *args, **kwargs)
@@ -206,7 +211,7 @@ def dispatch(w1, align, gemms):
 # is computed exactly as before: placement only, output unchanged.
 ADAPTIVE_ENV = "MERLIN_COLD_EXPERTS_ADAPTIVE"
 ADAPTIVE_DEFAULTS = {"PERIOD": 8, "SWAPS": 4, "WINDOW": 64, "MARGIN": 2, "MMAX": 32}
-_ADAPTIVE = {"steps": 0, "settings": "unset", "atexit": False}
+_ADAPTIVE = {"steps": 0, "settings": "unset", "atexit": False, "epoch": 0}
 # The swap totals reach the host without a sync:
 # after each swap pass the per-layer totals are copied to pinned memory with an
 # event; the next pass logs them (INFO, only when a total changed) once the
@@ -283,9 +288,14 @@ def swap_round(s: ColdSplit, swaps: int, margin: float) -> torch.Tensor | None:
     swap = cand_val > vic_val + margin
     cand_l = s.cold_map[cand_g].long().clamp_min(0)
     vic_g, vic_l = s.row_global[vic_r], s.row_local[vic_r]
+    # Bytes stay before map publication; the
+    # flag is frozen at first use, so off costs one bool check per round.
+    gather_copy = _gather_copy.adaptive_enabled()
     # bytes first (the candidate's master row into the victim's hot row) ...
     for hot, master in ((s.hot_w1, s.master_w1), (s.hot_w2, s.master_w2),
                         (s.hot_s1, s.scale1), (s.hot_s2, s.scale2)):
+        if gather_copy and _gather_copy.try_adaptive_copy(hot, master, cand_l, vic_r, swap):
+            continue
         shape = (k,) + (1,) * (hot.dim() - 1)
         rows = torch.where(swap.view(shape), master.index_select(0, cand_l),
                            hot.index_select(0, vic_r))
@@ -310,6 +320,7 @@ def adaptive_step() -> None:
     _ADAPTIVE["steps"] += 1
     step = _ADAPTIVE["steps"]
     if step % st.period == 0:
+        _ADAPTIVE["epoch"] += 1  # placement may move
         _log_moved(final=False)  # the last pass's totals
         for s in _REG.values():
             if s.counts is not None:
@@ -320,9 +331,16 @@ def adaptive_step() -> None:
                     s.moved.add_(n)
         _post_moved(step)
     if st.window and step % st.window == 0:
+        _ADAPTIVE["epoch"] += 1  # counts decay
         for s in _REG.values():
             if s.counts is not None:
                 s.counts.mul_(0.5)
+
+
+def adaptive_epoch() -> int:
+    """Swap and decay passes so far in this process (a guessed
+    PP0 step is dropped when a pass ran between it and the real step)."""
+    return int(_ADAPTIVE["epoch"])
 
 
 def _adaptive_layers() -> list[ColdSplit]:
@@ -402,7 +420,7 @@ def clear() -> None:
     _REG.clear()
     _ROWS.clear()
     _STATE.update(hint_tokens=0, captured=False, ignored_warned=False)
-    _ADAPTIVE.update(steps=0, settings="unset")
+    _ADAPTIVE.update(steps=0, settings="unset", epoch=0)
 
     _MOVED.update(host=None, event=None, logged=None, step=0, reported=False)
 
@@ -496,6 +514,20 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
     """After weight load and repack: split the profile's layers on this rank.
     Returns the number of layers split (0 when off). Raises on a bad profile, a
     refused layer, or a checkpoint mismatch."""
+
+    # Inkling owns packed buffers and bypasses fused_marlin_moe. Reuse the
+    # UVA placement primitive, with its original unsplit GEMMs.
+    if getattr(model, "text_config", None) is not None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        options = getattr(cfg, "additional_config", None) or {}
+        layers = options.get("inkling2_host_expert_layers")
+        if layers is not None:
+            if P.profile_path(environ) is not None:
+                raise ValueError("Inkling host layers cannot combine with MERLIN_COLD_EXPERTS")
+            from vllm.merlin.inkling2_host_experts import attach
+            return attach(model, layers)
     st = P.settings_from_env(environ)
     if st is None:
         ignored = P.ignored_overrides(environ)

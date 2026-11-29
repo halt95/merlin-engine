@@ -1,0 +1,22 @@
+Hy4-flash-W4A16-Merlin: notice for the Hy4 Flash checkpoint
+
+The Hy4 Flash lane (tools/merlin/launch.py, tools/merlin/hy4_setup.py, tools/merlin/profiles/hy4flash.json) serves the
+checkpoint halt95/Hy4-flash-W4A16-Merlin. This file covers that checkpoint; the engine and the rest of the repository
+are covered by NOTICE and LICENSE at the root.
+
+That checkpoint is a quantised derivative of Hy4 flash by Tencent (tencent/Hy4-flash on Hugging Face). The model's
+licence is the Tencent Hy License, Version 1.0, which is derived from the Apache License, Version 2.0 with additional
+commercial terms for large Model-as-a-Service (MaaS) businesses (Section 10). LICENSE-Tencent-Hy-1.0 next to this file is
+that repository's LICENSE file, as read anonymously from the Hub on 2026-11-28 (blob 2be6f88597077cc42c495586eaf4fb6c6587e33c,
+repository revision 1e3e4005da28b6ef7f53c1298b09c8e00bfc659e). The licence covers derivative works, so it applies to the
+quantised checkpoint and to anything you build on it. The Merlin engine's Apache-2.0 licence does not replace it.
+
+In short (the licence text governs): you may use, reproduce, modify and distribute the model under Apache-2.0-style terms,
+except that a business that gives third parties remote access to model inference or fine-tuning (a MaaS business) needs a
+separate written licence from Tencent when its aggregate worldwide gross revenue exceeds US$50 million in any 12 months, or
+when the model is used in a product or service with more than 100 million monthly active users. Use solely for internal
+purposes, with neither the model nor its outputs made available to third parties, is outside that requirement. Licensing
+requests go to the address in Section 10.4 of the licence.
+
+It is an independent derivative made by halt95. It is not made, reviewed or endorsed by Tencent. "Tencent" and "Hy" are their
+owner's names, used here only to describe the origin of the weights.

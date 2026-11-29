@@ -63,6 +63,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_aiter_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
+            from vllm.merlin.inkling2_pcie_ipc import (
+                pcie_ipc_ar_enabled,
+            )
 
             use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
             use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM
@@ -71,7 +74,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER and not envs.VLLM_BATCH_INVARIANT
             )
             use_flashinfer_pcie_ipc_allreduce = (
-                envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
+                # Stock switch, or the Inkling one
+                pcie_ipc_ar_enabled(get_current_vllm_config_or_none())
                 and not envs.VLLM_BATCH_INVARIANT
             )
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.

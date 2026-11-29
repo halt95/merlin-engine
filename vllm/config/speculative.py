@@ -1136,6 +1136,12 @@ class SpeculativeConfig:
                 }
             )
 
+
+        if hf_config.model_type in ("inkling2", "inkling2_loop"):
+            from vllm.models.inkling2.configs import Inkling2DSparkConfig
+
+            hf_config = Inkling2DSparkConfig.from_target(hf_config)
+
         if hf_config.model_type in ("gemma4_assistant", "gemma4_unified_assistant"):
             hf_config.model_type = "gemma4_mtp"
             text_config = getattr(hf_config, "text_config", hf_config)
@@ -1312,7 +1318,11 @@ class SpeculativeConfig:
                 if self.target_model_config is None:
                     raise ValueError("target_model_config must be present for dspark")
                 self.model = self.target_model_config.model
-                if not self.quantization:
+                # mtp.safetensors is BF16.
+                if not self.quantization and (
+                    self.target_model_config.hf_config.model_type
+                    not in ("inkling2", "inkling2_loop")
+                ):
                     self.quantization = self.target_model_config.quantization
             elif self.method in ("ngram", "[ngram]"):
                 self.model = "ngram"
@@ -1511,6 +1521,8 @@ class SpeculativeConfig:
                     or _MUSE_SPARK_DSPARK_ARCHITECTURE
                     in self.draft_model_config.architectures
                     or "Gemma4DSparkModel" in self.draft_model_config.architectures
+
+                    or "Inkling2DSparkModel" in self.draft_model_config.architectures
                     or (
                         "DSparkDraftModel" in self.draft_model_config.architectures
                         and self.draft_model_config.hf_config.model_type == "qwen3"
@@ -1632,6 +1644,8 @@ class SpeculativeConfig:
                     not in self.draft_model_config.architectures
                     and "Gemma4DSparkModel" not in self.draft_model_config.architectures
                     and "K3DSparkModel" not in self.draft_model_config.architectures
+
+                    and "Inkling2DSparkModel" not in self.draft_model_config.architectures
                 ):
                     # DeepSeek-V4(.1) DSpark reuses the full target config
                     # and its weights ship in the target checkpoint.
@@ -1673,6 +1687,12 @@ class SpeculativeConfig:
                     and self.num_speculative_tokens not in (None, 1)
                 ):
                     raise ValueError("Parse 3.5 has only one trained MTP step")
+
+                if (
+                    self.draft_model_config.hf_config.model_type == "inkling2_dspark"
+                    and self.num_speculative_tokens is None
+                ):
+                    raise ValueError("Inkling2 DSpark requires explicit K=7")
                 if dfly_config_cls is not None:
                     dfly_config_cls.resolve_num_speculative_tokens(self)
                 elif self.use_dspark():
@@ -1789,6 +1809,13 @@ class SpeculativeConfig:
                 if dfly_config_cls is not None:
                     dfly_config_cls.apply_options(self)
                     dfly_config_cls.adapt_draft_model_config(self)
+
+                if self.draft_model_config.hf_config.model_type == "inkling2_dspark":
+                    from vllm.models.inkling2.speculator_config import (
+                        Inkling2DSparkSpeculatorConfig,
+                    )
+
+                    Inkling2DSparkSpeculatorConfig.adapt_draft_model_config(self)
 
         if self.index_share_for_mtp_iteration is not None:
             if self.method != "mtp" or self.draft_model_config is None:

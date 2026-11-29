@@ -22,14 +22,12 @@ const MESSAGE_TOOL: &str = "<|message_tool|>";
 const CONTENT_TEXT: &str = "<|content_text|>";
 const CONTENT_IMAGE: &str = "<|content_image|>";
 const CONTENT_MODEL_END_SAMPLING: &str = "<|content_model_end_sampling|>";
-const CONTENT_AUDIO_INPUT: &str = "<|content_audio_input|>";
 const CONTENT_THINKING: &str = "<|content_thinking|>";
 // Inkling renderer semantics use this slot for structured payloads such as tool
 // declarations.
 const CONTENT_XML: &str = "<|content_xml|>";
 const CONTENT_INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 const END_MESSAGE: &str = "<|end_message|>";
-const AUDIO_END: &str = "<|audio_end|>";
 const MAX_REASONING_EFFORT: f64 = 0.99;
 
 /// Native Inkling renderer that emits token IDs directly.
@@ -38,6 +36,8 @@ pub struct InklingChatRenderer {
     tokenizer: DynTokenizer,
     special: InklingSpecialTokenIds,
     default_template_kwargs: HashMap<String, Value>,
+    /// Render with the Inkling2 reference semantics (see [`inkling2`]).
+    inkling2: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -49,12 +49,10 @@ struct InklingSpecialTokenIds {
     content_text: u32,
     content_image: u32,
     content_model_end_sampling: u32,
-    content_audio_input: u32,
     content_thinking: u32,
     content_xml: u32,
     content_invoke_tool_json: u32,
     end_message: u32,
-    audio_end: u32,
 }
 
 impl InklingSpecialTokenIds {
@@ -70,12 +68,10 @@ impl InklingSpecialTokenIds {
                 tokenizer,
                 CONTENT_MODEL_END_SAMPLING,
             )?,
-            content_audio_input: resolve_special_token(tokenizer, CONTENT_AUDIO_INPUT)?,
             content_thinking: resolve_special_token(tokenizer, CONTENT_THINKING)?,
             content_xml: resolve_special_token(tokenizer, CONTENT_XML)?,
             content_invoke_tool_json: resolve_special_token(tokenizer, CONTENT_INVOKE_TOOL_JSON)?,
             end_message: resolve_special_token(tokenizer, END_MESSAGE)?,
-            audio_end: resolve_special_token(tokenizer, AUDIO_END)?,
         })
     }
 }
@@ -90,11 +86,28 @@ impl InklingChatRenderer {
             tokenizer,
             special,
             default_template_kwargs,
+            inkling2: false,
+        })
+    }
+
+    /// Create a renderer for Inkling2 checkpoints.
+    pub fn new_inkling2(
+        tokenizer: DynTokenizer,
+        default_template_kwargs: HashMap<String, Value>,
+    ) -> Result<Self> {
+        Ok(Self {
+            inkling2: true,
+            ..Self::new(tokenizer, default_template_kwargs)?
         })
     }
 
     fn write_text_tokens(&self, out: &mut Vec<u32>, text: &str) -> Result<()> {
-        out.extend(self.tokenizer.encode(text, false)?);
+        if self.inkling2 {
+            // Payload text never encodes to framing tokens.
+            out.extend(self.tokenizer.encode_ordinary(text)?);
+        } else {
+            out.extend(self.tokenizer.encode(text, false)?);
+        }
         Ok(())
     }
 
@@ -131,21 +144,16 @@ impl InklingChatRenderer {
     /// Multimodal preprocessing later expands the marker into per-patch
     /// image placeholder tokens once the patch count is known, mirroring the
     /// Python `InklingMultiModalProcessor` marker-anchored prompt updates.
-    fn write_image_block(&self, out: &mut Vec<u32>, role_token_id: u32) {
-        out.push(role_token_id);
+    fn write_image_block(
+        &self,
+        out: &mut Vec<u32>,
+        role_token_id: u32,
+        author_name: Option<&str>,
+    ) -> Result<()> {
+        self.write_message_start(out, role_token_id, author_name)?;
         out.push(self.special.content_image);
         out.push(self.special.end_message);
-    }
-
-    /// Write one audio block holding the `<|content_audio_input|>` marker
-    /// followed by the `<|audio_end|>` terminator. Multimodal preprocessing
-    /// later expands the marker into per-frame audio placeholder tokens
-    /// (landing before `<|audio_end|>`) once the clip length is known.
-    fn write_audio_block(&self, out: &mut Vec<u32>, role_token_id: u32) {
-        out.push(role_token_id);
-        out.push(self.special.content_audio_input);
-        out.push(self.special.audio_end);
-        out.push(self.special.end_message);
+        Ok(())
     }
 
     fn write_reasoning_block(&self, out: &mut Vec<u32>, text: &str) -> Result<()> {
@@ -217,10 +225,13 @@ impl InklingChatRenderer {
                             self.write_text_block(out, role_token_id, None, text)?;
                         }
                         ChatContentPart::ImageUrl { .. } => {
-                            self.write_image_block(out, role_token_id);
+                            self.write_image_block(out, role_token_id, None)?;
                         }
-                        ChatContentPart::InputAudio { .. } | ChatContentPart::AudioUrl { .. } => {
-                            self.write_audio_block(out, role_token_id);
+                        ChatContentPart::InputAudio { .. } => {
+                            return Err(Error::UnsupportedMultimodalContent("input_audio"));
+                        }
+                        ChatContentPart::AudioUrl { .. } => {
+                            return Err(Error::UnsupportedMultimodalContent("audio_url"));
                         }
                         // Inkling has no video modality.
                         ChatContentPart::VideoUrl { .. } => {
@@ -291,6 +302,9 @@ impl InklingChatRenderer {
 impl ChatRenderer for InklingChatRenderer {
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
         request.validate()?;
+        if self.inkling2 {
+            return self.render_inkling2(request);
+        }
         if request.chat_options.continue_final_message() {
             return Err(Error::ChatTemplate(
                 "Inkling renderer does not support continue_final_message".to_string(),
@@ -453,6 +467,26 @@ fn sort_json(value: &Value) -> Value {
         _ => value.clone(),
     }
 }
+
+// Preserve the 0.33 frontend's rejection of malformed/non-object arguments.
+fn tool_call_arguments_or_empty(arguments: &str) -> Result<Map<String, Value>> {
+    if arguments.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let value: Value = serde_json::from_str(arguments).map_err(|error| {
+        Error::ChatTemplate(format!(
+            "Inkling tool call arguments must decode to a JSON object: {error}"
+        ))
+    })?;
+    match value {
+        Value::Object(arguments) => Ok(arguments),
+        _ => Err(Error::ChatTemplate(
+            "Inkling tool call arguments must decode to a JSON object".to_string(),
+        )),
+    }
+}
+
+mod inkling2;
 
 #[cfg(test)]
 mod tests;

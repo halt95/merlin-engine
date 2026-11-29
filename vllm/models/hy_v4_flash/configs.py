@@ -280,8 +280,9 @@ class HYV4FlashConfig(HYV4Config):
                 raise ValueError("Engram flattened bucket offsets must fit int32")
 
     def verify_parallel_config(self, parallel) -> None:
-        # hy4-pp (PP runs on hy_v4's iHC path with
-        # stage-local Engram: vllm/merlin/hy4flash_pp.py)
+
+        # PP runs on hy_v4's iHC path with stage-local Engram:
+        # vllm/merlin/hy4flash_pp.py
         if parallel.prefill_context_parallel_size != 1:
             raise ValueError("Flash prefill_context_parallel_size must be 1")
         if parallel.pipeline_parallel_size > self.num_hidden_layers:

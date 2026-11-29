@@ -1,0 +1,15 @@
+Third-party licence texts for the components that the wheel build fetches and ships.
+Each file here is the byte-exact text of one anonymous HTTPS read of the upstream file at the pinned revision.
+
+file                       sha256                                                            source
+fmha_sm100-LICENSE         eed4ccce37c2d24822da3bd9d5bee7bc12d494741de56ada513d0b97f537fcd0  https://raw.githubusercontent.com/vllm-project/MSA/968061ab16cb14991a5c7d4c0e8eabf531be0dcf/LICENSE
+fmha_sm100-NOTICE          44f58681688b932c778d271fd7910cbf43e676de3352eb0cbdf5e652eb3fab93  https://raw.githubusercontent.com/vllm-project/MSA/968061ab16cb14991a5c7d4c0e8eabf531be0dcf/NOTICE
+tml_fa4-LICENSE            8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73  https://raw.githubusercontent.com/vllm-project/tml-fa4/75765e76a9c2c012c1f6ecd64577eb646eb4d303/LICENSE
+vllm_flash_attn-LICENSE    8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73  https://raw.githubusercontent.com/vllm-project/flash-attention/b273a02621d3c94bc747df67204f591b67f38fae/LICENSE
+flashmla-LICENSE           6c73a30c14a2938abaa6afe98ebb19e6d81dac5bd4ace0cb05c61c20afa37b85  https://raw.githubusercontent.com/vllm-project/FlashMLA/e2afa5fd8c220fbd05fe03fc24c9d5e64c24641b/LICENSE
+triton_kernels-LICENSE     92640fb97222fd0a698ff28ce0c3782c172623f8d6c609b557636a80f28fb946  https://raw.githubusercontent.com/triton-lang/triton/v3.5.1/LICENSE
+
+The two flash-attention texts (tml-fa4 and vllm-project/flash-attention) are byte-identical.
+The MSA repository keeps the NVIDIA CUTLASS licence in a git submodule (python/fmha_sm100/cutlass/LICENSE.txt),
+which is not readable at the pinned commit. MSA's top-level NOTICE reproduces the CUTLASS BSD-3-Clause text
+together with the Apache-2.0 notices of its other bundled sources, so that NOTICE ships as fmha_sm100-NOTICE.

@@ -154,6 +154,27 @@
     "MERLIN_MOE_UNIFORM_VERIFY=1 (UV; set UV=0 to turn it off) runs the MTP verify batch through one MoE graph."
    ],
    "cuda_visible_devices": "0,1,2,3"
+  },
+  {
+   "id": "ornith-quad-sm89-48g",
+   "title": "Ornith 1.5 on 4 x 48 GB sm_89, TP2 x PP2 + EP",
+   "status": "untested",
+   "match": {"arch": ["sm_89"], "cards": 4, "vram_gib": 48, "p2p": "any"},
+   "launcher": {"path": null},
+   "layout": {"tp": 2, "pp": 2, "ep": true, "partition": [25, 23]},
+   "serve": {
+    "tensor_parallel": 2, "pipeline_parallel": 2, "max_num_seqs": 8, "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3", "kv_cache_memory": 25232932864, "pin_vram_gib": 44,
+    "spec_k": 3, "recoverssm": true, "block_size": 4608, "prefix_match_unit": 64,
+    "image_max_pixels": 8388608, "uniform_verify": true
+   },
+   "capacity": {
+    "estimate": true, "pool_tokens": 6339087, "fit_262k": 19, "fit_131k": 45,
+    "basis": "Measured 3090 boot PP0/PP1 = 16.49/16.63 GiB. No-peer reference pin 3.625 GiB leaves 24 - 16.63 - 3.625 = 3.745 GiB for overhead and margin. 44 - 16.63 - 3.745 = 23.625 GiB, rounded down to 23.5 GiB. Scale reference pool 977838 and conservative resident fits 3/7 by 23.5 / 3.625, rounding down."
+   },
+   "evidence": ["3090 weight ledger and no-P2P reference pool. No Ada qualification."],
+   "notes": ["Eight admitted sequences. The 8 MP image headroom needs an Ada boot."],
+   "cuda_visible_devices": "0,1,2,3"
   }
  ]
 }

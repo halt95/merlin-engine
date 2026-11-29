@@ -1,0 +1,488 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
+"""Draft-only TP2xPP2 vocabulary exchange, from the earlier four-card prototype.
+
+The two stage-0 cards load 303.1 MiB each during profiled model loading.
+The target head, full-vocabulary gather, sampling and rejection stay on
+the last stage. Both stages use the same scheduler-derived exchange plan.
+Default off: no extra weight, buffers or communicator are constructed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+import torch
+
+from vllm.logger import init_logger
+from vllm.merlin.four_card_draft_head_plan import (
+    KNOB,
+    SPLIT_CAP,
+    StepPlan,
+    VocabSplit,
+    check_ladder,
+    plan_step,
+    vocab_split,
+)
+
+logger = init_logger(__name__)
+
+# Rank of each stage inside the pair communicator.
+STAGE0 = 0
+LAST = 1
+
+
+def is_enabled() -> bool:
+    import vllm.envs as envs
+
+    return bool(envs.VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD)
+
+
+def check_config(vllm_config) -> tuple[int, ...]:
+    """Config-only refusals, identical on every rank. Returns the ladder."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    pc = vllm_config.parallel_config
+    spec = vllm_config.speculative_config
+    mc = vllm_config.model_config
+    reasons = []
+    if pc.tensor_parallel_size != 2:
+        reasons.append("tensor parallel 2")
+    if getattr(vllm_config, "lora_config", None) is not None:
+        reasons.append("no LoRA head adapters")
+    # No reduced-draft-vocab path exists in this tree (it is never a lever),
+    # so the draft head always sees the full vocabulary.
+    if pc.pipeline_parallel_size != 2:
+        reasons.append(f"pipeline parallel 2 (got {pc.pipeline_parallel_size})")
+    if pc.data_parallel_size != 1:
+        reasons.append(f"data parallel 1 (got {pc.data_parallel_size})")
+    if pc.prefill_context_parallel_size != 1 or pc.decode_context_parallel_size != 1:
+        reasons.append("no context parallelism")
+    if getattr(pc, "enable_dbo", False):
+        reasons.append("no dual-batch overlap")
+    if spec is None or spec.method != "mtp":
+        reasons.append("the MTP drafter")
+    else:
+        if spec.rejection_sample_method not in ("standard", "block"):
+            reasons.append("exact rejection sampling (no synthetic acceptance)")
+        if spec.uses_dynamic_speculative_decoding():
+            reasons.append("fixed K (no dynamic speculative schedule)")
+        if spec.use_local_argmax_reduction:
+            reasons.append("use_local_argmax_reduction off")
+        if spec.draft_lm_head_quant is not None or (
+            getattr(spec, "draft_lm_head_quantization", None) is not None
+        ):
+            reasons.append("an unquantized draft head")
+    if mc.head_dtype != mc.dtype or mc.dtype != torch.bfloat16:
+        reasons.append("a BF16 head in the model dtype")
+    vocab = mc.get_vocab_size()
+    # The head pads its vocabulary to a multiple of 64 rows; an unpadded
+    # vocabulary keeps padding rows out of the stage-0 copy.
+    if vocab % 64:
+        reasons.append(f"an unpadded vocabulary (got {vocab})")
+    from vllm.merlin import draft_head_gemm
+
+    if not draft_head_gemm.is_enabled():
+        reasons.append(
+            f"{draft_head_gemm.KNOB}=1 (cuBLAS picks a different kernel and split "
+            "of K for half the head rows, so only the deterministic draft-head "
+            "kernel gives the split the same draft logits as one card)"
+        )
+    cg_mode = vllm_config.compilation_config.cudagraph_mode
+    if cg_mode is not None and cg_mode.mixed_mode() == CUDAGraphMode.FULL:
+        reasons.append("no FULL graphs for mixed batches")
+    if reasons:
+        raise ValueError(f"{KNOB}=1 needs " + "; ".join(reasons) + ".")
+    vocab_split(vocab, pc.tensor_parallel_size, 0)
+    sizes = vllm_config.compilation_config.cudagraph_capture_sizes or []
+    return check_ladder(
+        sizes, spec.num_speculative_tokens, vllm_config.scheduler_config.max_num_seqs
+    )
+
+
+def _capturing() -> bool:
+    """True inside a CUDA graph capture on the current stream."""
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def _gpu_mib(device: torch.device) -> float:
+    if device.type != "cuda":
+        return 0.0
+    free, _ = torch.accelerator.get_memory_info(device)
+    return free / (1 << 20)
+
+
+class FourCardDraftHead:
+    """Per-rank state; built on every rank of the TP2xPP2 engine when on."""
+
+    serving_num_reqs: int | None = None
+
+    def __init__(self, vllm_config, device: torch.device):
+        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+        from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+
+        self.ladder = check_config(vllm_config)
+        self.device = device
+        mc = vllm_config.model_config
+        self.vocab_size = mc.get_vocab_size()
+        self.hidden_size = mc.get_hidden_size()
+        self.dtype = mc.dtype
+        tp = get_tp_group()
+        self.split: VocabSplit = vocab_split(
+            self.vocab_size, tp.world_size, tp.rank_in_group
+        )
+        pp = get_pp_group()
+        self.is_last = pp.is_last_rank
+        self.vllm_config = vllm_config
+
+        free_before = _gpu_mib(device)
+        # Collective over the world, as make_sibling_device_group: every rank
+        # creates every pair's group and keeps its own. PyNccl needs a CPU
+        # group for its unique-id exchange.
+        cpu_group = None
+        for ranks in pp.group_ranks:
+            group = torch.distributed.new_group(ranks, backend="gloo")
+            if pp.rank in ranks:
+                cpu_group = group
+        assert cpu_group is not None
+        self.comm = PyNcclCommunicator(cpu_group, device=device)
+        if self.comm.disabled:
+            raise RuntimeError(f"{KNOB}: pair NCCL communicator is unavailable.")
+        self.stream = None if self.is_last else torch.cuda.Stream(device)
+
+        cap = SPLIT_CAP
+        self.hidden_buf = torch.zeros(
+            cap, self.hidden_size, dtype=self.dtype, device=device
+        )
+        self.peer_logits = (
+            torch.zeros(cap, self.split.quarter, dtype=self.dtype, device=device)
+            if self.is_last
+            else None
+        )
+        self._warm()
+        torch.accelerator.synchronize(device)
+        self.comm_mib = free_before - _gpu_mib(device)
+        logger.info(
+            "%s: pair communicator and buffers on %s took %.1f MiB "
+            "(stage %s; split ladder %s, cap %d requests)",
+            KNOB,
+            device,
+            self.comm_mib,
+            "last" if self.is_last else "0",
+            self.ladder,
+            SPLIT_CAP,
+        )
+        self.weight: torch.Tensor | None = None
+        # Last stage: the plan of the step being proposed (None = no exchange).
+        self.serving_plan: StepPlan | None = None
+        self.serving_num_reqs: int | None = None
+
+    def _warm(self) -> None:
+        """Allocate NCCL peer buffers before the memory profile."""
+        probe = torch.zeros(1, dtype=self.dtype, device=self.device)
+        if self.is_last:
+            self.comm.send(probe, STAGE0)
+            self.comm.recv(probe, STAGE0)
+        else:
+            self.comm.recv(probe, LAST)
+            self.comm.send(probe, LAST)
+
+    # ----- load ---------------------------------------------------------
+
+    def load_stage0_slice(self, load_dummy: bool) -> None:
+        """Stage 0: copy the peer rows of the target head from the checkpoint."""
+        assert not self.is_last
+        s = self.split
+        before = _gpu_mib(self.device)
+        if load_dummy:
+            weight = torch.zeros(
+                s.quarter, self.hidden_size, dtype=self.dtype, device=self.device
+            )
+        else:
+            rows = _read_head_rows(
+                self.vllm_config.model_config.model,
+                s.peer_global_start,
+                s.peer_global_end,
+            )
+            if tuple(rows.shape) != (s.quarter, self.hidden_size):
+                raise ValueError(
+                    f"{KNOB}=1: checkpoint head rows have shape {tuple(rows.shape)}, "
+                    f"expected {(s.quarter, self.hidden_size)}."
+                )
+            weight = rows.to(device=self.device, dtype=self.dtype).contiguous()
+        if weight.is_cuda:
+            from vllm.merlin.draft_head_gemm import unsupported_reason
+
+            reason = unsupported_reason(weight)
+            if reason is not None:
+                raise ValueError(f"{KNOB}=1: the draft-head kernel needs {reason}.")
+        self.weight = weight
+        logger.info(
+            "%s: stage-0 head rows [%d, %d) on %s: %.1f MiB",
+            KNOB,
+            s.peer_global_start,
+            s.peer_global_end,
+            self.device,
+            before - _gpu_mib(self.device),
+        )
+
+    def verify_pair(
+        self,
+        lm_head: torch.nn.Module | None,
+        logits_processor: torch.nn.Module | None,
+        load_dummy: bool,
+    ) -> None:
+        """Check both stages' fingerprints of the copied BF16 rows at load."""
+        if self.is_last:
+            from vllm.model_executor.layers.vocab_parallel_embedding import (
+                UnquantizedEmbeddingMethod,
+            )
+
+            assert lm_head is not None and logits_processor is not None
+            lp = logits_processor
+            if lp.logits_as_input or lp.soft_cap is not None or lp.scale != 1.0:
+                raise ValueError(
+                    f"{KNOB}=1 needs plain draft logits (no soft cap, no scale)."
+                )
+            w = lm_head.weight
+            if type(lm_head.quant_method) is not UnquantizedEmbeddingMethod:
+                raise ValueError(
+                    f"{KNOB}=1 needs the plain BF16 head method, got "
+                    f"{type(lm_head.quant_method).__name__}."
+                )
+            if lm_head.shard_indices.num_org_vocab_padding or (
+                w.shape[0] != self.split.per_partition
+            ):
+                raise ValueError(
+                    f"{KNOB}=1: last-stage head shard has {w.shape[0]} rows "
+                    f"(padding {lm_head.shard_indices.num_org_vocab_padding}), "
+                    f"expected {self.split.per_partition} unpadded."
+                )
+            mine = _fingerprint(w[self.split.quarter :])
+            theirs = torch.empty_like(mine)
+            self.comm.recv(theirs, STAGE0)
+        else:
+            assert self.weight is not None
+            mine = _fingerprint(self.weight)
+            self.comm.send(mine, LAST)
+            if self.device.type == "cuda":
+                # The side stream first reads the copy in a later step; make
+                # the load visible to every stream now.
+                torch.accelerator.synchronize(self.device)
+            return
+        if self.device.type == "cuda":
+            torch.accelerator.synchronize(self.device)
+        if not load_dummy and not torch.equal(mine, theirs):
+            raise ValueError(
+                f"{KNOB}=1: the stage-0 head copy differs from the last stage's "
+                "rows; refusing to serve."
+            )
+
+    # ----- stage 0 ------------------------------------------------------
+
+    def post_stage0(self, num_reqs: int, num_spec_tokens: int) -> None:
+        """Stage 0, once per step: queue the plan's round trips."""
+        plan = plan_step(num_reqs, num_spec_tokens, self.ladder)
+        if plan is None:
+            return
+        assert self.stream is not None and self.weight is not None
+        from vllm.merlin.draft_head_gemm import det_linear
+
+        hidden = self.hidden_buf[: plan.rows]
+        # The caller has received sampled tokens/counts, but has not queued
+        # the draft-token receive yet. Finish every head round trip before
+        # that receive: PP1 cannot broadcast drafts until these complete.
+        caller = torch.cuda.current_stream()
+        self.stream.wait_stream(caller)
+        with torch.cuda.stream(self.stream):
+            for _ in range(plan.passes):
+                self.comm.recv(hidden, LAST, stream=self.stream)
+                logits = det_linear(hidden, self.weight)
+                self.comm.send(logits, LAST, stream=self.stream)
+        caller.wait_stream(self.stream)
+
+    # ----- last stage ---------------------------------------------------
+
+    def begin_step(
+        self, num_reqs: int, num_spec_tokens: int, real_step: bool
+    ) -> StepPlan | None:
+        """Last stage, at propose: the step's plan (None for dummy runs)."""
+        self.serving_plan = (
+            plan_step(num_reqs, num_spec_tokens, self.ladder) if real_step else None
+        )
+        self.serving_num_reqs = num_reqs if self.serving_plan is not None else None
+        return self.serving_plan
+
+    def end_step(self) -> None:
+        self.serving_plan = None
+        self.serving_num_reqs = None
+
+    def graph_has_exchange(self, graph_num_reqs: int | None) -> bool:
+        """Draft graphs are local to PP1; PP0 never captures the drafter."""
+        return False
+
+    def check_replay(self, graph_num_reqs: int | None) -> None:
+        """Local FULL graphs cannot replay during a split step."""
+        if self.serving_plan is not None:
+            raise RuntimeError(
+                f"{KNOB}: local FULL draft graph of {graph_num_reqs} requests "
+                f"cannot replay during split step {self.serving_plan}."
+            )
+
+    def graph_desc(self, desc, graph_spec_tokens: int | None = None):
+        """Keep split projections outside last-stage-only FULL graphs.
+
+        Draft decode passes ``graph_spec_tokens`` and builds its own attention
+        metadata for ``desc``: unpad ``num_reqs`` and ``num_tokens`` back to
+        the real batch size so eager decode never pairs a FULL graph's padded
+        request count with unpadded tokens. Draft prefill leaves
+        ``graph_spec_tokens`` as None because it reuses the target's already
+        padded attention metadata.
+        """
+        from dataclasses import replace
+
+        from vllm.config.compilation import CUDAGraphMode
+
+        if desc.cg_mode == CUDAGraphMode.FULL and self.serving_plan is not None:
+            if graph_spec_tokens is not None and self.serving_num_reqs is not None:
+                query_len = desc.uniform_token_count or 1
+                return replace(
+                    desc,
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_reqs=self.serving_num_reqs,
+                    num_tokens=self.serving_num_reqs * query_len,
+                )
+            return replace(desc, cg_mode=CUDAGraphMode.NONE)
+        return desc
+
+    def exchange_rows(self, rows: int) -> int | None:
+        """Rows to exchange in a serving pass; profiling/capture stays local."""
+        if _capturing():
+            # Capture is not a scheduler step: PP0 has no matching calls.
+            # These local graphs are only replayed when serving_plan is None.
+            return None
+        plan = self.serving_plan
+        if plan is None:
+            return None
+        if rows > plan.rows:
+            raise RuntimeError(
+                f"{KNOB}: draft pass with {rows} rows exceeds the plan {plan}."
+            )
+        return plan.rows
+
+    def last_stage_logits(
+        self,
+        lm_head: torch.nn.Module,
+        logits_processor: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        exchange: int,
+    ) -> torch.Tensor:
+        """Last stage: one draft pass's full-vocabulary logits on all ranks."""
+        assert self.peer_logits is not None
+        rows = hidden_states.shape[0]
+        send = self.hidden_buf[:exchange]
+        send[:rows].copy_(hidden_states)
+        send[rows:].zero_()
+        self.comm.send(send, STAGE0)
+        from vllm.merlin.draft_head_gemm import det_linear
+
+        local = det_linear(hidden_states, lm_head.weight[: self.split.quarter])
+        peer = self.peer_logits[:exchange]
+        self.comm.recv(peer, STAGE0)
+        half = torch.cat([local, peer[:rows]], dim=-1)
+        logits = logits_processor._gather_logits(half)
+        return logits[..., : self.vocab_size]
+
+
+def _fingerprint(weight: torch.Tensor) -> torch.Tensor:
+    """Order-sensitive integer fingerprint of a 2-D BF16 tensor's bits."""
+    rows, cols = weight.shape
+    out = torch.zeros(3, dtype=torch.int64, device=weight.device)
+    out[2] = rows * cols
+    step = 2048
+    for lo in range(0, rows, step):
+        chunk = weight[lo : lo + step].contiguous().view(torch.int16).to(torch.int64)
+        idx = torch.arange(
+            lo * cols, lo * cols + chunk.numel(), device=weight.device
+        ).view_as(chunk)
+        out[0] += chunk.sum()
+        out[1] += (chunk * ((idx % 65521) + 1)).sum()
+    return out
+
+
+def _head_tensor_name(weight_map: dict[str, str]) -> str:
+    names = [
+        n
+        for n in weight_map
+        if n.endswith("lm_head.weight") and "mtp" not in n.split(".")
+    ]
+    if len(names) != 1:
+        raise ValueError(
+            f"{KNOB}=1: expected one target head tensor in the checkpoint, "
+            f"found {sorted(names)}."
+        )
+    return names[0]
+
+
+def _read_head_rows(model_dir: str, start: int, end: int) -> torch.Tensor:
+    """Rows [start, end) of the target head, read from the safetensors shard."""
+    from safetensors import safe_open
+
+    if not os.path.isdir(model_dir):
+        raise ValueError(
+            f"{KNOB}=1 needs a local checkpoint directory (got {model_dir!r})."
+        )
+    index = os.path.join(model_dir, "model.safetensors.index.json")
+    if os.path.exists(index):
+        with open(index) as f:
+            weight_map = json.load(f)["weight_map"]
+        name = _head_tensor_name(weight_map)
+        path = os.path.join(model_dir, weight_map[name])
+    else:
+        path = os.path.join(model_dir, "model.safetensors")
+        with safe_open(path, framework="pt", device="cpu") as f:
+            name = _head_tensor_name({k: path for k in f.keys()})  # noqa: SIM118
+    with safe_open(path, framework="pt", device="cpu") as f:
+        return f.get_slice(name)[start:end]
+
+
+def build(vllm_config, device: torch.device) -> FourCardDraftHead | None:
+    """Every rank, at runner init: the head state when the switch is on."""
+    if not is_enabled():
+        return None
+    return FourCardDraftHead(vllm_config, device)
+
+
+def load_rows(head: FourCardDraftHead, load_format: str) -> None:
+    """Load stage-0 rows inside the runner's profiled model-load region."""
+    if not head.is_last:
+        head.load_stage0_slice(load_format == "dummy")
+
+
+def attach(head: FourCardDraftHead, speculator, load_format: str) -> None:
+    """Every rank, after model load (a pairwise step: both stages)."""
+    load_dummy = load_format == "dummy"
+    if not head.is_last:
+        if head.weight is None:
+            head.load_stage0_slice(load_dummy)
+        head.verify_pair(None, None, load_dummy)
+        return
+    model = getattr(speculator, "model", None)
+    if type(model).__name__ != "Qwen4ExpMTP":
+        raise ValueError(
+            f"{KNOB}=1 supports the Flash-Next MTP drafter only, got "
+            f"{type(model).__name__}."
+        )
+    head.verify_pair(model.lm_head, model.logits_processor, load_dummy)
+    speculator.four_card_head = head
+
+
+__all__ = [
+    "FourCardDraftHead",
+    "attach",
+    "build",
+    "check_config",
+    "is_enabled",
+    "load_rows",
+]

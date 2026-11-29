@@ -2,6 +2,16 @@
 
 Release notes of the Swift1.5-Huihui recipe, newest first. See the [README](README.md).
 
+## Merlin 3.0.2.3
+
+The recipe runs on **vLLM 0.33.0**, as in 3.0.2.2; the recipe version stays 3.0.0. See the
+[engine changelog](../../docs/CHANGELOG.md#merlin-3023) for the full release. This lane was not re-measured on 3.0.2.3;
+its figures stay those of the 3.0.2.2 and 3.0.2.1 cards.
+
+- **The sm_80 rows (A30, A100) default to FP8 KV** at the same per-card pin; their pools are engine-fit estimates, not
+  measured on those cards. The four-card RTX 3090 row is unchanged.
+- **New untested rows:** 48 GB Ada cards. No 48 GB row has run on hardware.
+
 ## Merlin 3.0.2.2
 
 The recipe runs on **vLLM 0.33.0**, as in 3.0.2.1; the recipe version stays 3.0.0. See the

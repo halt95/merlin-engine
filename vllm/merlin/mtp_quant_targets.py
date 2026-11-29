@@ -268,6 +268,9 @@ def _keep_index_reason(vllm_config, mtp_start_layer_idx, num_mtp_layers, layer_p
         # The bit-identity proof covers single-stage layouts only; a multi-stage
         # layout keeps the checkpoint index, as before this hook.
         return "the runtime index is not verified on a pipeline-parallel layout"
+    # Keep MoE names stable until runtime-index quality is qualified on every layout.
+    if getattr(model_config.hf_text_config, "model_type", None) == _MOE_MODEL_TYPE:
+        return "Qwen3.5 MoE runtime-index quality is not qualified"
     quant_config = vllm_config.quant_config
     if quant_config is None:
         return None

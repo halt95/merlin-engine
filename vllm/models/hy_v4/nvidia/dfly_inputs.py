@@ -26,6 +26,25 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+def dfly_skip_unused_clear_requested() -> bool:
+    """Whether DFly may skip clearing idx-mapping rows outside its prepared batch.
+
+    The registered strict 0/1 switch: unset or "0" is off, "1" is on, any
+    other value (blank included) raises at speculator construction.
+    """
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered("MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR"))
+
+
+def clear_unused_draft_idx_mapping(
+    idx_mapping: torch.Tensor, batch: int, *, skip: bool
+) -> None:
+    """Clear the unused scratch tail unless the caller enables the fast path."""
+    if not skip:
+        idx_mapping[batch:].fill_(-1)
+
+
 @triton.jit(do_not_specialize=["num_reqs", "padded_batch", "max_model_len"])
 def _prepare_dfly_inputs_kernel(
     # Outputs

@@ -50,7 +50,7 @@ _CACHE_ATTR = "_merlin_swa_window"
 
 
 def _tensor_key(t):
-    """Identity of a tensor's values within one forward (hy4-swa-reuse-groups)."""
+    """Identity of a tensor's values within one forward."""
     return (t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype, t.device)
 
 

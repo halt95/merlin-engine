@@ -54,8 +54,30 @@ def init_speculator(
     elif speculative_config.method == "dfly":
         from vllm.models.hy_v4.nvidia.dfly_speculator import HYV4DFlySpeculator
 
+
+        import vllm.envs as envs
+
+        if envs.MERLIN_HY4_ACCEPT_LOG or envs.MERLIN_HY4_DFLY_LOOKUP:
+            from vllm.merlin.hy4_accept_runtime import HY4AcceptanceSpeculator
+
+            return HY4AcceptanceSpeculator(vllm_config, device, req_states)
         return HYV4DFlySpeculator(vllm_config, device)
     elif speculative_config.method == "dspark":
+
+        if (
+            speculative_config.draft_model_config.hf_config.model_type
+            == "inkling2_dspark"
+        ):
+
+            import vllm.envs as envs
+
+            if envs.MERLIN_INKLING2_DRAFT != "off":
+                from vllm.merlin.inkling2_draft import Inkling2SpeedSpeculator
+
+                return Inkling2SpeedSpeculator(vllm_config, device, req_states)
+            from vllm.models.inkling2.speculator import Inkling2DSparkSpeculator
+
+            return Inkling2DSparkSpeculator(vllm_config, device)
         from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
             DSparkSpeculator,
         )

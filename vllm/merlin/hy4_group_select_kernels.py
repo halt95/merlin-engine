@@ -50,7 +50,7 @@ def _pack_kernel(V, I, OUT, COUNT, BUDGET, V0, I0, UNIT, SIZE, RANK,
 
 
 @triton.jit
-def _merge_kernel(G, S, GID, T, K, NK, G0, G1, G2, BLOCK: tl.constexpr):
+def _merge_kernel(G, S, GID, K, NK, G0, G1, G2, BLOCK: tl.constexpr):
     # Permute [N, T, K] -> [T, N*K], the gid
     # back to int64, scores of gid < 0 masked to -inf.
     t = tl.program_id(0)
@@ -106,7 +106,7 @@ def merge(gathered, s, g):
     n, t, k, two = gathered.shape
     assert two == 2 and gathered.stride(3) == 1
     _merge_kernel[(t, triton.cdiv(n * k, _BLOCK))](
-        gathered, s, g, t, k, n * k, gathered.stride(0), gathered.stride(1),
+        gathered, s, g, k, n * k, gathered.stride(0), gathered.stride(1),
         gathered.stride(2), BLOCK=_BLOCK)
 
 

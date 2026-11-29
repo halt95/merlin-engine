@@ -485,6 +485,35 @@ def partial_config(args, grid, device, d, r, packed, dtype):
 # allocator growth is gone. Same kernels, same values (every partial is written
 # before it is read); calls are serialised on one stream, so the layers share it.
 _SPARSE_WORKSPACE: dict = {}
+_SPARSE_OUTPUT: dict = {}
+
+
+def reserve_sparse_output(device, rows: int, heads: int, dtype) -> None:
+    from vllm.merlin.hy4_sparse_output import SparseOutputWorkspace
+
+    device = torch.device(device)
+    key = (device.type, device.index)
+    have = _SPARSE_OUTPUT.get(key)
+    if have is not None and have.output.dtype != dtype:
+        raise ValueError("Hy4 sparse layers must share one output dtype")
+    if have is None or have.rows < rows or have.heads < heads:
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Hy4 sparse outputs must be reserved before capture")
+        _SPARSE_OUTPUT[key] = SparseOutputWorkspace(
+            device, max(rows, have.rows if have else 0),
+            max(heads, have.heads if have else 0), dtype,
+        )
+
+
+def _sparse_outputs(device, t, h, d, dtype, use_reserved=True):
+    have = _SPARSE_OUTPUT.get((device.type, device.index)) if use_reserved else None
+    if have is not None:
+        return have.views(t, h, d, dtype)
+    # Standalone kernel callers that did not reserve workspace keep ownership.
+    return (
+        torch.empty((t, h, d), dtype=dtype, device=device),
+        torch.empty((t, h), dtype=torch.float32, device=device),
+    )
 
 
 def reserve_sparse_workspace(device, rows: int, heads: int, latent_dim: int = 512) -> None:
@@ -525,6 +554,7 @@ def sparse_mla(
     lengths=None,
     num_splits=None,
     output_dtype=None,
+    use_reserved_output=True,
 ):
     """Sparse MLA over physical rows; always returns sink-inclusive natural LSE."""
     _require(q.ndim == 3 and kv.ndim == 2 and indices.ndim == 2, "invalid ranks")
@@ -569,8 +599,7 @@ def sparse_mla(
     _require(
         dtype in (torch.float32, torch.bfloat16, torch.float16), "invalid output dtype"
     )
-    output = torch.empty((t, h, d), dtype=dtype, device=q.device)
-    lse = torch.empty((t, h), dtype=torch.float32, device=q.device)
+    output, lse = _sparse_outputs(q.device, t, h, d, dtype, use_reserved_output)
     if not t:
         return output, lse
     partial, logs = _sparse_scratch(q.device, t, h, splits, d)
@@ -630,8 +659,9 @@ def sparse_mla(
 #   2. runs the partial over each row's *valid* entries only, split into up to
 #      32 per-row spans sized to fill the SMs, with HEAD_BLOCK (16 or 32) heads
 #      per CTA so one KV gather serves all heads of a row;
-#   3. finishes with the unchanged _sparse_finish (same partial/log2-LSE layout,
-#      same sinks, same sink-inclusive natural LSE for the DCP combine).
+#   3. combines unnormalized numerators, maxima and denominators, without
+#      compressing split mass through a rounded log2-LSE. Sinks and the
+#      sink-inclusive natural LSE returned to DCP keep their existing meaning.
 # Same rows, same softmax, same LSE contract as sparse_mla. Not bitwise with it:
 # the FP32 summation order differs (split boundaries move), and the default split
 # P (hi + lo) keeps more of each probability than stock's input-dtype P.
@@ -674,7 +704,8 @@ def _sparse_partial_decode(
     IDX,
     LENGTHS,
     PART,
-    LOGS,
+    MAXS,
+    SUMS,
     Q0,
     Q1,
     K0,
@@ -767,7 +798,7 @@ def _sparse_partial_decode(
         elif P_MODE == 1:
             # The "ieee" fallback: P x V as an
             # FP32 FMA dot (never TF32); V upcast in registers. Head block 16
-            # only (32 falls off a cliff on sm_86, measured 2026-11-20).
+            # only.
             acc0 = tl.dot(probability, k0.to(tl.float32), acc0 * alpha[:, None],
                           input_precision="ieee", out_dtype=tl.float32)
             if NG >= 2:
@@ -788,21 +819,58 @@ def _sparse_partial_decode(
                 acc3 = tl.dot(weights, k3, acc3 * alpha[:, None], out_dtype=tl.float32)
         denominator = denominator * alpha + tl.sum(probability, 1)
         maximum = next_max
-    safe_denominator = tl.where(denominator > 0, denominator, 1.0)
-    logsum = tl.where(
-        denominator > 0,
-        maximum + tl.log2(safe_denominator),
-        float("-inf"),
-    )
+    # Retain linear mass until the final merge.
+    # log2(denominator) + maximum loses mass bits when maximum is large.
     state = (row * H + heads.to(tl.int64)) * SPLITS + split
     out = PART + state[:, None] * D + c[None]
-    tl.store(out, acc0 / safe_denominator[:, None], live)
+    tl.store(out, acc0, live)
     if NG >= 2:
-        tl.store(out + C, acc1 / safe_denominator[:, None], live)
+        tl.store(out + C, acc1, live)
     if NG >= 4:
-        tl.store(out + 2 * C, acc2 / safe_denominator[:, None], live)
-        tl.store(out + 3 * C, acc3 / safe_denominator[:, None], live)
-    tl.store(LOGS + state, logsum, heads < H)
+        tl.store(out + 2 * C, acc2, live)
+        tl.store(out + 3 * C, acc3, live)
+    tl.store(MAXS + state, maximum, heads < H)
+    tl.store(SUMS + state, denominator, heads < H)
+
+
+@triton.jit(do_not_specialize=["H"])
+def _sparse_finish_decode(
+    PART,
+    MAXS,
+    SUMS,
+    SINK,
+    OUT,
+    LSE,
+    H,
+    D: tl.constexpr,
+    SPLITS: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+):
+    # PART is an unnormalized numerator.
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    state = row * H + head
+    splits = tl.arange(0, SPLITS)
+    d = tl.arange(0, D)
+    maxima = tl.load(MAXS + state * SPLITS + splits)
+    sums = tl.load(SUMS + state * SPLITS + splits)
+    sink = float("-inf")
+    if HAS_SINK:
+        sink = tl.load(SINK + head) * LOG2E
+    maximum = tl.maximum(tl.max(maxima, 0), sink)
+    shift = tl.where(maximum == float("-inf"), 0.0, maximum)
+    weights = tl.exp2(maxima - shift)
+    denominator = tl.sum(sums * weights, 0) + tl.exp2(sink - shift)
+    partial = tl.load(PART + (state * SPLITS + splits[:, None]) * D + d[None])
+    numerator = tl.sum(partial * weights[:, None], 0)
+    safe_denominator = tl.where(denominator > 0, denominator, 1.0)
+    tl.store(OUT + state * D + d, numerator / safe_denominator)
+    total = tl.where(
+        denominator > 0,
+        (shift + tl.log2(safe_denominator)) * LN2,
+        float("-inf"),
+    )
+    tl.store(LSE + state, total)
 
 
 DECODE_SPLITS = (1, 2, 4, 8, 16, 32)
@@ -885,6 +953,7 @@ def sparse_mla_decode(
     output_dtype=None,
     fp32_p=True,
     p_mode=None,
+    use_reserved_output=True,
 ):
     """sparse_mla for decode/spec-verify batches (rows <= DECODE_MAX_ROWS):
     the same inputs, outputs and sink-inclusive natural LSE.
@@ -935,8 +1004,7 @@ def sparse_mla_decode(
     _require(
         dtype in (torch.float32, torch.bfloat16, torch.float16), "invalid output dtype"
     )
-    output = torch.empty((t, h, d), dtype=dtype, device=q.device)
-    lse = torch.empty((t, h), dtype=torch.float32, device=q.device)
+    output, lse = _sparse_outputs(q.device, t, h, d, dtype, use_reserved_output)
     if not t:
         return output, lse
     mode = p_mode if p_mode is not None else ("split" if fp32_p else "input")
@@ -967,7 +1035,8 @@ def sparse_mla_decode(
         num_warps=4,
     )
     partial = torch.empty((t, h, splits, d), dtype=torch.float32, device=q.device)
-    logs = torch.empty((t, h, splits), dtype=torch.float32, device=q.device)
+    maxima = torch.empty((t, h, splits), dtype=torch.float32, device=q.device)
+    sums = torch.empty_like(maxima)
     grid = (t, groups, splits)
     args = (
         q,
@@ -975,7 +1044,8 @@ def sparse_mla_decode(
         compact,
         counts,
         partial,
-        logs,
+        maxima,
+        sums,
         q.stride(0),
         q.stride(1),
         kv.stride(0),
@@ -997,9 +1067,10 @@ def sparse_mla_decode(
         num_warps=config.num_warps,
         num_stages=config.num_stages,
     )
-    _sparse_finish[(t, h)](
+    _sparse_finish_decode[(t, h)](
         partial,
-        logs,
+        maxima,
+        sums,
         sinks if sinks is not None else q,
         output,
         lse,
@@ -1081,7 +1152,9 @@ def write_index_pool(cache, slots, quant, scales):
     )
 
 
-def paged_mqa_logits(q, cache, weights, owners, upper, table, max_groups, *, early_exit=False):
+def paged_mqa_logits(
+    q, cache, weights, owners, upper, table, max_groups, *, early_exit=False, out=None
+):
     _require(
         q.ndim == 3
         and q.dtype == torch.uint8
@@ -1104,7 +1177,16 @@ def paged_mqa_logits(q, cache, weights, owners, upper, table, max_groups, *, ear
     )
     _require(isinstance(max_groups, int) and max_groups >= 0, "invalid max_groups")
     _cuda_tensors(q, cache, weights, owners, upper, table)
-    output = torch.empty((t, max_groups), dtype=torch.float32, device=q.device)
+    # Identical layout and kernel.
+    if out is not None:
+        _require(
+            out.shape == (t, max_groups) and out.dtype == torch.float32
+            and out.device == q.device and out.is_contiguous(),
+            "IndexPool output must be contiguous FP32 [T,W] on the query device",
+        )
+    output = out if out is not None else torch.empty(
+        (t, max_groups), dtype=torch.float32, device=q.device
+    )
     if not t or not max_groups:
         return output
     q = q if q.stride(-1) == 1 else q.contiguous()
@@ -1144,7 +1226,7 @@ def paged_mqa_logits(q, cache, weights, owners, upper, table, max_groups, *, ear
 # (torch's CUDA log2), a power-of-two scale (so x / scale is exact as x * 2**-k),
 # and the same saturating round-to-nearest-even E4M3 bit arithmetic.
 @triton.jit
-def _fwht_quantize_kernel(X, SCRATCH, OUT, SCALE, X0, ROWS):
+def _fwht_quantize_kernel(X, SCRATCH, OUT, SCALE, X0):
     row = tl.program_id(0).to(tl.int64)
     d = tl.arange(0, 128)
     x = tl.load(X + row * X0 + d).to(tl.float32)
@@ -1188,7 +1270,7 @@ def fwht_quantize_fused(vectors):
         return out, scale
     x = vectors if vectors.stride(-1) == 1 else vectors.contiguous()
     scratch = torch.empty((n, 128), dtype=torch.float32, device=vectors.device)
-    _fwht_quantize_kernel[(n,)](x, scratch, out, scale, x.stride(0), n, num_warps=1)
+    _fwht_quantize_kernel[(n,)](x, scratch, out, scale, x.stride(0), num_warps=1)
     return out, scale
 
 

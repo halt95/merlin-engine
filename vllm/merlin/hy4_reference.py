@@ -98,6 +98,35 @@ def sparse_mla_reference(
     return output, lse
 
 
+def merge_sparse_decode_reference(numerators, maxima, denominators, *, sinks=None,
+                                  sink_owner=True):
+    """FP64 oracle for raw split states; maxima are base-2 scores.
+
+    State shapes are [T,H,S,D] and [T,H,S]. Sinks are natural-log scores
+    with zero-valued numerators, owned once across DCP ranks.
+    """
+    numerators = numerators.double()
+    maxima = maxima.double()
+    denominators = denominators.double()
+    ln2 = maxima.new_tensor(2.0).log()
+    maximum = maxima.amax(-1)
+    sink = torch.full_like(maximum, -torch.inf)
+    if sinks is not None and sink_owner:
+        sink = sinks.double()[None].expand_as(maximum) / ln2
+        maximum = torch.maximum(maximum, sink)
+    shift = torch.where(torch.isfinite(maximum), maximum, 0.0)
+    weights = torch.exp2(maxima - shift[..., None])
+    mass = (denominators * weights).sum(-1) + torch.exp2(sink - shift)
+    numerator = (numerators * weights[..., None]).sum(-2)
+    safe = torch.where(mass > 0, mass, 1.0)
+    output = numerator / safe[..., None]
+    lse = torch.where(
+        mass > 0, (shift + torch.log2(safe)) * ln2,
+        -torch.inf,
+    )
+    return output, lse
+
+
 def merge_attention_reference(outputs, lses):
     """Merge normalized partials whose natural-log LSE includes owned sinks."""
     states = torch.stack(outputs).float()

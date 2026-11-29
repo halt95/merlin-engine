@@ -1692,7 +1692,7 @@ def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
 
 
 @contextmanager
-def graph_capture(device: torch.device):
+def graph_capture(device: torch.device, *, stream: torch.cuda.Stream | None = None):
     """`graph_capture` is a context manager which should surround the code that
     is capturing the CUDA graph. Its main purpose is to ensure that some
     operations will be run after the graph is captured, before the graph
@@ -1706,10 +1706,22 @@ def graph_capture(device: torch.device):
     from other kernels possibly launched on background in the default stream.
     """
     from vllm.device_allocator.alloc_conf import non_expandable_allocations
+
+    from vllm.merlin.envs import read_registered
     from vllm.platforms import current_platform
 
     tp, pp, dp = get_tp_group(), get_pp_group(), get_dp_group()
-    context = GraphCaptureContext(torch.cuda.Stream(device=device))
+
+    # Sharing a pool across captures also requires the same allocation stream.
+    context = GraphCaptureContext(
+        torch.cuda.Stream(device=device) if stream is None else stream
+    )
+
+    resume_stream = (
+        torch.cuda.current_stream(device)
+        if read_registered("MERLIN_HY4_PREFILL_WORKSPACE")
+        else None
+    )
     # Let AITER all-reduce register captured buffers instead of copying them.
     # Not with DP AITER collectives: they reduce workspaces allocated earlier.
     non_expandable = (
@@ -1718,11 +1730,19 @@ def graph_capture(device: torch.device):
         and not _aiter_registers_graph_buffers(dp)
     )
     with (
+
+        contextlib.ExitStack() as after_capture,
         non_expandable_allocations() if non_expandable else nullcontext(),
         tp.graph_capture(context),
         pp.graph_capture(context),
         dp.graph_capture(context),
     ):
+
+        # Breakable capture can leave eager sparse MLA writes queued on its
+        # stream. A first serving replay can use the partials before IndexPool
+        # asks for a scratch view on the resumed stream.
+        if resume_stream is not None and resume_stream != context.stream:
+            after_capture.callback(resume_stream.wait_stream, context.stream)
         yield context
 
 

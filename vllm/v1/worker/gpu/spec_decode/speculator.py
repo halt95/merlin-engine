@@ -316,6 +316,12 @@ class DraftModelSpeculator(BaseSpeculator):
         for layer_name in self.draft_attn_layer_names:
             all_attn_layers[layer_name].is_draft_layer = True
 
+
+        from vllm.merlin import draft_head_gemm
+
+        if draft_head_gemm.is_enabled():
+            self.draft_head_gemm = draft_head_gemm.build_for_speculator(self)
+
         target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
         draft_supports_mm = supports_multimodal_embeddings(self.model)
         self.supports_mm_inputs = target_supports_mm and draft_supports_mm
@@ -569,6 +575,15 @@ class DraftModelSpeculator(BaseSpeculator):
     def compute_draft_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int
     ) -> torch.Tensor:
+
+        if getattr(self, "four_card_head", None) is not None:
+            rows = self.four_card_head.exchange_rows(hidden_states.shape[0])
+            if rows is not None:
+                return self.four_card_head.last_stage_logits(
+                    self.model.lm_head, self.model.logits_processor, hidden_states, rows
+                )
+        if getattr(self, "draft_head_gemm", None) is not None:
+            return self.draft_head_gemm(hidden_states)
         return self.model.compute_logits(hidden_states)
 
     def get_draft_top_tokens(

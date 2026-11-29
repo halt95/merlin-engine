@@ -31,8 +31,7 @@ def fused_router_requested(environ: Mapping[str, str] | None = None) -> bool:
     raise ValueError(f"MERLIN_HY4_FUSED_ROUTER must be 0 or 1 (got {raw!r})")
 
 
-# Measured 2026-11-20 on sm_86: fused 8.3 vs 29.3 us at M1, 34.0 vs
-# 41.3 at M32, slower than stock at M64; the GEMV serves M <= 32 only.
+# The GEMV serves M <= 32 only.
 MAX_ROWS = 32
 
 

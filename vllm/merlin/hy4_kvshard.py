@@ -269,8 +269,8 @@ class Hy4ReplicatedKVImplMixin:
     all-gather, no combine, local heads, ordinary TP sink. ``AttentionImplBase.
     __new__`` set ``dcp_world_size`` from the global config; this resets it
     *before* the base ``__init__`` runs, so ``MLAAttention`` builds no
-    ``MLADCPManager`` (``mla_attention.py:695``) and ``get_kv_cache_spec`` (hook
-    ``hy4-kvshard``) emits ``dcp_sharded=False``. The SWA group's sparse-MLA
+    ``MLADCPManager`` (``mla_attention.py:695``) and ``get_kv_cache_spec`` (the Hy4
+    KV-shard hook) emits ``dcp_sharded=False``. The SWA group's sparse-MLA
     metadata builder follows the spec (hook in ``sparse_mla_attention.py``)."""
 
     kv_dcp_replicated = True
@@ -610,6 +610,9 @@ def sharded_select_groups(
     layout: Hy4ShardLayout,
     budget: int,
     all_gather: AllGather | None = None,
+    *,
+    inplace: bool = False,
+    use_reserved: bool = True,
 ) -> torch.Tensor:
     """IndexPool group selection with the pool sharded over DCP.
 
@@ -623,12 +626,20 @@ def sharded_select_groups(
     """
     # MERLIN_HY4_INDEXER_SELECT=1: the same
     # selection with the glue around topk/sort fused (bitwise; hy4_group_select)
+    # Only private scratch may mutate.
+    if inplace and not (_SELECT_FUSED and logits_local.is_cuda):
+        raise ValueError("In-place IndexPool selection requires the fused CUDA path")
     if _SELECT_FUSED and logits_local.is_cuda:
         from vllm.merlin import hy4_group_select as fused
 
         if not layout.sharded:
-            return fused.sorted_select(logits_local, upper, layout, budget)
-        packed = fused.local_candidates(logits_local, upper, layout, budget)
+            return fused.sorted_select(
+                logits_local, upper, layout, budget, use_reserved=use_reserved
+            )
+        packed = fused.local_candidates(
+            logits_local, upper, layout, budget, inplace=inplace,
+            use_reserved=use_reserved,
+        )
         gather = all_gather if all_gather is not None else dcp_all_gather()
         return fused.merge_candidates(gather(packed), budget)
     if not layout.sharded:

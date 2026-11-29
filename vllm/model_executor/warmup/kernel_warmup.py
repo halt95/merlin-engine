@@ -177,6 +177,9 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             zeroer.warmup(worker.model_runner.kv_cache_config.num_blocks)
 
     enable_jit_warmup = worker.vllm_config.kernel_config.enable_jit_warmup
+
+    if envs.MERLIN_PREFILL_JIT_WARMUP and not enable_jit_warmup:
+        raise ValueError("MERLIN_PREFILL_JIT_WARMUP requires enable_jit_warmup")
     if enable_jit_warmup:
         logger.info("JIT kernel warmup starting.")
         jit_warmup_start = time.perf_counter()
@@ -184,6 +187,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             registry = (
                 worker.model_runner.jit_warmup_registry  # type: ignore[attr-defined]
             )
+
+            if envs.MERLIN_PREFILL_JIT_WARMUP:
+                from vllm.merlin.prefill_jit import register_prefill_warmups
+
+                with registry.activate():
+                    register_prefill_warmups(worker)
             registry.warmup()
         except Exception:
             logger.exception(
@@ -260,7 +269,11 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     # resolve every CUDA Graph bucket before capture begins.
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
-    if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
+    from vllm.merlin.inkling2_pcie_ipc import (
+        pcie_ipc_ar_enabled,
+    )
+
+    if pcie_ipc_ar_enabled(worker.vllm_config):
         from vllm.distributed.device_communicators import (
             flashinfer_pcie_ipc_all_reduce,
         )

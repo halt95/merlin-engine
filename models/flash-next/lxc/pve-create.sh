@@ -16,8 +16,8 @@
 #
 # Variables: CTID (required), TEMPLATE (debian-13-standard, downloaded if absent), STORAGE (rootfs storage, local-lvm),
 # ROOTFS_GB (32), CORES (12), MEMORY_MB (98304 = 96 GB, the qualified allocation: host RAM holds the ~48 GiB FP8 n-gram
-# table (ordinary memory) and ~4.2 GiB of pinned embedding tables; measured resident floor ~69 GiB, the rest is
-# reclaimable page cache),
+# table (ordinary memory) and ~4.2 GiB of pinned embedding tables; resident floor ~69 GiB from an earlier release's
+# capped-host check, the rest is reclaimable page cache),
 # BRIDGE (vmbr0), MODELS (host directory holding Qwen3.8-Flash-Next-W4A16-Merlin/; mounted at /models),
 # CACHE (host directory for the compile cache; mounted at /cache), NVIDIA_DEVS (the /dev/nvidia* nodes to pass).
 # The NVIDIA kernel module runs on the host; only its userspace goes inside (provision.sh).

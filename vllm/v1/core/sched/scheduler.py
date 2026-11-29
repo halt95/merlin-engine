@@ -432,6 +432,14 @@ class Scheduler(SchedulerInterface):
                 vllm_config.speculative_config
             ),
         )
+        # The tier's chunk grid (tier on only)
+        from vllm.merlin.hy4_kv_tier import configure_chunk_grid
+        from vllm.merlin.kv_host_tier import is_active as _kv_tier_active
+
+        configure_chunk_grid(
+            self.kv_cache_manager.coordinator, self.scheduler_config,
+            tier_active=_kv_tier_active(vllm_config),
+        )
         # see
         # MambaManager.publish_decode_checkpoints.
         if (
@@ -539,6 +547,10 @@ class Scheduler(SchedulerInterface):
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
         )
+        # Refuse the known nonconverging combination.
+        from vllm.merlin.qwen4_contract import check_prefill_lookahead
+
+        check_prefill_lookahead(self.num_prefill_lookahead, self.need_mamba_block_aligned_split)
         # TODO: Support models with multiple Mamba specs that require different
         # prefill checkpoint alignments instead of selecting the first one.
         self.mamba_prefill_checkpoint_alignment = next(
@@ -1206,6 +1218,11 @@ class Scheduler(SchedulerInterface):
                         # The request can be scheduled.
                         break
 
+                    # A preservation wait is not a capacity
+                    # failure. Leave the request running and let the connector's
+                    # idle tick copy.
+                    if self.kv_cache_manager.last_alloc_demotion_wait:
+                        break
                     if (
                         self.connector is not None
                         and self.connector.has_pending_block_frees()
@@ -2778,6 +2795,8 @@ class Scheduler(SchedulerInterface):
         session.num_prompt_tokens = len(session.prompt_token_ids)
         session.arrival_time = update.arrival_time
         session.sampling_params = update.sampling_params
+
+        session.skip_reading_prefix_cache = session.get_skip_reading_prefix_cache()
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1

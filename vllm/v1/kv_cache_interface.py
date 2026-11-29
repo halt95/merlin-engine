@@ -908,6 +908,11 @@ class SlidingWindowSpec(AttentionSpec):
     # of the sequence, and thus needs to delay freeing/caching of blocks.
     extra_retained_tokens: int = 0
 
+    # Inkling2 only: (concurrent batches, rollback tokens, lookahead slots).
+    # None retains ordinary SWA allocation. The worker still needs a
+    # position-indexed block table, including null entries.
+    sconv_tail: tuple[int, int, int] | None = None
+
     @property
     def num_retained_tokens(self) -> int:
         """Tokens below a request's first scheduled position that must stay
@@ -930,6 +935,17 @@ class SlidingWindowSpec(AttentionSpec):
         `max_in_flight_tokens` is the max tokens scheduled but not yet settled
         (one batch per concurrent step); see `VllmConfig.max_in_flight_tokens`.
         """
+
+        if self.sconv_tail is not None:
+            steps, rollback, lookahead = self.sconv_tail
+            history = self.num_retained_tokens
+            # One settled tail plus each in-flight step's possible rollback
+            # tail; three independently aligned prefix boundaries.
+            tails = (steps + 1) * (
+                cdiv(history + rollback + lookahead, self.block_size) + 1
+            )
+            boundaries = 3 * cdiv(history, self.block_size)
+            return min(cdiv(max_model_len, self.block_size) + 1, tails + boundaries)
         # During chunked prefill, we hold KV for the last `sliding_window-1`
         # computed tokens plus the in-flight tokens (frees happen on the
         # processed-token basis); never more than `max_model_len`. An additional

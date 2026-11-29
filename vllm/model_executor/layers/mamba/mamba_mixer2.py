@@ -633,6 +633,12 @@ class MambaMixer2(MambaBase, PluggableLayer):
         """Run a minimal SSD forward pass to trigger Triton autotuning
         while GPU memory is still plentiful (before SSM cache allocation).
         """
+
+        from vllm import envs
+
+        if envs.MERLIN_PREFILL_JIT_WARMUP:
+            # Registered after cache binding; profile runs only measure memory.
+            return
         if self._ssd_kernels_warmed_up:
             return
         self._ssd_kernels_warmed_up = True

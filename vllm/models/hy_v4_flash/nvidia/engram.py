@@ -20,6 +20,8 @@ import weakref
 import torch
 from torch import nn
 
+# Pack copies, keep each norm unchanged.
+from vllm.merlin.hy4_copy_reuse import engram_queries
 from vllm.models.hy_v4_flash.hashing import head_range
 
 # Exact-size pinned host tables. torch's pinned
@@ -262,18 +264,44 @@ class FlashEngram(nn.Module):
         rank=0,
         cpu_offload=True,
         dummy_dtype=None,
+        disk_table=None,
+        max_tokens=0,
     ):
         super().__init__()
         index = layout.layer_ids.index(layer_id)
         sizes = [size for order in layout.primes[index] for size in order]
-        self.multi_head_embedding = FlashEmbedding(
-            sizes,
-            layout.head_dim,
-            tp_size=tp_size,
-            rank=rank,
-            cpu_offload=cpu_offload,
-            dtype=dummy_dtype,
+        if disk_table is None:
+            self.multi_head_embedding = FlashEmbedding(
+                sizes,
+                layout.head_dim,
+                tp_size=tp_size,
+                rank=rank,
+                cpu_offload=cpu_offload,
+                dtype=dummy_dtype,
+            )
+        else:
+            from .engram_file import FlashDiskEmbedding
+
+            self.multi_head_embedding = FlashDiskEmbedding(
+                sizes, layout.head_dim, table=disk_table, tp_size=tp_size, rank=rank
+            )
+        # Both flags frozen here (before any
+        # capture); the helper module is imported and used only when one is on.
+        from vllm.merlin.envs import read_registered
+
+        # Frozen before graph capture.
+        self.pack_query_channels = bool(read_registered("MERLIN_HY4_ENGRAM_QUERY_PACK"))
+        self.fuse_engram_epilogue = bool(
+            read_registered("MERLIN_HY4_ENGRAM_EPILOGUE")
         )
+        self.fuse_engram_lookup_norm = bool(
+            read_registered("MERLIN_HY4_ENGRAM_LOOKUP_NORM")
+        )
+        self._residual_fusion = None
+        if self.fuse_engram_epilogue or self.fuse_engram_lookup_norm:
+            from vllm.merlin import hy4_residual_fusion
+
+            self._residual_fusion = hy4_residual_fusion
         self.hidden_size = config.hidden_size
         self.hc_mult = config.hc_mult
         self.rank = rank
@@ -306,6 +334,10 @@ class FlashEngram(nn.Module):
         for projection in [self.value_proj, *self.key_projs]:
             projection.weight.weight_loader = self._load_projection
             projection.bias.weight_loader = self._load_bias
+        if disk_table is not None:
+            self.multi_head_embedding.initialize_pull(
+                max_tokens, self.value_proj.weight.device
+            )
 
     def _load_projection(self, parameter, value):
         if value.shape != (self.hidden_size, self.total_width):
@@ -323,6 +355,8 @@ class FlashEngram(nn.Module):
         return tensor_model_parallel_all_reduce(value)
 
     def forward(self, hidden, hashes):
+        if self._residual_fusion is not None:
+            return self._forward_fused(hidden, hashes)
         rows = self.multi_head_embedding(hashes)
         eps = torch.finfo(torch.float32).eps
         gamma = torch.stack(
@@ -330,12 +364,14 @@ class FlashEngram(nn.Module):
         ).float()
         x = rows * (rows.square().mean(-1, keepdim=True) + eps).rsqrt() * gamma
         x = x.to(hidden.dtype).flatten(1)
+        # One pack replaces four norm copies.
+        queries = engram_queries(hidden, enabled=self.pack_query_channels)
         gates = []
         for channel in range(self.hc_mult):
             key = self._reduce(self.key_projs[channel](x))
             gate = (
                 self.norm_key[channel](key)
-                * self.norm_query[channel](hidden[:, channel])
+                * self.norm_query[channel](queries[channel])
             ).sum(-1) * self.hidden_size**-0.5
             gates.append((gate.abs().clamp_min(1e-6).sqrt() * gate.sign()).sigmoid())
         gate = torch.stack(gates, dim=1)
@@ -350,3 +386,118 @@ class FlashEngram(nn.Module):
             hidden.dtype
         )
         return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
+
+    # MERLIN_HY4_ENGRAM_EARLY=1 (a non-first PP
+    # stage, vllm/merlin/hy4_engram_early.py). ``forward`` is ``finish`` applied
+    # to ``prepare``: the same operations on the same operands. ``prepare`` reads
+    # tokens only (table rows, key/value projections, their TP sums, the key norm
+    # and the value signal), so the stage runs it while it waits for the previous
+    # stage; ``finish`` is the part that needs the hidden state.
+    def prepare(self, hashes, dtype):
+        """Token-only half: ``([hc_mult] normed keys, FP32 signal)``.
+
+        With an Engram residual-fusion word on, the second result is the FP32
+        value before its norm (the fused merge takes that), same shape."""
+        if self._residual_fusion is not None:
+            return self._prepare_fused(hashes, dtype)
+        rows = self.multi_head_embedding(hashes)
+        eps = torch.finfo(torch.float32).eps
+        gamma = torch.stack(
+            [norm.weight for norm in self.lookup_per_head_norms]
+        ).float()
+        x = rows * (rows.square().mean(-1, keepdim=True) + eps).rsqrt() * gamma
+        x = x.to(dtype).flatten(1)
+        keys = [
+            self.norm_key[channel](self._reduce(self.key_projs[channel](x)))
+            for channel in range(self.hc_mult)
+        ]
+        value = self._reduce(self.value_proj(x)).float()
+        signal = (
+            self.unified_pre_gamma.float()
+            * value
+            * (value.square().mean(-1, keepdim=True) + eps).rsqrt()
+        )
+        return keys, signal
+
+    def finish(self, hidden, hashes, keys, signal):
+        """Hidden-state half; ``keys``/``signal`` are ``prepare``'s results."""
+        if self._residual_fusion is not None:
+            return self._finish_fused(hidden, hashes, keys, signal)
+        queries = engram_queries(hidden, enabled=self.pack_query_channels)
+        gates = []
+        for channel in range(self.hc_mult):
+            gate = (
+                keys[channel] * self.norm_query[channel](queries[channel])
+            ).sum(-1) * self.hidden_size**-0.5
+            gates.append((gate.abs().clamp_min(1e-6).sqrt() * gate.sign()).sigmoid())
+        gate = torch.stack(gates, dim=1)
+        scales = torch.stack(list(self.unified_per_hc_scales)).float()
+        result = ((gate.float().unsqueeze(-1) + scales) * signal.unsqueeze(1)).to(
+            hidden.dtype
+        )
+        return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
+
+    def _prepare_fused(self, hashes, dtype):
+        """``prepare`` on the ``_forward_fused`` operators: normed keys, value."""
+        residual_fusion = self._residual_fusion
+        rows = self.multi_head_embedding(hashes)
+        gamma = torch.stack(
+            [norm.weight for norm in self.lookup_per_head_norms]
+        ).float()
+        x = residual_fusion.lookup_norm(
+            rows, gamma, dtype, enabled=self.fuse_engram_lookup_norm
+        ).flatten(1)
+        keys = [
+            self.norm_key[channel](self._reduce(self.key_projs[channel](x)))
+            for channel in range(self.hc_mult)
+        ]
+        return keys, self._reduce(self.value_proj(x)).float()
+
+    def _finish_fused(self, hidden, hashes, keys, value):
+        """``finish`` on the ``_forward_fused`` operators."""
+        residual_fusion = self._residual_fusion
+        queries = engram_queries(hidden, enabled=self.pack_query_channels)
+        gates = []
+        for channel in range(self.hc_mult):
+            gate = (
+                keys[channel] * self.norm_query[channel](queries[channel])
+            ).sum(-1) * self.hidden_size**-0.5
+            gates.append(residual_fusion.engram_gate(
+                gate, enabled=self.fuse_engram_epilogue
+            ))
+        gate = torch.stack(gates, dim=1)
+        scales = torch.stack(list(self.unified_per_hc_scales)).float()
+        return residual_fusion.engram_merge(
+            hidden, gate, value, self.unified_pre_gamma, scales, hashes,
+            enabled=self.fuse_engram_epilogue,
+        )
+
+    def _forward_fused(self, hidden, hashes):
+        """at least one Engram flag is on."""
+        residual_fusion = self._residual_fusion
+        rows = self.multi_head_embedding(hashes)
+        gamma = torch.stack(
+            [norm.weight for norm in self.lookup_per_head_norms]
+        ).float()
+        x = residual_fusion.lookup_norm(
+            rows, gamma, hidden.dtype, enabled=self.fuse_engram_lookup_norm
+        ).flatten(1)
+        # One pack replaces four norm copies.
+        queries = engram_queries(hidden, enabled=self.pack_query_channels)
+        gates = []
+        for channel in range(self.hc_mult):
+            key = self._reduce(self.key_projs[channel](x))
+            gate = (
+                self.norm_key[channel](key)
+                * self.norm_query[channel](queries[channel])
+            ).sum(-1) * self.hidden_size**-0.5
+            gates.append(residual_fusion.engram_gate(
+                gate, enabled=self.fuse_engram_epilogue
+            ))
+        gate = torch.stack(gates, dim=1)
+        value = self._reduce(self.value_proj(x)).float()
+        scales = torch.stack(list(self.unified_per_hc_scales)).float()
+        return residual_fusion.engram_merge(
+            hidden, gate, value, self.unified_pre_gamma, scales, hashes,
+            enabled=self.fuse_engram_epilogue,
+        )

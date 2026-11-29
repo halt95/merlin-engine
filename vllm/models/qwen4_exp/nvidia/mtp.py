@@ -227,6 +227,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = getattr(config, "mtp_num_hidden_layers", 1)
+        # Explicit checkpoint types must match this implementation.
+        from vllm.merlin.qwen4_contract import check_mtp_layer_types
+
+        check_mtp_layer_types(config, ("qwen_sparse_attention", "indexed_attention", "full_attention"))
 
         self.hidden_size = config.hidden_size
         self.hc_count = config.hc_count

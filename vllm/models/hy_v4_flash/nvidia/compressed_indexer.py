@@ -26,12 +26,22 @@ from torch import nn
 from vllm import envs
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.merlin import hy4_chain_fuse as _chain_fuse
+# Share an exact upcast, not a GEMM.
+from vllm.merlin.hy4_copy_reuse import pool_projections
+from vllm.merlin.hy4_group_select import (
+    candidate_rows_for,
+    reserve_candidate_workspace,
+    scoring_chunk_rows,
+    select_fused_requested,
+)
 from vllm.merlin.hy4_kvshard import (
     Hy4ShardLayout,
     local_group_slots,
     shard_pool_writes,
     sharded_select_groups,
 )
+from vllm.merlin.kv_host_tier import is_active as host_tier_active
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from .indexpool_cache import IndexPoolCache, IndexPoolMetadata
@@ -107,6 +117,10 @@ class FlashCompressedIndexer(nn.Module):
         rope_parameters=None,
     ):
         super().__init__()
+        # Frozen before graph capture.
+        from vllm.merlin.envs import read_registered
+
+        self.reuse_pool_cast = bool(read_registered("MERLIN_HY4_INDEXER_CAST_REUSE"))
         self.ratio = config.compressed_indexer_compress_ratio
         self.group_budget = config.compressed_indexer_group_topk - 1
         self.num_heads = config.compressed_indexer_num_attention_heads
@@ -128,6 +142,18 @@ class FlashCompressedIndexer(nn.Module):
         self.topk_indices_buffer = topk_indices_buffer
         self.max_model_len = vllm_config.model_config.max_model_len
         self.logits_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // 4
+
+        from vllm.merlin.envs import read_registered
+        from vllm.merlin.hy4_prefill_workspace import reserve
+
+        self.prefill_workspace = None
+        if read_registered("MERLIN_HY4_PREFILL_WORKSPACE"):
+            if read_registered("MERLIN_HY4_INDEXER_SELECT") != "1":
+                raise ValueError("Hy4 prefill workspace requires INDEXER_SELECT=1")
+            if vllm_config.parallel_config.enable_dbo:
+                raise ValueError("Hy4 prefill workspace requires serial execution")
+            # Shares MLA's boot-accounted scratch; no extra 64 MiB on this row.
+            self.prefill_workspace = reserve(topk_indices_buffer, self.logits_budget)
         for name, input_size, output_size in (
             ("query_projection", config.q_lora_rank, self.num_heads * INDEX_DIM),
             ("head_weight_projection", config.hidden_size, self.num_heads),
@@ -171,6 +197,32 @@ class FlashCompressedIndexer(nn.Module):
             raise ValueError("IndexPool shard layout has a different ratio")
         # None: the runtime DCP all-gather (tests inject a fake one).
         self.all_gather = all_gather
+        # MERLIN_HY4_DCP_IPC_INDEXER=1: the candidate
+        # gather on peer buffers (vllm/merlin/hy4_dcp_ipc.py), built here, before
+        # the KV profile and graph capture; off = stock.
+        self._hy4_ipc_gather = None
+        self._hy4_ipc_max_tokens = 0
+        from vllm.merlin.hy4_dcp_ipc import install_indexer
+
+        install_indexer(self, vllm_config, topk_indices_buffer.device)
+        # Reserve and bound scoring on tier boots only.
+        self._tier_active = topk_indices_buffer.is_cuda and host_tier_active(vllm_config)
+        self.candidate_rows = None
+        if (
+            self._tier_active
+            and self.layout.sharded
+            and select_fused_requested()
+        ):
+            self.candidate_rows = candidate_rows_for(
+                vllm_config.scheduler_config.max_num_seqs,
+                vllm_config.num_speculative_tokens,
+                vllm_config.compilation_config.cudagraph_capture_sizes,
+            )
+            reserve_candidate_workspace(
+                topk_indices_buffer.device,
+                self.candidate_rows,
+                self.layout.local_scoring_width(self.max_model_len),
+            )
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -219,8 +271,11 @@ class FlashCompressedIndexer(nn.Module):
             self.ratio,
         )
         if raw.shape[0]:
-            values = self.key_value_projection(raw.float())
-            gates = self.key_gate_projection(raw.float())
+            # Both linears only read raw.
+            values, gates = pool_projections(
+                raw, self.key_value_projection, self.key_gate_projection,
+                enabled=self.reuse_pool_cast,
+            )
             pooled = gated_pool(
                 values, gates, self.intra_group_ape, self.key_norm.weight, self.eps,
                 experimental=_INDEXER_FAST2,
@@ -232,9 +287,15 @@ class FlashCompressedIndexer(nn.Module):
                 )
             )
             # DCP: every rank pools (inputs are replicated); the owner writes.
-            local, active = shard_pool_writes(groups, group_live, self.layout)
-            slots = local_group_slots(km.block_table, group_owner, local, active)
-            write_index_pool(cache, slots, quant, scales)
+            if _chain_fuse.INDEXER:
+                _chain_fuse.pool_commit(
+                    cache, km.block_table, group_owner, groups, group_live,
+                    quant, scales, self.layout, hidden_states.shape[0],
+                )
+            else:
+                local, active = shard_pool_writes(groups, group_live, self.layout)
+                slots = local_group_slots(km.block_table, group_owner, local, active)
+                write_index_pool(cache, slots, quant, scales)
         write_tails(
             keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens
         )
@@ -255,11 +316,17 @@ class FlashCompressedIndexer(nn.Module):
         max_seq_len = self.max_model_len if full_graph else km.max_seq_len
         # Upstream width on DCP 1; the per-rank local width under DCP.
         width = self.layout.local_scoring_width(max_seq_len)
-        if self.logits_budget < width:
-            raise ValueError("IndexPool logits budget cannot hold a single scoring row")
-        # Chunk bounds depend only on tokens and width, equal on every DCP rank,
-        # so every rank issues the same all-gathers.
-        chunk = max(1, self.logits_budget // width)
+        # All ranks share the row bound and width, hence the same collectives.
+        # Bound prefill too: reserving only decode rows while allowing a full
+        # 1024-row mask here leaves the original 60 MiB OOM in place.
+        chunk = scoring_chunk_rows(
+            self.logits_budget, width, self.candidate_rows
+        )
+        # Gate the whole forward, not each logits
+        # chunk: a prefill stays stock even when one chunk fits the decode cap.
+        gather = self.all_gather
+        if self._hy4_ipc_gather is not None and tokens <= self._hy4_ipc_max_tokens:
+            gather = self._hy4_ipc_gather
         for begin in range(0, tokens, chunk):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
@@ -267,6 +334,11 @@ class FlashCompressedIndexer(nn.Module):
                 local_bounds = self.layout.num_local_groups(bounds.long())
             else:
                 local_bounds = bounds
+
+            scratch = (
+                self.prefill_workspace.view(end - begin, width, full_graph=full_graph)
+                if self.prefill_workspace is not None else None
+            )
             logits = paged_mqa_logits(
                 quant_q[begin:end],
                 cache,
@@ -276,10 +348,20 @@ class FlashCompressedIndexer(nn.Module):
                 km.block_table,
                 width,
                 early_exit=_INDEXER_FAST,
+                out=scratch,
             )
+            if _chain_fuse.INDEXER and self.layout.sharded:
+                _chain_fuse.select_expand(
+                    logits, bounds, self.layout, self.group_budget, gather,
+                    logical[begin:end], live[begin:end], self.ratio,
+                    output[begin:end],
+                )
+                continue
             if self.layout.sharded:
                 recalled = sharded_select_groups(
-                    logits, bounds, self.layout, self.group_budget, self.all_gather
+                    logits, bounds, self.layout, self.group_budget, gather,
+                    inplace=scratch is not None,
+                    use_reserved=self.candidate_rows is not None,
                 )
             else:
                 recalled = select_groups(logits, bounds, self.group_budget)
@@ -291,4 +373,6 @@ class FlashCompressedIndexer(nn.Module):
                 fast=_INDEXER_FAST,
                 out=output[begin:end],
             )
+            if self._tier_active:
+                del logits, recalled
         return output

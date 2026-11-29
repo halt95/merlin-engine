@@ -3,6 +3,25 @@
 Release notes of the Flash-Next recipe, newest first. See the [README](README.md) for current serving status
 and [reference](docs/reference.md) for configuration and evidence boundaries.
 
+## Merlin 3.0.2.3
+
+The recipe runs on **vLLM 0.33.0**, as in 3.0.2.2; the recipe version stays 3.0.0. See the
+[engine changelog](../../docs/CHANGELOG.md#merlin-3023) for the full release. This recipe's results are in the
+[2026-11-27 bench card](benchmarks/2026-11-27/BENCH-CARD.md).
+
+- **Four cards no longer crash when 5 or 7 requests mix prefill and decode with MTP.** The four-card draft head unpads its
+  batch when a padded CUDA graph falls back to eager.
+- **`--spec dflash2` boots on `fn-quad-3090` again;** the row's two four-card draft-head switches now apply under MTP only.
+  DFlash2 booted with the shipped profile and no KV byte override to an 815,203-token pool; its decode speed was not
+  measured on this release.
+- **`fn-quad-3090` turns on the four-card draft head** (`VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1`,
+  `VLLM_MERLIN_DRAFT_HEAD_KERNEL=1`; `=0` turns either off): the same tokens, unchanged draft acceptance and the same
+  924,993-token pool. Measured on 4 x 24 GB, thinking on: 178 / 196 / 204 tok/s at 4K / 131K / 262K.
+- **The sm_80 rows (A30, A100) default to FP8 KV**; their pools are engine-fit estimates, not measured on those cards.
+- **New untested rows:** four 48 GB Ada cards (`fn-4x48g-tp4-sm89`) and other 48 GB Ada layouts. No 48 GB row has run on hardware.
+- **Known limits:** eight agents thinking on read 606 tok/s on one run, below 3.0.2.1's 624 to 697 tok/s (not repeated, so
+  not resolved); the 24 GB GSM8K-200 and the thinking-off eight-agent cell are carried from 3.0.2.1.
+
 ## Merlin 3.0.2.2
 
 The recipe runs on **vLLM 0.33.0**, as in 3.0.2.1; the recipe version stays 3.0.0. See the

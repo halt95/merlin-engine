@@ -25,6 +25,16 @@ and the top-k / sort inputs are the same values in the same contiguous [T, W]
 layout as the reference, so torch returns the same results. GPU test:
 tests/merlin/test_hy4_group_select_gpu.py in the development tree (torch.equal
 against the reference).
+
+``MERLIN_HY4_SELECT_TOPK_UNSORTED=1`` takes the merge ``topk``
+unsorted. Its (value, pick) pairs are consumed elementwise by ``pick`` (a group
+id, or the sentinel where the value is -inf) and the result is then sorted by
+group id, so the order ``topk`` returns them in cannot reach the output; only the
+selected set can, and that is chosen before any sort. Saves the value radix sort
+of that top-k (one per sparse layer per step). The first ``topk`` stays sorted:
+its order feeds the second selection, where ties at the cut could depend on it.
+Default off. That the CUDA ``topk`` selects the same set either way is a GPU
+test (``torch.equal`` of ``merge_candidates`` with the word off and on).
 """
 
 from __future__ import annotations
@@ -37,11 +47,81 @@ ENV = "MERLIN_HY4_INDEXER_SELECT"
 SENTINEL = torch.iinfo(torch.int32).max
 
 
+def topk_unsorted_requested() -> bool:
+    """MERLIN_HY4_SELECT_TOPK_UNSORTED, read through vllm.envs (strict 0/1)."""
+    import vllm.envs as envs
+
+    return bool(envs.MERLIN_HY4_SELECT_TOPK_UNSORTED)
+
+
+_TOPK_UNSORTED: bool | None = None  # read once, at the first merge (before capture)
+
+
+def merge_topk_sorted() -> bool:
+    global _TOPK_UNSORTED
+    if _TOPK_UNSORTED is None:
+        _TOPK_UNSORTED = topk_unsorted_requested()
+    return not _TOPK_UNSORTED
+
+
 def select_fused_requested(environ=None) -> bool:
     raw = ((os.environ if environ is None else environ).get(ENV, "") or "").strip()
     if raw not in ("", "0", "1"):
         raise ValueError(f"{ENV} must be 0 or 1 (got {raw!r})")
     return raw == "1"
+
+
+# Shared by serial indexer calls on one device/stream. The mask is dead after
+# local top-k; it never aliases the packed candidates or the final indices.
+_CANDIDATE_WORKSPACE = {}
+
+
+def candidate_rows_for(seqs, spec_tokens, captures=()):
+    """Cover every decode row, including graph padding, before KV allocation.
+
+    Prefill uses the same row bound for scoring/selection only. Its projection
+    GEMMs, quantization and model prefill chunks retain their original shapes.
+    """
+    return max(1, seqs * (spec_tokens + 1), max(captures or (), default=0))
+
+
+def scoring_chunk_rows(logits_budget, width, candidate_rows=None):
+    if width <= 0 or logits_budget < width:
+        raise ValueError("IndexPool logits budget cannot hold a single scoring row")
+    rows = logits_budget // width
+    return rows if candidate_rows is None else min(rows, candidate_rows)
+
+
+class CandidateWorkspace:
+    def __init__(self, device, rows, width):
+        self.scores = torch.empty(rows * width, dtype=torch.float32, device=device)
+
+    def view(self, rows, width):
+        need = rows * width
+        if need > self.scores.numel():
+            raise RuntimeError("Hy4 candidates exceed the startup reservation")
+        return self.scores[:need].view(rows, width)
+
+
+def reserve_candidate_workspace(device, rows, width):
+    """Reserve once at model construction; serving only takes contiguous views."""
+    device = torch.device(device)
+    key = (device.type, device.index)
+    need = rows * width
+    have = _CANDIDATE_WORKSPACE.get(key)
+    if have is None or have.scores.numel() < need:
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Hy4 candidates must be reserved before capture")
+        _CANDIDATE_WORKSPACE[key] = CandidateWorkspace(device, rows, width)
+
+
+def _candidate_scores(device, rows, width, *, use_reserved=True):
+    device = torch.device(device)
+    have = _CANDIDATE_WORKSPACE.get((device.type, device.index)) if use_reserved else None
+    if have is None:
+        # Standalone kernel tests and callers outside the configured engine.
+        return torch.empty((rows, width), dtype=torch.float32, device=device)
+    return have.view(rows, width)
 
 
 def _layout_args(layout):
@@ -50,7 +130,9 @@ def _layout_args(layout):
             int(layout.dcp_rank))
 
 
-def local_candidates(logits_local, upper, layout, budget):
+def local_candidates(
+    logits_local, upper, layout, budget, *, inplace=False, use_reserved=True
+):
     """``local_group_candidates`` (packed [T, budget, 2] fp32), fused."""
     from vllm.merlin import hy4_group_select_kernels as K
 
@@ -59,7 +141,13 @@ def local_candidates(logits_local, upper, layout, budget):
     if logits_local.stride(1) != 1:
         logits_local = logits_local.contiguous()
     sharded, unit, size, rank = _layout_args(layout)
-    scores = torch.empty((t, w), dtype=torch.float32, device=logits_local.device)
+    # Pointwise mask permits aliasing;
+    # the caller owns these logits exclusively and never reads them again.
+    if inplace and (logits_local.dtype != torch.float32 or not logits_local.is_contiguous()):
+        raise ValueError("In-place IndexPool mask requires contiguous FP32 scratch")
+    scores = logits_local if inplace else _candidate_scores(
+        logits_local.device, t, w, use_reserved=use_reserved
+    )
     if t and w:
         K.mask(logits_local, upper, scores, sharded, unit, size, rank)
     count = min(budget, w)
@@ -80,7 +168,8 @@ def merge_candidates(gathered, budget):
     if t and n * k:
         K.merge(gathered, s, g)
     count = min(budget, n * k)
-    values, pick = s.topk(count, dim=-1)
+    # Sorted only by default; pick + sort below erase this order.
+    values, pick = s.topk(count, dim=-1, sorted=merge_topk_sorted())
     chosen = torch.empty((t, count), dtype=torch.int32, device=gathered.device)
     if t and count:
         K.pick(values, pick, g, chosen)
@@ -91,6 +180,7 @@ def merge_candidates(gathered, budget):
     return out
 
 
-def sorted_select(logits, upper, layout, budget):
+def sorted_select(logits, upper, layout, budget, *, use_reserved=True):
     """``_sorted_select`` (no DCP): one rank's candidates, merged."""
-    return merge_candidates(local_candidates(logits, upper, layout, budget)[None], budget)
+    packed = local_candidates(logits, upper, layout, budget, use_reserved=use_reserved)
+    return merge_candidates(packed[None], budget)

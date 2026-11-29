@@ -168,6 +168,18 @@ class RejectionSampler:
         *,
         watermark_key: int | None = None,
     ):
+
+        self.ink_coupled = (
+            envs.MERLIN_INKLING2_DRAFT in ("coupled", "lookup", "all")
+            and getattr(getattr(spec_config.draft_model_config, "hf_config", None),
+                        "model_type", None) == "inkling2_dspark"
+        )
+        if self.ink_coupled and (watermark_key is not None
+                                or spec_config.rejection_sample_method != "standard"
+                                or envs.VLLM_SPEC_STEP_KEYED_RNG):
+            raise ValueError(
+                "Inkling2 draft policy: requires standard mode, no watermark or step RNG"
+            )
         self.sampler = sampler
         self.watermark_key = watermark_key
         if watermark_key is not None:
@@ -306,6 +318,16 @@ class RejectionSampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
         )
+        # Processors and grammar run before coupling.
+        if self.ink_coupled:
+            from vllm.merlin.inkling2_draft_kernels import coupled_verify
+
+            sampled, num_sampled = coupled_verify(
+                processed_logits, verify_draft_sampled, cu_num_logits, pos,
+                expanded_idx_mapping, self.sampler.sampling_states.temperature.gpu,
+                self.sampler.sampling_states.seeds.gpu, self.num_speculative_steps,
+                self.sampler.use_fp64_gumbel)
+            return processed_logits, sampled, num_sampled
         # Host flags for this chunk,
         # derived from the mirrors resolved in __init__.
         all_greedy, skip_masked_vocab_blocks = spec_verify_batch_flags(

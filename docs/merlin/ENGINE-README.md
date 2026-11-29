@@ -1,7 +1,7 @@
 <!-- Modified by the Merlin project from the upstream vLLM README; see NOTICE. -->
 # Merlin engine
 
-Merlin is a vLLM fork tuned for NVIDIA Ampere and Ada (**sm_80, sm_86 and sm_89**) GPUs, with model recipes for the seven checkpoints below. **Merlin 3.0.2.2 is built on vLLM 0.33.0.** It combines the engine, launchers, checkpoint checksums and installation tooling in one repository. Model weights stay on Hugging Face.
+Merlin is a vLLM fork tuned for NVIDIA Ampere and Ada (**sm_80, sm_86 and sm_89**) GPUs, with model recipes for the seven checkpoints below, plus the Hy4 Flash and Inkling 2 Mini lanes. **Merlin 3.0.2.3 is built on vLLM 0.33.0.** It combines the engine, launchers, checkpoint checksums and installation tooling in one repository. Model weights stay on Hugging Face.
 
 The fork carries the sm_86 FP8 QSA attention reader, host-memory PLE embedding offload, RecoverSSM, prefix-cache retention, persistent top-k and guard telemetry. It serves an OpenAI-compatible API with vision, reasoning and tool calling. See the [upstream vLLM README](https://github.com/vllm-project/vllm/blob/v0.33.0/README.md) and [vLLM documentation](https://docs.vllm.ai/); Merlin changes are described in [CHANGELOG.md](../CHANGELOG.md) and [NOTICE](../../NOTICE).
 
@@ -14,21 +14,23 @@ The [models/ index](../../models/README.md) leads to each recipe's launchers, re
 | [Flash-Next](../../models/flash-next/README.md) | 3.0.0 | [Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Qwen3.8-Flash-Next-W4A16-Merlin) | 4× RTX 3090, TP2 × PP2 + EP |
 | [Swift1.5](../../models/swift1.5/README.md) | 3.0.0 | [Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin) | Same quad layout; tested on the reference host (Merlin 3.0.0 release bench card) |
 | [Swift1.5-Huihui](../../models/swift1.5-huihui/README.md) | 3.0.0 | [Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin) | Same quad layout; tested on the reference host (Merlin 3.0.0 release bench card) |
-| [Qwen3.8-27B](../../models/qwen38-27b/README.md) | 3.0.0 | [Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/Qwen3.8-27B-W4A16-Merlin) | 2× RTX 3090 TP2 or 4× RTX 3090 TP4 |
+| [Qwen3.8-27B](../../models/qwen38-27b/README.md) | 3.0.0 | [Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/Qwen3.8-27B-W4A16-Merlin) | 1× RTX 3090 TP1, 2× TP2 or 4× TP4 |
 | [ThinkingCap](../../models/thinkingcap/README.md) | 3.0.0 | [ThinkingCap-Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin) | Profile of the 27B recipe; separate weight licence |
 | [Nemotron 3.5 Super VL](../../models/nemotron-super-vl/README.md) | 3.0.0 | [Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin](https://huggingface.co/halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin) | 4× RTX 3090 |
 | [Ornith 1.5](../../models/ornith1.5/README.md) | 3.0.0 | [Ornith-1.5-122B-A10B-W4A16-Merlin](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) | 4× RTX 3090, with or without P2P |
+| [Hy4 Flash](../../models/hy4flash/README.md) | none | [Hy4-flash-W4A16-Merlin](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) | 4× RTX 3090 (testing); 8× RTX 3090 and 4× or 8× 48 GB Ada untested; `./setup.sh --model hy4flash` |
+| [Inkling 2 Mini](../../models/inkling2-mini/README.md) | none | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (official checkpoint) | 1, 2 or 4× RTX 3090 (experimental, testing); `./setup.sh --model inkling2-mini` |
 
-Recipe versions stay at 3.0.0 in Merlin 3.0.2.2 (the VERSION files are unchanged); the recipe changes are in the
-[changelog](../CHANGELOG.md). The previous public release is Merlin 3.0.2.
+Recipe versions stay at 3.0.0 in Merlin 3.0.2.3 (the VERSION files are unchanged); the recipe changes are in the
+[changelog](../CHANGELOG.md). The previous public release is Merlin 3.0.2.2.
 
 ## Install and serve
 
-Use Linux x86-64 with glibc 2.38 or newer (Ubuntu 24.04, Debian 13, RHEL 10 or newer; the release wheel's `_C_stable_libtorch.abi3.so` needs GLIBC_2.38), a CUDA 13.x NVIDIA driver (R580 or later), Python 3.13 with venv support and headers, and uv. The engine installs from the prebuilt release wheel (sm_80, sm_86 and sm_89); building it from source instead needs C/C++ and Rust build tools and the prerequisites in [release/](../../release/README.md). For Flash-Next, plan for a 96 GB host-RAM allocation and at least 1 GiB of shared memory. The checkpoint is ~115 GiB; allow room for it plus caches, the build environment and any container image. Keep the GPUs free of other CUDA processes. The hardware matrix describes PCIe, BAR1 and P2P requirements.
+Use Linux x86-64 with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or newer; the release wheel's native libraries need at most GLIBC_2.34), a CUDA 13.x NVIDIA driver (R580 or later), Python 3.13 with venv support and headers, and uv. The engine installs from the prebuilt release wheel (sm_80, sm_86 and sm_89); building it from source instead needs C/C++ and Rust build tools and the prerequisites in [release/](../../release/README.md). For Flash-Next, plan for a 96 GB host-RAM allocation and at least 1 GiB of shared memory. The checkpoint is ~115 GiB; allow room for it plus caches, the build environment and any container image. Keep the GPUs free of other CUDA processes. The hardware matrix describes PCIe, BAR1 and P2P requirements.
 
 Reference host: NVIDIA driver 610.43.02 (reports CUDA 13.3). The release lock selects a matched CUDA 13.0 toolkit (nvcc, crt, nvvm, nvJitLink 13.0.88, cccl 13.0.85, runtime 13.0.96, the pair torch 2.14.0 cu130 ships with); the 3.0.0 release wheel (vLLM 0.32.0) was served on it by every recipe (2026-10-20); the 3.0.2 wheel was served on it on 2026-11-04 by Flash-Next, Qwen3.8-27B (1, 2 and 4 GPUs), Nemotron 3.5 Super VL and Ornith 1.5, each with a 262K request. Other CUDA 13.x drivers (R580 or later) are expected to work through CUDA minor-version compatibility, but are untested. See the [driver requirements](../../release/install-0.33.md).
 
-**Install status:** the shared 0.33 installer, engine wheel and FlashInfer 0.7.2.post1 tile tooling are integrated. The dependency lock (`release/requirements-0.33.lock`) is complete: 223 exact pins with artifact SHA-256 hashes, resolved with uv. A fresh install from the 3.0.0 release wheel was verified on the reference host and on a second host with 4× RTX 4090 (2026-10-20, about 1.5 minutes, no native build); a fresh-venv install of the 3.0.2 wheel and lock has not been done. The container image is not yet qualified. Historical recipe sections and bench cards describe vLLM 0.30 or 0.32; the Merlin 3.0.0 notes use the 2026-10-15 measurements.
+**Install status:** the shared 0.33 installer, engine wheel and FlashInfer 0.7.2.post1 tile tooling are integrated. The dependency lock (`release/requirements-0.33.lock`) is complete: 223 exact pins with artifact SHA-256 hashes, resolved with uv. A fresh install from the 3.0.0 release wheel was verified on the reference host and on a second host with 4× RTX 4090 (2026-10-20, about 1.5 minutes, no native build); fresh installs from the 3.0.2.1, 3.0.2.2 and 3.0.2.3 release wheels passed (the 3.0.2.3 one on a CPU-only host, 2026-11-28; see [release/README.md](../../release/README.md)); a GPU-host install of the 3.0.2.3 wheel is not done. The container image is not yet qualified. Historical recipe sections and bench cards describe vLLM 0.30 or 0.32; the Merlin 3.0.0 notes use the 2026-10-15 measurements.
 
 **Quick start** (one command: host checks, a few questions with recommended defaults, every download shown with its size, the prebuilt wheel in about 1.5 minutes, the checkpoint verified, the server started):
 
@@ -39,12 +41,12 @@ git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./s
 
 Ctrl+C stops the server; `./setup.sh` again starts it straight away with the saved answers; `git pull && ./setup.sh` updates the engine without re-downloading the model. `--yes --model 27b` answers nothing, `--dry-run` shows the plan, `--reconfigure` asks again; every option, the update flow, where things live and how to uninstall are in [docs/SETUP.md](../../docs/SETUP.md), and [docs/how-to-serve.md](../../docs/how-to-serve.md) walks through it end to end. Nothing is installed system-wide (uv and Python 3.13 live under `.merlin/`, the engine in `venv/`).
 
-**Manual route.** From the Merlin 3.0.2.2 checkout, install once with the shared [release/install-env.sh](../../release/install-env.sh), download a checkpoint, then serve it:
+**Manual route.** From the Merlin 3.0.2.3 checkout, install once with the shared [release/install-env.sh](../../release/install-env.sh), download a checkpoint, then serve it:
 
 ```bash
 # Run from the repository root.
-curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.2/vllm-0.33.0+merlin3.0.2.2.c56eeed392-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.2.c56eeed392-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh ./venv   # prebuilt engine for sm_80, sm_86 and sm_89, checked against release/merlin-wheel.sha256
+curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.3/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh ./venv   # prebuilt engine for sm_80, sm_86 and sm_89, checked against release/merlin-wheel.sha256
 # without MERLIN_WHEEL the installer compiles the engine instead (about 1.5 hours on 8 cores)
 
 # Download the checkpoint separately with the Hugging Face CLI.
@@ -56,7 +58,7 @@ python3 merlin_cli.py serve /path/to/flash-next          # identifies the checkp
 python3 merlin_cli.py serve /path/to/flash-next --dry-run   # show the resolved cards, environment and vllm command first
 ```
 
-`merlin serve` works for every checkpoint (Flash-Next, Swift1.5, Swift1.5-Huihui, 27B, ThinkingCap, Nemotron Super VL, Ornith 1.5): it reads `config.json` and the recipes' checksum lists to name the checkpoint (or take the name first: `merlin serve 27b /path/to/27b`), picks the largest **tested** layout that fits the GPUs it finds (a bigger host gets a card subset and a hint for the free cards; `--tp N`, `--profile ID`, `--instances N` and `GPUS=` narrow or multiply the choice), and starts the server through the one launcher, `tools/merlin/launch.py`. Every launcher knob (`PORT`, `HOST`, `KV_BYTES`, `MAX_PIXELS`, `RECOVERSSM`, `LPT`, `CHUNK`, `BLOCK_SIZE`, ...) is an environment variable, as before.
+`merlin serve` works for every checkpoint (Flash-Next, Swift1.5, Swift1.5-Huihui, 27B, ThinkingCap, Nemotron Super VL, Ornith 1.5, Inkling 2 Mini; Hy4 Flash starts with `./setup.sh --model hy4flash` or `tools/merlin/launch.py`): it reads `config.json` and the recipes' checksum lists to name the checkpoint (or take the name first: `merlin serve 27b /path/to/27b`), picks the largest **tested** layout that fits the GPUs it finds (a bigger host gets a card subset and a hint for the free cards; `--tp N`, `--profile ID`, `--instances N` and `GPUS=` narrow or multiply the choice), and starts the server through the one launcher, `tools/merlin/launch.py`. Every launcher knob (`PORT`, `HOST`, `KV_BYTES`, `MAX_PIXELS`, `RECOVERSSM`, `LPT`, `CHUNK`, `BLOCK_SIZE`, ...) is an environment variable, as before.
 
 **Advanced: the recipe launchers.** `models/<recipe>/serve.sh` (and `serve-tp4.sh` / `serve-1card.sh` for 27B, ThinkingCap's forwarding pair) still exist and take the same arguments and knobs as in every earlier release; since Merlin 3.0.0 each is a short shim that calls `tools/merlin/launch.py --profile <its reference profile>`, so `bash models/flash-next/serve.sh /path/to/flash-next` and `MODEL=/path/to/27b bash models/qwen38-27b/serve.sh` run through the same launcher with that recipe's reference profile. The generated launchers under `tools/merlin/launchers/` pin the other hardware rows the same way.
 
@@ -73,7 +75,7 @@ Summary of the [hardware matrix](../../docs/merlin/hardware-matrix.md). A build 
 | 8× RTX 3090, Flash-Next | TP2 × PP4; TP4 × PP2 alternative | Estimated; confirm at boot | ⚫ Untested |
 | 1× or 2× RTX 3090, 27B | TP1 (4 MP images) or TP2 | 271,506 / 826,689 | 🟢 Tested on the reference host |
 | 4× RTX 3090, 27B | TP4, RecoverSSM on | 2,012,105 | 🟢 Tested on the reference host |
-| sm_80 (A100, A30, CMP 170HX) and sm_89 (Lovelace) | Hardware-specific profiles | 4× CMP 170HX 64 GB Flash-Next (PP4 × TP1): 4,638,492; others unmeasured here | 🟡 Testing (full-model runs on cloud-hosted cards): 4× RTX 4090 and CMP 170HX 64 GB rows (4× CMP 170HX 64 GB Flash-Next measured 2026-10-19); ⚫ Untested: every other profile |
+| sm_80 (A100, A30, CMP 170HX) and sm_89 (Lovelace) | Hardware-specific profiles | 4× CMP 170HX 64 GB Flash-Next (PP4 × TP1, FP8 KV): about 9,007,559 (estimate; 4,638,492 was the BF16 pool measured on 2026-10-19); 48 GB Ada rows (L40S, RTX 6000 Ada, modified RTX 4090 48 GB), estimates only | 🟡 Testing (full-model runs on cloud-hosted cards): the 4× RTX 4090 24 GB rows (Flash-Next, Swift1.5, the 27B on two or four cards, Nemotron) and the CMP 170HX 64 GB 27B and Nemotron rows; ⚫ Untested: every other profile, including the Flash-Next FP8 rows on CMP 170HX 64 GB and every 48 GB Ada row |
 
 Flash-Next on two 24 GB cards is not implemented (it would need a host-RAM expert tier); single-card 27B is tested on the reference host (2026-10-21: 4 MP images, one 262K or two 131K sessions; 8 MP needs two or more cards). The generated Swift launcher passed a boot-and-check run on 2026-10-16 and the Merlin 3.0.0 release bench card (2026-10-20, after the 2026-10-17 pre-release bench run): the Swift quad is tested on the reference host. The generated Huihui launcher passed a boot-and-check run on 2026-10-16 and the Merlin 3.0.0 release bench card (2026-10-20): the Huihui quad is tested on the reference host. Swift's 27 T=0 outputs matched the Flash-Next quad despite argv differences; Huihui was checked on its own boot, image, and GSM8K run. Broader hardware and performance claims remain separately scoped.
 

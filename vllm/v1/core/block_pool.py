@@ -216,6 +216,8 @@ class BlockPool:
         # GPU-side state of the host tier
         # (vllm/v1/core/kv_tier_state.py); None without the tier.
         self.tier: BlockTierState | None = None
+        # Fixed cold-prefill grid, configured for the Hy4 layout by Scheduler.
+        self.prefill_chunk_size = 0
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}

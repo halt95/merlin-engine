@@ -1541,6 +1541,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         which has fixed kernel parameters (no autotuning), so only the
         prefill (chunked) path needs warming up.
         """
+
+        if envs.MERLIN_PREFILL_JIT_WARMUP and self.gdn_prefill_backend == "triton":
+            # Keep memory accounting here; compilation belongs to the registry.
+            if self._exports_checkpoints:
+                current_workspace_manager().get_simultaneous(self._checkpoint_buffer_spec)
+            return
         if self._prefill_kernels_warmed_up:
             return
         self._prefill_kernels_warmed_up = True

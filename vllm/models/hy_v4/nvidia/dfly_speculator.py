@@ -61,8 +61,14 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_pp_safe_draft_load_config
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm.merlin import hy4_dfly_head_batch
+
 from .dfly import HYV4DFlyForCausalLM, run_dfly_query
-from .dfly_inputs import prepare_dfly_inputs
+from .dfly_inputs import (
+    clear_unused_draft_idx_mapping,
+    dfly_skip_unused_clear_requested,
+    prepare_dfly_inputs,
+)
 from .dfly_target_reuse import HYV4DFlyTargetReuse
 
 logger = init_logger(__name__)
@@ -124,6 +130,22 @@ class DFlyProposeInputs(NamedTuple):
     seeds: torch.Tensor
 
 
+def refuse_unsupported_kv_transfer(vllm_config: VllmConfig) -> None:
+    """Refuse PD disaggregation, but not the host-RAM KV tier.
+
+    MERLIN_KV_HOST_TIER_GIB configures its own
+    same-engine KV connector. DFly's draft layers alias target layers
+    (HYV4DFlyTargetReuse), so the tier saves and restores them with the
+    target's blocks; only the exact knob-generated config is let through.
+    """
+    if vllm_config.kv_transfer_config is None:
+        return
+    from vllm.merlin.kv_host_tier import is_active
+
+    if not is_active(vllm_config):
+        raise ValueError("DFly does not support PD disaggregation")
+
+
 class HYV4DFlySpeculator(DraftModelSpeculator):
     supports_step_keyed_rng = False
 
@@ -140,8 +162,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 "DFly draft and target must use the same MLA KV cache dtype; "
                 "omit speculative_config.kv_cache_dtype to inherit the target"
             )
-        if vllm_config.kv_transfer_config is not None:
-            raise ValueError("DFly does not support PD disaggregation")
+        refuse_unsupported_kv_transfer(vllm_config)
         if (
             vllm_config.lora_config is not None
             or vllm_config.parallel_config.use_ubatching
@@ -171,6 +192,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         self.active_requests = torch.zeros(
             self.max_num_reqs, dtype=torch.bool, device=device
         )
+        # MERLIN_HY4_DFLY_HEAD_BATCH=1: two
+        # head reads per K=3 query, a third only on a miss. None = stock.
+        self.head_batch = hy4_dfly_head_batch.make(self)
         # The target batch row of each request's last accepted token, and the
         # position of its bonus (anchor) query.
         self.source_rows = torch.zeros(
@@ -183,6 +207,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         self.reuse: HYV4DFlyTargetReuse | None = None
         self._storage_validated = False
         self._slot_mappings: torch.Tensor | None = None
+        self._skip_unused_idx_mapping_clear = dfly_skip_unused_clear_requested()
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
@@ -361,6 +386,18 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             slot_mapping=slot_mappings,
             is_padding=self.input_buffers.is_padding[:num_tokens],
         ):
+            # The size-1 graph holds reads A
+            # and B; _propose_full decides on read C after the replay.
+            if self._head_batch_for(num_reqs):
+                self.head_batch.run(
+                    self.model,
+                    self.input_buffers.input_ids[:num_tokens],
+                    self.input_buffers.positions[:num_tokens],
+                    self.target_hidden_states[:num_reqs],
+                    self.active_requests[:num_reqs],
+                    self.draft_tokens,
+                )
+                return
             run_dfly_query(
                 self.model,
                 self.input_buffers.input_ids[:num_tokens],
@@ -370,6 +407,11 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 self.draft_tokens,
                 self._sample_step,
             )
+
+
+    def _head_batch_for(self, batch: int) -> bool:
+        head_batch = getattr(self, "head_batch", None)
+        return head_batch is not None and head_batch.eligible(self, batch)
 
     # --------------------------------------------------------------- propose
     def _dummy_propose_inputs(self) -> DFlyProposeInputs:
@@ -419,7 +461,12 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             num_reqs=num_reqs,
             padded_batch=batch,
         )
-        self.idx_mapping[batch:].fill_(-1)
+        # prepare_dfly_inputs writes every row in [0, batch) for eager calls,
+        # and every row in [0, padded_batch) for graph calls. The remaining
+        # scratch tail is not consumed by this query or its index update.
+        clear_unused_draft_idx_mapping(
+            self.idx_mapping, batch, skip=self._skip_unused_idx_mapping_clear
+        )
         count = batch * self.num_query_per_req
         if with_slots:
             assert self._slot_mappings is not None
@@ -551,6 +598,18 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             slot_mapping=slots_by_layer,
             is_padding=self.input_buffers.is_padding[:count],
         ):
+
+            if not dummy_run and self._head_batch_for(batch):
+                self.head_batch.run(
+                    self.model,
+                    self.input_buffers.input_ids[:count],
+                    self.input_buffers.positions[:count],
+                    self.target_hidden_states[:batch],
+                    self.active_requests[:batch],
+                    self.draft_tokens,
+                )
+                self.head_batch.finish(self.model, self.draft_tokens, batch)
+                return result
             run_dfly_query(
                 self.model,
                 self.input_buffers.input_ids[:count],
@@ -607,4 +666,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         )
         self._prepare_eplb_forward(desc.num_tokens)
         self.cudagraph_manager.run_fullgraph(desc)
+        # Read C, eagerly, only on a miss.
+        if self._head_batch_for(graph_batch):
+            self.head_batch.finish(self.model, self.draft_tokens, batch)
         return self.draft_tokens[:batch]

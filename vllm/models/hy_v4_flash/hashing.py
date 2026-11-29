@@ -58,10 +58,17 @@ class FlashEngramLayout:
             if not np.array_equal(self.lookup_table, lookup):
                 raise ValueError("Engram layers must share the same token map")
             return False
+        if not 0 <= self.pad_token_id < lookup.size:
+            raise ValueError("engram_pad_id is outside the frozen Engram token map")
         self.lookup_table = lookup.copy()
         self.compressed_vocab_size = int(lookup.max()) + 1
         self.token_map = lookup.tolist()
-        self.token_map.extend(range(len(self.token_map), self.vocab_size))
+        # Ids at or past the frozen table (the padded
+        # vocabulary rows, 120,818..120,831 on Hy4 Flash) read as the Engram pad, as
+        # the reference model does; every mapped id then stays below
+        # compressed_vocab_size, the bound the int64 multipliers are drawn for.
+        pad = self.token_map[self.pad_token_id]
+        self.token_map.extend([pad] * (self.vocab_size - len(self.token_map)))
         bound = max(1, (np.iinfo(np.int64).max // self.compressed_vocab_size) // 2)
         self.multipliers = np.stack(
             [

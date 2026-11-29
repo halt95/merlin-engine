@@ -1,4 +1,4 @@
-NOTICE — Merlin 3.0.2.2
+NOTICE — Merlin 3.0.2.3
 Copyright 2026 halt95 (Merlin modifications)
 
 Upstream attribution
@@ -69,8 +69,16 @@ docs/merlin/, models/, release/ and container/. The Hy4 Flash lane
 (vllm/models/hy_v4_flash/ and the vllm/merlin/hy4* modules) builds on the vLLM
 Hy4 Flash port in vllm-project/vllm#68296 (Apache-2.0), and
 vllm/merlin/hy4_kernels.py adapts the tiled attention/MQA kernel structure of
-vllm-project/vllm#68633 (Apache-2.0). The paths above describe the
-change scope; they are not an exhaustive per-release inventory. For the complete
+vllm-project/vllm#68633 (Apache-2.0). The Inkling 2 lane
+(vllm/models/inkling2/, csrc/inkling2/, the vllm/merlin/inkling2* modules
+and the Inkling renderer, parser and DSpark speculator files) builds on the
+upstream vLLM Inkling 2 work, all Apache-2.0: vllm-project/vllm#67325
+(Inkling 2 Small, at f12c742269), #67880 (Hopper support, at c1e16b92c3),
+#68761 (expert GEMMs: inkling2 nvidia/moe.py, ops/moe_sm90.py and
+ops/trtllm_bmm.py, at 5f12afc9ef) and #69028 (Inkling 2 Mini, at
+eb7981b5f9). csrc/inkling2/allreduce_conv_mix.cu, conv_mix.cu and
+seq_parallel.cu are carried unmodified from #69028 at eb7981b5f9. The paths
+above describe the change scope; they are not an exhaustive per-release inventory. For the complete
 added, modified, deleted and renamed file record of a checkout, fetch the upstream
 base and compare:
 
@@ -78,7 +86,7 @@ base and compare:
   git diff --name-status --no-renames 4ba787ec99 HEAD
   git diff 4ba787ec99 HEAD -- <path>
 
-For the published release, use the merlin-v3.0.2.2 tag in place of HEAD. Source
+For the published release, use the merlin-v3.0.2.3 tag in place of HEAD. Source
 files retain their applicable notices. Each modified upstream file, including
 CMakeLists.txt and the modified csrc/ files, carries the line "Modified by the Merlin
 project; see NOTICE." This central record supplements those notices.
@@ -91,6 +99,51 @@ https://github.com/sgl-project/sglang), which in turn derives from TileLang
 (MIT, https://github.com/tile-ai/tilelang), and from FlashInfer pull request
 2215 (Apache-2.0, https://github.com/flashinfer-ai/flashinfer). The original
 notices of those projects apply to the adapted portions.
+
+Vendored components fetched at build time
+-----------------------------------------
+The wheel build fetches the following components at the pinned revisions named in
+cmake/external_projects/ and installs them as fetched into the wheel. They keep their own
+licences. The full text of each licence, read from the upstream repository at the pinned revision,
+is under licenses/ in this repository (licenses/SOURCES.txt lists the URL and SHA-256 of each) and
+at the wheel path shown below:
+
+  fmha_sm100 (vllm/third_party/fmha_sm100/)
+    https://github.com/vllm-project/MSA at 968061ab16cb14991a5c7d4c0e8eabf531be0dcf
+    Copyright (c) 2026 MiniMax; MIT License. The component also bundles NVIDIA CUTLASS
+    (BSD-3-Clause, Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES) and Apache-2.0
+    code from FlashInfer, Fireworks AI, NVIDIA TensorRT-LLM, NVIDIA and NAVER Corp.; MSA's own
+    NOTICE records those notices.
+    licenses/fmha_sm100-LICENSE, licenses/fmha_sm100-NOTICE
+    wheel: vllm/third_party/fmha_sm100/LICENSE, vllm/third_party/fmha_sm100/NOTICE
+
+  tml_fa4 (vllm/third_party/tml_fa4/)
+    https://github.com/vllm-project/tml-fa4 at 75765e76a9c2c012c1f6ecd64577eb646eb4d303
+    BSD-3-Clause, Copyright (c) 2022, the respective contributors, as shown by the AUTHORS
+    file; the source files carry Copyright (c) 2025 Tri Dao and the other copyright holders
+    named in their headers (Jay Shah et al., Colfax International, Siyu Wang et al.).
+    licenses/tml_fa4-LICENSE
+    wheel: vllm/third_party/tml_fa4/LICENSE
+
+  vllm_flash_attn (vllm/vllm_flash_attn/, including cute/)
+    https://github.com/vllm-project/flash-attention at b273a02621d3c94bc747df67204f591b67f38fae
+    BSD-3-Clause, Copyright (c) 2022, the respective contributors, as shown by the AUTHORS
+    file; the source files carry Copyright (c) 2025 Tri Dao and the other copyright holders
+    named in their headers.
+    licenses/vllm_flash_attn-LICENSE
+    wheel: vllm/vllm_flash_attn/LICENSE
+
+  triton_kernels (vllm/third_party/triton_kernels/)
+    https://github.com/triton-lang/triton at v3.5.1 (python/triton_kernels)
+    Copyright 2018-2020 Philippe Tillet, Copyright 2020-2022 OpenAI; MIT License.
+    licenses/triton_kernels-LICENSE
+    wheel: vllm/third_party/triton_kernels/LICENSE
+
+  flashmla (vllm/third_party/flashmla/)
+    https://github.com/vllm-project/FlashMLA at e2afa5fd8c220fbd05fe03fc24c9d5e64c24641b
+    Copyright (c) 2025 DeepSeek; MIT License.
+    licenses/flashmla-LICENSE
+    wheel: vllm/third_party/flashmla/LICENSE
 
 Upstream ports and community contributions
 -------------------------------------------
@@ -106,6 +159,8 @@ Additional credits: pondzikk (vLLM contributions); lucifer1004 (uniform multi-to
 community rig); R-omk (the YaRN past 262K crash report and recipes); peakcrosser7 (Flash-Next
 model support and original PLE offload); CoolShades (the idle-power report and first fix behind the v2.5.2 engine fix); Jon-Nielsen (TP4 x PP2 serving kit); mgabor3141 (Swift reports and the club-3090
 discussion #1572 report); jbeemer1 (the KV RAM cache slowdown report, 3.0.2.1);
+the-crypt-keeper (the Hy4 Flash indexer kernel report, L40S measurements and the glibc floor report, 3.0.2.3); bakiburakogun (PLE pull multi-node pipeline parallelism, 3.0.2.3);
+daifeiya (the fn-4x48g-tp4-sm89 request, 3.0.2.3); nomonkeynodeal (the Hy4 Flash report on four 48 GB RTX 4090); forlayo (the Flash-Next decode optimisation proposal, evaluated and not in 3.0.2.3);
 aikitoria (consumer Ampere P2P driver work); Zagitta (gpu-unlock kernel module; its NVIDIA firmware is personal-use and not shipped); Sudzpel (the GPU unlock
 proposal and its first measurements on Merlin);
 incoai (the Qwen3.8-Flash-Next-DFlash2 drafter, Apache-2.0, downloaded by setup at a pinned revision and not shipped);
@@ -149,6 +204,8 @@ under models/<model>/licenses/ for its terms and provenance:
   models/thinkingcap/licenses/     ThinkingCap and PolyForm notices
   models/nemotron-super-vl/licenses/  OpenMDW License 1.1 (NVIDIA Nemotron)
   models/ornith1.5/licenses/        MIT (Ornith) and Apache-2.0 Qwen materials
+  models/hy4flash/licenses/         Tencent Hy License 1.0
+  models/inkling2-mini/licenses/    Apache-2.0 and the acceptable-use policy
 
 Built with Qwen: the Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B,
 ThinkingCap and Ornith 1.5 recipes serve checkpoints derived from Qwen models by the Qwen team

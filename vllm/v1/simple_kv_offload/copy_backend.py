@@ -192,6 +192,7 @@ class DmaCopyBackend:
         # transfer adds event_idx to it (the event is still published) instead
         # of failing the copy thread: the worker reports the restore failed.
         failed_events: set[int] | None = None,
+        verification=None,
     ) -> None:
 
         if self._shutdown:
@@ -212,6 +213,7 @@ class DmaCopyBackend:
                 wait_event,
 
                 failed_events,
+                verification,
             )
         )
 
@@ -442,7 +444,8 @@ class DmaCopyBackend:
                 wait_event,
 
                 failed_events,
-            ) = item
+            ) = item[:7]
+            verification = item[7] if len(item) > 7 else None
             # Wait for the compute prerequisite on
             # the host, polling, before any driver call. The tier arena is
             # pageable: the driver services a pageable copy holding the CUDA
@@ -488,6 +491,10 @@ class DmaCopyBackend:
                 step = min(step, max(1, len(src_blocks) - 1))
             abandoned = False
             try:
+                if verification is not None:
+                    # The writer prerequisite above has completed. The source
+                    # lease is still held, so this is the cold GPU payload.
+                    verification.before(src_blocks, dst_blocks)
                 for i in range(0, len(src_blocks), step):
                     # A missed shutdown deadline
                     # stops a transfer between chunks; its event is never
@@ -506,6 +513,11 @@ class DmaCopyBackend:
                     copy_blocks(
                         src_blocks[i : i + step], dst_blocks[i : i + step], params
                     )
+                if verification is not None and not abandoned:
+                    # Debug mode deliberately synchronizes. Hash the destination
+                    # before publishing completion; the model cannot use it yet.
+                    stream.synchronize()
+                    verification.after(src_blocks, dst_blocks)
             except Exception:
                 if failed_events is None:
                     raise

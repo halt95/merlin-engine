@@ -182,9 +182,14 @@
    "notes": [
     "Reference profile: models/flash-next/serve.sh runs this row.",
     "Design point 3 x 262K / 6 x 131K resident; --max-num-seqs 8 is the admission cap and stays 8.",
-    "Layer partition 25,23 is capacity-optimal: 26/22 drops the pool to 857,585 (5 x 131K) and 24/24 to 739,100. It stays 25,23."
+    "Layer partition 25,23 is capacity-optimal: 26/22 drops the pool to 857,585 (5 x 131K) and 24/24 to 739,100. It stays 25,23.",
+    "Four-card draft head on (VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1, VLLM_MERLIN_DRAFT_HEAD_KERNEL=1): measured on this row (4 x RTX 3090) with the same tokens, unchanged draft acceptance and the same pool (924,993). Export either word =0 to turn it off. This row only; no other Flash-Next row was measured."
    ],
-   "acceptance": "None: this row is the tested one."
+   "acceptance": "None: this row is the tested one.",
+   "env": {
+    "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD": "1",
+    "VLLM_MERLIN_DRAFT_HEAD_KERNEL": "1"
+   }
   },
   {
    "id": "fn-quad-3090-nop2p",
@@ -1424,7 +1429,7 @@
   },
   {
    "id": "fn-quad-24g-sm80",
-   "title": "4 x 24 GB sm_80 (A30), TP2xPP2+EP, bf16 KV",
+   "title": "4 x 24 GB sm_80 (A30), TP2xPP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -1448,7 +1453,7 @@
    "serve": {
     "max_num_seqs": 3,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 4086562816,
     "capture_sizes": [
      1,
@@ -1506,20 +1511,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (131 x 31,195,136 B); engine-truth probe 486,838 tokens, fit 1/3.",
-    "pin_gib": 3.81,
-    "kv_blocks": 131,
-    "pool_tokens": 486838,
-    "fit_262k": 1,
-    "fit_131k": 3,
-    "bytes_per_block_mib": [
-     28,
-     29.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 4086562816 B; binding block 16515072 B (247 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 4086562816 B; binding block 16515072 B (247 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 486,838 tokens (131 blocks; 1 x 262K / 3 x 131K).",
     "pin_gib": 3.81,
     "kv_blocks": 247,
     "pool_tokens": 921248,
@@ -1535,7 +1527,7 @@
     "None: no A30 run report exists."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 486,838 tokens = 1 x 262K / 3 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 921,248 tokens = 3 x 262K / 6 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 921,248 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (486,838 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8.",
     "Consumer Ada (RTX 4090) has no P2P in the stock driver: the default mode is P2P=off; use P2P=on only with a patched open kernel module. A30 supports P2P over PCIe.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
@@ -1546,7 +1538,7 @@
   },
   {
    "id": "fn-2x48g-pp2-sm89",
-   "title": "2 x 48 GB sm_89 (RTX 6000 Ada, L40S), PP2 x TP1, fp8 KV",
+   "title": "2 x 48 GB sm_89 (L40S, RTX 6000 Ada, modified RTX 4090 48 GB), PP2 x TP1, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -1659,14 +1651,14 @@
     "Ada workstation / datacenter cards have no P2P in the stock driver: default P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
-    "max-num-seqs is capped at the 131K-session fit and at 32 so admitted sessions stay resident.",
+    "The FP8 scheduler admits 9 sequences, the estimated 131K fit at the registry pin.",
     "KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs)."
    ],
    "acceptance": "Kernel parity and native E4M3 KV and kernel parity on Ada (needs sm_89 hardware access)."
   },
   {
    "id": "fn-4x48g-tp2pp2-sm89",
-   "title": "4 x 48 GB sm_89 (RTX 6000 Ada, L40S), TP2xPP2+EP, fp8 KV",
+   "title": "4 x 48 GB sm_89 (L40S, RTX 6000 Ada, modified RTX 4090 48 GB), TP2xPP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -1941,7 +1933,7 @@
   },
   {
    "id": "fn-sm80-80g-x1",
-   "title": "1 x 80 GB sm_80 (A100), single card, bf16 KV",
+   "title": "1 x 80 GB sm_80 (A100), single card, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -1962,7 +1954,7 @@
    "serve": {
     "max_num_seqs": 2,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 10458759168,
     "capture_sizes": [
      1,
@@ -1987,19 +1979,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (93 x 112,459,776 B); engine-truth probe 344,532 tokens, fit 1/2.",
-    "pin_gib": 9.74,
-    "kv_blocks": 93,
-    "pool_tokens": 344532,
-    "fit_262k": 1,
-    "fit_131k": 2,
-    "bytes_per_block_mib": [
-     107.2
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 10458759168 B; binding block 57933824 B (180 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 10458759168 B; binding block 57933824 B (180 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 344,532 tokens (93 blocks; 1 x 262K / 2 x 131K).",
     "pin_gib": 9.74,
     "kv_blocks": 180,
     "pool_tokens": 670339,
@@ -2013,7 +1993,7 @@
     "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 344,532 tokens = 1 x 262K / 2 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 670,339 tokens = 2 x 262K / 4 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8.",
     "TP1 PP1: no expert parallel, no pipeline, no interconnect traffic.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
@@ -2024,7 +2004,7 @@
   },
   {
    "id": "fn-sm80-80g-x2-tp2",
-   "title": "2 x 80 GB sm_80 (A100), TP2+EP, bf16 KV",
+   "title": "2 x 80 GB sm_80 (A100), TP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -2045,7 +2025,7 @@
    "serve": {
     "max_num_seqs": 20,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 46173257728,
     "capture_sizes": [
      1,
@@ -2110,19 +2090,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (797 x 57,933,824 B); engine-truth probe 2,980,951 tokens, fit 11/20.",
-    "pin_gib": 43,
-    "kv_blocks": 797,
-    "pool_tokens": 2980951,
-    "fit_262k": 11,
-    "fit_131k": 20,
-    "bytes_per_block_mib": [
-     55.2
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 46173257728 B; binding block 30670848 B (1505 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 46173257728 B; binding block 30670848 B (1505 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,980,951 tokens (797 blocks; 11 x 262K / 20 x 131K).",
     "pin_gib": 43,
     "kv_blocks": 1505,
     "pool_tokens": 5632351,
@@ -2136,7 +2104,7 @@
     "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 2,980,951 tokens = 11 x 262K / 20 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 5,632,351 tokens = 21 x 262K / 39 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 39 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8.",
     "A100 80 GB cards (SXM or PCIe) report P2P over NVLink / PCIe: default P2P=on.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
@@ -2147,7 +2115,7 @@
   },
   {
    "id": "fn-sm80-80g-x2-pp2",
-   "title": "2 x 80 GB sm_80 (A100) without P2P, PP2 x TP1, bf16 KV",
+   "title": "2 x 80 GB sm_80 (A100) without P2P, PP2 x TP1, fp8 KV",
    "status": "untested",
    "rank": 2,
    "latency": false,
@@ -2171,7 +2139,7 @@
    "serve": {
     "max_num_seqs": 19,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 46203666432,
     "capture_sizes": [
      1,
@@ -2212,20 +2180,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (763 x 60,555,264 B); engine-truth probe 2,853,624 tokens, fit 10/19.",
-    "pin_gib": 43.03,
-    "kv_blocks": 763,
-    "pool_tokens": 2853624,
-    "fit_262k": 10,
-    "fit_131k": 19,
-    "bytes_per_block_mib": [
-     56,
-     57.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 46203666432 B; binding block 31195136 B (1481 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 46203666432 B; binding block 31195136 B (1481 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,853,624 tokens (763 blocks; 10 x 262K / 19 x 131K).",
     "pin_gib": 43.03,
     "kv_blocks": 1481,
     "pool_tokens": 5542473,
@@ -2240,7 +2195,7 @@
     "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 2,853,624 tokens = 10 x 262K / 19 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 5,542,473 tokens = 21 x 262K / 38 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
     "max-num-seqs is capped at the 131K-session fit and at 32 so admitted sessions stay resident.",
@@ -2250,7 +2205,7 @@
   },
   {
    "id": "fn-sm80-80g-x4-tp2pp2",
-   "title": "4 x 80 GB sm_80 (A100), TP2xPP2+EP, bf16 KV",
+   "title": "4 x 80 GB sm_80 (A100), TP2xPP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -2274,7 +2229,7 @@
    "serve": {
     "max_num_seqs": 32,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 64199589888,
     "capture_sizes": [
      1,
@@ -2342,20 +2297,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (2058 x 31,195,136 B); engine-truth probe 7,703,288 tokens, fit 28/52.",
-    "pin_gib": 59.79,
-    "kv_blocks": 2058,
-    "pool_tokens": 7703288,
-    "fit_262k": 28,
-    "fit_131k": 52,
-    "bytes_per_block_mib": [
-     28,
-     29.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 64199589888 B; binding block 16515072 B (3887 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 64199589888 B; binding block 16515072 B (3887 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 7,703,288 tokens (2058 blocks; 28 x 262K / 52 x 131K).",
     "pin_gib": 59.79,
     "kv_blocks": 3887,
     "pool_tokens": 14552736,
@@ -2370,7 +2312,7 @@
     "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 7,703,288 tokens = 28 x 262K / 52 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 14,552,736 tokens = 55 x 262K / 102 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 102 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8.",
     "A100 80 GB cards (SXM or PCIe) report P2P over NVLink / PCIe: default P2P=on.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
@@ -2381,8 +2323,8 @@
   },
   {
    "id": "fn-sm80-64g-x2-pp2",
-   "title": "2 x 64 GB sm_80 (CMP 170HX dual-rank), PP2 x TP1, bf16 KV",
-   "status": "testing",
+   "title": "2 x 64 GB sm_80 (CMP 170HX dual-rank), PP2 x TP1, fp8 KV",
+   "status": "untested",
    "rank": 1,
    "latency": false,
    "match": {
@@ -2391,13 +2333,7 @@
     ],
     "cards": 2,
     "vram_gib": 64,
-    "p2p": "any",
-    "testing_gpu_names": [
-     "CMP 170HX"
-    ],
-    "status_p2p_modes": [
-     "off"
-    ]
+    "p2p": "any"
    },
    "layout": {
     "tp": 1,
@@ -2411,7 +2347,7 @@
    "serve": {
     "max_num_seqs": 12,
     "max_num_batched_tokens": 2048,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 29005971456,
     "capture_sizes": [
      1,
@@ -2460,20 +2396,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). Booted to 1,790,069 tokens on cloud-hosted 4 x CMP 170HX 64 GB (2026-10-18 and 2026-10-19). The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (479 x 60,555,264 B); engine-truth probe 1,790,069 tokens, fit 6/12.",
-    "pin_gib": 27.01,
-    "kv_blocks": 479,
-    "pool_tokens": 1790069,
-    "fit_262k": 6,
-    "fit_131k": 12,
-    "bytes_per_block_mib": [
-     56,
-     57.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 29005971456 B; binding block 31195136 B (929 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 29005971456 B; binding block 31195136 B (929 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 1,790,069 tokens (479 blocks; 6 x 262K / 12 x 131K).",
     "pin_gib": 27.01,
     "kv_blocks": 929,
     "pool_tokens": 3475280,
@@ -2489,10 +2412,11 @@
     "Community report (2x CMP 170HX): TP2+EP, P2P off, BF16 KV (fp8 gave +36 % capacity but 6-11 % slower decode), 126 tok/s at c1, 392 tok/s aggregate at c4.",
     "Measured 2026-10-19 on 4 x CMP 170HX 64 GB: chunk 2048 at this 479-block pin: real-text prefill +14-16 % (~7,420 / ~7,540 / ~7,280 tok/s at 32K / 131K / 258K), 262K card TTFT 34.92 s vs 39.31 s, 8 MP min free 1,148 MiB, GSM8K 0.98, TTFT probe 48/48, pool unchanged. Chunk 4096 does not boot at 479 blocks; it fits at 461 blocks.",
     "Cloud-hosted 4 x CMP 170HX 64 GB, measured 2026-10-19 on GPUs 0,1 (P2P off, bf16 KV, this 479-block pin, the then-default chunk 1024): pool 1,790,069 tokens; needles 262K and 131K exact; 6 x 262K, 8 x 131K and 8 x 32K resident and exact; 8 MP image (1,144 MiB minimum free); GSM8K-50 c8 0.98 three times; shared-prefix TTFT probe 48/48; 0 OOM. On 2026-10-18, before the row-wise prefix-cache block copy, the same pin died on the first prefix-cache hits.",
-    "Testing: the runs above were on cloud-hosted hardware; kernel parity qualification is still to run."
+    "Testing: the runs above were on cloud-hosted hardware; kernel parity qualification is still to run.",
+    "FP8 KV is now the default: the runs above were BF16 KV and labelled the row testing (CMP 170HX, P2P off) on BF16; they do not qualify FP8, so the FP8 row is untested."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 1,790,069 tokens = 6 x 262K / 12 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 3,475,280 tokens = 13 x 262K / 24 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 3,475,280 tokens = 13 x 262K / 24 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,790,069 tokens = 6 x 262K / 12 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -2505,7 +2429,7 @@
   },
   {
    "id": "fn-sm80-32g-x4-pp4",
-   "title": "4 x 32 GB sm_80 (CMP 170HX single-rank), PP4 x TP1, bf16 KV",
+   "title": "4 x 32 GB sm_80 (CMP 170HX single-rank), PP4 x TP1, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -2531,7 +2455,7 @@
    "serve": {
     "max_num_seqs": 8,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 11626610688,
     "capture_sizes": [
      1,
@@ -2578,22 +2502,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (336 x 34,603,008 B); engine-truth probe 1,219,697 tokens, fit 4/8.",
-    "pin_gib": 10.83,
-    "kv_blocks": 336,
-    "pool_tokens": 1219697,
-    "fit_262k": 4,
-    "fit_131k": 8,
-    "bytes_per_block_mib": [
-     24.8,
-     24.8,
-     24.8,
-     33
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 11626610688 B; binding block 17825792 B (652 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 11626610688 B; binding block 17825792 B (652 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 1,219,697 tokens (336 blocks; 4 x 262K / 8 x 131K).",
     "pin_gib": 10.83,
     "kv_blocks": 652,
     "pool_tokens": 2370218,
@@ -2610,7 +2519,7 @@
     "Community: DUFRelic/qwen38-flash-next-recipe (2026-10-04): 2x CMP 170HX, stock vLLM 0.30.0, PP2 TP1, MTP k=3, BF16 KV (its pinned QSA path rejects fp8), P2P on via BAR1 patches, seqs 8, 262,144 context: 133 tok/s at c1, 245 aggregate at c4; batched send/recv patch against cold-start stalls."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 1,219,697 tokens = 4 x 262K / 8 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 2,370,218 tokens = 9 x 262K / 16 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 2,370,218 tokens = 9 x 262K / 16 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,219,697 tokens = 4 x 262K / 8 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -2622,7 +2531,7 @@
   },
   {
    "id": "fn-sm80-32g-x3-pp3",
-   "title": "3 x 32 GB sm_80 (CMP 170HX single-rank), PP3 x TP1, bf16 KV",
+   "title": "3 x 32 GB sm_80 (CMP 170HX single-rank), PP3 x TP1, fp8 KV",
    "status": "untested",
    "rank": 2,
    "latency": false,
@@ -2647,7 +2556,7 @@
    "serve": {
     "max_num_seqs": 3,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 5622988800,
     "capture_sizes": [
      1,
@@ -2691,21 +2600,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (130 x 43,253,760 B); engine-truth probe 469,674 tokens, fit 1/3.",
-    "pin_gib": 5.24,
-    "kv_blocks": 130,
-    "pool_tokens": 469674,
-    "fit_262k": 1,
-    "fit_131k": 3,
-    "bytes_per_block_mib": [
-     33,
-     33,
-     41.2
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 5622988800 B; binding block 22282240 B (252 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 5622988800 B; binding block 22282240 B (252 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 469,674 tokens (130 blocks; 1 x 262K / 3 x 131K).",
     "pin_gib": 5.24,
     "kv_blocks": 252,
     "pool_tokens": 913863,
@@ -2721,7 +2616,7 @@
     "Community: DUFRelic/qwen38-flash-next-recipe (2026-10-04): 2x CMP 170HX, stock vLLM 0.30.0, PP2 TP1, MTP k=3, BF16 KV (its pinned QSA path rejects fp8), P2P on via BAR1 patches, seqs 8, 262,144 context: 133 tok/s at c1, 245 aggregate at c4; batched send/recv patch against cold-start stalls."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 469,674 tokens = 1 x 262K / 3 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 913,863 tokens = 3 x 262K / 6 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 913,863 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (469,674 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -2733,7 +2628,7 @@
   },
   {
    "id": "fn-sm80-40g-x4-pp4",
-   "title": "4 x 40 GB sm_80 (CMP 170HX 10 GB SKU / A100 40 GB), PP4 x TP1, bf16 KV",
+   "title": "4 x 40 GB sm_80 (CMP 170HX 10 GB SKU / A100 40 GB), PP4 x TP1, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -2759,7 +2654,7 @@
    "serve": {
     "max_num_seqs": 14,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 20208156672,
     "capture_sizes": [
      1,
@@ -2809,22 +2704,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (584 x 34,603,008 B); engine-truth probe 2,122,638 tokens, fit 7/14.",
-    "pin_gib": 18.82,
-    "kv_blocks": 584,
-    "pool_tokens": 2122638,
-    "fit_262k": 7,
-    "fit_131k": 14,
-    "bytes_per_block_mib": [
-     24.8,
-     24.8,
-     24.8,
-     33
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 20208156672 B; binding block 17825792 B (1133 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 20208156672 B; binding block 17825792 B (1133 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,122,638 tokens (584 blocks; 7 x 262K / 14 x 131K).",
     "pin_gib": 18.82,
     "kv_blocks": 1133,
     "pool_tokens": 4121486,
@@ -2841,7 +2721,7 @@
     "Community: DUFRelic/qwen38-flash-next-recipe (2026-10-04): 2x CMP 170HX, stock vLLM 0.30.0, PP2 TP1, MTP k=3, BF16 KV (its pinned QSA path rejects fp8), P2P on via BAR1 patches, seqs 8, 262,144 context: 133 tok/s at c1, 245 aggregate at c4; batched send/recv patch against cold-start stalls."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 2,122,638 tokens = 7 x 262K / 14 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 4,121,486 tokens = 15 x 262K / 28 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 4,121,486 tokens = 15 x 262K / 28 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,122,638 tokens = 7 x 262K / 14 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -2853,8 +2733,8 @@
   },
   {
    "id": "fn-sm80-64g-x4-pp4",
-   "title": "4 x 64 GB sm_80 (CMP 170HX dual-rank), PP4 x TP1, bf16 KV, chunk 2048",
-   "status": "testing",
+   "title": "4 x 64 GB sm_80 (CMP 170HX dual-rank), PP4 x TP1, fp8 KV, chunk 2048",
+   "status": "untested",
    "rank": 1,
    "latency": false,
    "match": {
@@ -2863,13 +2743,7 @@
     ],
     "cards": 4,
     "vram_gib": 64,
-    "p2p": "any",
-    "testing_gpu_names": [
-     "CMP 170HX"
-    ],
-    "status_p2p_modes": [
-     "off"
-    ]
+    "p2p": "any"
    },
    "layout": {
     "tp": 1,
@@ -2885,7 +2759,7 @@
    "serve": {
     "max_num_seqs": 8,
     "max_num_batched_tokens": 2048,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 44118835200,
     "capture_sizes": [
      1,
@@ -2929,23 +2803,8 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 0,
    "capacity": {
-    "estimate": false,
-    "basis": "Measured on 4 x CMP 170HX 64 GB (2026-10-19, P2P off): fn-sm80-40g-x4-pp4 + KV_BYTES = 1275 x 34,603,008 B booted to 4,638,492 tokens (engine: 17.69 x 262K). Pin = 62.91 GiB free - 19.06 GiB PP3 weights (binding stage, PP3 + MTP) - 2.75 GiB, rounded down to whole KV blocks; engine-truth probe fit 17 / 31. GPU 3 binds (63.9 GB used after boot) while GPUs 1-2 keep ~15 GB (per-stage pins are a follow-up).",
-    "pin_gib": 41.09,
-    "kv_blocks": 1275,
-    "pool_tokens": 4638492,
-    "fit_262k": 17,
-    "fit_131k": 31,
-    "bytes_per_block_mib": [
-     24.8,
-     24.8,
-     24.8,
-     33
-    ]
-   },
-   "capacity_fp8_opt_in": {
     "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 44118835200 B; binding block 17825792 B (2475 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 44118835200 B; binding block 17825792 B (2475 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 4,638,492 tokens (1275 blocks; 17 x 262K / 31 x 131K).",
     "pin_gib": 41.09,
     "kv_blocks": 2475,
     "pool_tokens": 9007559,
@@ -2961,10 +2820,11 @@
    "evidence": [
     "Measured 2026-10-19 on 4 x CMP 170HX 64 GB (Gen2 x16, no P2P): this row at chunk 2048 + MTP k=3: 262K needle exact 21.6 s; 8 MP image min free 1,694 MiB (GPU 3); GSM8K-50 c8 1.00; shared-prefix TTFT 48/48; card c1 262K TTFT 19.57 s; 16K c4 122.2 tok/s; real-text prefill ~12,000 / ~13,120 / ~12,700 tok/s at 32K / 131K / 258K (2.0 x fn-sm80-64g-x2-pp2); decode 142-157 tok/s c1; 0 OOM.",
     "Same pin at the default chunk 1024: 8 x 262K 8/8 in 171 s, 8 x 131K 83 s, 8 x 32K 21 s; GSM8K 0.98; real-text prefill ~11,240 / ~11,760 / ~11,340 tok/s; agent cache (4 agents x 6 turns, append) 0.994 of ideal. MTP k=4 on this row: +4-6 % c1 decode, -24 % at 16K c4 (k=3 kept).",
-    "Labelled testing: the runs above (4 x CMP 170HX 64 GB, 2026-10-19) were on cloud-hosted hardware; kernel parity qualification is still to run and re-qualification is pending."
+    "Labelled testing: the runs above (4 x CMP 170HX 64 GB, 2026-10-19) were on cloud-hosted hardware; kernel parity qualification is still to run and re-qualification is pending.",
+    "FP8 KV is now the default: the runs above were BF16 KV and labelled the row testing (CMP 170HX, P2P off) on BF16; they do not qualify FP8, so the FP8 row is untested."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 4,638,492 tokens = 17 x 262K / 31 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 9,007,559 tokens = 34 x 262K / 61 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 9,007,559 tokens = 34 x 262K / 61 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (4,638,492 tokens = 17 x 262K / 31 x 131K) and its runs do not qualify FP8.",
     "170HX VRAM is a profile axis: 64 GB (dual-rank 8 GB SKU), 32 GB (single-rank) and 40 GB (10 GB SKU). The Gen2 x16 link is ~6.2-6.7 GB/s per card and shares traffic with the PLE pull (decode cost unmeasured). Community recipes cap the cards at 140-180 W and report Xid 31 / 79 events.",
     "Stock 170HX has canAccessPeer=0 (host-staged copies); direct P2P needs 4+ BAR1 driver patches and a BIOS placement fix (community BAR1 patch work for CMP 170HX). Default mode is P2P=off.",
     "The release wheel covers sm_80, sm_86 and sm_89; a source build needs 8.0 in TORCH_CUDA_ARCH_LIST. WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
@@ -4725,7 +4585,7 @@
   },
   {
    "id": "fn-swift1.5-quad-24g-sm80",
-   "title": "swift1.5: 4 x 24 GB sm_80 (A30), TP2xPP2+EP, bf16 KV",
+   "title": "swift1.5: 4 x 24 GB sm_80 (A30), TP2xPP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -4749,7 +4609,7 @@
    "serve": {
     "max_num_seqs": 3,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 4086562816,
     "capture_sizes": [
      1,
@@ -4807,20 +4667,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-quad-24g-sm80 layout and pin; swift1.5 has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (131 x 31,195,136 B); engine-truth probe 486,838 tokens, fit 1/3.",
-    "pin_gib": 3.81,
-    "kv_blocks": 131,
-    "pool_tokens": 486838,
-    "fit_262k": 1,
-    "fit_131k": 3,
-    "bytes_per_block_mib": [
-     28,
-     29.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 4086562816 B; binding block 16515072 B (247 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 4086562816 B; binding block 16515072 B (247 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 486,838 tokens (131 blocks; 1 x 262K / 3 x 131K).",
     "pin_gib": 3.81,
     "kv_blocks": 247,
     "pool_tokens": 921248,
@@ -4835,13 +4682,13 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-quad-24g-sm80 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 486,838 tokens = 1 x 262K / 3 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 921,248 tokens = 3 x 262K / 6 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 921,248 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (486,838 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
   {
    "id": "fn-swift1.5-sm80-80g-x1",
-   "title": "swift1.5: 1 x 80 GB sm_80 (A100), single card, bf16 KV",
+   "title": "swift1.5: 1 x 80 GB sm_80 (A100), single card, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -4862,7 +4709,7 @@
    "serve": {
     "max_num_seqs": 2,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 10458759168,
     "capture_sizes": [
      1,
@@ -4887,19 +4734,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-80g-x1 layout and pin; swift1.5 has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (93 x 112,459,776 B); engine-truth probe 344,532 tokens, fit 1/2.",
-    "pin_gib": 9.74,
-    "kv_blocks": 93,
-    "pool_tokens": 344532,
-    "fit_262k": 1,
-    "fit_131k": 2,
-    "bytes_per_block_mib": [
-     107.2
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 10458759168 B; binding block 57933824 B (180 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 10458759168 B; binding block 57933824 B (180 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 344,532 tokens (93 blocks; 1 x 262K / 2 x 131K).",
     "pin_gib": 9.74,
     "kv_blocks": 180,
     "pool_tokens": 670339,
@@ -4913,13 +4748,13 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-80g-x1 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 344,532 tokens = 1 x 262K / 2 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 670,339 tokens = 2 x 262K / 4 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
   {
    "id": "fn-swift1.5-sm80-80g-x2-tp2",
-   "title": "swift1.5: 2 x 80 GB sm_80 (A100), TP2+EP, bf16 KV",
+   "title": "swift1.5: 2 x 80 GB sm_80 (A100), TP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -4940,7 +4775,7 @@
    "serve": {
     "max_num_seqs": 20,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 46173257728,
     "capture_sizes": [
      1,
@@ -5005,19 +4840,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-80g-x2-tp2 layout and pin; swift1.5 has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (797 x 57,933,824 B); engine-truth probe 2,980,951 tokens, fit 11/20.",
-    "pin_gib": 43,
-    "kv_blocks": 797,
-    "pool_tokens": 2980951,
-    "fit_262k": 11,
-    "fit_131k": 20,
-    "bytes_per_block_mib": [
-     55.2
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 46173257728 B; binding block 30670848 B (1505 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 46173257728 B; binding block 30670848 B (1505 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,980,951 tokens (797 blocks; 11 x 262K / 20 x 131K).",
     "pin_gib": 43,
     "kv_blocks": 1505,
     "pool_tokens": 5632351,
@@ -5031,13 +4854,13 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-80g-x2-tp2 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 2,980,951 tokens = 11 x 262K / 20 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 5,632,351 tokens = 21 x 262K / 39 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 39 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
   {
    "id": "fn-swift1.5-sm80-80g-x2-pp2",
-   "title": "swift1.5: 2 x 80 GB sm_80 (A100) without P2P, PP2 x TP1, bf16 KV",
+   "title": "swift1.5: 2 x 80 GB sm_80 (A100) without P2P, PP2 x TP1, fp8 KV",
    "status": "untested",
    "rank": 2,
    "latency": false,
@@ -5061,7 +4884,7 @@
    "serve": {
     "max_num_seqs": 19,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 46203666432,
     "capture_sizes": [
      1,
@@ -5102,20 +4925,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-80g-x2-pp2 layout and pin; swift1.5 has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (763 x 60,555,264 B); engine-truth probe 2,853,624 tokens, fit 10/19.",
-    "pin_gib": 43.03,
-    "kv_blocks": 763,
-    "pool_tokens": 2853624,
-    "fit_262k": 10,
-    "fit_131k": 19,
-    "bytes_per_block_mib": [
-     56,
-     57.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 46203666432 B; binding block 31195136 B (1481 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 46203666432 B; binding block 31195136 B (1481 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,853,624 tokens (763 blocks; 10 x 262K / 19 x 131K).",
     "pin_gib": 43.03,
     "kv_blocks": 1481,
     "pool_tokens": 5542473,
@@ -5130,13 +4940,13 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-80g-x2-pp2 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 2,853,624 tokens = 10 x 262K / 19 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 5,542,473 tokens = 21 x 262K / 38 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
   {
    "id": "fn-swift1.5-sm80-80g-x4-tp2pp2",
-   "title": "swift1.5: 4 x 80 GB sm_80 (A100), TP2xPP2+EP, bf16 KV",
+   "title": "swift1.5: 4 x 80 GB sm_80 (A100), TP2xPP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -5160,7 +4970,7 @@
    "serve": {
     "max_num_seqs": 32,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 64199589888,
     "capture_sizes": [
      1,
@@ -5228,20 +5038,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-80g-x4-tp2pp2 layout and pin; swift1.5 has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (2058 x 31,195,136 B); engine-truth probe 7,703,288 tokens, fit 28/52.",
-    "pin_gib": 59.79,
-    "kv_blocks": 2058,
-    "pool_tokens": 7703288,
-    "fit_262k": 28,
-    "fit_131k": 52,
-    "bytes_per_block_mib": [
-     28,
-     29.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 64199589888 B; binding block 16515072 B (3887 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 64199589888 B; binding block 16515072 B (3887 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 7,703,288 tokens (2058 blocks; 28 x 262K / 52 x 131K).",
     "pin_gib": 59.79,
     "kv_blocks": 3887,
     "pool_tokens": 14552736,
@@ -5256,14 +5053,14 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-80g-x4-tp2pp2 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 7,703,288 tokens = 28 x 262K / 52 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 14,552,736 tokens = 55 x 262K / 102 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 102 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
   {
    "id": "fn-swift1.5-sm80-64g-x2-pp2",
-   "title": "swift1.5: 2 x 64 GB sm_80 (CMP 170HX dual-rank), PP2 x TP1, bf16 KV",
-   "status": "testing",
+   "title": "swift1.5: 2 x 64 GB sm_80 (CMP 170HX dual-rank), PP2 x TP1, fp8 KV",
+   "status": "untested",
    "rank": 1,
    "latency": false,
    "match": {
@@ -5272,13 +5069,7 @@
     ],
     "cards": 2,
     "vram_gib": 64,
-    "p2p": "any",
-    "testing_gpu_names": [
-     "CMP 170HX"
-    ],
-    "status_p2p_modes": [
-     "off"
-    ]
+    "p2p": "any"
    },
    "layout": {
     "tp": 1,
@@ -5292,7 +5083,7 @@
    "serve": {
     "max_num_seqs": 12,
     "max_num_batched_tokens": 2048,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 29005971456,
     "capture_sizes": [
      1,
@@ -5341,20 +5132,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-64g-x2-pp2 layout and pin; swift1.5 has the same weights shape. Booted to 1,790,069 tokens on cloud-hosted 4 x CMP 170HX 64 GB (2026-10-19). The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (479 x 60,555,264 B); engine-truth probe 1,790,069 tokens, fit 6/12.",
-    "pin_gib": 27.01,
-    "kv_blocks": 479,
-    "pool_tokens": 1790069,
-    "fit_262k": 6,
-    "fit_131k": 12,
-    "bytes_per_block_mib": [
-     56,
-     57.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 29005971456 B; binding block 31195136 B (929 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 29005971456 B; binding block 31195136 B (929 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 1,790,069 tokens (479 blocks; 6 x 262K / 12 x 131K).",
     "pin_gib": 27.01,
     "kv_blocks": 929,
     "pool_tokens": 3475280,
@@ -5367,16 +5145,17 @@
    },
    "evidence": [
     "Cloud-hosted 4 x CMP 170HX 64 GB, measured 2026-10-19 on GPUs 2,3 (P2P off, bf16 KV, this 479-block pin, the then-default chunk 1024): pool 1,790,069 tokens; needles 262K and 131K exact; 6 x 262K, 8 x 131K and 8 x 32K resident and exact; 8 MP image (1,150 MiB minimum free); GSM8K-50 c8 0.98 three times; shared-prefix TTFT probe 48/48; 0 OOM. The shipped chunk 2048 ran on the vanilla row only.",
-    "Testing: the runs above were on cloud-hosted hardware; kernel parity qualification is still to run."
+    "Testing: the runs above were on cloud-hosted hardware; kernel parity qualification is still to run.",
+    "FP8 KV is now the default: the runs above were BF16 KV and labelled the row testing (CMP 170HX, P2P off) on BF16; they do not qualify FP8, so the FP8 row is untested."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 1,790,069 tokens = 6 x 262K / 12 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 3,475,280 tokens = 13 x 262K / 24 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 3,475,280 tokens = 13 x 262K / 24 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,790,069 tokens = 6 x 262K / 12 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
   {
    "id": "fn-swift1.5-sm80-32g-x4-pp4",
-   "title": "swift1.5: 4 x 32 GB sm_80 (CMP 170HX single-rank), PP4 x TP1, bf16 KV",
+   "title": "swift1.5: 4 x 32 GB sm_80 (CMP 170HX single-rank), PP4 x TP1, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -5402,7 +5181,7 @@
    "serve": {
     "max_num_seqs": 8,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 11626610688,
     "capture_sizes": [
      1,
@@ -5449,22 +5228,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-32g-x4-pp4 layout and pin; swift1.5 has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (336 x 34,603,008 B); engine-truth probe 1,219,697 tokens, fit 4/8.",
-    "pin_gib": 10.83,
-    "kv_blocks": 336,
-    "pool_tokens": 1219697,
-    "fit_262k": 4,
-    "fit_131k": 8,
-    "bytes_per_block_mib": [
-     24.8,
-     24.8,
-     24.8,
-     33
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 11626610688 B; binding block 17825792 B (652 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 11626610688 B; binding block 17825792 B (652 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 1,219,697 tokens (336 blocks; 4 x 262K / 8 x 131K).",
     "pin_gib": 10.83,
     "kv_blocks": 652,
     "pool_tokens": 2370218,
@@ -5481,13 +5245,13 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-32g-x4-pp4 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 1,219,697 tokens = 4 x 262K / 8 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 2,370,218 tokens = 9 x 262K / 16 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 2,370,218 tokens = 9 x 262K / 16 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,219,697 tokens = 4 x 262K / 8 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
   {
    "id": "fn-swift1.5-sm80-32g-x3-pp3",
-   "title": "swift1.5: 3 x 32 GB sm_80 (CMP 170HX single-rank), PP3 x TP1, bf16 KV",
+   "title": "swift1.5: 3 x 32 GB sm_80 (CMP 170HX single-rank), PP3 x TP1, fp8 KV",
    "status": "untested",
    "rank": 2,
    "latency": false,
@@ -5512,7 +5276,7 @@
    "serve": {
     "max_num_seqs": 3,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 5622988800,
     "capture_sizes": [
      1,
@@ -5556,21 +5320,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-32g-x3-pp3 layout and pin; swift1.5 has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (130 x 43,253,760 B); engine-truth probe 469,674 tokens, fit 1/3.",
-    "pin_gib": 5.24,
-    "kv_blocks": 130,
-    "pool_tokens": 469674,
-    "fit_262k": 1,
-    "fit_131k": 3,
-    "bytes_per_block_mib": [
-     33,
-     33,
-     41.2
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 5622988800 B; binding block 22282240 B (252 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 5622988800 B; binding block 22282240 B (252 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 469,674 tokens (130 blocks; 1 x 262K / 3 x 131K).",
     "pin_gib": 5.24,
     "kv_blocks": 252,
     "pool_tokens": 913863,
@@ -5586,13 +5336,13 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-32g-x3-pp3 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 469,674 tokens = 1 x 262K / 3 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 913,863 tokens = 3 x 262K / 6 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 913,863 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (469,674 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
   {
    "id": "fn-swift1.5-sm80-40g-x4-pp4",
-   "title": "swift1.5: 4 x 40 GB sm_80 (CMP 170HX 10 GB SKU / A100 40 GB), PP4 x TP1, bf16 KV",
+   "title": "swift1.5: 4 x 40 GB sm_80 (CMP 170HX 10 GB SKU / A100 40 GB), PP4 x TP1, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -5618,7 +5368,7 @@
    "serve": {
     "max_num_seqs": 14,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 20208156672,
     "capture_sizes": [
      1,
@@ -5668,22 +5418,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-40g-x4-pp4 layout and pin; swift1.5 has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (584 x 34,603,008 B); engine-truth probe 2,122,638 tokens, fit 7/14.",
-    "pin_gib": 18.82,
-    "kv_blocks": 584,
-    "pool_tokens": 2122638,
-    "fit_262k": 7,
-    "fit_131k": 14,
-    "bytes_per_block_mib": [
-     24.8,
-     24.8,
-     24.8,
-     33
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 20208156672 B; binding block 17825792 B (1133 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 20208156672 B; binding block 17825792 B (1133 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,122,638 tokens (584 blocks; 7 x 262K / 14 x 131K).",
     "pin_gib": 18.82,
     "kv_blocks": 1133,
     "pool_tokens": 4121486,
@@ -5700,7 +5435,7 @@
     "None: swift1.5 has not run on this hardware (the vanilla row fn-sm80-40g-x4-pp4 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 2,122,638 tokens = 7 x 262K / 14 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 4,121,486 tokens = 15 x 262K / 28 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 4,121,486 tokens = 15 x 262K / 28 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,122,638 tokens = 7 x 262K / 14 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5"
   },
@@ -6157,7 +5892,7 @@
   },
   {
    "id": "fn-swift1.5-huihui-quad-24g-sm80",
-   "title": "swift1.5-huihui: 4 x 24 GB sm_80 (A30), TP2xPP2+EP, bf16 KV",
+   "title": "swift1.5-huihui: 4 x 24 GB sm_80 (A30), TP2xPP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -6181,7 +5916,7 @@
    "serve": {
     "max_num_seqs": 3,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 4086562816,
     "capture_sizes": [
      1,
@@ -6239,20 +5974,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-quad-24g-sm80 layout and pin; swift1.5-huihui has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (131 x 31,195,136 B); engine-truth probe 486,838 tokens, fit 1/3.",
-    "pin_gib": 3.81,
-    "kv_blocks": 131,
-    "pool_tokens": 486838,
-    "fit_262k": 1,
-    "fit_131k": 3,
-    "bytes_per_block_mib": [
-     28,
-     29.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 4086562816 B; binding block 16515072 B (247 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 4086562816 B; binding block 16515072 B (247 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 486,838 tokens (131 blocks; 1 x 262K / 3 x 131K).",
     "pin_gib": 3.81,
     "kv_blocks": 247,
     "pool_tokens": 921248,
@@ -6267,13 +5989,13 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-quad-24g-sm80 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 486,838 tokens = 1 x 262K / 3 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 921,248 tokens = 3 x 262K / 6 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 921,248 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (486,838 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
   {
    "id": "fn-swift1.5-huihui-sm80-80g-x1",
-   "title": "swift1.5-huihui: 1 x 80 GB sm_80 (A100), single card, bf16 KV",
+   "title": "swift1.5-huihui: 1 x 80 GB sm_80 (A100), single card, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -6294,7 +6016,7 @@
    "serve": {
     "max_num_seqs": 2,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 10458759168,
     "capture_sizes": [
      1,
@@ -6319,19 +6041,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-80g-x1 layout and pin; swift1.5-huihui has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (93 x 112,459,776 B); engine-truth probe 344,532 tokens, fit 1/2.",
-    "pin_gib": 9.74,
-    "kv_blocks": 93,
-    "pool_tokens": 344532,
-    "fit_262k": 1,
-    "fit_131k": 2,
-    "bytes_per_block_mib": [
-     107.2
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 10458759168 B; binding block 57933824 B (180 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 10458759168 B; binding block 57933824 B (180 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 344,532 tokens (93 blocks; 1 x 262K / 2 x 131K).",
     "pin_gib": 9.74,
     "kv_blocks": 180,
     "pool_tokens": 670339,
@@ -6345,13 +6055,13 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-80g-x1 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 344,532 tokens = 1 x 262K / 2 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 670,339 tokens = 2 x 262K / 4 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
   {
    "id": "fn-swift1.5-huihui-sm80-80g-x2-tp2",
-   "title": "swift1.5-huihui: 2 x 80 GB sm_80 (A100), TP2+EP, bf16 KV",
+   "title": "swift1.5-huihui: 2 x 80 GB sm_80 (A100), TP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -6372,7 +6082,7 @@
    "serve": {
     "max_num_seqs": 20,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 46173257728,
     "capture_sizes": [
      1,
@@ -6437,19 +6147,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-80g-x2-tp2 layout and pin; swift1.5-huihui has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (797 x 57,933,824 B); engine-truth probe 2,980,951 tokens, fit 11/20.",
-    "pin_gib": 43,
-    "kv_blocks": 797,
-    "pool_tokens": 2980951,
-    "fit_262k": 11,
-    "fit_131k": 20,
-    "bytes_per_block_mib": [
-     55.2
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 46173257728 B; binding block 30670848 B (1505 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 46173257728 B; binding block 30670848 B (1505 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,980,951 tokens (797 blocks; 11 x 262K / 20 x 131K).",
     "pin_gib": 43,
     "kv_blocks": 1505,
     "pool_tokens": 5632351,
@@ -6463,13 +6161,13 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-80g-x2-tp2 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 2,980,951 tokens = 11 x 262K / 20 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 5,632,351 tokens = 21 x 262K / 39 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 39 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
   {
    "id": "fn-swift1.5-huihui-sm80-80g-x2-pp2",
-   "title": "swift1.5-huihui: 2 x 80 GB sm_80 (A100) without P2P, PP2 x TP1, bf16 KV",
+   "title": "swift1.5-huihui: 2 x 80 GB sm_80 (A100) without P2P, PP2 x TP1, fp8 KV",
    "status": "untested",
    "rank": 2,
    "latency": false,
@@ -6493,7 +6191,7 @@
    "serve": {
     "max_num_seqs": 19,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 46203666432,
     "capture_sizes": [
      1,
@@ -6534,20 +6232,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-80g-x2-pp2 layout and pin; swift1.5-huihui has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (763 x 60,555,264 B); engine-truth probe 2,853,624 tokens, fit 10/19.",
-    "pin_gib": 43.03,
-    "kv_blocks": 763,
-    "pool_tokens": 2853624,
-    "fit_262k": 10,
-    "fit_131k": 19,
-    "bytes_per_block_mib": [
-     56,
-     57.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 46203666432 B; binding block 31195136 B (1481 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 46203666432 B; binding block 31195136 B (1481 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,853,624 tokens (763 blocks; 10 x 262K / 19 x 131K).",
     "pin_gib": 43.03,
     "kv_blocks": 1481,
     "pool_tokens": 5542473,
@@ -6562,13 +6247,13 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-80g-x2-pp2 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 2,853,624 tokens = 10 x 262K / 19 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 5,542,473 tokens = 21 x 262K / 38 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
   {
    "id": "fn-swift1.5-huihui-sm80-80g-x4-tp2pp2",
-   "title": "swift1.5-huihui: 4 x 80 GB sm_80 (A100), TP2xPP2+EP, bf16 KV",
+   "title": "swift1.5-huihui: 4 x 80 GB sm_80 (A100), TP2xPP2+EP, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -6592,7 +6277,7 @@
    "serve": {
     "max_num_seqs": 32,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 64199589888,
     "capture_sizes": [
      1,
@@ -6660,20 +6345,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-80g-x4-tp2pp2 layout and pin; swift1.5-huihui has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (2058 x 31,195,136 B); engine-truth probe 7,703,288 tokens, fit 28/52.",
-    "pin_gib": 59.79,
-    "kv_blocks": 2058,
-    "pool_tokens": 7703288,
-    "fit_262k": 28,
-    "fit_131k": 52,
-    "bytes_per_block_mib": [
-     28,
-     29.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 64199589888 B; binding block 16515072 B (3887 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 64199589888 B; binding block 16515072 B (3887 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 7,703,288 tokens (2058 blocks; 28 x 262K / 52 x 131K).",
     "pin_gib": 59.79,
     "kv_blocks": 3887,
     "pool_tokens": 14552736,
@@ -6688,13 +6360,13 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-80g-x4-tp2pp2 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 7,703,288 tokens = 28 x 262K / 52 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 14,552,736 tokens = 55 x 262K / 102 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 102 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
   {
    "id": "fn-swift1.5-huihui-sm80-64g-x2-pp2",
-   "title": "swift1.5-huihui: 2 x 64 GB sm_80 (CMP 170HX dual-rank), PP2 x TP1, bf16 KV",
+   "title": "swift1.5-huihui: 2 x 64 GB sm_80 (CMP 170HX dual-rank), PP2 x TP1, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -6718,7 +6390,7 @@
    "serve": {
     "max_num_seqs": 12,
     "max_num_batched_tokens": 2048,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 29005971456,
     "capture_sizes": [
      1,
@@ -6767,20 +6439,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-64g-x2-pp2 layout and pin; swift1.5-huihui has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (479 x 60,555,264 B); engine-truth probe 1,790,069 tokens, fit 6/12.",
-    "pin_gib": 27.01,
-    "kv_blocks": 479,
-    "pool_tokens": 1790069,
-    "fit_262k": 6,
-    "fit_131k": 12,
-    "bytes_per_block_mib": [
-     56,
-     57.8
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 29005971456 B; binding block 31195136 B (929 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 29005971456 B; binding block 31195136 B (929 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 1,790,069 tokens (479 blocks; 6 x 262K / 12 x 131K).",
     "pin_gib": 27.01,
     "kv_blocks": 929,
     "pool_tokens": 3475280,
@@ -6795,13 +6454,13 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-64g-x2-pp2 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 1,790,069 tokens = 6 x 262K / 12 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 3,475,280 tokens = 13 x 262K / 24 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 3,475,280 tokens = 13 x 262K / 24 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,790,069 tokens = 6 x 262K / 12 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
   {
    "id": "fn-swift1.5-huihui-sm80-32g-x4-pp4",
-   "title": "swift1.5-huihui: 4 x 32 GB sm_80 (CMP 170HX single-rank), PP4 x TP1, bf16 KV",
+   "title": "swift1.5-huihui: 4 x 32 GB sm_80 (CMP 170HX single-rank), PP4 x TP1, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -6827,7 +6486,7 @@
    "serve": {
     "max_num_seqs": 8,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 11626610688,
     "capture_sizes": [
      1,
@@ -6874,22 +6533,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-32g-x4-pp4 layout and pin; swift1.5-huihui has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (336 x 34,603,008 B); engine-truth probe 1,219,697 tokens, fit 4/8.",
-    "pin_gib": 10.83,
-    "kv_blocks": 336,
-    "pool_tokens": 1219697,
-    "fit_262k": 4,
-    "fit_131k": 8,
-    "bytes_per_block_mib": [
-     24.8,
-     24.8,
-     24.8,
-     33
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 11626610688 B; binding block 17825792 B (652 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 11626610688 B; binding block 17825792 B (652 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 1,219,697 tokens (336 blocks; 4 x 262K / 8 x 131K).",
     "pin_gib": 10.83,
     "kv_blocks": 652,
     "pool_tokens": 2370218,
@@ -6906,13 +6550,13 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-32g-x4-pp4 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 1,219,697 tokens = 4 x 262K / 8 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 2,370,218 tokens = 9 x 262K / 16 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 2,370,218 tokens = 9 x 262K / 16 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (1,219,697 tokens = 4 x 262K / 8 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
   {
    "id": "fn-swift1.5-huihui-sm80-32g-x3-pp3",
-   "title": "swift1.5-huihui: 3 x 32 GB sm_80 (CMP 170HX single-rank), PP3 x TP1, bf16 KV",
+   "title": "swift1.5-huihui: 3 x 32 GB sm_80 (CMP 170HX single-rank), PP3 x TP1, fp8 KV",
    "status": "untested",
    "rank": 2,
    "latency": false,
@@ -6937,7 +6581,7 @@
    "serve": {
     "max_num_seqs": 3,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 5622988800,
     "capture_sizes": [
      1,
@@ -6981,21 +6625,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-32g-x3-pp3 layout and pin; swift1.5-huihui has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (130 x 43,253,760 B); engine-truth probe 469,674 tokens, fit 1/3.",
-    "pin_gib": 5.24,
-    "kv_blocks": 130,
-    "pool_tokens": 469674,
-    "fit_262k": 1,
-    "fit_131k": 3,
-    "bytes_per_block_mib": [
-     33,
-     33,
-     41.2
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 5622988800 B; binding block 22282240 B (252 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 5622988800 B; binding block 22282240 B (252 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 469,674 tokens (130 blocks; 1 x 262K / 3 x 131K).",
     "pin_gib": 5.24,
     "kv_blocks": 252,
     "pool_tokens": 913863,
@@ -7011,13 +6641,13 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-32g-x3-pp3 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 469,674 tokens = 1 x 262K / 3 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 913,863 tokens = 3 x 262K / 6 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 913,863 tokens = 3 x 262K / 6 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (469,674 tokens = 1 x 262K / 3 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
   },
   {
    "id": "fn-swift1.5-huihui-sm80-40g-x4-pp4",
-   "title": "swift1.5-huihui: 4 x 40 GB sm_80 (CMP 170HX 10 GB SKU / A100 40 GB), PP4 x TP1, bf16 KV",
+   "title": "swift1.5-huihui: 4 x 40 GB sm_80 (CMP 170HX 10 GB SKU / A100 40 GB), PP4 x TP1, fp8 KV",
    "status": "untested",
    "rank": 1,
    "latency": false,
@@ -7043,7 +6673,7 @@
    "serve": {
     "max_num_seqs": 14,
     "max_num_batched_tokens": 1024,
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 20208156672,
     "capture_sizes": [
      1,
@@ -7093,22 +6723,7 @@
    "warm": 0,
    "capacity": {
     "estimate": true,
-    "basis": "The fn-sm80-40g-x4-pp4 layout and pin; swift1.5-huihui has the same weights shape. Not measured. The prefix-cache block copy is a per-row copy with no temporary, so this row needs no copy reserve; pin rounded down to whole KV blocks (584 x 34,603,008 B); engine-truth probe 2,122,638 tokens, fit 7/14.",
-    "pin_gib": 18.82,
-    "kv_blocks": 584,
-    "pool_tokens": 2122638,
-    "fit_262k": 7,
-    "fit_131k": 14,
-    "bytes_per_block_mib": [
-     24.8,
-     24.8,
-     24.8,
-     33
-    ]
-   },
-   "capacity_fp8_opt_in": {
-    "estimate": true,
-    "basis": "FP8 opt-in engine-fit estimate, not measured on sm_80: same per-card pin 20208156672 B; binding block 17825792 B (1133 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80.",
+    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 20208156672 B; binding block 17825792 B (1133 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 72 blocks per 262K request and 40 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,122,638 tokens (584 blocks; 7 x 262K / 14 x 131K).",
     "pin_gib": 18.82,
     "kv_blocks": 1133,
     "pool_tokens": 4121486,
@@ -7125,9 +6740,137 @@
     "None: swift1.5-huihui has not run on this hardware (the vanilla row fn-sm80-40g-x4-pp4 is itself untested)."
    ],
    "notes": [
-    "BF16 KV stays the default on sm_80: pool 2,122,638 tokens = 7 x 262K / 14 x 131K. KV_DTYPE=fp8 opts into the byte decoder with the same pin and admission cap; its engine-fit estimate is 4,121,486 tokens = 15 x 262K / 28 x 131K (capacity_fp8_opt_in), not a measured pool. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work). Only FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar; BF16 evidence does not qualify FP8."
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 4,121,486 tokens = 15 x 262K / 28 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,122,638 tokens = 7 x 262K / 14 x 131K) and its runs do not qualify FP8."
    ],
    "checkpoint": "swift1.5-huihui"
+  },
+  {
+   "id": "fn-8x48g-tp2pp4-sm89",
+   "title": "flash-next on 8 x 48 GB sm_89, TP2 x PP4 + EP",
+   "status": "untested",
+   "rank": 1,
+   "match": {"arch": ["sm_89"], "cards": 8, "vram_gib": 48, "p2p": "any"},
+   "layout": {"tp": 2, "pp": 4, "ep": true, "partition": [12, 12, 12, 12]},
+   "serve": {
+    "max_num_seqs": 32, "max_num_batched_tokens": 1024, "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 33549189120, "pin_vram_gib": 44,
+    "capture_sizes": [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128]
+   },
+   "interconnect": {
+    "default": "off",
+    "modes": {
+     "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "NCCL_ALGO": "Ring", "NCCL_PROTO": "LL128"},
+             "unset": ["NCCL_P2P_LEVEL", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
+     "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
+            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true}
+    }
+   },
+   "cuda_visible_devices": "0,1,2,3,4,5,6,7", "warm": 0,
+   "capacity": {
+    "estimate": true, "pin_gib": 31.25, "kv_blocks": 3555, "pool_tokens": 12939719,
+    "fit_262k": 48, "fit_131k": 86, "bytes_per_block_mib": [6.8, 6.8, 6.8, 9],
+    "basis": "44 GiB usable budget - 9.70 GiB derived binding weights - (2.75 + 0.30) GiB overhead at 32 sequences = 31.25 GiB, rounded down to 3555 whole 9437184-byte blocks. Uses the fn-octo-3090-tp2pp4 geometry and weight estimate."
+   },
+   "evidence": ["No flash-next boot on this hardware."],
+   "notes": ["Pool fit is before the 32-sequence admission cap."]
+  },
+  {
+   "id": "fn-swift1.5-8x48g-tp2pp4-sm89",
+   "title": "swift1.5 on 8 x 48 GB sm_89, TP2 x PP4 + EP",
+   "status": "untested",
+   "rank": 100,
+   "checkpoint": "swift1.5",
+   "match": {"arch": ["sm_89"], "cards": 8, "vram_gib": 48, "p2p": "any"},
+   "layout": {"tp": 2, "pp": 4, "ep": true, "partition": [12, 12, 12, 12]},
+   "serve": {
+    "max_num_seqs": 32, "max_num_batched_tokens": 1024, "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 33549189120, "pin_vram_gib": 44,
+    "capture_sizes": [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128]
+   },
+   "interconnect": {
+    "default": "off",
+    "modes": {
+     "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "NCCL_ALGO": "Ring", "NCCL_PROTO": "LL128"},
+             "unset": ["NCCL_P2P_LEVEL", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
+     "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
+            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true}
+    }
+   },
+   "cuda_visible_devices": "0,1,2,3,4,5,6,7", "warm": 0,
+   "capacity": {
+    "estimate": true, "pin_gib": 31.25, "kv_blocks": 3555, "pool_tokens": 12939719,
+    "fit_262k": 48, "fit_131k": 86, "bytes_per_block_mib": [6.8, 6.8, 6.8, 9],
+    "basis": "44 GiB usable budget - 9.70 GiB derived binding weights - (2.75 + 0.30) GiB overhead at 32 sequences = 31.25 GiB, rounded down to 3555 whole 9437184-byte blocks. Uses the fn-octo-3090-tp2pp4 geometry and weight estimate."
+   },
+   "evidence": ["No swift1.5 boot on this hardware."],
+   "notes": ["Pool fit is before the 32-sequence admission cap."]
+  },
+  {
+   "id": "fn-swift1.5-huihui-8x48g-tp2pp4-sm89",
+   "title": "swift1.5-huihui on 8 x 48 GB sm_89, TP2 x PP4 + EP",
+   "status": "untested",
+   "rank": 100,
+   "checkpoint": "swift1.5-huihui",
+   "match": {"arch": ["sm_89"], "cards": 8, "vram_gib": 48, "p2p": "any"},
+   "layout": {"tp": 2, "pp": 4, "ep": true, "partition": [12, 12, 12, 12]},
+   "serve": {
+    "max_num_seqs": 32, "max_num_batched_tokens": 1024, "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 33549189120, "pin_vram_gib": 44,
+    "capture_sizes": [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128]
+   },
+   "interconnect": {
+    "default": "off",
+    "modes": {
+     "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "NCCL_ALGO": "Ring", "NCCL_PROTO": "LL128"},
+             "unset": ["NCCL_P2P_LEVEL", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
+     "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
+            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true}
+    }
+   },
+   "cuda_visible_devices": "0,1,2,3,4,5,6,7", "warm": 0,
+   "capacity": {
+    "estimate": true, "pin_gib": 31.25, "kv_blocks": 3555, "pool_tokens": 12939719,
+    "fit_262k": 48, "fit_131k": 86, "bytes_per_block_mib": [6.8, 6.8, 6.8, 9],
+    "basis": "44 GiB usable budget - 9.70 GiB derived binding weights - (2.75 + 0.30) GiB overhead at 32 sequences = 31.25 GiB, rounded down to 3555 whole 9437184-byte blocks. Uses the fn-octo-3090-tp2pp4 geometry and weight estimate."
+   },
+   "evidence": ["No swift1.5-huihui boot on this hardware."],
+   "notes": ["Pool fit is before the 32-sequence admission cap."]
+  },
+  {
+   "id": "fn-4x48g-tp4-sm89",
+   "title": "flash-next on 4 x 48 GB sm_89, TP4 x PP1, fp8 KV",
+   "status": "untested",
+   "rank": 2,
+   "match": {"arch": ["sm_89"], "cards": 4, "vram_gib": 48, "p2p": "any"},
+   "layout": {"tp": 4, "pp": 1, "ep": false, "partition": null},
+   "serve": {
+    "max_num_seqs": 16, "max_num_batched_tokens": 1024, "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 25211437056, "pin_vram_gib": 44,
+    "capture_sizes": [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64]
+   },
+   "interconnect": {
+    "default": "off",
+    "modes": {
+     "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
+            "unset": [], "disable_custom_all_reduce": true},
+     "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1"},
+             "unset": ["NCCL_P2P_LEVEL", "NCCL_PROTO", "NCCL_ALGO", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
+     "ipc": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
+             "unset": ["NCCL_P2P_LEVEL", "NCCL_PROTO", "NCCL_ALGO", "NCCL_SHM_DISABLE"], "disable_custom_all_reduce": true}
+    }
+   },
+   "cuda_visible_devices": "0,1,2,3", "warm": 0,
+   "capacity": {
+    "estimate": true, "pin_gib": 23.48, "kv_blocks": 822, "pool_tokens": 3074574,
+    "fit_262k": 11, "fit_131k": 21, "bytes_per_block_mib": [29.25],
+    "basis": "44 GiB usable budget - 17.50 GiB derived rank-local weights (67.6 GiB non-PLE / 4 = 16.9, plus replicated tensors and the draft head) - (2.75 + 0.25) GiB overhead at 16 sequences = 23.50 GiB, rounded down to 822 whole 30,670,848-byte blocks (13 QSA layers x (2.0 MiB fp8 K+V, one head per rank + 0.25 MiB compressed key) = 29.25 MiB). Engine-truth probe: tests/v1/test_qsa_sm80_capacity.py harness at tp=4, pp=1."
+   },
+   "evidence": ["No flash-next boot on this hardware; GitHub #19 asks for TP4 x PP1 on 4 x 48 GB Ada."],
+   "notes": [
+    "An alternative to the default fn-4x48g-tp2pp2-sm89 (rank 1): select it with --tp 4 or --profile fn-4x48g-tp4-sm89. TP4 keeps one QSA KV head per rank with two copies of each head across the group, so its pool is smaller than the TP2xPP2 default.",
+    "Pool fit is before the 16-sequence admission cap. An L40S reports ~45 GiB and the 44 GiB pin basis already covers it. KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs).",
+    "WARM defaults to 0 because the persisted Triton autotune is sm_86 only. The standard custom all-reduce is disabled in every P2P mode (PCIe-only GPUs above two); P2P=ipc and P2P=on need peer access across all four TP ranks. MTP K stays 3 (the shipped recipe); TP4 x PP1 with EP off is unqualified on this engine."
+   ]
   }
  ],
  "checkpoints": {

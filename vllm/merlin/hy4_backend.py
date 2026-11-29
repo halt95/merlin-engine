@@ -13,6 +13,7 @@ from vllm.config import get_current_vllm_config
 from vllm.merlin.hy4_kernels import (
     DECODE_MAX_ROWS,
     reserve_sparse_workspace,
+    reserve_sparse_output,
     sparse_mla,
     sparse_mla_decode,
 )
@@ -214,12 +215,27 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
         # The split partials of the largest call
         # this layer serves (a full chunk; fewer than 32 rows split 8 ways), reserved
         # here so they are resident before the KV pin is allocated
+        self._use_reserved_output = False
         if torch.cuda.is_available():
             chunk = get_current_vllm_config().scheduler_config.max_num_batched_tokens
             reserve_sparse_workspace(
                 torch.device("cuda", torch.cuda.current_device()),
                 max(int(chunk), 31 * 8), heads * self.dcp_world_size,
             )
+            # A tier-on run ran out of memory on this 32 MiB output, not the
+            # split partials.
+            # Reserve once during model load, before the unchanged KV pool;
+            # host-RAM KV tier on only (tier off: per-call outputs, as before).
+            from vllm.merlin.hy4_kv_tier import sparse_output_rows
+
+            rows = sparse_output_rows(get_current_vllm_config(), chunk)
+            self._use_reserved_output = bool(rows)
+            if rows:
+                reserve_sparse_output(
+                    torch.device("cuda", torch.cuda.current_device()),
+                    rows, heads * self.dcp_world_size,
+                    get_current_vllm_config().model_config.dtype,
+                )
 
     def _forward_mqa_kernel(
         self,
@@ -241,9 +257,13 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
             output, lse = sparse_mla_decode(
                 q, rows, topk_indices, self.scale, sinks=self.sinks,
                 head_block=_SPARSE_DECODE_HEAD_BLOCK,
+                use_reserved_output=self._use_reserved_output,
             )
             return output, lse if self.need_to_return_lse_for_decode else None
-        output, lse = sparse_mla(q, rows, topk_indices, self.scale, sinks=self.sinks)
+        output, lse = sparse_mla(
+            q, rows, topk_indices, self.scale, sinks=self.sinks,
+            use_reserved_output=self._use_reserved_output,
+        )
         return output, lse if self.need_to_return_lse_for_decode else None
 
 

@@ -836,7 +836,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_pe: torch.Tensor,
         output_shape: torch.Size | None = None,
         q_dcp_replicated: torch.Tensor | None = None,
+        # Optional caller-owned static storage.
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # A caller buffer must fit exactly.
+        if output is not None and (
+            (output_shape is not None and output.shape != output_shape)
+            or output.dtype != q.dtype
+            or output.device != q.device
+            or not output.is_contiguous()
+        ):
+            raise ValueError("MLA output buffer must match shape, dtype and device")
         if self.use_direct_call:
             forward_context: ForwardContext = get_forward_context()
             attn_metadata_raw = forward_context.attn_metadata
@@ -868,7 +878,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             if self.hisparse_cache is not None:
                 self.hisparse_cache.finish_kv_update()
-            output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
+
+            if output is None:
+                output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
             self.forward_impl(
                 q,
                 kv_c_normed,
@@ -888,7 +900,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 self.kv_cache_dtype,
                 self._k_scale,
             )
-            output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
+
+            if output is None:
+                output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
             torch.ops.vllm.unified_mla_attention_with_output(
                 q,
                 kv_c_normed,
@@ -1096,7 +1110,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     mqa_ql_nope = mqa_q_nope.new_empty((self.q_pad_num_heads, B, L))
                     mqa_ql_nope.resize_((N, B, L))
                     # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
-                    torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
+
+                    if getattr(self, "_hy4_bf16_gemm", False):
+                        from vllm.merlin.hy4_bf16_gemm import bmm
+
+                        bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
+                    else:
+                        torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
                     # Convert from (N, B, L) to (B, N, L)
                     mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
                 else:
@@ -1105,7 +1125,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     # contiguous; a NoPE model (qk_rope_head_dim == 0) then
                     # needs no concat at all.
                     mqa_ql_nope = mqa_q_nope.new_empty((B, N, L))
-                    torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
+
+                    if getattr(self, "_hy4_bf16_gemm", False):
+                        from vllm.merlin.hy4_bf16_gemm import bmm
+
+                        bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
+                    else:
+                        torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
 
             if fp8_attention and self.impl.supports_quant_query_input:
                 assert mqa_ql_nope.shape[0] == mqa_q_pe.shape[0]
@@ -1440,7 +1466,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
-            torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
+
+            if getattr(self, "_hy4_bf16_gemm", False):
+                from vllm.merlin.hy4_bf16_gemm import bmm
+
+                bmm(x, self.W_UV, out=out.transpose(0, 1))
+            else:
+                torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
 
 
 def unified_mla_kv_cache_update(

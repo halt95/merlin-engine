@@ -1550,6 +1550,131 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         )
 
 
+class InklingSconvTailManager(SlidingWindowManager):
+    """Back only conv inputs readable by a later forward or prefix hit."""
+
+    supports_fine_grained_hash_lookup: ClassVar[bool] = False
+
+    def __init__(self, kv_cache_spec: SlidingWindowSpec, **kwargs) -> None:
+        super().__init__(kv_cache_spec, **kwargs)
+        assert kv_cache_spec.sconv_tail is not None
+        _, self.rollback, self.lookahead = kv_cache_spec.sconv_tail
+        self._boundaries: dict[str, set[int]] = {}
+        self._released: dict[str, int] = {}
+
+    def set_prefix_boundaries(
+        self, request_id: str, positions: Sequence[int]
+    ) -> None:
+        # Called before admission/allocation, including the first chunk.
+        assert not self.use_eagle  # Only target conv states use this manager.
+        align = self.cache_hit_alignment_tokens
+        assert align % self.block_size == 0
+        need = cdiv(self.kv_cache_spec.num_retained_tokens, self.block_size)
+        blocks: set[int] = set()
+        if self.enable_caching:
+            for position in positions:
+                end = max(0, position) // align * align // self.block_size
+                blocks.update(range(max(0, end - need), end))
+        self._boundaries[request_id] = blocks
+
+    def _backed_indices(
+        self, request_id: str, start: int, num_tokens: int, target_end: int
+    ) -> set[int]:
+        # Every possible accepted prefix needs its preceding history. Slots
+        # above target_end remain backed for the scheduler's lookahead table.
+        tail = max(
+            0, target_end - self.kv_cache_spec.num_retained_tokens - self.rollback
+        ) // self.block_size
+        end = cdiv(num_tokens, self.block_size)
+        return set(range(max(start, tail), end)) | {
+            i for i in self._boundaries.get(request_id, ())
+            if start <= i < end
+        }
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        assert total_computed_tokens == num_local_computed_tokens
+        assert not self._has_partial_local_hit(
+            new_computed_blocks, num_local_computed_tokens
+        )
+        blocks = self.req_to_blocks.get(request_id, ())
+        start = len(blocks)
+        evictable = 0
+        if request_id not in self.num_cached_block:
+            skipped = (
+                self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+            )
+            evictable = self._get_num_evictable_blocks(
+                new_computed_blocks[max(0, skipped - start):]
+            )
+            start = max(start + len(new_computed_blocks), skipped)
+        else:
+            assert not new_computed_blocks
+        needed = len(self._backed_indices(
+            request_id, start, num_tokens, num_tokens_main_model
+        ))
+        if apply_admission_cap:
+            assert self.max_admission_blocks_per_request is not None
+            cap = min(
+                cdiv(num_tokens, self.block_size),
+                self.max_admission_blocks_per_request,
+            )
+            # Null placeholders do not pay for a future chunk's real pages.
+            held = sum(not block.is_null for block in blocks)
+            needed = max(needed, cap - held)
+        return needed + evictable
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        assert request_id not in self._partial_hit_reqs
+        blocks = self.req_to_blocks[request_id]
+        start, end = len(blocks), cdiv(num_tokens, self.block_size)
+        backed = self._backed_indices(
+            request_id, start, num_tokens, num_tokens_main_model
+        )
+        fresh = iter(self.block_pool.get_new_blocks(len(backed)))
+        new_blocks = [
+            next(fresh) if i in backed else self._null_block
+            for i in range(start, end)
+        ]
+        blocks.extend(new_blocks)
+        if self._record_new_block_ids:
+            self.new_block_ids.extend(b.block_id for b in new_blocks if not b.is_null)
+        return new_blocks
+
+    def _remove_blocks_in_range(
+        self, request_id: str, first_block: int, last_block: int
+    ) -> None:
+        assert first_block == 0
+        blocks = self.req_to_blocks.get(request_id, ())
+        end = min(last_block, len(blocks))
+        start = self._released.get(request_id, 0)
+        freed = []
+        # The ordinary SWA scan stops at a null. Sparse chunk tails have
+        # interior holes; scan each retired table position exactly once.
+        for i in range(start, end):
+            if not blocks[i].is_null:
+                freed.append(blocks[i])
+                blocks[i] = self._null_block
+        self._released[request_id] = max(start, end)
+        self.block_pool.free_blocks(reversed(freed))
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._boundaries.pop(request_id, None)
+        self._released.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
+
+
 class _RingSlotPage:
     """One pool block shared by up to ``slots`` requests' rings."""
 
@@ -3392,6 +3517,10 @@ def get_manager_for_kv_cache_spec(
 
     """
     manager_class = KVCacheSpecRegistry.get_manager_class(kv_cache_spec, role)
+
+    if isinstance(kv_cache_spec, SlidingWindowSpec) and kv_cache_spec.sconv_tail:
+        assert role in (None, KVCacheGroupRole.DEFAULT)
+        manager_class = InklingSconvTailManager
     assert manager_class is not None, (
         f"No manager registered for KVCacheSpec {type(kv_cache_spec)}"
     )

@@ -23,6 +23,11 @@ from vllm.distributed.device_communicators.custom_all_reduce import _all_ranks_t
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.merlin import pcie_ipc_tune_cache
+from vllm.merlin.inkling2_pcie_ipc import (
+    bar1_sufficient,
+    estimate_ipc_bar1_bytes,
+    inkling2_pcie_ipc_requested,
+)
 from vllm.merlin.latent_ipc import Latent
 from vllm.platforms import current_platform
 
@@ -169,6 +174,29 @@ class FlashInferPcieIpcAllReduce:
         self.widths = Latent.widths(self.hidden_dim, extra_widths)
         self.dtype = dtype
         max_numel = batches[-1] * self.hidden_dim
+        # Inkling opt-in only (the lane's
+        # MERLIN_INKLING2_PCIE_IPC_AR): a BAR1 pre-check and a group-wide fallback
+        # when the workspace cannot be built. Every other lane keeps the stock
+        # path, where a failure raises.
+        inkling_fallback = inkling2_pcie_ipc_requested()
+        if inkling_fallback:
+            # Heuristic floor, read from sysfs; unknown BAR1 passes.
+            required_bar1 = estimate_ipc_bar1_bytes(
+                max_numel=max_numel,
+                element_size=torch.empty((), dtype=dtype).element_size(),
+                world_size=self.world_size,
+            )
+            bar1_ok = bar1_sufficient(self._device_index(), required_bar1)
+            if not all(self._gather_tune_group(bar1_ok)):
+                logger.warning_once(
+                    "FlashInfer PCIe IPC all-reduce requires at least %d bytes of "
+                    "BAR1 aperture per rank, but at least one rank has insufficient "
+                    "BAR1; falling back to another all-reduce backend.",
+                    required_bar1,
+                )
+                self.disabled = True
+                return
+
         # One load decision per TP
         # group, and a hardware-named cache a mixed-model group can reload.
         tune_cache, _, mixed_group = pcie_ipc_tune_cache.prepare(
@@ -178,18 +206,49 @@ class FlashInferPcieIpcAllReduce:
             self._gather_tune_group,
             self._barrier_tune_group,
         )
-        workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
-            group=self.group,
-            max_numel=max_numel,
-            dtype=dtype,
-            tune_batches=batches,
-            tune_cache=str(tune_cache),
-        )
+        # Fallback only on the Inkling opt-in.
+        workspace = None
+        init_error: Exception | None = None
+        try:
+            workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
+                group=self.group,
+                max_numel=max_numel,
+                dtype=dtype,
+                tune_batches=batches,
+                tune_cache=str(tune_cache),
+            )
+        except Exception as err:  # noqa: BLE001 - see below
+            if not inkling_fallback:
+                raise
+            # FlashInfer builds the workspace as a staged transaction: a failure
+            # in validation, topology or binding raises the same ValueError on
+            # every rank (_joint_check), so all ranks reach this gather. A
+            # failure inside create_shared_buffer's own collectives is not
+            # joint and cannot be repaired here.
+            init_error = err
+
+        if inkling_fallback and not all(self._gather_tune_group(init_error is None)):
+            logger.warning_once(
+                "FlashInfer PCIe IPC all-reduce workspace allocation failed "
+                "(%s); falling back to another all-reduce backend.",
+                init_error or "peer rank failed",
+            )
+            if workspace is not None:
+                try:
+                    workspace.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+            self.workspace = None
+            self.disabled = True
+            return
+
         self.workspace = workspace
 
         # tune() reuses a complete persisted cache and profiles only cache
         # misses. It is deliberately mandatory: FlashInfer's seed policy was
         # substantially slower than NCCL for the target TP4 decode workload.
+        # A failure here raises: tune and prepare
+        # run their own collectives; a rank catching one would desync its peers.
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         workspace.tune(

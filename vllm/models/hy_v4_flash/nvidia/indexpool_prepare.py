@@ -3,8 +3,14 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Read committed carry before retaining new speculative IndexPool keys.
 
-The Triton kernels are #68296 ``hy_v4_flash/nvidia/indexpool_prepare.py:1-291``
-verbatim (plain Triton, no FP8 or arch-specific ops, so they run on sm_86).
+The Triton kernels follow #68296 ``hy_v4_flash/nvidia/indexpool_prepare.py:1-291``
+(plain Triton, no FP8 or arch-specific ops, so they run on sm_86), with its
+three preparation kernels in one launch (``_prepare``) and every per-step
+size, plus the positions-plane and block-table row strides, a runtime and
+unspecialized argument. #68296 made batch, tokens and slots constexprs, so
+concurrent serving compiled a new variant almost every step (found by
+the-crypt-keeper, merlin-engine fork commit 91369a0b3e). Outputs are
+bit-identical to #68296's kernels.
 ``prepare_groups`` / ``write_tails`` dispatch to them on CUDA and to the torch
 references below on CPU; the references follow the kernels line for line and
 are what the CPU gate checks.
@@ -15,63 +21,88 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
-def _group_prefix(
-    Starts, Lengths, Ends, BATCH: tl.constexpr, R: tl.constexpr, BLOCK: tl.constexpr
-):
-    request = tl.arange(0, BLOCK)
-    start = tl.load(Starts + request, request < BATCH, 0)
-    end = tl.load(Starts + request + 1, request < BATCH, 0)
-    length = tl.load(Lengths + request, request < BATCH, 0)
-    context = length - (end - start)
-    live = (request < BATCH) & (end > start) & (context >= 0)
-    count = tl.where(live, length // R - tl.maximum(context, 0) // R, 0)
-    tl.store(Ends + request, tl.cumsum(count), request < BATCH)
+# Requests per chunk of the in-program prefix sum and tokens per query-metadata
+# program: tile shapes, so constexpr; fixed, so one specialization at any batch.
+_REQ_BLOCK = 128
+_TOKEN_BLOCK = 256
 
 
 @triton.jit
-def _gather_groups(
+def _gather_one(
+    slot,
     Keys,
     Positions,
     Tail,
     Table,
     Starts,
     Lengths,
-    Ends,
     Raw,
     XYZ,
     Requests,
     Groups,
     Live,
-    BATCH: tl.constexpr,
-    TOKENS: tl.constexpr,
-    SLOTS: tl.constexpr,
+    batch,
+    tokens,
+    slots,
     R: tl.constexpr,
     RING: tl.constexpr,
     KEY_ROW: tl.constexpr,
     KEY_COL: tl.constexpr,
-    POS_PLANE: tl.constexpr,
+    POS_PLANE,
     POS_TOKEN: tl.constexpr,
     THREE: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
     TAIL_ROW: tl.constexpr,
-    TABLE_ROW: tl.constexpr,
+    TABLE_ROW,
+    REQ_BLOCK: tl.constexpr,
 ):
-    slot = tl.program_id(0)
-    lo, hi = 0, BATCH
-    while lo < hi:
-        mid = (lo + hi) // 2
-        end_count = tl.load(Ends + mid, mid < BATCH, 2147483647)
-        left = slot < end_count
-        hi = tl.where(left, mid, hi)
-        lo = tl.where(left, lo, mid + 1)
-    live = lo < BATCH
-    request = tl.minimum(lo, BATCH - 1)
+    # The group prefix, in this program: ``ends`` is the inclusive cumsum of
+    # each request's new-group count (#68296's _group_prefix), chunk by chunk
+    # with a carry. Counts are >= 0, so ``ends`` is non-decreasing and
+    # #68296's binary search "first request with slot < ends" is the number
+    # of requests with ends <= slot. Its ``ends[request - 1]`` (request
+    # clamped to batch - 1, 0 at request 0) is the largest such end among the
+    # first batch - 1 requests.
+    if batch == 1:
+        # c1 fast path (a runtime branch, no extra variant): one request, so
+        # ends = [count], request 0, previous 0.
+        start0 = tl.load(Starts)
+        end0 = tl.load(Starts + 1)
+        length0 = tl.load(Lengths)
+        context0 = length0 - (end0 - start0)
+        count0 = tl.where(
+            (end0 > start0) & (context0 >= 0),
+            length0 // R - tl.maximum(context0, 0) // R,
+            0,
+        )
+        below = (count0 <= slot).to(tl.int32)
+        previous = below * 0
+    else:
+        carry = 0
+        below = 0
+        previous = 0
+        for base in range(0, batch, REQ_BLOCK):
+            index = base + tl.arange(0, REQ_BLOCK)
+            valid = index < batch
+            start = tl.load(Starts + index, valid, 0)
+            end = tl.load(Starts + index + 1, valid, 0)
+            length = tl.load(Lengths + index, valid, 0)
+            context = length - (end - start)
+            live = valid & (end > start) & (context >= 0)
+            count = tl.where(live, length // R - tl.maximum(context, 0) // R, 0)
+            ends = tl.cumsum(count, 0) + carry
+            carry = carry + tl.sum(count, 0)
+            passed = valid & (ends <= slot)
+            below = below + tl.sum(passed.to(tl.int32), 0)
+            previous = tl.maximum(
+                previous, tl.max(tl.where(passed & (index < batch - 1), ends, 0), 0)
+            )
+    live = below < batch
+    request = tl.minimum(below, batch - 1)
     start = tl.load(Starts + request)
     end = tl.load(Starts + request + 1)
     length = tl.load(Lengths + request)
     context = tl.maximum(length - (end - start), 0)
-    previous = tl.load(Ends + request - 1, request > 0, 0)
     group = context // R + slot - previous
     first = group * R
     block = tl.load(Table + request * TABLE_ROW, live, 0).to(tl.int64)
@@ -89,7 +120,7 @@ def _gather_groups(
     )
     current = tl.load(
         Keys + source[:, None] * KEY_ROW + channel[None, :] * KEY_COL,
-        live & ~old[:, None] & (source[:, None] >= 0) & (source[:, None] < TOKENS),
+        live & ~old[:, None] & (source[:, None] >= 0) & (source[:, None] < tokens),
         0,
     )
     tl.store(
@@ -116,48 +147,146 @@ def _gather_groups(
             0,
         ).to(tl.int64)
     coordinates = tl.where(first < context, retained_xyz, position)
-    tl.store(XYZ + axis * SLOTS + slot, tl.where(live, coordinates, 0), axis < 3)
+    tl.store(XYZ + axis * slots + slot, tl.where(live, coordinates, 0), axis < 3)
     tl.store(Requests + slot, request)
     tl.store(Groups + slot, group)
     tl.store(Live + slot, live)
 
 
 @triton.jit
-def _query_metadata(
+def _query_block(
+    program,
     Starts,
     Lengths,
     Owner,
     Logical,
     Upper,
     Live,
-    BATCH: tl.constexpr,
-    TOKENS: tl.constexpr,
+    batch,
+    tokens,
+    steps,
     R: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    lo = tl.full((BLOCK,), 0, tl.int32)
-    hi = tl.full((BLOCK,), BATCH, tl.int32)
-    for _ in range((BATCH + 1).bit_length()):
-        mid = (lo + hi) // 2
-        end = tl.load(Starts + mid + 1, mid < BATCH, 2147483647)
-        left = token < end
-        hi = tl.where(left, mid, hi)
-        lo = tl.where(left, lo, mid + 1)
-    request = tl.minimum(lo, BATCH - 1)
+    # #68296's _query_metadata; ``steps`` = (batch + 1).bit_length(), its
+    # search length, is now a runtime loop bound.
+    token = program * BLOCK + tl.arange(0, BLOCK)
+    if batch == 1:
+        # c1 fast path: the two-step search over one request ends at
+        # lo = token >= Starts[1].
+        lo = (token >= tl.load(Starts + 1)).to(tl.int32)
+    else:
+        lo = tl.zeros((BLOCK,), tl.int32)
+        hi = lo + batch
+        for _ in range(steps):
+            mid = (lo + hi) // 2
+            end = tl.load(Starts + mid + 1, mid < batch, 2147483647)
+            left = token < end
+            hi = tl.where(left, mid, hi)
+            lo = tl.where(left, lo, mid + 1)
+    request = tl.minimum(lo, batch - 1)
     start = tl.load(Starts + request)
     end = tl.load(Starts + request + 1)
     length = tl.load(Lengths + request)
     context = length - (end - start)
-    live = (lo < BATCH) & (end > start) & (context >= 0)
+    live = (lo < batch) & (end > start) & (context >= 0)
     logical = tl.maximum(context, 0).to(tl.int64) + token - start
-    tl.store(Owner + token, request, token < TOKENS)
-    tl.store(Logical + token, logical, token < TOKENS)
-    tl.store(Upper + token, tl.where(live, logical // R, 0), token < TOKENS)
-    tl.store(Live + token, live, token < TOKENS)
+    tl.store(Owner + token, request, token < tokens)
+    tl.store(Logical + token, logical, token < tokens)
+    tl.store(Upper + token, tl.where(live, logical // R, 0), token < tokens)
+    tl.store(Live + token, live, token < tokens)
 
 
-@triton.jit
+# One launch per step: programs [0, slots) gather a group each, the rest write
+# the query metadata. Every per-step size (batch, tokens, slots, steps) is a
+# runtime argument and none is specialized (no ==1 / %16 variants), so one
+# compiled variant serves every batch, chunk and capture size. POS_PLANE and
+# TABLE_ROW are runtime too: contiguous [3, tokens] positions have a plane
+# stride equal to tokens.
+@triton.jit(
+    do_not_specialize=["batch", "tokens", "slots", "steps", "POS_PLANE", "TABLE_ROW"]
+)
+def _prepare(
+    Keys,
+    Positions,
+    Tail,
+    Table,
+    Starts,
+    Lengths,
+    Raw,
+    XYZ,
+    Requests,
+    Groups,
+    GroupLive,
+    Owner,
+    Logical,
+    Upper,
+    TokenLive,
+    batch,
+    tokens,
+    slots,
+    steps,
+    R: tl.constexpr,
+    RING: tl.constexpr,
+    KEY_ROW: tl.constexpr,
+    KEY_COL: tl.constexpr,
+    POS_PLANE,
+    POS_TOKEN: tl.constexpr,
+    THREE: tl.constexpr,
+    TAIL_BLOCK: tl.constexpr,
+    TAIL_ROW: tl.constexpr,
+    TABLE_ROW,
+    REQ_BLOCK: tl.constexpr,
+    TOKEN_BLOCK: tl.constexpr,
+):
+    program = tl.program_id(0)
+    if program < slots:
+        _gather_one(
+            program,
+            Keys,
+            Positions,
+            Tail,
+            Table,
+            Starts,
+            Lengths,
+            Raw,
+            XYZ,
+            Requests,
+            Groups,
+            GroupLive,
+            batch,
+            tokens,
+            slots,
+            R,
+            RING,
+            KEY_ROW,
+            KEY_COL,
+            POS_PLANE,
+            POS_TOKEN,
+            THREE,
+            TAIL_BLOCK,
+            TAIL_ROW,
+            TABLE_ROW,
+            REQ_BLOCK,
+        )
+    else:
+        _query_block(
+            program - slots,
+            Starts,
+            Lengths,
+            Owner,
+            Logical,
+            Upper,
+            TokenLive,
+            batch,
+            tokens,
+            steps,
+            R,
+            TOKEN_BLOCK,
+        )
+
+
+@triton.jit(do_not_specialize=["POS_PLANE", "TABLE_ROW"])
 def _write_tails(
     Keys,
     Positions,
@@ -168,12 +297,12 @@ def _write_tails(
     RING: tl.constexpr,
     KEY_ROW: tl.constexpr,
     KEY_COL: tl.constexpr,
-    POS_PLANE: tl.constexpr,
+    POS_PLANE,
     POS_TOKEN: tl.constexpr,
     THREE: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
     TAIL_ROW: tl.constexpr,
-    TABLE_ROW: tl.constexpr,
+    TABLE_ROW,
 ):
     request, offset = tl.program_id(0), tl.program_id(1)
     start = tl.load(Starts + request)
@@ -207,11 +336,17 @@ def _write_tails(
 
 
 def _prepare_groups_triton(
-    keys, positions, tail, table, starts, lengths, tokens, ratio
+    keys, positions, tail, table, starts, lengths, tokens, ratio, *,
+    req_block=_REQ_BLOCK,
 ):
+    # The batch == 1 branch and the general
+    # branch must give ``below``/``previous`` one type; an int64 seq_lens makes
+    # the c1 branch int64 and fails at compile time. Sequence lengths fit int32.
+    assert lengths.dtype in (torch.int32, torch.int64), lengths.dtype
+    if lengths.dtype != torch.int32:
+        lengths = lengths.to(torch.int32)
     batch, device = lengths.numel(), keys.device
     slots = (tokens + batch * (ratio - 1)) // ratio
-    prefix = torch.empty(batch, dtype=torch.int32, device=device)
     raw = torch.empty((slots, ratio, 128), dtype=keys.dtype, device=device)
     coordinates = torch.empty((3, slots), dtype=torch.int64, device=device)
     requests = torch.empty(slots, dtype=torch.int32, device=device)
@@ -221,27 +356,30 @@ def _prepare_groups_triton(
     logical = torch.empty(tokens, dtype=torch.int64, device=device)
     upper = torch.empty(tokens, dtype=torch.int32, device=device)
     token_live = torch.empty(tokens, dtype=torch.bool, device=device)
-    if batch:
-        _group_prefix[(1,)](
-            starts, lengths, prefix, batch, ratio, triton.next_power_of_2(batch)
-        )
-    if slots:
-        _gather_groups[(slots,)](
+    programs = slots + triton.cdiv(tokens, _TOKEN_BLOCK)
+    # batch 0 never reaches here (select returns first; #68296's kernels read
+    # Starts[-1] there); this launches nothing for it.
+    if batch and programs:
+        _prepare[(programs,)](
             keys,
             positions,
             tail,
             table,
             starts,
             lengths,
-            prefix,
             raw,
             coordinates,
             requests,
             groups,
             group_live,
+            owner,
+            logical,
+            upper,
+            token_live,
             batch,
             tokens,
             slots,
+            (batch + 1).bit_length(),
             ratio,
             tail.shape[1],
             keys.stride(0),
@@ -252,19 +390,8 @@ def _prepare_groups_triton(
             tail.stride(0),
             tail.stride(1),
             table.stride(0),
-        )
-    if tokens:
-        _query_metadata[(triton.cdiv(tokens, 256),)](
-            starts,
-            lengths,
-            owner,
-            logical,
-            upper,
-            token_live,
-            batch,
-            tokens,
-            ratio,
-            256,
+            req_block,
+            _TOKEN_BLOCK,
         )
     group_positions = coordinates if positions.ndim == 2 else coordinates[0]
     return (

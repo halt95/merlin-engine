@@ -100,6 +100,7 @@ class Finding:
     # "info": a difference already known and tracked elsewhere (reported, not a warning)
     level: str
     text: str
+    code: str = "mismatch"
 
 
 @dataclass
@@ -107,6 +108,14 @@ class Report:
     findings: list[Finding] = field(default_factory=list)
     covered: list[str] = field(default_factory=list)
     elapsed_ms: float = 0.0
+    completed: bool = False
+
+    def readiness_ok(self, reasoning: bool = True) -> bool:
+        required = {"tool call"} | ({"reasoning"} if reasoning else set())
+        return (
+            self.completed and required <= set(self.covered)
+            and not any(f.code != "marker" for f in self.warnings)
+        )
 
     @property
     def warnings(self) -> list[Finding]:
@@ -123,8 +132,8 @@ class Report:
     def info(self, text: str) -> None:
         self.findings.append(Finding("info", text))
 
-    def warn(self, text: str) -> None:
-        self.findings.append(Finding("warn", text))
+    def warn(self, text: str, *, code: str = "mismatch") -> None:
+        self.findings.append(Finding("warn", text, code))
 
     def note(self, text: str) -> None:
         self.findings.append(Finding("note", text))
@@ -254,7 +263,8 @@ def _probe(
     for terminal, text in _unresolved_markers(parser, tokenizer):
         report.warn(
             f"marker {text!r} ({terminal}) is not one token in this tokenizer; "
-            "the parser matches it as text, so handling keyed on its token id is off"
+            "the parser matches it as text, so handling keyed on its token id is off",
+            code="marker",
         )
     has_reasoning = parser.reasoning_parser is not None
     has_tools = parser.tool_parser is not None
@@ -349,6 +359,7 @@ def _probe(
             "streamed and whole-output parses of the same text differ only in whitespace: "
             f"whole {whole_text!r}, streamed {(s_reasoning, s_content)!r}"
         )
+    report.completed = True
 
 
 class _Cancelled(BaseException):
@@ -873,6 +884,8 @@ def main(argv: list[str] | None = None) -> int:
         help="JSON; default: the served Qwen3.8 lane defaults",
     )
     ap.add_argument("--strict", action="store_true", help="exit 1 when there is a warning")
+    ap.add_argument("--require-complete", action="store_true",
+                    help="exit 1 on incomplete coverage or a mismatch; split markers remain warnings")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -884,12 +897,14 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         kwargs = json.loads(args.chat_template_kwargs)
-        tokenizer = AutoTokenizer.from_pretrained(args.model)
+        tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
         template = (
             Path(args.chat_template).read_text(encoding="utf-8")
             if args.chat_template
             else getattr(tokenizer, "chat_template", None)
         )
+        if isinstance(template, dict):
+            template = tokenizer.get_chat_template(tools=_TOOLS)
         reasoning = None if args.reasoning_parser == "none" else args.reasoning_parser
         tool = None if args.tool_call_parser == "none" else args.tool_call_parser
         parser_cls = ParserManager.get_parser(
@@ -909,6 +924,8 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "findings": [f.__dict__ for f in report.findings],
                     "covered": report.covered,
+                    "completed": report.completed,
+                    "readiness_ok": report.readiness_ok(bool(kwargs.get("enable_thinking", True))),
                     "elapsed_ms": round(report.elapsed_ms, 1),
                 },
                 indent=1,
@@ -921,7 +938,9 @@ def main(argv: list[str] | None = None) -> int:
             f"parser self-test: {len(report.warnings)} warning(s), {len(report.notes)} note(s); "
             f"covered: {', '.join(report.covered) or 'nothing'}; {report.elapsed_ms:.0f} ms"
         )
-    return 1 if args.strict and report.warnings else 0
+    failed = args.strict and bool(report.warnings)
+    failed |= args.require_complete and not report.readiness_ok(bool(kwargs.get("enable_thinking", True)))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

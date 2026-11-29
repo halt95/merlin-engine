@@ -122,6 +122,10 @@ impl Error {
             | Self::UnsupportedChatRole { .. }
             | Self::UntrustedRequestChatTemplate => true,
             Self::Text(error) => error.is_request_validation_error(),
+            Self::OutputGrammar { error } => matches!(
+                error.downcast_ref(),
+                Some(vllm_parser::output_grammar::OutputGrammarError::UnsupportedRequest(_))
+            ),
             Self::UnsupportedMultimodalRenderer
             | Self::UnsupportedMultimodalContent(_)
             | Self::UnsupportedModality { .. }

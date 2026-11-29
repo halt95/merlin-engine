@@ -20,6 +20,7 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import lock_host_memory, pin_tensor
 from vllm.v1.simple_kv_offload.disk_backend import DiskBackend
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
+    SimpleCPUOffloadVerificationMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
 from vllm.v1.simple_kv_offload.sizing import sync_num_offload_blocks_across_workers
@@ -123,6 +124,7 @@ class SimpleCPUOffloadWorker:
         self._load_event_to_reqs: dict[int, tuple[str, ...]] = {}
         self._load_event_epochs: dict[int, int] = {}
         self._cache_epoch = 0
+        self._restore_verifier = None
 
     def register_kv_caches(
         self,
@@ -150,6 +152,17 @@ class SimpleCPUOffloadWorker:
             kv_host_tier.refuse_prefix_replay(self.kv_cache_config)
         num_blocks = self.kv_cache_config.num_blocks
         assert self.kv_cache_config.kv_cache_tensors
+        # Host-tier coverage check
+        if self.host_tier:
+            expected = {
+                name
+                for tensor in self.kv_cache_config.kv_cache_tensors
+                if not tensor.host_resident
+                for name in tensor.layers
+            }
+            missing = expected.difference(kv_caches)
+            if missing:
+                raise ValueError(f"Host-tier KV views missing: {sorted(missing)}")
 
         # The DMA backend copies blocks as base + block_id * stride(0), so every
         # region is a [num_blocks, block_bytes] view. Block bytes come from each
@@ -223,6 +236,14 @@ class SimpleCPUOffloadWorker:
             t.stride(0) * t.element_size() for t in unique_gpu_caches.values()
         ]
         total_bytes_per_block = sum(per_tensor_bpb)
+        # Host-tier coverage log
+        if self.host_tier:
+            logger.info(
+                "Host-tier coverage: groups=%s views=%d DMA_regions=%d row_bytes=%d",
+                {gid: group.layer_names for gid, group in enumerate(
+                    self.kv_cache_config.kv_cache_groups)},
+                len(kv_caches), len(unique_gpu_caches), total_bytes_per_block,
+            )
 
         # Host-tier block count resolved once for every rank
         if self.host_tier:
@@ -442,6 +463,12 @@ class SimpleCPUOffloadWorker:
             # One copy (one event) per transfer.
             # An empty transfer still records its completion event.
             for event, gpu_blocks, cpu_blocks in metadata.load_transfer_list():
+                verification = None
+                if isinstance(metadata, SimpleCPUOffloadVerificationMetadata):
+                    verification = self._verify_transfer(
+                        metadata, event, False,
+                        [metadata.verify_load_rows[b] for b in cpu_blocks],
+                    )
                 backend.launch_copy(
                     cpu_blocks,
                     gpu_blocks,
@@ -449,6 +476,7 @@ class SimpleCPUOffloadWorker:
                     event_idx=event,
                     events_list=self._load_events,
                     wait_event=compute_done,
+                    **({"verification": verification} if verification is not None else {}),
                     **(
                         {"failed_events": self._failed_load_events}
                         if self.host_tier
@@ -478,6 +506,11 @@ class SimpleCPUOffloadWorker:
             # but not the dependency this store needs).
             compute_done = torch.cuda.Event()  # wait() drops the GIL
             compute_done.record(torch.cuda.current_stream())
+            verification = None
+            if isinstance(metadata, SimpleCPUOffloadVerificationMetadata):
+                verification = self._verify_transfer(
+                    metadata, metadata.store_event, True, metadata.verify_store_rows
+                )
             backend.launch_copy(
                 metadata.store_gpu_blocks,
                 metadata.store_cpu_blocks,
@@ -485,6 +518,7 @@ class SimpleCPUOffloadWorker:
                 event_idx=metadata.store_event,
                 events_list=self._store_events,
                 wait_event=compute_done,
+                **({"verification": verification} if verification is not None else {}),
                 # A failed store copy is reported
                 # per rank (success=False) instead of failing the engine; its
                 # event still follows every enqueued chunk (quiescent).
@@ -494,6 +528,25 @@ class SimpleCPUOffloadWorker:
                     else {}
                 ),
             )
+
+    def _verify_transfer(self, metadata, event, is_store, labels):
+        if not self.host_tier:
+            return None
+        from vllm.merlin.envs import read_registered
+
+        if not read_registered("MERLIN_KV_HOST_TIER__VERIFY_RESTORE"):
+            return None
+        if self._restore_verifier is None:
+            from vllm.distributed import get_world_group
+            from vllm.merlin.kv_restore_verify import RestoreVerifier
+
+            self._restore_verifier = RestoreVerifier(
+                self.gpu_kv_caches, self.cpu_kv_caches, get_world_group().rank
+            )
+        # Restore-verify transfer
+        return self._restore_verifier.transfer(
+            metadata.cache_epoch, event, is_store, labels
+        )
 
     def shutdown(self) -> None:
         """Ask the copy backend to drain queued copies before teardown.

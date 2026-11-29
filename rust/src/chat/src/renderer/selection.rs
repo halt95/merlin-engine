@@ -42,6 +42,8 @@ impl RendererSelection {
     pub const HF_LITERAL: &str = "hf";
     pub const INKLING_LITERAL: &str = "inkling";
     pub const INKLING_MODEL_TYPE: &str = "inkling_mm_model";
+    pub const INKLING2_MODEL_TYPE: &str = "inkling2";
+    pub const INKLING2_LOOP_MODEL_TYPE: &str = "inkling2_loop";
     pub const KIMI_K3_LITERAL: &str = "kimi_k3";
 
     /// Resolve the renderer selection using the given model type string, if
@@ -53,7 +55,9 @@ impl RendererSelection {
                 Self::DEEPSEEK_V4_LITERAL => Self::DeepSeekV4,
                 Self::DEEPSEEK_V41_LITERAL => Self::DeepSeekV41,
                 Self::GPT_OSS_MODEL_TYPE => Self::Harmony,
-                Self::INKLING_MODEL_TYPE => Self::Inkling,
+                Self::INKLING_MODEL_TYPE
+                | Self::INKLING2_MODEL_TYPE
+                | Self::INKLING2_LOOP_MODEL_TYPE => Self::Inkling,
                 Self::KIMI_K3_LITERAL => Self::KimiK3,
                 _ => Self::Hf,
             },
@@ -122,6 +126,14 @@ mod tests {
                 selection
             );
         }
+    }
+
+    #[test]
+    fn auto_resolves_looped_inkling2_to_inkling() {
+        assert_eq!(
+            RendererSelection::Auto.resolve("inkling2_loop"),
+            RendererSelection::Inkling
+        );
     }
 
     #[test]

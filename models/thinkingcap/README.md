@@ -13,7 +13,7 @@ with vision, tool calls and MTP speculative decoding, behind one OpenAI-compatib
 [![Context](https://img.shields.io/badge/context-262K_per_request-ffb000)](../qwen38-27b/docs/reference.md#the-kv-budget)
 [![ThinkingCap](https://img.shields.io/badge/%F0%9F%A4%97_checkpoint-ThinkingCap--Qwen3.8--27B--W4A16--Merlin-ffd21e)](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin)
 
-> **Recipe 3.0.0 / Merlin 3.0.2.2:** **vLLM 0.33.0**. ThinkingCap is a profile of the
+> **Recipe 3.0.0 / Merlin 3.0.2.3:** **vLLM 0.33.0**. ThinkingCap is a profile of the
 > [Qwen3.8-27B recipe](../qwen38-27b/README.md). Its wrappers forward to the TP2/TP4 base launchers.
 > Both use **FGPC ON** (`--enable-mamba-shared-prefix-checkpoint`), pools **826,689 / 2,012,105 tokens** (TP4 = RecoverSSM on; ThinkingCap TP4 check PASS, 32/32 checks),
 > and the **8 MP (8,388,608 pixel)** release cap. The integrated launchers default to this cap.

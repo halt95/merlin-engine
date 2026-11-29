@@ -38,6 +38,18 @@ class HYV4FlashAttention(nn.Module):
     ):
         super().__init__()
         self.layer_idx = layer_idx
+        # Frozen here (before any capture); the
+        # helper module is imported and used only when the flag is on.
+        from vllm.merlin.envs import read_registered
+
+        self.fuse_attn_gate = bool(read_registered("MERLIN_HY4_ATTN_GATE"))
+        # Preserve the breakable output address.
+        self.mla_output_buffer = bool(read_registered("MERLIN_HY4_MLA_OUTPUT_BUFFER"))
+        self._residual_fusion = None
+        if self.fuse_attn_gate:
+            from vllm.merlin import hy4_residual_fusion
+
+            self._residual_fusion = hy4_residual_fusion
         self.config = config
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.q_lora_rank = config.q_lora_rank
@@ -174,6 +186,10 @@ class HYV4FlashAttention(nn.Module):
             else None
         )
 
+        from vllm.merlin.hy4_bf16_gemm import install
+
+        install(self)
+
     @property
     def layer_name(self):
         return self.mla_attn.layer_name
@@ -199,7 +215,12 @@ class HYV4FlashAttention(nn.Module):
             device=hidden_states.device,
         )
         self._indexer_and_attn(hidden_states, q_c, positions, q, kv_c, k_pe, out)
-        out = out * self.linear_gate(hidden_states)[0].sigmoid()
+        if self._residual_fusion is None:
+            out = out * self.linear_gate(hidden_states)[0].sigmoid()
+        else:  # sigmoid is rounded before multiply.
+            out = self._residual_fusion.attention_gate(
+                out, self.linear_gate(hidden_states)[0], enabled=True
+            )
         out = self.o_proj(out)[0]
         if skip_post_norm:
             return out
@@ -225,4 +246,8 @@ class HYV4FlashAttention(nn.Module):
         ready = getattr(impl, "record_logical_topk_ready", None)
         if ready is not None:
             ready()
-        out.copy_(self.mla_attn(q, kv_c, k_pe, output_shape=out.shape))
+        # Write the existing static buffer.
+        if self.mla_output_buffer:
+            self.mla_attn(q, kv_c, k_pe, output_shape=out.shape, output=out)
+        else:
+            out.copy_(self.mla_attn(q, kv_c, k_pe, output_shape=out.shape))
