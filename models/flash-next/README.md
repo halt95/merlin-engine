@@ -115,10 +115,8 @@ The measured hardware is four headless RTX 3090s with working PCIe peer-to-peer.
 performance have not been re-measured here on 0.32 or 0.33. Other cards that `tools/merlin/preflight.py` maps to a
 profile are **untested / community-validated**: RTX A5000, 3090 Ti and A10 (24 GB class, 3090 rows), A10G and L4 at
 22.5 GiB (AWS g5/g6, GCP g2: pin lowered to the reported VRAM, a quad holds one 262K session), RTX A6000 / A40 (48 GB)
-and the sm_80/sm_89 rows, including the 48 GB Ada rows (two, four and eight cards of RTX 6000 Ada, L40S or modified RTX 4090 48 GB:
-`fn-2x48g-pp2-sm89`, `fn-4x48g-tp2pp2-sm89`, `fn-4x48g-tp4-sm89`, `fn-8x48g-tp2pp4-sm89`; KV pools are estimates) and the 2- and 4-card
-CMP 170HX 64 GB rows (their cloud-hosted runs used BF16 KV, so the FP8 KV default is not tested on them), except the 4 x RTX 4090 24 GB row
-(`fn-quad-24g-sm89`): that one is 🟡 **testing** (full-model runs passed on cloud-hosted cards; kernel parity qualification is still to run). 12 GB cards (RTX 3080 Ti, 3080 12 GB) are refused. Four 20 GB cards have one ⚫ **untested** layout, TP2xPP2+EP with one 262K session and the static cold-expert offload on by default: `fn-quad-20g-sm86` (RTX 3080 20GB, RTX A4500) and `fn-quad-20g-sm89` (RTX 4000 Ada); other counts of 20 GB cards are refused. See the [hardware matrix](../../docs/merlin/hardware-matrix.md). Use the current repository-wide
+and the sm_80/sm_89 rows, except the 4 x RTX 4090 24 GB row and the 2- and 4-card CMP 170HX 64 GB rows: those are
+🟡 **testing** (full-model runs passed on cloud-hosted cards; kernel parity qualification is still to run). 12 GB cards (RTX 3080 Ti, 3080 12 GB) are refused. Four 20 GB cards have one ⚫ **untested** layout, TP2xPP2+EP with one 262K session and the static cold-expert offload on by default: `fn-quad-20g-sm86` (RTX 3080 20GB, RTX A4500) and `fn-quad-20g-sm89` (RTX 4000 Ada); other counts of 20 GB cards are refused. See the [hardware matrix](../../docs/merlin/hardware-matrix.md). Use the current repository-wide
 [install status](../../release/README.md) for the toolchain and build route.
 
 The imported provisioning guidance allocated 96 GB host RAM and at least 1 GB `/dev/shm`.
@@ -239,9 +237,9 @@ on 0.32. The [v3.0.0 notes](CHANGELOG.md#v300) and
 
 ## Documentation
 
-- [CHANGELOG.md](CHANGELOG.md): Merlin 3.0.2.1, 3.0.2, 3.0.1, 3.0.0 and historical recipe release notes (the repository [CHANGELOG](../../docs/CHANGELOG.md) has 3.0.2.3 and 3.0.2.2).
+- [CHANGELOG.md](CHANGELOG.md): Merlin 3.0.2.1, 3.0.2, 3.0.1, 3.0.0 and historical recipe release notes.
 - [docs/reference.md](docs/reference.md): launcher controls, capacity, deployment status and known behaviours.
-- [2026-11-27 bench card](benchmarks/2026-11-27/BENCH-CARD.md): the measured Merlin 3.0.2.3 claims; [2026-11-21 bench card](benchmarks/2026-11-21/BENCH-CARD.md): Merlin 3.0.2.2, the 4 x 20 GB row only; [2026-11-12 bench card](benchmarks/2026-11-12/BENCH-CARD.md): the measured Merlin 3.0.2.1 claims; [2026-11-04 bench card](benchmarks/2026-11-04/BENCH-CARD.md): the measured Merlin 3.0.2 claims; [2026-11-02 bench card](benchmarks/2026-11-02/BENCH-CARD.md): the measured Merlin 3.0.1 claims; [2026-10-20 bench card](benchmarks/2026-10-20/BENCH-CARD.md): Merlin 3.0.0; [2026-10-15 0.32 summary](benchmarks/2026-10-15/BENCH-CARD.md): rc-build concurrency, cache-hit and identity runs.
+- [2026-11-12 bench card](benchmarks/2026-11-12/BENCH-CARD.md): the measured Merlin 3.0.2.1 claims; [2026-11-04 bench card](benchmarks/2026-11-04/BENCH-CARD.md): the measured Merlin 3.0.2 claims; [2026-11-02 bench card](benchmarks/2026-11-02/BENCH-CARD.md): the measured Merlin 3.0.1 claims; [2026-10-20 bench card](benchmarks/2026-10-20/BENCH-CARD.md): Merlin 3.0.0; [2026-10-15 0.32 summary](benchmarks/2026-10-15/BENCH-CARD.md): rc-build concurrency, cache-hit and identity runs.
 - [v3.0.0 bench card](benchmarks/2026-10-09/BENCH-CARD.md): **v3.0.0 (0.30) figure** throughout.
 - [docs/topology-selector.md](docs/topology-selector.md): opt-in topology selection.
 - [docs/history.md](docs/history.md): earlier releases with their original measurement scope.

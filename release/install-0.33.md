@@ -57,15 +57,7 @@ limits build concurrency. With `MERLIN_WHEEL` set to the release wheel the insta
 compiles nothing: it checks the wheel against `release/merlin-wheel.sha256` and takes the
 compiled engine from it.
 
-The FlashInfer 0.7.2.post1 tile tooling is integrated. From the repository root, install with the prebuilt
-release wheel (about 1.5 minutes; the installer checks it against `release/merlin-wheel.sha256`):
-
-```bash
-curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.3/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
-```
-
-Without `MERLIN_WHEEL` the installer compiles the engine instead (about 1.5 hours on 8 cores):
+The FlashInfer 0.7.2.post1 tile tooling is integrated. From the repository root:
 
 ```bash
 release/install-env.sh "$PWD/venv"

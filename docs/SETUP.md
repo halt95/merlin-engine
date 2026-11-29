@@ -31,10 +31,6 @@ Model  (Enter = recommended)
                                    licence)
   6) nemotron-super-vl   67.9 GiB  Nemotron 3.5 Super VL 120B-A12B W4A16 (4 cards)
   7) ornith1.5           66.4 GiB  Ornith 1.5 122B-A10B W4A16 (4 x 24 GB; with or without P2P)
-  8) inkling2-mini       18.8 GiB  Inkling 2 Mini (official NVFP4/MXFP8; 1, 2 or 4 x 3090 testing, 48 GB
-                                   Ada untested)
-  9) hy4flash           142.1 GiB  Hy4 Flash W4A16 + FP8 or BF16 Engram (4 or 8 cards, 24 GB sm_86
-                                   or 48 GB sm_89)
      why flash-next: 4 x GeForce RTX 3090, P2P on, 96 GiB RAM: fn-quad-3090 [tested] fits with the
      qualified RAM
 
@@ -66,15 +62,15 @@ Your answers  (nothing is downloaded or saved yet)
 Change an answer? (Enter = no, or 1-5) [no]:
 
 Downloads
-  engine wheel                                                  221 MB
+  engine wheel                                                  217 MB
     github.com/halt95/merlin-engine release merlin-v3.0.2.3
-  Python packages (223 from release/requirements-0.33.lock)    3.7 GiB
-    PyPI via uv (cached after the first install); about 11.1 GiB installed
+  Python packages (223 from release/requirements-0.33.lock)    3.4 GiB
+    PyPI via uv (cached after the first install); about 10.2 GiB installed
   checkpoint flash-next                                      115.3 GiB
     Hugging Face halt95/Qwen3.8-Flash-Next-W4A16-Merlin @ cec53e9 -> ~/models/flash-next
     40 files, 115.3 GiB in all, size from Hugging Face API
   --------------------------------------------------------------------
-  total                                                      119.2 GiB
+  total                                                      118.9 GiB
 
 Serve
   HOST=127.0.0.1 PORT=8000 ~/merlin-engine/venv/bin/python ~/merlin-engine/merlin_cli.py serve flash-next       ~/models/flash-next
@@ -103,14 +99,13 @@ before the Python checks because the checks are written in Python; a `--dry-run`
 | Check | Requirement | Fix printed |
 |---|---|---|
 | platform | Linux x86-64 | (the wheel and the lock are built for it) |
-| glibc | 2.34 or newer (`--from-source`: 2.31); checked by `./setup.sh` before it fetches anything | a distribution with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or newer) |
 | curl, tar, git, sha256sum | present | `sudo apt install curl tar git coreutils` |
 | NVIDIA driver | `nvidia-smi` present, R580 or later (CUDA 13) | `sudo apt install nvidia-driver-580-open` (or the .run installer), reboot |
 | GPUs | at least one card with a Merlin layout | `merlin doctor` explains what fits |
-| compiler | GCC/G++ >= 11 for the release wheel (serving JIT-compiles FlashInfer and Triton code; 11 and 12 are a `WARN`, untested), >= 13 for `--from-source`: `CC` / `CXX`, else the remembered pair, else `cc` / `c++`; a `gcc-13` / `g++-13` (or 14, 15) pair on PATH is found by itself and remembered in `.merlin/setup.json` | Ubuntu 24.04 `sudo apt install gcc-13 g++-13`; Ubuntu 22.04 the same after `sudo add-apt-repository ppa:ubuntu-toolchain-r/test`; RHEL 9 `sudo dnf install gcc-toolset-13-gcc gcc-toolset-13-gcc-c++` with `CC` / `CXX` set to `/opt/rh/gcc-toolset-13/root/usr/bin/gcc` / `g++`; Debian 12 packages no GCC 13. Then `./setup.sh` again |
+| compiler | GCC/G++ >= 13: `CC` / `CXX`, else the remembered pair, else `cc` / `c++`; a `gcc-13` / `g++-13` (or 14, 15) pair on PATH is found by itself and remembered in `.merlin/setup.json` | `sudo apt install gcc-13 g++-13`, then `./setup.sh` again |
 | git | a git clone (not a ZIP), tracked tree clean | `git clone`; commit or revert changes |
 | host RAM | Flash-Next: the resident need of the PLE table and KV RAM cache the flags ask for (FP8, cache off: 69 GiB floor, 96 GiB qualified; [the table below](#flash-next-host-ram-ple-table-and-kv-ram-cache)) against host RAM (MemTotal, lowered to the cgroup `memory.max`) and, on real hardware, the memory available now (MemAvailable, capped by what the cgroup has left); 27B / Super VL: a warning below 32 GiB | a smaller `--kv-ram-cache`, add RAM, or `--model 27b` |
-| disk | per filesystem: the wheel download, uv's package cache (up to 3.7 GiB), the new venv (about 10 GiB), the previous venv while the new one verifies, and the checkpoint's remaining bytes (a resume needs only what is still missing) | free space or `--models-dir` |
+| disk | per filesystem: the wheel download, uv's package cache (up to 3.4 GiB), the new venv (about 10 GiB), the previous venv while the new one verifies, and the checkpoint's remaining bytes (a resume needs only what is still missing) | free space or `--models-dir` |
 | models folder | empty, or this model's checkpoint; a folder holding another checkpoint (by its `config.json` or verified marker) is refused | `--models-dir` another folder |
 | `--from-source` only | cargo, cmake, ninja | rustup; `sudo apt install cmake ninja-build` |
 
@@ -118,14 +113,14 @@ before the Python checks because the checks are written in Python; a `--dry-run`
 
 | Question | Default (Enter) | Flag |
 |---|---|---|
-| model | recommended from the hardware: Flash-Next on 4 x 24 GB (or 2 x 48 GB) with >= 96 GiB RAM; otherwise the 27B; the reason is shown | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5\|inkling2-mini\|hy4flash` |
+| model | recommended from the hardware: Flash-Next on 4 x 24 GB (or 2 x 48 GB) with >= 96 GiB RAM; otherwise the 27B; the reason is shown | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5` |
 | layout | what `merlin serve` picks (the largest tested layout that fits), with every other tensor-parallel size and every `--instances N` partition the host allows listed; one exception: a single-card 27B pick on a multi-card class without P2P recommends `--tp 1 --instances N` over all idle cards, with the measured reason (4 x CMP 170HX: TP1 x 4 = 873 tok/s, TP2 x 2 = 523, TP4 = 371; each single-card server takes images up to 4 MP, the multi-card layouts 8 MP) -- this is setup's recommendation only, `merlin serve`'s own default is unchanged | `--tp N`, `--instances N` |
 | drafter (Flash-Next family) | asked only on the rows with a qualified DFlash2 geometry (the three 4 x 3090 P2P rows: Flash-Next, Swift1.5, Swift1.5-Huihui): `mtp` (recommended; the bigger pool: 6 x 131K or 3 x 262K) or `dflash2` (+5-18 % decode, 3 x 262K only; downloads the drafter); `--yes`, a piped run and every other row take `mtp` | `--spec mtp\|dflash2` |
 | swarm (Flash-Next 4 x 3090 and 27B quad-card rows) | asked only on the rows that have a swarm cap: no (the default session cap, 8 on Flash-Next and 24 on the 27B quad card); yes serves up to 24 / 32 sessions with the KV RAM cache set to 48g (experimental); `--yes`, a piped run and every other row take no | `--swarm` / `--no-swarm` |
 | Engram pack (Hy4 Flash) | not asked: FP8 Engram tables (about 60 GiB pinned in host RAM). The BF16 Engram tables (about 118 GiB pinned, about 198 GiB of host RAM available) are chosen with the flag; setup sizes the host RAM, memlock and disk checks for the pack and starts the launcher with `ENGRAM` set to match | `--engram fp8\|bf16` |
 | models folder | `~/models/<model>` (with `--ple int6` still the FP8 checkpoint; the INT6 overlay is `<folder>-int6`); an existing folder is reused and skipped when its checksums pass | `--models-dir DIR` |
 | access | this machine only (127.0.0.1); network (0.0.0.0) generates an API key, shows it once, and keeps it in `.merlin/api-key` (mode 0600); clients send `Authorization: Bearer <key>`; any other saved bind (a specific address such as `192.0.2.10` or `fd00::5`, the IPv6 wildcard `::`, the IPv6 loopback `::1`) is offered as a third choice, `keep`, and is the default, so Enter or `--yes --reconfigure` never changes it; only the literal loopback addresses 127.0.0.1 and ::1 serve without an API key: `localhost` is a name, and setup saves it as 127.0.0.1 (and says so) | `--host 127.0.0.1\|0.0.0.0`, `--api-key KEY` |
-| port | the model's default: 8000 for every model except the 27B and ThinkingCap, 8100 | `--port P` |
+| port | the model's default: 8000 for Flash-Next / Super VL, 8100 for 27B | `--port P` |
 
 After the last question setup lists the answers. A number asks that question again (another model also asks its own layout, folder and port again); Enter, or `n`, carries on. Answers given by flags are listed but not offered. Nothing is downloaded or saved before the download confirmation, so `n` there, or Ctrl+C at any point before it, leaves nothing behind.
 
@@ -172,9 +167,8 @@ on `merlin serve` alike (so the cache can be turned on without running setup aga
 
   | Layout | Smallest size |
   |---|---|
-  | Flash-Next family on four cards: RTX 3090 (with or without P2P, PP4 too), RTX 4090 (PP4 too), 32 GB, 48 GB (TP2 x PP2, or TP4 on `fn-4x48g-tp4-sm89`) | `8g` |
+  | Flash-Next family on four cards: RTX 3090 (with or without P2P, PP4 too), RTX 4090 (PP4 too), 32 GB, 48 GB | `8g` |
   | Flash-Next family, 8 x RTX 3090: TP2 x PP4 / TP4 x PP2 | `8g` / `16g` |
-  | Flash-Next family, 8 x 48 GB Ada (TP2 x PP4) | `8g` |
   | Flash-Next family, 2 x 48 GB PP2 (sm_86, sm_89) | `6g` |
   | Flash-Next, one 80 GB sm_80 card | `4g` |
   | Flash-Next, 2 x 80 GB sm_80: TP2 / PP2 | `4g` / `6g` |
@@ -183,7 +177,6 @@ on `merlin serve` alike (so the cache can be turned on without running setup aga
   | Flash-Next family, four sm_80 cards (24, 32, 40, 64 or 80 GB) | `8g` |
   | Qwen3.8-27B and ThinkingCap, one / two / four cards, any hardware | `9g` / `10g` / `12g` |
   | Ornith 1.5, with or without P2P | `4g` (fallback) |
-  | Hy4 Flash, four / eight RTX 3090 (3 GiB per rank; a candidate, not yet qualified on hardware) | `12g` / `24g` |
 
   The BF16 KV variant of an FP8 row (a generated `-kv-bf16` launcher) needs more, for example `12g` on 4 x RTX 3090;
   the refusal names it.
@@ -391,7 +384,7 @@ driver or compiler check, no serving choice. It uses the engine venv's `hf` when
 | `venv/` | the engine environment `release/install-env.sh` created |
 | `.build-source`, `.build-products`, `.build-products.sha256`, `.build-native`, `.build-flashinfer.sha256` | install-env's provenance, product hashes, native-source identity and FlashInfer patch record, in the checkout; the launchers check them at every start |
 | `.vllm-cache/` | compile / Triton caches the launcher writes |
-| `~/.cache/uv/` | uv's package cache (about 3.7 GiB; `uv cache clean` empties it) |
+| `~/.cache/uv/` | uv's package cache (about 3.4 GiB; `uv cache clean` empties it) |
 | `<models folder>` | the checkpoint and its `.merlin-verified.json` marker |
 
 `.merlin/`, `venv/`, `.vllm-cache/` and the `.build-*` files are git-ignored.

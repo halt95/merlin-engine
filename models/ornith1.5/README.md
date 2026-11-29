@@ -13,10 +13,6 @@ is `qwen3` and the tool-call parser `qwen3_coder`.
 > **Status: tested on the reference host** (registry profile `ornith-quad-3090`, 4 × RTX 3090 with P2P), and on a
 > 4 × RTX 3090 host without P2P (`ornith-quad-3090-nop2p`). The full 3.0.0 bench card ran on the reference host on 2026-10-21; the 3.0.1 card re-measured decode, prefill, agents and GSM8K (2026-11-02); the 3.0.2 card re-measured decode and prefill on vLLM 0.33, and agents and GSM8K were re-measured for 3.0.2.1.
 
-Four 48 GB Ada cards (RTX 6000 Ada, L40S, modified RTX 4090 48 GB; P2P or not) take the ⚫ **untested** profile
-`ornith-quad-sm89-48g` (3.0.2.3): the same TP2 x PP2 layout with a larger KV pin, an estimated pool of 6,339,087 tokens
-(19 sessions at 262K), scaled from the 3090 boot; no 48 GB card has run it.
-
 ```bash
 MODEL=/path/to/Ornith-1.5-122B-A10B-W4A16-Merlin PORT=8000 bash models/ornith1.5/serve.sh
 # or, from the checkout: merlin serve ornith1.5 /path/to/Ornith-1.5-122B-A10B-W4A16-Merlin

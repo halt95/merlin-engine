@@ -690,15 +690,8 @@ def build(
         _cold_experts_env(ce_knobs, env, ce_notes, ckpt, repo)
         if ce_row_note and env.get(FN_COLD_EXPERTS[0]):
             ce_notes.append(ce_row_note)
-        # A tested or testing hy4flash row's own default set is the measured one
-        # (the bench card's figures); a set the caller names, or an untested row's default, is not
         if env.get(FN_COLD_EXPERTS[0]):
-            if model != "hy4flash":
-                ce_notes.append(f"{FN_COLD_EXPERTS[0]}: static cold-expert offload has not been measured on the {model} lane")
-            elif not (ce_row_note and p.get("status") in ("tested", "testing")):
-                whose = (f"the {p['id']} row's default set" if ce_row_note else "this cold-expert set")
-                ce_notes.append(f"{FN_COLD_EXPERTS[0]}: {whose} has not been measured (only a tested or testing "
-                                "row's default set has)")
+            ce_notes.append(f"{FN_COLD_EXPERTS[0]}: static cold-expert offload has not been measured on the {model} lane")
         if model == "hy4flash":
             _row_hy4_speed_defaults(p, environ, env, ce_notes)
     if model == "flash-next":

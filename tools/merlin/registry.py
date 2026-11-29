@@ -265,8 +265,8 @@ ROW_HY4_SPEED = (
     "MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR", "MERLIN_HY4_ADAPTIVE_GATHER_COPY", "MERLIN_HY4_SNAPSHOT_GATHER_COPY",
     "MERLIN_HY4_DCP_IPC", "MERLIN_HY4_DCP_IPC_INDEXER",
 ) + (
-    # 3.0.2.3 SE stack (each 0/1, bit-identical or GEMM-qualified, a caller's NAME=0 turns one off). The quad row
-    # defaults on all of them except MERLIN_HY4_ROUTER_DOWN_OVERLAP, which is opt-in; a row may carry it.
+    # 3.0.2.3 SE stack (the quad row's default; each 0/1,
+    # bit-identical or GEMM-qualified, a caller's NAME=0 turns one off).
     "MERLIN_HY4_ENGRAM_EARLY", "MERLIN_HY4_BF16_GEMM", "MERLIN_HY4_GATE_FP32",
     "MERLIN_HY4_SELECT_TOPK_UNSORTED", "MERLIN_HY4_INDEXER_CAST_REUSE",
     "MERLIN_HY4_ENGRAM_QUERY_PACK", "MERLIN_HY4_ROUTER_DOWN_OVERLAP",

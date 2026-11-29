@@ -21,9 +21,7 @@ Two settings matter in every client:
 - **Context length:** set the client's context window to `CONTEXT`. Most clients assume a smaller default and trim
   history early, or a larger one and send requests the server rejects.
 - **Reasoning effort:** leave it at **medium** (the served default) on models whose chat template has effort levels;
-  Nemotron Super VL and Ornith 1.5 have none. Hy4 Flash's served default is **high** (its template takes only `high` and
-  `no_think`), and Inkling 2 Mini always reasons (medium; there is no thinking-off setting). A client that sends its own
-  effort overrides it.
+  Nemotron Super VL and Ornith 1.5 have none. A client that sends its own effort overrides it.
 
 Client configuration formats change between releases; if an entry below no longer matches your client, its own
 documentation for "OpenAI-compatible provider" (or "Anthropic-compatible base URL") has the current field names.

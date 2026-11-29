@@ -159,8 +159,6 @@ Additional credits: pondzikk (vLLM contributions); lucifer1004 (uniform multi-to
 community rig); R-omk (the YaRN past 262K crash report and recipes); peakcrosser7 (Flash-Next
 model support and original PLE offload); CoolShades (the idle-power report and first fix behind the v2.5.2 engine fix); Jon-Nielsen (TP4 x PP2 serving kit); mgabor3141 (Swift reports and the club-3090
 discussion #1572 report); jbeemer1 (the KV RAM cache slowdown report, 3.0.2.1);
-the-crypt-keeper (the Hy4 Flash indexer kernel report, L40S measurements and the glibc floor report, 3.0.2.3); bakiburakogun (PLE pull multi-node pipeline parallelism, 3.0.2.3);
-daifeiya (the fn-4x48g-tp4-sm89 request, 3.0.2.3); nomonkeynodeal (the Hy4 Flash report on four 48 GB RTX 4090); forlayo (the Flash-Next decode optimisation proposal, evaluated and not in 3.0.2.3);
 aikitoria (consumer Ampere P2P driver work); Zagitta (gpu-unlock kernel module; its NVIDIA firmware is personal-use and not shipped); Sudzpel (the GPU unlock
 proposal and its first measurements on Merlin);
 incoai (the Qwen3.8-Flash-Next-DFlash2 drafter, Apache-2.0, downloaded by setup at a pinned revision and not shipped);
@@ -204,8 +202,6 @@ under models/<model>/licenses/ for its terms and provenance:
   models/thinkingcap/licenses/     ThinkingCap and PolyForm notices
   models/nemotron-super-vl/licenses/  OpenMDW License 1.1 (NVIDIA Nemotron)
   models/ornith1.5/licenses/        MIT (Ornith) and Apache-2.0 Qwen materials
-  models/hy4flash/licenses/         Tencent Hy License 1.0
-  models/inkling2-mini/licenses/    Apache-2.0 and the acceptable-use policy
 
 Built with Qwen: the Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B,
 ThinkingCap and Ornith 1.5 recipes serve checkpoints derived from Qwen models by the Qwen team

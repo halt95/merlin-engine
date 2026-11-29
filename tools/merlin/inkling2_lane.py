@@ -14,8 +14,6 @@ RESIDENT_TP1_ROWS = (TP1_SPEC,)
 TP_TESTING_ROWS = ("inkling2-mini-tp2-3090", "inkling2-mini-tp4-3090")
 TESTING_ROWS = (TP1_SPEC,) + TP_TESTING_ROWS
 LONG_TP1_ROW = "inkling2-mini-tp1-262k-3090"
-# The rows ./setup.sh and merlin serve pick without --profile (one per card count and class).
-AUTO_ROWS = TESTING_ROWS + (ADA_TP1_SPEC, "inkling2-mini-tp2-48g-sm89", "inkling2-mini-tp4-48g-sm89")
 PCIE_IPC_AR_ENV = "MERLIN_INKLING2_PCIE_IPC_AR"
 # The checkpoint's native context: 1M is opt-in on the TP2/TP4 rows (MAXLEN=1048576, KV_BYTES lowered).
 NATIVE_CONTEXT = 1048576
@@ -76,11 +74,10 @@ def validate_registry(reg):
         if (tp not in (1, 2, 4) or layout.get("pp") != 1
                 or p["match"]["cards"] != tp or s.get("tensor_parallel") != tp):
             errors.append(f"{p['id']}: expected TP1, TP2 or TP4 with PP1")
-        # The three 3090 bench-card rows are testing; every other row stays untested. Setup and merlin serve pick
-        # AUTO_ROWS by card count (the 48 GB Ada rows as the other lanes' untested 48 GB rows); the rest are named.
+        # One row has full-model runs behind it (testing); every other row stays untested.
         status = "testing" if p["id"] in TESTING_ROWS else "untested"
-        if p["status"] != status or p.get("auto_select") is not (p["id"] in AUTO_ROWS):
-            errors.append(f"{p['id']}: keep {status} and auto_select {str(p['id'] in AUTO_ROWS).lower()}")
+        if p["status"] != status or p.get("auto_select") is not False:
+            errors.append(f"{p['id']}: keep {status} and auto_select false until hardware rows")
         if (s.get("kv_cache_dtype") != "fp8_e4m3" or s.get("spec_k") != 7
                 or s.get("max_num_seqs") != expected_seqs
                 or s.get("max_model_len") != expected_len):

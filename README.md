@@ -17,8 +17,7 @@
 <br>
 
 Merlin is a [vLLM](https://github.com/vllm-project/vllm) fork tuned for NVIDIA Ampere and Ada GPUs. It runs seven open
-models at their full 262K context (Nemotron 3.5 Super VL at its 1M context) on four RTX 3090s, plus Hy4 Flash (new in 3.0.2.2, on four or
-eight cards) and Inkling 2 Mini (experimental, on one, two or four cards), behind one OpenAI-compatible
+models at their full 262K context (Nemotron 3.5 Super VL at its 1M context) on four RTX 3090s, plus Hy4 Flash (new in 3.0.2.2), behind one OpenAI-compatible
 API with vision, reasoning and tool calling. One install, one command with pre-tuned profiles for your detected GPUs.
 
 ## Quick start
@@ -46,7 +45,7 @@ venv/bin/hf download halt95/Qwen3.8-Flash-Next-W4A16-Merlin --revision cec53e9f9
 venv/bin/merlin serve ~/models/flash-next
 ```
 
-The wheel (231,388,507 bytes, 221 MiB) is checked against `release/merlin-wheel.sha256`, and the checkpoint is pinned to the revision its
+The wheel is checked against `release/merlin-wheel.sha256`, and the checkpoint is pinned to the revision its
 checksum list names (the first line of `models/flash-next/checkpoint.sha256`). Without `MERLIN_WHEEL` the installer builds the engine
 from source, which takes about 1.5 hours on 8 cores. The first start compiles kernels; the server is ready when
 `merlin: Ready: ...` prints.
@@ -64,26 +63,22 @@ from source, which takes about 1.5 hours on 8 cores. The first start compiles ke
 | [ThinkingCap](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin) | 27B fine-tune | 2 / 4 | 826,689 / 2,012,105 | 163 / **274** tok/s | 731 † / **997** tok/s | 663 † / **875** tok/s | **197** (4 GPUs) | 195 † / **194** |
 | [Nemotron 3.5 Super VL](https://huggingface.co/halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin) † | 120B MoE, 1M context | 4 | 1,856,367 | 101 tok/s | 444 tok/s | 417 tok/s | 196 | 194 |
 | [Ornith 1.5](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) | 122B MoE | 4 | 894,618 | **106** tok/s | **522** tok/s | **481** tok/s | **195** | **192** |
-| [Hy4 Flash](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) | MoE | 4 | 609,398 | **109** tok/s | **254** tok/s | **248** tok/s | – | **197** |
-| [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (experimental) | MoE, always reasons | 1 / 2 / 4 | 138,982 / 1,052,074 / 2,747,953 | – / **137** / **193** tok/s | – / **838** / **1,153** tok/s | – | **193** / **194** / **194** | – |
 
-<sub>Merlin 3.0.2.3 · 4 x RTX 3090 at 220 W, P2P on ([aikitoria's driver](https://github.com/aikitoria/open-gpu-kernel-modules)) and [Zagitta's gpu-unlock](https://github.com/Zagitta/gpu-unlock) · **bold**: measured on 3.0.2.2, 2026-11-21, or on 3.0.2.3, 2026-11-27 (Flash-Next: decode at 262K and 8 agents, thinking on; Hy4 Flash and Inkling 2 Mini: every figure shown, from the 3.0.2.3 bench cards); the other cells are the 3.0.2.1 figures (2026-11-10 to 2026-11-12), carried forward after a spot check on 3.0.2.2 or 3.0.2.3 (each lane's 4K decode and 100K prefill inside its run-to-run band); the Qwen3.8-27B four-card thinking-on GSM8K-200 is carried too. Hy4 Flash thinking-on GSM8K-200 was not run; Inkling 2 Mini always reasons, so its thinking-off cells are –, a single card serves one request, so its one-card 8-agent cell is –, and there is no 262K context on one card.<br>
+<sub>Merlin 3.0.2.3 · 4 x RTX 3090 at 220 W, P2P on ([aikitoria's driver](https://github.com/aikitoria/open-gpu-kernel-modules)) and [Zagitta's gpu-unlock](https://github.com/Zagitta/gpu-unlock) · **bold**: measured on 3.0.2.2, 2026-11-21, or on 3.0.2.3, 2026-11-27 (Flash-Next: decode at 262K and 8 agents, thinking on); the other cells are the 3.0.2.1 figures (2026-11-10 to 2026-11-12), carried forward after a spot check on 3.0.2.2 or 3.0.2.3 (each lane's 4K decode and 100K prefill inside its run-to-run band); the Qwen3.8-27B four-card thinking-on GSM8K-200 is carried too.<br>
 Decode: one stream, thinking on, full 262K context · 8 agents: total throughput on 16K conversations · GSM8K-200: correct out of 200.<br>
 Build of each cell, ranges and method: the [3.0.2.3 bench cards](benchmarks/2026-11-27/README.md), the [3.0.2.2 bench cards](benchmarks/2026-11-21/README.md) and the [3.0.2.1 bench cards](benchmarks/2026-11-12/README.md); † carried 3.0.2.1 cells from that release's previous build (ThinkingCap's two-card 262K decode excepted), see cards.<br>
 ‡ One run, below the 624-697 tok/s that 3.0.2.1's repeat runs gave on the same row; it was not repeated, so the difference is not resolved.</sub>
 
 **Hy4 Flash** (new in 3.0.2.2, [checkpoint](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin)) is a `tools/merlin/launch.py` lane on four RTX 3090s (in testing: full-model runs passed,
-kernel parity qualification pending), with untested rows for eight RTX 3090s and for four or eight 48 GB Ada cards (L40S,
-RTX 6000 Ada, modified RTX 4090 48 GB), started with
+kernel parity qualification pending), started with
 `./setup.sh --model hy4flash`, which downloads and verifies its pack (`--engram bf16` for the BF16 Engram pack;
-see [Known limits](docs/CHANGELOG.md#known-limits) and the [model page](models/hy4flash/README.md)). Measured on 3.0.2.3 (thinking on at its default effort, K=3):
+see [Known limits](docs/CHANGELOG.md#known-limits)). Measured on 3.0.2.3 (thinking on at its default effort, K=3):
 112 / 103 / 109 tok/s at 4K / 130K / 262K, a 609,398-token KV pool (2.32× at 262K), 1,478 tok/s cold prefill at 262K,
 254 tok/s for 8 agents, GSM8K-200 197 (thinking off); [bench card](benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md).
 
 **Inkling 2 Mini** ([model](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) has experimental lanes on one, two and
-four RTX 3090 (`inkling2-mini-tp1-spec-3090`, `inkling2-mini-tp2-3090`, `inkling2-mini-tp4-3090`), installed and served by
-`./setup.sh --model inkling2-mini` or `merlin serve inkling2-mini`, which pick the row by card count; see its
-[README](models/inkling2-mini/README.md). Measured on 3.0.2.3 (thinking on; the model
+four RTX 3090 (`inkling2-mini-tp1-spec-3090`, `inkling2-mini-tp2-3090`, `inkling2-mini-tp4-3090`), withheld from
+`./setup.sh` model selection; see its [README](models/inkling2-mini/README.md). Measured on 3.0.2.3 (thinking on; the model
 always reasons, so there is no thinking-off row):
 
 - **One card:** a 138,982-token KV pool (**no 262K context on one card**), 8 MP images served, 198 tok/s decode at 4K and
@@ -94,7 +89,7 @@ always reasons, so there is no thinking-off row):
   [bench card](models/inkling2-mini/benchmarks/2026-11-27/TP4-BENCH-CARD.md).
 
 Both multi-card rows serve 262,144 tokens by default; the native 1,048,576-token context is an opt-in at a lower KV pin
-(one 1M request on two cards, two on four). On two and four RTX 3090 the PCIe all-reduce is on by default (`MERLIN_INKLING2_PCIE_IPC_AR=0` opts out); the pool and sessions-held figures above were measured before it became the default, the decode, agents and prefill figures with it on.
+(one 1M request on two cards, two on four). On two and four RTX 3090 the PCIe all-reduce is on by default (`MERLIN_INKLING2_PCIE_IPC_AR=0` opts out); the figures above are measured with it on.
 
 ## Features
 
@@ -201,10 +196,6 @@ releases; they do not qualify newer source changes.
   qualification). `NAME=0` turns one off: `MERLIN_HY4_INDEXER_FAST`, `MERLIN_HY4_INDEXER_SELECT`,
   `MERLIN_HY4_SWA_WINDOW_REUSE`, `MERLIN_HY4_DFLY_GRAPHS`, `MERLIN_LATENT_IPC` and `MERLIN_COLD_EXPERTS_ADAPTIVE`;
   `DFLY=0` turns the DFly2 drafter off ([flags](docs/CHANGELOG.md#new-flags-and-environment-variables-1)).
-- **Hy4 Flash: sixteen decode switches on by default (3.0.2.3).** The four-card row (`hy4flash-quad-3090`) turns on
-  sixteen decode switches by default, among them `MERLIN_HY4_ENGRAM_EARLY`, `MERLIN_HY4_BF16_GEMM` and
-  `MERLIN_HY4_PAIR_REDUCE`; export `NAME=0` to turn one off. The router/down overlap stays opt-in
-  (`MERLIN_HY4_ROUTER_DOWN_OVERLAP=1`): a four-card A/B measured no gain ([the list and the A/B](docs/CHANGELOG.md#highlights)).
 - **Hy4 Flash with FP8 or BF16 Engram tables.** Two packs: FP8 Engram tables (the default, ~60 GiB pinned in host
   RAM) and BF16 Engram tables (~118 GiB pinned, ~198 GiB of host RAM available before the start; the BF16 Engram pack is
   untested on hardware).
@@ -283,9 +274,7 @@ releases; they do not qualify newer source changes.
   starts a chosen Flash-Next-family profile (thanks to brandon-nuttall); not requalified on a 3.0.2, 3.0.2.1, 3.0.2.2 or 3.0.2.3 image build.
 - **Profiles beyond the reference host:** RTX 3090 without P2P, eight RTX 3090s, RTX 4090 (24 and 48 GB),
   RTX A6000 / A40, A100, A30, CMP 170HX and, since 3.0.2.1, 20 GB cards (RTX 3080 20GB, RTX A4500, RTX 4000 Ada:
-  Qwen3.8-27B on two or four, Flash-Next, Swift1.5 and Swift1.5-Huihui on four). Since 3.0.2.3, 48 GB Ada cards (L40S, RTX 6000 Ada,
-  modified RTX 4090 48 GB): Flash-Next, Swift1.5 and Swift1.5-Huihui on two, four (`fn-4x48g-tp2pp2-sm89`, `fn-4x48g-tp4-sm89`) or eight, Ornith 1.5 on four,
-  Hy4 Flash on four or eight, Inkling 2 Mini on one, two or four, all untested ⚫. `--simulate 4x3080-20g` (or `4xa4500`, `4x4000ada`) plans for them without the
+  Qwen3.8-27B on two or four, Flash-Next, Swift1.5 and Swift1.5-Huihui on four). `--simulate 4x3080-20g` (or `4xa4500`, `4x4000ada`) plans for them without the
   cards.
 - **One prebuilt wheel** for sm_80, sm_86 and sm_89, installed from a hash-locked requirements file.
 - **Checkpoint-provided KV scales.** Supported Flash-Next-family checkpoints can supply their own FP8 KV scales.
@@ -295,7 +284,7 @@ releases; they do not qualify newer source changes.
 
 ## Performance
 
-<img src="docs/images/decode.svg" alt="Single-stream decode at 4K, 131K and 262K context for every model: Merlin 3.0.2.3 for Flash-Next, Hy4 Flash (4K, 130K and 262K prompts, K=3) and Inkling 2 Mini (one card: 4K and a 136K prompt, no 262K row; two and four cards: 4K, a 136K prompt and 262K), 3.0.2.2 for the Qwen3.8-27B and ThinkingCap four-card rows and Ornith 1.5, 3.0.2.1 figures for the others (vLLM 0.33)" width="100%">
+<img src="docs/images/decode.svg" alt="Single-stream decode at 4K, 131K and 262K context for every model: Merlin 3.0.2.3 for Flash-Next, Hy4 Flash (4K, 130K and 262K prompts, K=3) and Inkling 2 Mini (one card: 4K and a 136K prompt, no 262K row), 3.0.2.2 for the Qwen3.8-27B and ThinkingCap four-card rows and Ornith 1.5, 3.0.2.1 figures for the others (vLLM 0.33)" width="100%">
 
 <details>
 <summary><b>Prefill and time to first token at 262K</b></summary>
@@ -310,26 +299,24 @@ releases; they do not qualify newer source changes.
 | Nemotron 3.5 Super VL † | 4 | 4,193 tok/s | 62.5 s |
 | Ornith 1.5 | 4 | **2,302** tok/s | **113.8** s |
 | Hy4 Flash | 4 | **1,478** tok/s | **177.1** s |
-| Inkling 2 Mini | 2 / 4 | **2,442** / **3,599** tok/s | **107.2** / **72.8** s |
 
-<sub>One stream, cold cache, 261,888-token prompt. **Bold**: measured on 3.0.2.2 or 3.0.2.3; the other cells are 3.0.2.1 figures carried forward (see the table above); Inkling 2 Mini has no 262K row on one card; † 3.0.2.1's previous build, see cards.</sub>
+<sub>One stream, cold cache, 261,888-token prompt. **Bold**: measured on 3.0.2.2 or 3.0.2.3; the other cells are 3.0.2.1 figures carried forward (see the table above); Inkling 2 Mini (one card) has no 262K row; † 3.0.2.1's previous build, see cards.</sub>
 
 </details>
 
-**Bench cards:** [Flash-Next](models/flash-next/benchmarks/2026-11-12/BENCH-CARD.md) · [Swift1.5](models/swift1.5/benchmarks/2026-11-12/BENCH-CARD.md) · [Swift1.5-Huihui](models/swift1.5-huihui/benchmarks/2026-11-12/BENCH-CARD.md) · [Qwen3.8-27B](models/qwen38-27b/benchmarks/2026-11-12/BENCH-CARD.md) · [ThinkingCap](models/thinkingcap/benchmarks/2026-11-12/BENCH-CARD.md) · [Nemotron 3.5 Super VL](models/nemotron-super-vl/benchmarks/2026-11-12/BENCH-CARD.md) · [Ornith 1.5](models/ornith1.5/benchmarks/2026-11-12/BENCH-CARD.md) (3.0.2.1); measured on 3.0.2.3: [Flash-Next](models/flash-next/benchmarks/2026-11-27/BENCH-CARD.md) · [Hy4 Flash](benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md) · [Inkling 2 Mini, one card](models/inkling2-mini/benchmarks/2026-11-27/BENCH-CARD.md) · [two cards](models/inkling2-mini/benchmarks/2026-11-27/TP2-BENCH-CARD.md) · [four cards](models/inkling2-mini/benchmarks/2026-11-27/TP4-BENCH-CARD.md); measured on 3.0.2.2: [Flash-Next 4 x 20 GB](models/flash-next/benchmarks/2026-11-21/BENCH-CARD.md) · [Qwen3.8-27B four cards](models/qwen38-27b/benchmarks/2026-11-21/BENCH-CARD.md) · [ThinkingCap four cards](models/thinkingcap/benchmarks/2026-11-21/BENCH-CARD.md) · [Ornith 1.5](models/ornith1.5/benchmarks/2026-11-21/BENCH-CARD.md)
+**Bench cards:** [Flash-Next](models/flash-next/benchmarks/2026-11-12/BENCH-CARD.md) · [Swift1.5](models/swift1.5/benchmarks/2026-11-12/BENCH-CARD.md) · [Swift1.5-Huihui](models/swift1.5-huihui/benchmarks/2026-11-12/BENCH-CARD.md) · [Qwen3.8-27B](models/qwen38-27b/benchmarks/2026-11-12/BENCH-CARD.md) · [ThinkingCap](models/thinkingcap/benchmarks/2026-11-12/BENCH-CARD.md) · [Nemotron 3.5 Super VL](models/nemotron-super-vl/benchmarks/2026-11-12/BENCH-CARD.md) · [Ornith 1.5](models/ornith1.5/benchmarks/2026-11-12/BENCH-CARD.md) (3.0.2.1); measured on 3.0.2.3: [Flash-Next](models/flash-next/benchmarks/2026-11-27/BENCH-CARD.md) · [Hy4 Flash](benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md) · [Inkling 2 Mini](models/inkling2-mini/benchmarks/2026-11-27/BENCH-CARD.md); measured on 3.0.2.2: [Flash-Next 4 x 20 GB](models/flash-next/benchmarks/2026-11-21/BENCH-CARD.md) · [Qwen3.8-27B four cards](models/qwen38-27b/benchmarks/2026-11-21/BENCH-CARD.md) · [ThinkingCap four cards](models/thinkingcap/benchmarks/2026-11-21/BENCH-CARD.md) · [Ornith 1.5](models/ornith1.5/benchmarks/2026-11-21/BENCH-CARD.md)
 
 ## Hardware
 
 | GPUs | Status |
 |---|---|
 | 2× or 4× RTX 3090 | 🟢 Tested and tuned (Hy4 Flash four-card: 🟡 testing) |
-| 1× RTX 3090 | 🟢 Tested and tuned for Qwen3.8-27B (262K, 4 MP images); 🟡 Inkling 2 Mini testing (`./setup.sh --model inkling2-mini`; no 262K context on one card) |
-| 2× or 4× RTX 3090 (Inkling 2 Mini) | 🟡 Testing (bench cards measured, `./setup.sh --model inkling2-mini`; 262K by default, 1M opt-in) |
+| 1× RTX 3090 | 🟡 Inkling 2 Mini only (testing, setup withheld; no 262K context on one card) |
+| 2× or 4× RTX 3090 (Inkling 2 Mini) | 🟡 Testing (bench cards measured, setup withheld; 262K by default, 1M opt-in) |
 | 4× RTX 3090 without P2P | 🟠 Partly tested (Ornith 1.5, Flash-Next PP4), tuning in progress |
 | 4× RTX 4090 | 🟡 Testing on cloud-hosted cards, tuning in progress |
-| 2× or 4× CMP 170HX 64 GB | 🟡 Testing on cloud-hosted cards (the 27B and Nemotron; the Flash-Next family ran on BF16 KV there, so its FP8 KV default is ⚫ untested), tuning in progress |
-| 1, 2, 4 or 8× RTX 6000 Ada, L40S or RTX 4090 48 GB (modified) | ⚫ Profiles included (3.0.2.3), not yet tested by us: Flash-Next, Swift1.5 and Swift1.5-Huihui, the 27B, Nemotron, Ornith 1.5 (4×), Hy4 Flash (4× or 8×) and Inkling 2 Mini (1, 2 or 4×) |
-| 8× RTX 3090, A100, A30 | ⚫ Profile included, not yet tested by us. Hy4 Flash on 8× RTX 3090 (`hy4flash-octo-3090`, 4 sessions at 1M context) is untested on hardware (pool is an estimate) |
+| 2× or 4× CMP 170HX 64 GB | 🟡 Testing on cloud-hosted cards, tuning in progress |
+| 8× RTX 3090, RTX 4090 48 GB, A100, A30 | ⚫ Profile included, not yet tested by us. Hy4 Flash on 8× RTX 3090 (`hy4flash-octo-3090`, 4 sessions at 1M context) is untested on hardware (pool is an estimate) |
 | 2× or 4× 20 GB (RTX 3080 20GB, RTX A4500, RTX 4000 Ada) | ⚫ Profiles included: Qwen3.8-27B on 2× or 4×; Flash-Next, Swift1.5 and Swift1.5-Huihui on 4× with cold-expert offload, one 262K session. Emulated for the 27B and Flash-Next; Swift not booted at 20 GB |
 
 Merlin profiles target NVIDIA sm_80, sm_86 and sm_89. Available VRAM and the selected model and layout determine fit.
@@ -346,9 +333,9 @@ about 16–29 %; decode and output are unchanged.
 | OS | Linux x86-64, glibc 2.34 or newer |
 | Driver | NVIDIA R580 or later (CUDA 13) |
 | Python | 3.13 with [uv](https://docs.astral.sh/uv/) |
-| Compiler | GCC 11 or newer for the release wheel (serving JIT-compiles FlashInfer and Triton code; below 13 is untested); GCC 13 or newer for `--from-source` |
-| Host RAM | 72 GiB for the Flash-Next family on four cards (tested minimum; more with `--kv-ram-cache` or `--swarm`; `--ple-store disk`, experimental, moves the 47.7 GiB table to NVMe). Hy4 Flash: 140 GiB available with the FP8 Engram tables (60 GiB of them pinned), 198 GiB with the BF16 ones (118 GiB pinned, untested). Inkling 2 Mini keeps its embedding table in host RAM; its host RAM need has not been measured |
-| Disk | About 115 GiB for Flash-Next, 66 GiB for Ornith 1.5, 142 GiB for Hy4 Flash (the FP8 Engram pack; about 200 GiB with the BF16 one), 19 GiB for Inkling 2 Mini |
+| Compiler | GCC 13 or newer |
+| Host RAM | 72 GiB for the Flash-Next family on four cards (tested minimum; more with `--kv-ram-cache` or `--swarm`; `--ple-store disk`, experimental, moves the 47.7 GiB table to NVMe) |
+| Disk | About 115 GiB for Flash-Next, 66 GiB for Ornith 1.5 |
 
 `merlin doctor` checks your system before anything starts.
 
@@ -368,7 +355,7 @@ about 16–29 %; decode and output are unchanged.
 (P2P on consumer Ampere) · [Zagitta](https://github.com/Zagitta/gpu-unlock) (GPU unlock) · [incoai](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) (DFlash2 drafter) ·
 [club-3090](https://github.com/noonghunna/club-3090/discussions/1735) (sm_80 FP8 KV decoder port) · [Sudzpel](https://github.com/Sudzpel) (GPU unlock proposal and measurements) ·
 [brandon-nuttall](https://github.com/brandon-nuttall) (YaRN past 262K report, `SEQS`/`MAXLEN` launcher fix, `use_local_argmax_reduction`, TP2×PP4 community rig) · [R-omk](https://github.com/R-omk) (YaRN past 262K crash report and recipes) · [CoolShades](https://github.com/CoolShades) (idle-power report and first fix behind the v2.5.2 engine fix) ·
-[jbeemer1](https://github.com/jbeemer1) (KV RAM cache report) · [the-crypt-keeper](https://github.com/the-crypt-keeper) (Hy4 Flash indexer kernel report and L40S measurements, glibc floor report) · [bakiburakogun](https://github.com/bakiburakogun) (PLE pull multi-node pipeline parallelism) · [daifeiya](https://github.com/daifeiya) (`fn-4x48g-tp4-sm89` request) · [nomonkeynodeal](https://github.com/nomonkeynodeal) (Hy4 Flash on four 48 GB RTX 4090 report) · [forlayo](https://github.com/forlayo) (Flash-Next decode optimisation proposal, evaluated and not in 3.0.2.3) · [pondzikk](https://github.com/pondzikk) · [lucifer1004](https://github.com/lucifer1004) · [Jon-Nielsen](https://github.com/Jon-Nielsen) · [mgabor3141](https://github.com/mgabor3141) ·
+[jbeemer1](https://github.com/jbeemer1) (KV RAM cache report) · [pondzikk](https://github.com/pondzikk) · [lucifer1004](https://github.com/lucifer1004) · [Jon-Nielsen](https://github.com/Jon-Nielsen) · [mgabor3141](https://github.com/mgabor3141) ·
 [Neiko2002](https://huggingface.co/Neiko2002) · [Yarikdevcom](https://github.com/yarikdevcom) (independent work on the same hardware class)
 
 Upstream fixes are credited in the engine repository.
@@ -381,9 +368,7 @@ Merlin is built and tested on one home machine. If it saves you time, you can su
 ## Licence
 
 The engine is Apache-2.0, like vLLM; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Each model has its own licence
-on its Hugging Face card. Hy4 Flash is under the Tencent Hy License 1.0, an Apache-2.0-derived licence with added commercial
-terms for large hosted services ([text](models/hy4flash/licenses/LICENSE-Tencent-Hy-1.0)); Inkling 2 Mini is
-Apache-2.0, with an acceptable-use policy ([licences](models/inkling2-mini/licenses/)).
+on its Hugging Face card.
 
 <sub>Coming from `qwen38-flash-next-3090s`? This repository replaces it. Run
 `git remote set-url origin https://github.com/halt95/merlin-engine.git`, then reinstall with `./setup.sh`.</sub>

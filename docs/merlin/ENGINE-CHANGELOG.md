@@ -10,7 +10,7 @@ or newer. Compiled files embed their build date, so a rebuild of the same source
 its published sha256 (`release/merlin-wheel.sha256`), not by rebuilding it.
 
 The wheel is `vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl` (sha256
-`92def9ab93cd1824b01631e25f1d7e15e57aaf199c77e589bdf720721b0ab566`); its version, `0.33.0+merlin3.0.2.3.9c24ea31fe`, carries the release, and the last
+`01dcd5bbcc93aa17ef039e19d38763635d58485a8b68ad62b87e347b66d043f8`); its version, `0.33.0+merlin3.0.2.3.9c24ea31fe`, carries the release, and the last
 part names the commit the compiled libraries were built from.
 
 - **Flash-Next four-card draft head:** the draft decode unpads its batch when a padded CUDA graph falls back to eager,
@@ -23,11 +23,7 @@ part names the commit the compiled libraries were built from.
   vision tower, and DSpark drafting. The served image cap is 8,388,608 px on every row and bounds the patch grid; the
   encoder cache is sized from it; a non-square image at the cap is scaled to fit. Vision projections add their bias in the
   GEMM epilogue (no 648 MiB FP32 copy per 8 MP image). `inkling2-mini-tp1-spec-3090` pins the DSpark guard budget in whole
-  pool blocks (3,193,176,064 B, 138,982 tokens). `inkling2-mini-tp2-3090` and `inkling2-mini-tp4-3090` pin 12,100,000,000 and
-  16,000,000,000 B per card (pools 1,052,074 and 2,747,953 tokens), serve a long-prefill threshold of 512 and up to four images
-  per prompt, and take the FlashInfer PCIe all-reduce by default (`MERLIN_INKLING2_PCIE_IPC_AR=0` opts out); the native
-  1,048,576-token context is an opt-in at a lower pin (`MAXLEN=1048576` with `KV_BYTES` 11,350,000,000 and 14,950,000,000).
-  The target and DSpark graph captures share one stream, and the lane's
+  pool blocks (3,193,176,064 B, 138,982 tokens). The target and DSpark graph captures share one stream, and the lane's
   memory accounting, warm-up and dense history apply to Inkling 2 only.
 - **Inkling parser:** reasoning hands off to a tool call, an omitted-tools replay and `tool_choice: none` work, and the framed
   JSON tool grammar is parsed (Python and Rust).
@@ -35,7 +31,7 @@ part names the commit the compiled libraries were built from.
   are refused with Engram layers; the boot warms the indexer kernels (expansion, paged MQA logits, group selection,
   pipeline post-update) and never stops on a warm-up error; the Engram dtype is read from the safetensors headers;
   `gated_pool_fused` qualifies against an FP64 oracle with bitwise graph replay; Merlin Triton kernels take no unused
-  specialisable input (a repo-wide test). New decode switches, all strict `0` or `1`: eight on by default on
+  specialisable input (a repo-wide test). New decode switches, all strict `0` or `1`: nine on by default on
   `hy4flash-quad-3090`, eight more on that row, and opt-in fusions and diagnostics (table in the main changelog).
   The row also uses calibrated cold experts on layers 28, 30 and 33 at hot fraction 0.375 and DFly2's
   `use_local_argmax_reduction`. `PLE_STORE=disk` keeps the Engram tables on disk.
