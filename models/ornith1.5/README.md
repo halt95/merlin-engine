@@ -13,6 +13,10 @@ is `qwen3` and the tool-call parser `qwen3_coder`.
 > **Status: tested on the reference host** (registry profile `ornith-quad-3090`, 4 × RTX 3090 with P2P), and on a
 > 4 × RTX 3090 host without P2P (`ornith-quad-3090-nop2p`). The full 3.0.0 bench card ran on the reference host on 2026-10-21; the 3.0.1 card re-measured decode, prefill, agents and GSM8K (2026-11-02); the 3.0.2 card re-measured decode and prefill on vLLM 0.33, and agents and GSM8K were re-measured for 3.0.2.1.
 
+Four 48 GB Ada cards (RTX 6000 Ada, L40S, modified RTX 4090 48 GB; P2P or not) take the ⚫ **untested** profile
+`ornith-quad-sm89-48g` (3.0.2.3): the same TP2 x PP2 layout with a larger KV pin, an estimated pool of 6,339,087 tokens
+(19 sessions at 262K), scaled from the 3090 boot; no 48 GB card has run it.
+
 ```bash
 MODEL=/path/to/Ornith-1.5-122B-A10B-W4A16-Merlin PORT=8000 bash models/ornith1.5/serve.sh
 # or, from the checkout: merlin serve ornith1.5 /path/to/Ornith-1.5-122B-A10B-W4A16-Merlin
@@ -41,7 +45,19 @@ Extra arguments go to `vllm serve` after the launcher's own flags; later flags w
 | `MAX_PIXELS` | `8388608` (at least 8,388,608) |
 | `UV` | `1` (uniform verify on; `0` = off) |
 
-## Merlin 3.0.2.1 bench card (2026-11-12)
+## Merlin 3.0.2.2 bench card (2026-11-21)
+
+Maintainer measurements on 4× RTX 3090 (220 W, PCIe Gen4) with P2P and gpu-unlock, on vLLM 0.33.0; decode is one stream with thinking on at reasoning effort medium (tok/s after the first streamed token), prefill is one cold request, and the agent rows are 8 × 16K conversations. Method and every cell are in the bench card. Four cards, [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md); Merlin 3.0.2.2 re-measured every row.
+
+| Measurement | Ornith 1.5 |
+|---|---|
+| Decode, 4K / 131K / 262K prompt | 152 / 106 / 106 tok/s |
+| Cold prefill, 10K / 100K / 262K prompt | 6,484 / 4,101 / 2,302 tok/s |
+| Agents at once (8 × 16K conversations), total, thinking on / off | 522 / 481 tok/s |
+| GSM8K-200 (5-shot), thinking on / thinking off | 195 / 192 |
+| KV pool | 894,618 tokens |
+
+## Previous release: Merlin 3.0.2.1 bench card (2026-11-12)
 
 Merlin 3.0.2.2 re-measured every row: [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md). The cells below are the 3.0.2.1 figures.
 

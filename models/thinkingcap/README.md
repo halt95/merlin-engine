@@ -46,7 +46,19 @@ Both checkpoints run on the same engine, pins, port (8100) and served name (`qwe
 [2026-11-12 card](benchmarks/2026-11-12/BENCH-CARD.md), the 3.0.2 ones in the [2026-11-05 card](benchmarks/2026-11-05/BENCH-CARD.md), the 3.0.1 ones in the [2026-11-02 card](benchmarks/2026-11-02/BENCH-CARD.md), and the older ones, dated per row, in the [2026-10-12 card](benchmarks/2026-10-12/ThinkingCap-BENCH-CARD.md); the profile's detail (what differs, token cost by effort,
 capacity rows) is in [ThinkingCap checkpoint profile](../qwen38-27b/docs/reference.md#thinkingcap-checkpoint-profile).
 
-## Merlin 3.0.2.1 bench card (2026-11-12)
+## Merlin 3.0.2.2 bench card, four cards (2026-11-21)
+
+Maintainer measurements on 4× RTX 3090 (220 W, PCIe Gen4) with P2P and gpu-unlock, on vLLM 0.33.0; decode is one stream with thinking on at reasoning effort medium (tok/s after the first streamed token), prefill is one cold request, and the agent rows are 8 × 16K conversations. Method and every cell are in the bench card. Four cards (TP4), [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md); the two-card row was not re-measured and stays on the 3.0.2.1 card below.
+
+| Measurement | 4× RTX 3090 (TP4) |
+|---|---|
+| Decode, 4K / 131K / 262K prompt | 287 / 277 / 274 tok/s |
+| Cold prefill, 10K / 100K / 262K prompt | 3,900 / 3,025 / 2,118 tok/s |
+| Agents at once (8 × 16K conversations), total, thinking on / off | 997 tok/s / 875 tok/s |
+| GSM8K-200 (5-shot), thinking on at medium / thinking off | 197 / 194 |
+| KV pool | 2,012,105 tokens |
+
+## Previous release: Merlin 3.0.2.1 bench card (2026-11-12)
 
 Merlin 3.0.2.2 re-measured the four-card rows: [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md). The four-card cells below are the 3.0.2.1 figures.
 

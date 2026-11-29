@@ -3,11 +3,11 @@
 Every Merlin release in one place, newest first. Until 3.0.0 each model shipped from its own repository with its own
 version numbers; here each sits under the engine release it ran on, with its original tag named. Figures under the 2.x
 releases were measured on vLLM 0.28-0.30 when they shipped and are kept as published; they are not re-measured on 3.0.0.
-Figures under 3.0.0 and 3.0.1 were measured on vLLM 0.32; the 3.0.2 figures are measured on 0.33 except those marked as carried over from 3.0.1. The 3.0.2.1 figures are measured on 0.33 on every row of its table; each bench card lists the earlier panels it carries over. 3.0.2.2 re-measured four lanes on 0.33 and carries the rest from 3.0.2.1 after a spot check (‡). 3.0.2.3 re-measures Flash-Next and Hy4 Flash on 0.33 and benches Inkling 2 Mini on one card; every other lane keeps its 3.0.2.2 or 3.0.2.1 figures.
+Figures under 3.0.0 and 3.0.1 were measured on vLLM 0.32; the 3.0.2 figures are measured on 0.33 except those marked as carried over from 3.0.1. The 3.0.2.1 figures are measured on 0.33 on every row of its table; each bench card lists the earlier panels it carries over. 3.0.2.2 re-measured four lanes on 0.33 and carries the rest from 3.0.2.1 after a spot check (‡). 3.0.2.3 re-measures Flash-Next and Hy4 Flash on 0.33 and benches Inkling 2 Mini on one, two and four cards; every other lane keeps its 3.0.2.2 or 3.0.2.1 figures.
 
 | Release | Date | Engine | Models |
 |---|---|---|---|
-| [3.0.2.3](#merlin-3023) | 2026-11-27 | vLLM 0.33.0 | Flash-Next and Hy4 Flash re-measured, Inkling 2 Mini (experimental) benched on one, two and four cards; the other models carried from 3.0.2.2 and 3.0.2.1 |
+| [3.0.2.3](#merlin-3023) | 2026-11-28 | vLLM 0.33.0 | Flash-Next and Hy4 Flash re-measured, Inkling 2 Mini (experimental) benched on one, two and four cards; the other models carried from 3.0.2.2 and 3.0.2.1 |
 | [3.0.2.2](#merlin-3022) | 2026-11-21 | vLLM 0.33.0 | Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap, Nemotron 3.5 Super VL, Ornith 1.5, Hy4 Flash |
 | [3.0.2.1](#merlin-3021) | 2026-11-12 | vLLM 0.33.0 | Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap, Nemotron 3.5 Super VL, Ornith 1.5 |
 | [3.0.2](#merlin-302) | 2026-11-05 | vLLM 0.33.0 | Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap, Nemotron 3.5 Super VL, Ornith 1.5 |
@@ -23,17 +23,17 @@ Figures under 3.0.0 and 3.0.1 were measured on vLLM 0.32; the 3.0.2 figures are 
 
 ## Merlin 3.0.2.3
 
-2026-11-27. Built on vLLM 0.33.0, like 3.0.2.2. The seven 262K models of 3.0.2.2 keep their recipes (the VERSION files are
-unchanged), and Inkling 2 Mini stays an experimental lane, withheld from setup selection, with bench cards on one, two and four
-RTX 3090. The CUDA sources of every other lane are unchanged since 3.0.2.2 (the only CUDA files added are the Inkling 2 Mini
-kernels, `csrc/inkling2`); the Rust frontend, the Python side of the engine, the launchers and the profiles change. This release turns on sixteen Hy4 Flash decode switches by default on four cards, fixes a Flash-Next four-card
-crash when 5 or 7 requests mix prefill and decode with MTP and the boot of `--spec dflash2` on `fn-quad-3090`, serves 8 MP images
+2026-11-28. Built on vLLM 0.33.0, like 3.0.2.2. The seven 262K models of 3.0.2.2 keep their recipes (the VERSION files are
+unchanged), and Inkling 2 Mini is an experimental lane with bench cards on one, two and four RTX 3090, installed and served
+by `./setup.sh --model inkling2-mini` and `merlin serve inkling2-mini` (the row is picked by card count). The CUDA sources of every other lane are unchanged since 3.0.2.2 (the only CUDA files added are the Inkling 2 Mini
+kernels, `csrc/inkling2`); the Rust frontend, the Python side of the engine, the launchers and the profiles change. This release turns on sixteen Hy4 Flash decode switches by default on four cards, turns on the four-card draft head by default on `fn-quad-3090` (new in this release; two fixes came with it, a crash
+with 5 or 7 mixed prefill and decode requests under MTP and the boot of `--spec dflash2` on that row), serves 8 MP images
 on every Inkling 2 Mini row with a measured KV pin, measures and ships the Inkling 2 Mini two- and four-card pins, adds untested profiles for 48 GB Ada cards, withdraws the 696,249-token
 claim for the Hy4 Flash TP4 diagnostic, and builds Linux wheels for glibc 2.34 and newer.
 
 ### Highlights
 
-Added untested profiles for 48 GB Ada cards (L40S, RTX 6000 Ada and modified RTX 4090).
+Added untested profiles for 48 GB Ada cards (L40S, RTX 6000 Ada and modified RTX 4090). Thanks to [nomonkeynodeal](https://github.com/nomonkeynodeal) (Hy4 Flash on four 48 GB RTX 4090, GitHub #16) and [the-crypt-keeper](https://github.com/the-crypt-keeper) (Hy4 Flash on eight L40S, GitHub #16 and #17) for the reports from that hardware class.
 Hy4 Flash setup selects four or eight cards with resident experts and DFly2. Flash-Next,
 Swift1.5 and Huihui gain eight-card profiles and Ornith a four-card profile. The new rows
 default to P2P off. KV pins are estimates.
@@ -46,16 +46,14 @@ The 4-card Hy4 Flash row (`hy4flash-quad-3090`) turns on sixteen decode switches
 `MERLIN_HY4_BF16_GEMM`, `MERLIN_HY4_GATE_FP32`, `MERLIN_HY4_SELECT_TOPK_UNSORTED`,
 `MERLIN_HY4_INDEXER_CAST_REUSE`, `MERLIN_HY4_ENGRAM_QUERY_PACK`,
 `MERLIN_HY4_MLA_OUTPUT_BUFFER` and `MERLIN_HY4_PAIR_REDUCE`, with DFly2's `use_local_argmax_reduction`.
-In a development A/B against the 3.0.2.2 stack (two runs) on four RTX 3090s, those eight plus the router/down overlap (see below) cut decode time per step by 6.3 % at 4K and 6.2 % at 128K context. With `MERLIN_HY4_BF16_GEMM` on, outputs can differ from 3.0.2.2 in the last bits (BF16 rounding), and draft acceptance moved by about -0.05 tokens per step. Export `NAME=0` to
+In a development A/B against the 3.0.2.2 stack (two runs) on four RTX 3090s, those eight cut decode time per step by 6.3 % at 4K and 6.2 % at 128K context (the run also set the router/down overlap, which stood down, see below). With `MERLIN_HY4_BF16_GEMM` on, outputs can differ from 3.0.2.2 in the last bits (BF16 rounding), and draft acceptance moved by about -0.05 tokens per step. Export `NAME=0` to
 turn one off.
 
-The router/down overlap (`MERLIN_HY4_ROUTER_DOWN_OVERLAP`) is fixed but opt-in on the four-card row: it now also runs with the BF16 GEMM wrapper on, and its stand-down is logged once per reason instead of once per process. A later A/B on the four-card row measured no gain: decode moved +0.4 % at 4K and at 128K, one stream, and -3.8 % at eight streams, all inside the noise band, and one overlap-on run read 494 MiB of room at its lowest, below the 524 MiB floor. The row therefore ships without it; `export MERLIN_HY4_ROUTER_DOWN_OVERLAP=1` turns it on. The 6.3 % figure above and the Hy4 Flash bench card were measured with it on, so the shipped row has not been measured as a whole; the Hy4 Flash re-card is pending.
+The router/down overlap (`MERLIN_HY4_ROUTER_DOWN_OVERLAP`) is fixed but opt-in on the four-card row: it now also runs with the BF16 GEMM wrapper on, and its stand-down is logged once per reason instead of once per process. A later A/B on the four-card row measured no gain: decode moved +0.4 % at 4K and at 128K, one stream, and -3.8 % at eight streams, all inside the noise band, and one overlap-on run read 494 MiB of room at its lowest, below the 524 MiB floor. The row therefore ships without it; `export MERLIN_HY4_ROUTER_DOWN_OVERLAP=1` turns it on. The 6.3 % figure above and the Hy4 Flash bench card were measured with `MERLIN_HY4_ROUTER_DOWN_OVERLAP=1` set, but the overlap stood down silently on every layer because the BF16 GEMM wrapper was installed first (the bug fixed in this release), so both were measured without it, which is the behaviour the row ships.
 
 The eight-card and 48 GB Ada Hy4 Flash rows now carry the generic 3.0.2.3 decode switches and DFly2's local argmax (untested on that hardware).
 
-Flash-Next on four cards no longer kills the engine when 5 or 7 requests mix prefill and decode with MTP:
-the four-card draft head unpads its batch when a padded CUDA graph falls back to eager. `--spec dflash2` boots on
-`fn-quad-3090` again: the row's four-card draft-head switches now apply under MTP only.
+The four-card draft head is new in this release and on by default on `fn-quad-3090` (`VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1`, `VLLM_MERLIN_DRAFT_HEAD_KERNEL=1`; 3.0.2.2 did not run it). Two fixes came with turning it on. With MTP, 5 or 7 requests that mix prefill and decode no longer kill the engine: the draft head unpads its batch when a padded CUDA graph falls back to eager. `--spec dflash2` boots on `fn-quad-3090` with the head's switches on: they now apply under MTP only.
 
 Inkling 2 Mini serves images up to 8 MP (8,388,608 px) by default on every row, and a non-square image at the cap is
 scaled to fit the encoder cache instead of being refused. Its vision projections add the bias inside the GEMM, which
@@ -67,26 +65,26 @@ qualification pending). Inkling 2 Mini adds untested profiles for one, two and f
 estimate): the one-card Ada row is unlocked to eight slots and a 2,048-token chunk, the two Ada multi-card rows keep P2P on by default
 (`merlin serve` sets it from the cards' peer access) and accept P2P off with NCCL and the PCIe all-reduce forced off, and the
 sm_89 FP8 KV decode reads the cache with the hardware E4M3 conversion; all untested on Ada hardware. Flash-Next adds an untested TP4 profile for four 48 GB Ada cards
-(`fn-4x48g-tp4-sm89`).
+(`fn-4x48g-tp4-sm89`, requested by [daifeiya](https://github.com/daifeiya) in GitHub #19).
 
 Inkling 2 Mini on two and four RTX 3090 (`inkling2-mini-tp2-3090`, `inkling2-mini-tp4-3090`) now has measured KV pins and pools and
 the label testing (bench cards measured; kernel parity qualification pending). Two cards pin 12,100,000,000 B per card and the
 engine reads back a 1,052,074-token pool; four cards pin 16,000,000,000 B per card for a 2,747,953-token pool. Both hold three 262K
 and six 131K sessions at once. The rows serve 262,144 tokens by default, and the checkpoint's native 1,048,576-token context is an
 opt-in at a lower pin: `MAXLEN=1048576 KV_BYTES=11350000000` on two cards (one 1M request, pool 1,075,286) and
-`KV_BYTES=14950000000` on four (two 1M requests, pool 2,776,928), because the 1M-sized draft RoPE table and block tables take
-692 MiB (two cards) and 980 MiB (four cards) more per card and break the 524 MiB image floor at the served pins. Both rows add a
+`KV_BYTES=14950000000` on four (two 1M requests, pool 2,823,073), because the 1M-sized draft RoPE table and block tables take
+692 MiB (two cards) and 980 MiB (four cards) more per card and break the 524 MiB image floor at the served pins. The pool in tokens is larger at the lower 1M pin than at the served pin because the engine counts per-request fixed overhead against the context length, which a 1M request amortises; the physical blocks are fewer. Both rows add a
 long-prefill threshold of 512 tokens, serve up to four images per prompt (`IMAGES` sets it; `--limit-mm-per-prompt` follows), and
-take the FlashInfer PCIe all-reduce by default (`MERLIN_INKLING2_PCIE_IPC_AR=1`, TP2 and TP4 with P2P on only; `MERLIN_INKLING2_PCIE_IPC_AR=0` opts out). The release-candidate quality panel passed with it: GSM8K-200 194/200 on both rows, the needle panel found every needle (262K 12/12, 131K 5/5) and the images were answered correctly, including four 8 MP images in one prompt. In the A/B it raised decode by about 6 % on two cards and by 10 % (4K) to 20 % (32K) on four; the release-candidate ladder with it reads 294 and 205 tok/s at 4K and 136K on two cards and 367 and 283 on four. Two-card output is value-identical to NCCL; four-card output is not bit-identical to it (the reduction order differs). A 4,096-token chunk on four cards is not shipped: a release-candidate run with it found 10 of 12 needles at 262K, the two misses being replies cut at the panel's 256-token answer cap while still reasoning; it is to be retested with a larger cap.  `ready_jit`
+take the FlashInfer PCIe all-reduce by default (`MERLIN_INKLING2_PCIE_IPC_AR=1`, TP2 and TP4 with P2P on only; `MERLIN_INKLING2_PCIE_IPC_AR=0` opts out). The release-build quality panel passed with it: GSM8K-200 194/200 on both rows, the needle panel found every needle (262K 12/12, 131K 5/5) and the images were answered correctly, including four 8 MP images in one prompt. In the A/B it raised decode by about 6 % on two cards and by 10 % (4K) to 20 % (32K) on four; the release-build ladder with it reads 294 and 205 tok/s at 4K and 136K on two cards and 367 and 283 on four. Two-card output is value-identical to NCCL; four-card output is not bit-identical to it (the reduction order differs). At temperature 0 that difference can change which tokens are picked: in the release smoke one short prompt reasoned into a repeat loop on four cards with it on and finished with it off, and both finished at the served sampling defaults. Set `MERLIN_INKLING2_PCIE_IPC_AR=0` when four-card greedy output must match NCCL. A 4,096-token chunk was tried on four cards and not shipped. `ready_jit`
 reporting is quieter: the audit step no longer takes a lock or logs in steady state, and it reports the first completed step.
 
-Linux wheels now need glibc 2.34 or newer, so they install on Ubuntu 22.04.
+Linux wheels now need glibc 2.34 or newer, so they install on Ubuntu 22.04 (GitHub #16; thanks to [the-crypt-keeper](https://github.com/the-crypt-keeper) for the report that the glibc 2.38 floor of the 3.0.2.2 wheel excluded hosts on glibc 2.35).
 
 ### Measured on Merlin 3.0.2.3
 
 4× RTX 3090 without NVLink, P2P on, Zagitta's gpu-unlock, 220 W (Inkling 2 Mini: one, two and four cards); runs of 2026-11-27 (UTC). Inkling 2
 Mini ran on the files of the release; Flash-Next and Hy4 Flash on a build that predates it by changes to the Inkling 2 Mini lane,
-one Hy4 Flash docstring and the Flash-Next launcher, which now drops the four-card draft-head switches when `--spec` is not
+the Hy4 Flash router/down overlap fix (opt-in, not on by default), its stand-down logging and switches on rows the card did not run, and the Flash-Next launcher, which now drops the four-card draft-head switches when `--spec` is not
 `mtp` (under MTP, the default, nothing changes); no CUDA, C++ or Rust file differs. Methods as in the 3.0.2.2 section above, except that
 the Hy4 Flash and Inkling 2 Mini rows are measured with the frozen ladder (3 cold sends per cell, median); decode is one stream,
 thinking on at each lane's served default effort (medium for Flash-Next and Inkling 2 Mini, high for Hy4 Flash).
@@ -102,7 +100,7 @@ thinking on at each lane's served default effort (medium for Flash-Next and Inkl
 
 ‡ 3.0.2.1 figures, carried forward: the 24 GB row's GSM8K-200 was not re-run. † From 3.0.2.1's previous build, as in the 3.0.2.2 section: the Flash-Next thinking-off
 8-agent cell. § A 130,175-token prompt (the 131K column of the frozen ladder). ¶ A 136,515-token prompt, the deepest the one-card pool holds. The 20 GB row is
-measured on 4 × RTX 3090 that emulate 20 GB cards (4 GiB held back per card), not on real 20 GB cards. ‖ Inkling 2 Mini on two and four cards: measured on the release candidate with the shipped settings (PCIe all-reduce on, long-prefill threshold 512, up to four images per prompt): decode, 262K prefill and agents on one fresh boot at the shipped KV pin (12,100,000,000 and 16,000,000,000 B per card), GSM8K-200 in the quality run at the same pin. The eight-agent windows are 4.49 s on two cards and 2.73 s on four, so read 838 and 1,153 loosely, and the two-card 262K decode is one boot (the three sends span 136 to 174 tok/s; the interval between events improved by 4 % while tokens per event fell, so the lower median is acceptance noise and no gain is claimed). The first runs, at earlier pins and without the all-reduce and the threshold, are in the bench cards.  Inkling 2 Mini always reasons: every thinking-off row
+measured on 4 × RTX 3090 that emulate 20 GB cards (4 GiB held back per card), not on real 20 GB cards. ‖ Inkling 2 Mini on two and four cards: measured on the release build with the shipped settings (PCIe all-reduce on, long-prefill threshold 512, up to four images per prompt): decode, 262K prefill and agents on one fresh boot at the shipped KV pin (12,100,000,000 and 16,000,000,000 B per card), GSM8K-200 in the quality run at the same pin. The eight-agent windows are 4.49 s on two cards and 2.73 s on four, so read 838 and 1,153 loosely, and the two-card 262K decode is one boot (the three sends span 136 to 174 tok/s; the interval between events improved by 4 % while tokens per event fell, so the lower median is acceptance noise and no gain is claimed). The first runs, at earlier pins and without the all-reduce and the threshold, are in the bench cards.  Inkling 2 Mini always reasons: every thinking-off row
 (decode, GSM8K-200) is NA, and every figure is at its default effort medium.
 
 Against 3.0.2.1 and 3.0.2.2:
@@ -126,24 +124,29 @@ Against 3.0.2.1 and 3.0.2.2:
   tok/s at 10,565 and 106,617 tokens, GSM8K-200 193/200 thinking on (8,192-token cap). There is no 262K row: the pool is 138,982 tokens and the engine fits the context to 138,880. One 8 MP image and two at once pass
   (lowest total minus used 762 MiB against 524 MiB). Real-text decode at 32K and 131K reads 152.8 and 138.0 tok/s, and the 131K figure ranges 100–143 tok/s across its three prompts, depending on content. The 131K image needle panel
   found 5/5, with the prompt length computed by formula (the server's tokenizer count does not expand the image).
-- **Inkling 2 Mini on two RTX 3090 (`inkling2-mini-tp2-3090`, TP2 + EP),** release candidate with the shipped settings (PCIe all-reduce on, long-prefill threshold 512): 294.3 and 205.1 tok/s at 4,163 and 136,515 tokens thinking on, 137.1 tok/s at an exact 262K prompt (one boot; the sends span 136 to 174; the interval between events improved from 23.89 to 22.90 ms while tokens per event fell from 3.66 to 3.20, acceptance noise, so no gain is claimed; cold TTFT 107.2 s), cold prefill 2,442 tok/s at 262K, eight 16K agents 838 tok/s (a 4.49 s window), real-text decode 228.7, 205.4 and 170.7 tok/s at 32K, 131K and 258K, GSM8K-200 194/200 thinking on, the 262K image needle panel 12/12 and 131K 5/5, four 8 MP images in one prompt answered, lowest room 738 MiB over the 8 MP image rows against 524 MiB; the pool at the shipped 12.1e9 pin is 1,052,074 tokens (4.0 requests of 262,144) with three 262K and six 131K sessions held at once and 99.8–99.9 % of re-sent prompts served from the prefix cache (pin runs, before the all-reduce). The 1M opt-in (11.35e9 B per card) held one 1,048,304-token prompt: cold TTFT 1,151 s, decode 58.9 tok/s, lowest room 854 MiB.
-- **Inkling 2 Mini on four RTX 3090 (`inkling2-mini-tp4-3090`, TP4 + EP),** release candidate with the shipped settings: 366.5 and 283.1 tok/s at 4,163 and 136,515 tokens thinking on, 192.7 tok/s at an exact 262K prompt (cold TTFT 72.8 s), cold prefill 3,599 tok/s at 262K, eight 16K agents 1,153 tok/s (a 2.73 s window), real-text decode 273.8, 286.3 and 234.3 tok/s at 32K, 131K and 258K, GSM8K-200 194/200, the image needle panel 12/12 and 5/5, four 8 MP images in one prompt answered, lowest room 1,062 MiB over the image rows; the pool at the shipped 16e9 pin is 2,747,953 tokens (the pin was raised from 11e9, pool 1,889,215, at the first run), with the same sessions held and the peak-sequence floor 1,586 MiB against 524 (pin runs, before the all-reduce). The 1M opt-in (14.95e9 B per card) held two 1M requests: cold TTFT 631 s, decode 80.0 tok/s (124.9 tok/s on the second), lowest room 966 MiB.
+- **Inkling 2 Mini on two RTX 3090 (`inkling2-mini-tp2-3090`, TP2 + EP),** release build with the shipped settings (PCIe all-reduce on, long-prefill threshold 512): 294.3 and 205.1 tok/s at 4,163 and 136,515 tokens thinking on, 137.1 tok/s at an exact 262K prompt (one boot; the sends span 136 to 174; the interval between events improved from 23.89 to 22.90 ms while tokens per event fell from 3.66 to 3.20, acceptance noise, so no gain is claimed; cold TTFT 107.2 s), cold prefill 2,442 tok/s at 262K, eight 16K agents 838 tok/s (a 4.49 s window), real-text decode 228.7, 205.4 and 170.7 tok/s at 32K, 131K and 258K, GSM8K-200 194/200 thinking on, the 262K image needle panel 12/12 and 131K 5/5, four 8 MP images in one prompt answered, lowest room 738 MiB over the 8 MP image rows against 524 MiB; the pool at the shipped 12.1e9 pin is 1,052,074 tokens (4.0 requests of 262,144) with three 262K and six 131K sessions held at once and 99.8–99.9 % of re-sent prompts served from the prefix cache (pin runs, before the all-reduce). The 1M opt-in (11.35e9 B per card) held one 1,048,304-token prompt: cold TTFT 1,151 s, decode 58.9 tok/s, lowest room 854 MiB.
+- **Inkling 2 Mini on four RTX 3090 (`inkling2-mini-tp4-3090`, TP4 + EP),** release build with the shipped settings: 366.5 and 283.1 tok/s at 4,163 and 136,515 tokens thinking on, 192.7 tok/s at an exact 262K prompt (cold TTFT 72.8 s), cold prefill 3,599 tok/s at 262K, eight 16K agents 1,153 tok/s (a 2.73 s window), real-text decode 273.8, 286.3 and 234.3 tok/s at 32K, 131K and 258K, GSM8K-200 194/200, the image needle panel 12/12 and 5/5, four 8 MP images in one prompt answered, lowest room 1,062 MiB over the image rows; the pool at the shipped 16e9 pin is 2,747,953 tokens (the pin was raised from 11e9, pool 1,889,215, at the first run), with the same sessions held and the peak-sequence floor 1,586 MiB against 524 (pin runs, before the all-reduce). The 1M opt-in (14.95e9 B per card) held two 1M requests: cold TTFT 769 s, decode 63.2 tok/s (141.5 tok/s on the second, a fresh send; decode at 1M varies with the draft acceptance), lowest room 1,276 MiB (measured at the shipped settings: chunk 2,048, long-prefill threshold 512, all-reduce on).
 
 Bench cards: [Flash-Next](../models/flash-next/benchmarks/2026-11-27/BENCH-CARD.md) · [Hy4 Flash](../benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md) · [Inkling 2 Mini, one card](../models/inkling2-mini/benchmarks/2026-11-27/BENCH-CARD.md) · [two cards](../models/inkling2-mini/benchmarks/2026-11-27/TP2-BENCH-CARD.md) · [four cards](../models/inkling2-mini/benchmarks/2026-11-27/TP4-BENCH-CARD.md) (index: [3.0.2.3 bench cards](../benchmarks/2026-11-27/README.md)).
 
 ### Before you upgrade
 
-- **New wheel.** The wheel is `vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl` (sha256 `01dcd5bbcc93aa17ef039e19d38763635d58485a8b68ad62b87e347b66d043f8`); `release/merlin-wheel.sha256` names it, so this checkout refuses the 3.0.2.2 wheel.
-- **Linux wheels need glibc 2.34 or newer** (Ubuntu 22.04 and later), see Highlights.
+- **New wheel.** The wheel is `vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl` (sha256 `92def9ab93cd1824b01631e25f1d7e15e57aaf199c77e589bdf720721b0ab566`); `release/merlin-wheel.sha256` names it, so this checkout refuses the 3.0.2.2 wheel.
+- **Linux wheels need glibc 2.34 or newer** (Ubuntu 22.04 and later), see Highlights. `./setup.sh` now checks it
+  before any download (2.31 with `--from-source`).
+- **Compiler:** the release wheel needs GCC/G++ 11 or newer (serving JIT-compiles FlashInfer and Triton code); 11 and 12
+  install with a warning, as serving is untested below 13. A source build still needs 13. The fix names the install
+  step for Ubuntu 22.04 / 24.04 and RHEL 9 (Debian 12 packages no GCC 13).
 - **The Hy4 Flash four-card row has sixteen decode switches on by default (the eight in Highlights plus eight more listed under Engine); the router/down overlap is opt-in;** `NAME=0` for any of its switches turns that one off (list in Highlights).
-- **`--spec dflash2` on `fn-quad-3090`:** the row's four-card draft-head switches now apply under MTP only (see Highlights).
+- **`fn-quad-3090` runs the new four-card draft head by default;** `--spec dflash2` still boots there, because the head's switches now apply under MTP only (see Highlights).
 
 ### Fixes
 
-- **Flash-Next on four cards no longer kills the engine when 5 or 7 requests mix prefill and decode with MTP.** The
+- **Flash-Next on four cards no longer kills the engine when 5 or 7 requests mix prefill and decode with MTP.** This came with
+  turning on the four-card draft head, which is new in this release and on by default on `fn-quad-3090`. The
   four-card draft head ran its draft decode on the padded batch after a padded CUDA graph fell back to eager; it now
   unpads that batch, and the draft's end-of-step bookkeeping runs even when the step raises.
-- **`--spec dflash2` boots on `fn-quad-3090` again.** The row's two four-card draft-head switches
+- **`--spec dflash2` boots on `fn-quad-3090` with the new four-card draft head on.** The row's two four-card draft-head switches
   (`VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD`, `VLLM_MERLIN_DRAFT_HEAD_KERNEL`) drive the MTP drafter only; under any other
   `--spec` the launcher no longer exports them.
 - **Inkling 2 Mini serves 8 MP images on every row.** The served image cap is 8,388,608 px on all rows, the encoder
@@ -161,7 +164,10 @@ Bench cards: [Flash-Next](../models/flash-next/benchmarks/2026-11-27/BENCH-CARD.
 - **Hy4 Flash boot warms the indexer kernels** (expansion, paged MQA logits, group selection and the pipeline stage's
   post-update) over the alignments serving reaches, so none compiles in the middle of a step; a warm-up error logs one
   warning and never stops the boot. The launcher reads the Engram tables' dtype from the checkpoint's safetensors
-  headers, so a checkpoint whose config says FP8 Engram but ships BF16 tables serves with `ENGRAM=bf16`.
+  headers, so a checkpoint whose config says FP8 Engram but ships BF16 tables serves with `ENGRAM=bf16`. This is the fix for
+  GitHub #17 (a Triton kernel compiling in the middle of a forward pass), reported by
+  [the-crypt-keeper](https://github.com/the-crypt-keeper) with a reproduction, a candidate fix and the two further kernels this entry also warms, and the
+  BF16 Engram tables of Tencent's FP8 checkpoint.
 - **Hy4 Flash `gated_pool_fused` qualifies against an FP64 oracle,** and CUDA-graph replay stays bitwise equal to eager.
   The BF16 decode GEMM table keeps only the rows that are accurate and faster than the stock kernel, and logs at boot
   whether it is active or inert.
@@ -182,10 +188,10 @@ Bench cards: [Flash-Next](../models/flash-next/benchmarks/2026-11-27/BENCH-CARD.
 - **Inkling 2 Mini lane (experimental).** The Inkling 2 model on sm_86: Marlin weight-only experts for NVFP4 and MXFP8,
   an sm_86 attention path with software E4M3 KV, KV groups for the sliding-window and convolution layers with a per-GPU
   byte budget and a host tier for their tails, a host embedding table, the vision tower and its 8 MP floor, and DSpark
-  speculative decoding with a BF16 draft KV and an exact greedy argmax. Five rows: `inkling2-mini-tp1-spec-3090` (one
+  speculative decoding with a BF16 draft KV and an exact greedy argmax. Five 3090 rows: `inkling2-mini-tp1-spec-3090` (one
   card, DSpark K=7, benched), `inkling2-mini-tp1-3090` (one card, host embedding), `inkling2-mini-tp1-262k-3090` (a 262K
-  proposal with host experts), `inkling2-mini-tp2-3090` and `inkling2-mini-tp4-3090`. All are untested except the three 3090 rows with a bench card (`inkling2-mini-tp1-spec-3090`,
-  `inkling2-mini-tp2-3090` and `inkling2-mini-tp4-3090`), and setup does not offer the lane. The CUDA sources gain `csrc/inkling2`, and the Rust chat renderer gains an Inkling
+  proposal with host experts), `inkling2-mini-tp2-3090` and `inkling2-mini-tp4-3090`. The three 3090 rows with a bench card (`inkling2-mini-tp1-spec-3090`,
+  `inkling2-mini-tp2-3090` and `inkling2-mini-tp4-3090`) are labelled testing and the rest are untested; setup offers the lane (`./setup.sh --model inkling2-mini`). The CUDA sources gain `csrc/inkling2`, and the Rust chat renderer gains an Inkling
   renderer.
 - **Hy4 Flash decode stack.** `hy4flash-quad-3090` turns on the eight switches named in Highlights and eight more new ones
   (all in the table below), DFly2's `use_local_argmax_reduction`, and calibrated cold experts on layers 28, 30 and 33 at a
@@ -197,8 +203,10 @@ Bench cards: [Flash-Next](../models/flash-next/benchmarks/2026-11-27/BENCH-CARD.
   restores sliding-window tails at the full-attention boundary, resumes at the chunk grid, verifies restore hashes and
   handles lost units. The three Hy4 swarm caps are provisional, so `--swarm` refuses them. The cache is off unless asked
   for. Hy4 Flash still refuses prefill/decode disaggregation.
-- **Hy4 Flash Engram tables can live on disk** (`PLE_STORE=disk`, `./setup.sh --ple-store disk`; the default is RAM).
-  Cold page faults can raise first-token and decode time until the page cache warms.
+- **Hy4 Flash Engram tables can live on disk** (`PLE_STORE=disk`, `./setup.sh --model hy4flash --ple-store disk`; the
+  default is RAM). Cold page faults can raise first-token and decode time until the page cache warms. Setup's host RAM
+  check then leaves out the pinned tables; a host below the RAM-store need is a warning, as no disk boot has been
+  measured.
 - **Boot-time JIT warm-up reaches further** on Flash-Next, the 27B and Inkling: a serving-shape warm-up pass runs before
   the server reports ready, a Triton compile after that point logs its specialisation, and the ready line counts the
   compiles of the boot. `MERLIN_PREFILL_JIT_WARMUP=1` (opt-in) adds Mamba2 and GDN prefill warm-ups.
@@ -210,12 +218,14 @@ Bench cards: [Flash-Next](../models/flash-next/benchmarks/2026-11-27/BENCH-CARD.
   `VLLM_MERLIN_DRAFT_HEAD_KERNEL=1`): the same tokens, unchanged draft acceptance and the same 924,993-token pool. No
   other row carries the switches.
 - **Untested profiles for 48 GB Ada cards** (L40S, RTX 6000 Ada and modified RTX 4090 48 GB) for Flash-Next, Swift1.5,
-  Huihui, Hy4 Flash, Ornith and Inkling 2 Mini, and a Flash-Next TP4 row for four of those cards (`fn-4x48g-tp4-sm89`).
+  Huihui, Hy4 Flash, Ornith and Inkling 2 Mini, and a Flash-Next TP4 row for four of those cards (`fn-4x48g-tp4-sm89`, requested by [daifeiya](https://github.com/daifeiya)).
 - **KV RAM cache write-back:** demand-victim predictions are scoped per request and dropped on cancel, a predicted victim
   is copied before the backlog drains, a demotion no longer escapes the trace in the six-session case, and decode steps
   with no transfer skip the idle per-step tier work.
-- **PLE pull** allows multi-node pipeline parallelism when the PLE ranks are on node 0.
-- **Linux wheels** are built for glibc 2.34 and newer.
+- **PLE pull** allows multi-node pipeline parallelism when the PLE ranks are on node 0, contributed by
+  [bakiburakogun](https://github.com/bakiburakogun) (GitHub #15), who ran it on two hosts with two RTX 3090 each.
+- **forlayo's Ampere and Ada decode proposal was evaluated and is not in this release.** Thanks to [forlayo](https://github.com/forlayo) for the Flash-Next decode optimisation proposal (GitHub #18).
+- **Linux wheels** are built for glibc 2.34 and newer (reported by [the-crypt-keeper](https://github.com/the-crypt-keeper), GitHub #16).
 
 ### New flags and environment variables
 
@@ -254,12 +264,14 @@ A switch marked **1** is on by default only on the row named; `NAME=0` turns it 
   `reasoning_effort` 0.0 is the minimum, every thinking-off row on its card is NA, and every figure is at the default
   effort medium.
 - **Inkling 2 Mini has no 262K context on one card.** The one-card pool is 138,982 tokens and the engine fits the
-  context to 138,880; the row serves one request at a time. The lane is experimental and withheld from setup. Of its eight
+  context to 138,880; the row serves one request at a time. The lane is experimental. Of its eight
   rows `inkling2-mini-tp1-spec-3090`, `inkling2-mini-tp2-3090` and `inkling2-mini-tp4-3090` have bench cards; the others are
-  untested, and the checksum manifest for the download is not published yet.
+  untested. `./setup.sh --model inkling2-mini` downloads the pinned revision and verifies it against
+  `models/inkling2-mini/checkpoint.sha256`; it and `merlin serve inkling2-mini` pick the row by card count (1, 2 or 4 x 3090:
+  the three bench-card rows; 1, 2 or 4 x 48 GB Ada: the untested Ada rows), and `--profile` names another.
 - **Inkling 2 Mini serves 262,144 tokens by default on two and four cards; 1M is an opt-in.** The native 1,048,576-token context
   needs a lower KV pin (`MAXLEN=1048576`, `KV_BYTES` 11,350,000,000 on two cards and 14,950,000,000 on four), which holds one 1M
-  request on two cards and two on four. The two- and four-card cards were first measured before the long-prefill threshold, the PCIe all-reduce (now on by default on both rows) and four-image prompts, and were re-measured on the release candidate with them (the ladder, agents and prefill rows, GSM8K-200, the needle panel and the images).
+  request on two cards and two on four. The two- and four-card cards were first measured before the long-prefill threshold, the PCIe all-reduce (now on by default on both rows) and four-image prompts, and were re-measured on the release build with them (the ladder, agents and prefill rows, GSM8K-200, the needle panel and the images).
 - **Flash-Next 8 agents, thinking on, read 606 tok/s on one run,** below the 624 to 697 tok/s of 3.0.2.1's repeat runs
   on the same row; it was not repeated, so the difference is not resolved.
 - **Flash-Next 4 × 24 GB GSM8K-200 and the thinking-off 8-agent cell are carried from 3.0.2.1,** and DFlash2's decode
@@ -278,9 +290,10 @@ A switch marked **1** is on by default only on the row named; `NAME=0` turns it 
 
 ### Docs
 
-- Five bench cards (Flash-Next, Hy4 Flash, and Inkling 2 Mini on one, two and four cards) and the 3.0.2.3 index, with a depth chart for each lane and
+- Five bench cards (Flash-Next, Hy4 Flash, and Inkling 2 Mini on one, two and four cards) and the 3.0.2.3 index, with a depth chart for Hy4 Flash and
   the Flash-Next summary card; the README's tables and decode chart show the 3.0.2.3 figures, and each carried cell is
   marked.
+- The README model table gains Hy4 Flash and Inkling 2 Mini rows, and the decode chart gains Inkling 2 Mini on two and four cards, all from the 3.0.2.3 bench cards. The Inkling 2 Mini cards' real-text decode tables drop the needle column: every send in those cells ends at its 512-token budget inside the reasoning, so they measure speed only, and retrieval is the needle panel on each card.
 - Release identity moves to 3.0.2.3 in the READMEs, SETUP, NOTICE, SECURITY, the hardware matrix and the container files.
 - The Inkling 2 Mini model page states the lane's status; the 3090 two- and four-card rows and the 48 GB Ada rows are in the hardware matrix (the Ada rows as untested).
 - Every user-facing 3.0.2.3 switch is in the table above; the README's Known limits link lands here.

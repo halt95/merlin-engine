@@ -51,11 +51,9 @@ REPO = Path(__file__).resolve().parents[2]
 # The release dependency lock install-env.sh installs (release/install-env.sh REQ).
 RELEASE_LOCK = "requirements-0.33.lock"
 # Checkpoints the launcher serves that setup cannot install or verify yet: no checkpoint.sha256 in the engine (it is written
-# when the checkpoint is staged for publication). `merlin serve <name> <dir>` still serves a local copy.
-SETUP_WITHHELD: dict[str, str] = {
-    "inkling2-mini": "Withheld in this release: checkpoint manifest and lane qualification pending",
-}
-# flash-next, swift1.5, swift1.5-huihui, 27b, 27b-thinkingcap, nemotron-super-vl, ornith1.5
+# when the checkpoint is staged for publication). `merlin serve <name> <dir>` still serves a local copy. None in this release.
+SETUP_WITHHELD: dict[str, str] = {}
+# flash-next, swift1.5, swift1.5-huihui, 27b, 27b-thinkingcap, nemotron-super-vl, ornith1.5, inkling2-mini
 MODELS = [m for m in L.CHECKPOINTS if m not in SETUP_WITHHELD]
 # The models setup offers: MODELS, then Hy4 Flash, which launch.py serves by its row
 # (hy4_setup.py: its own row choice, host checks and verified pack download; merlin
@@ -72,7 +70,7 @@ TITLE = {
     "27b-thinkingcap": "ThinkingCap Qwen3.8 27B W4A16 (BottleCap AI; separate weight licence)",
     "nemotron-super-vl": "Nemotron 3.5 Super VL 120B-A12B W4A16 (4 cards)",
     "ornith1.5": "Ornith 1.5 122B-A10B W4A16 (4 x 24 GB; with or without P2P)",
-    "inkling2-mini": "Inkling 2 Mini (official NVFP4/MXFP8; untested)",
+    "inkling2-mini": "Inkling 2 Mini (official NVFP4/MXFP8; 1, 2 or 4 x 3090 testing, 48 GB Ada untested)",
 }
 WHEEL_RELEASE_URL = "https://github.com/halt95/merlin-engine/releases/download/merlin-v{version}/{wheel}"
 SETUP_JSON = "setup.json"
@@ -80,14 +78,23 @@ STATE_JSON = "state.json"
 SETUP_LOCK = "setup.lock"  # held for the whole engine install
 KEY_FILE = "api-key"
 VERIFIED_MARKER = L.VERIFIED_MARKER
-MIN_GCC = 13
-GCC_CANDIDATES = ("14", "13", "15")  # gcc-N / g++-N looked up on PATH when cc is too old
+MIN_GCC = 13  # a source build (--from-source): the native CUDA ops are C++20 (release/install-env.sh)
+# The release wheel compiles nothing at install; serving JIT-compiles FlashInfer modules (nvcc with the host compiler,
+# C++17 / C++20) and Triton's C launcher, which need GCC 11 or newer. 11 and 12 are a warning: untested.
+MIN_GCC_WHEEL = 11
+GCC_CANDIDATES = ("14", "13", "15")  # gcc-N / g++-N looked up on PATH when cc is older than MIN_GCC
+# The release wheel's native libraries need at most GLIBC_2.34 (release/wheel.py's ELF audit); the dependency lock alone
+# resolves on 2.31 (llguidance ships manylinux_2_31 only), the floor a --from-source build has.
+MIN_GLIBC = (2, 34)
+MIN_GLIBC_SOURCE = (2, 31)
 RAM_OTHER_WARN_GIB = 32.0  # 27B / Super VL / Ornith: no measured host-RAM floor; below this the load is unproven
 APT = "sudo apt install"
 NOP2P_TP1_WHY = ("P2P is off among these cards: the measured best aggregate without P2P is one single-card server per card "
                  "(measured on 4 x CMP 170HX: TP1 x 4 = 873 tok/s, TP2 x 2 = 523, TP4 = 371), so setup recommends "
                  "--tp 1 --instances {n}; `merlin serve` alone would start one TP1 server on GPU {g}. Each single-card "
                  "server takes images up to 4 MP (the multi-card layouts take 8 MP)")
+INK_NOP2P_WHY = ("P2P is off among these {n} cards and Inkling 2 Mini's two- and four-card rows need it, so `merlin serve` "
+                 "runs its one-card row on GPU {g}; one server per card (`--tp 1 --instances {n}`) is not measured for this model")
 
 
 @dataclass(frozen=True)
@@ -516,6 +523,7 @@ class Answers:
     swarm: bool | None = None  # Flash-Next, 27B: --swarm, the row's tested high-concurrency cap (False = the default cap; else None)
 
     context: int | None = None  # tokens; None keeps the native/default context
+    kv_bytes: str | None = None  # Inkling 2 Mini --context over 262,144: the row's 1M KV pin (serve_plan sets it; never saved)
 
     def base_dir(self) -> Path:
         """The FP8 checkpoint folder (--models-dir, else ~/models/<model>), with --ple int6 too: the overlay is built
@@ -573,8 +581,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "which stays untouched; the served folder is <checkpoint>-int6 (links + a generated config.json and index)")
     ap.add_argument("--ple-store", choices=PS.STORES, default=None,
                     help="Flash-Next: where the PLE table lives, ram (the default) or disk (experimental: read from the checkpoint's own files, "
-                    "which frees the table's host RAM, but first reads are much slower). Asked after the models folder when it is on local NVMe")
-    ap.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only), 27B (experimental) and Ornith 1.5 (untested): a host-RAM cache for prefix KV blocks the GPU pool "
+                    "which frees the table's host RAM, but first reads are much slower). Asked after the models folder when it is on local NVMe. "
+                    "hy4flash: the same for the Engram tables (PLE_STORE for launch.py; never asked, the default is ram)")
+    ap.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only), 27B (experimental), Ornith 1.5 and Inkling 2 Mini (untested): a host-RAM cache for prefix KV blocks the GPU pool "
                     "evicts (restored instead of recomputed; adds no context and does not change the session cap (--swarm does); RAM only, never disk; ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = "
                     "host RAM per server (24g, 24gib or 24 = GiB; 0 = off, the default), split over its TP x PP ranks (rounded down to whole GiB per rank)")
     ap.add_argument("--context", type=L.C.parse_size, metavar="SIZE",
@@ -645,11 +654,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                          f"{args.model} uses its MTP head", 2)
     if args.model and not fn_family(args.model) and is_variant(args.ple):
         raise SetupError(f"--ple int6 applies to the Flash-Next family only, not {args.model}", 2)
-    if args.model and not fn_family(args.model) and args.ple_store == "disk":
-        raise SetupError(f"--ple-store disk applies to the Flash-Next family only, not {args.model}", 2)
+    if args.model and not fn_family(args.model) and args.model != H.MODEL and args.ple_store == "disk":
+        raise SetupError(f"--ple-store disk applies to the Flash-Next family and {H.MODEL} only, not {args.model}", 2)
     no_tier = args.model and args.model != H.MODEL and not tier_family(args.model)
     if no_tier and args.kv_ram_cache_gib:
-        raise SetupError(f"--kv-ram-cache applies to the Flash-Next family, the 27B and Ornith 1.5 only, not {args.model}", 2)
+        raise SetupError(f"--kv-ram-cache applies to the Flash-Next family, the 27B, Ornith 1.5, Inkling 2 Mini and "
+                         f"Hy4 Flash only, not {args.model}", 2)
     if args.swarm:
         if args.model and not swarm_family(args.model):
             raise SetupError(f"--swarm applies to the Flash-Next family and the 27B only, not {args.model}", 2)
@@ -780,27 +790,43 @@ def find_gcc(run: Callable[[list[str]], str | None], env: dict[str, str] | None 
     return None
 
 
+GCC_FIX = (f"Ubuntu 24.04: `{APT} gcc-{MIN_GCC} g++-{MIN_GCC}`; Ubuntu 22.04: first `sudo add-apt-repository "
+           f"ppa:ubuntu-toolchain-r/test`, then `{APT} gcc-{MIN_GCC} g++-{MIN_GCC}`; RHEL 9: `sudo dnf install "
+           f"gcc-toolset-{MIN_GCC}-gcc gcc-toolset-{MIN_GCC}-gcc-c++`, then CC=/opt/rh/gcc-toolset-{MIN_GCC}/root/usr/bin/gcc "
+           f"CXX=/opt/rh/gcc-toolset-{MIN_GCC}/root/usr/bin/g++ ./setup.sh; Debian 12 packages no GCC {MIN_GCC} (Debian 13 "
+           f"ships GCC 14). Then run ./setup.sh again (it finds gcc-{MIN_GCC} on PATH and remembers it; "
+           f"CC=gcc-{MIN_GCC} CXX=g++-{MIN_GCC} ./setup.sh names another pair)")
+
+
 def gcc_problem(run: Callable[[list[str]], str | None], env: dict[str, str] | None = None,
                 a: Answers | None = None) -> Problem | None:
-    """GCC/G++ >= 13 for the install (release/install-env.sh checks CC / CXX, default cc / c++). The pair comes from
-    CC / CXX in the environment, else the saved answers, else cc / c++; when those are too old a ``gcc-N`` / ``g++-N``
-    pair on PATH is taken and remembered in the answers (so one fix lasts across re-runs)."""
+    """The C/C++ compiler pair (release/install-env.sh checks CC / CXX, default cc / c++): GCC/G++ >= 13 for a source
+    build; the release wheel needs >= 11 for serving's JIT (FlashInfer, Triton), with 11 and 12 a warning (untested).
+    The pair comes from CC / CXX in the environment, else the saved answers, else cc / c++; when those are older than 13
+    a ``gcc-N`` / ``g++-N`` pair on PATH is taken and remembered in the answers (so one fix lasts across re-runs)."""
     env = env or dict(os.environ)
     cc = env.get("CC") or (a.cc if a else None) or "cc"
     cxx = env.get("CXX") or (a.cxx if a else None) or "c++"
-    fix = (f"{APT} gcc-{MIN_GCC} g++-{MIN_GCC}   (Debian 12 / Ubuntu 24.04 ship GCC 13 or 14; on Ubuntu 22.04 first "
-           f"`sudo add-apt-repository ppa:ubuntu-toolchain-r/test`), then run ./setup.sh again (it finds gcc-{MIN_GCC} on PATH "
-           f"and remembers it; CC=gcc-{MIN_GCC} CXX=g++-{MIN_GCC} ./setup.sh names another pair)")
+    source = bool(a and a.from_source)
+    floor = MIN_GCC if source else MIN_GCC_WHEEL
 
     def problem(pair: tuple[str, str]) -> Problem | None:
         for t in pair:
             if which(t, env) is None:
-                return Problem("FAIL", "compiler", f"{t} is missing (the install needs a C/C++ compiler >= GCC {MIN_GCC})", fix)
+                return Problem("FAIL", "compiler", f"{t} is missing (the install needs a C/C++ compiler >= GCC {floor})",
+                               GCC_FIX)
             major = tool_major(t, run)
             if major is None:
-                return Problem("FAIL", "compiler", f"cannot read the version of {t} (GCC/G++ >= {MIN_GCC} required)", fix)
+                return Problem("FAIL", "compiler", f"cannot read the version of {t} (GCC/G++ >= {floor} required)", GCC_FIX)
+            if major < floor:
+                why = ("a source build of the engine's CUDA ops needs" if source else
+                       "serving from the release wheel JIT-compiles FlashInfer and Triton code with it and needs")
+                return Problem("FAIL", "compiler", f"{t} is GCC {major}; {why} GCC/G++ >= {floor}", GCC_FIX)
             if major < MIN_GCC:
-                return Problem("FAIL", "compiler", f"{t} is GCC {major}; the engine's CUDA ops need GCC/G++ >= {MIN_GCC}", fix)
+                return Problem("WARN", "compiler",
+                               f"{t} is GCC {major}: the release wheel needs no GCC {MIN_GCC} (only --from-source does), "
+                               f"and the FlashInfer / Triton JIT accepts GCC {MIN_GCC_WHEEL} or newer, but serving is "
+                               f"untested below GCC/G++ >= {MIN_GCC} (the reference host uses GCC 14)", GCC_FIX)
         return None
 
     p = problem((cc, cxx))
@@ -815,6 +841,40 @@ def gcc_problem(run: Callable[[list[str]], str | None], env: dict[str, str] | No
                 a.cc, a.cxx = found
             return None
     return p
+
+
+def glibc_version(read: Callable[[], str | None] | None = None) -> tuple[int, int] | None:
+    """(major, minor) of this host's glibc (``os.confstr("CS_GNU_LIBC_VERSION")``: "glibc 2.35"); None when unknown."""
+    if read is None:
+        def read() -> str | None:
+            try:
+                return os.confstr("CS_GNU_LIBC_VERSION")
+            except (AttributeError, ValueError, OSError):
+                return None
+    m = re.fullmatch(r"\s*glibc\s+(\d+)\.(\d+)(?:\.\d+)*\s*", read() or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def glibc_problem(a: Answers | None = None, read: Callable[[], str | None] | None = None,
+                  platform: str | None = None) -> Problem | None:
+    """glibc >= 2.34 for the release wheel (>= 2.31 with --from-source), checked before any download: on an older
+    glibc every other check passes and the engine fails at import, after the checkpoint download."""
+    if not (platform or sys.platform).startswith("linux"):
+        return None  # setup.sh refuses anything but Linux x86-64; a --simulate run elsewhere has no glibc to read
+    source = bool(a and a.from_source)
+    floor = MIN_GLIBC_SOURCE if source else MIN_GLIBC
+    need = ".".join(map(str, floor))
+    v = glibc_version(read)
+    if v is None:
+        return Problem("WARN", "glibc", f"could not read the glibc version (Merlin needs glibc {need} or newer)", "")
+    if v < floor:
+        what = ("the dependency lock needs it (llguidance's wheel is manylinux_2_31)" if source else
+                "the release wheel's native libraries need GLIBC_2.34, so the engine would fail at import after "
+                "the checkpoint download")
+        where = "Ubuntu 20.04, Debian 11, RHEL 9" if source else "Ubuntu 22.04, Debian 12, RHEL 9"
+        return Problem("FAIL", "glibc", f"glibc {v[0]}.{v[1]} is older than {need}: {what}",
+                       f"a distribution with glibc {need} or newer ({where} or newer)")
+    return None
 
 
 def compiler_env(a: Answers, env: dict[str, str]) -> dict[str, str]:
@@ -981,6 +1041,46 @@ def _choose(model: str, inv: pf.Inventory, tp: int | None = None) -> S.Choice | 
         return None
 
 
+# Inkling 2 Mini's native 1M context: a launcher opt-in at a lower KV pin on the two multi-card 3090 rows
+# (models/inkling2-mini/README.md), never a setup answer; setup's final notes name it.
+INK_1M_KV_BYTES = {"inkling2-mini-tp2-3090": 11350000000, "inkling2-mini-tp4-3090": 14950000000}
+# the pool the engine reported at that pin on the release box (tokens): one 1M request fits on two cards, two on four
+INK_1M_POOL = {"inkling2-mini-tp2-3090": 1075286, "inkling2-mini-tp4-3090": 2823073}
+
+
+def ink_1m_note(profile_id: str) -> str | None:
+    kv = INK_1M_KV_BYTES.get(profile_id)
+    if kv is None:
+        return None
+    return (f"{profile_id} serves 262,144 tokens; the native 1M context is an opt-in at a lower KV pin: put "
+            f"MAXLEN=1048576 KV_BYTES={kv} in front of the serve command (models/inkling2-mini/README.md)")
+
+
+# The hardware Inkling 2 Mini has rows for (a host with none of these, a 24 GB Ada card say, is refused).
+INK_HARDWARE = ("Inkling 2 Mini runs on 1, 2 or 4 x RTX 3090 (testing) or 1, 2 or 4 x 48 GB Ada cards (sm_89, untested); "
+                "models/inkling2-mini/README.md lists the rows")
+INK_SERVED_CONTEXT = 262144  # every Inkling 2 Mini row's served context; past it only the INK_1M_KV_BYTES rows go
+
+
+def ink_context_pin(a: Answers, profile_id: str, env: dict[str, str]) -> str | None:
+    """--context over 262,144 on Inkling 2 Mini: the row's 1M KV pin when KV_BYTES is unset (the served pin leaves no
+    room for the image floor at that length), None when nothing changes; refused on a row with no 1M pin, or when an
+    exported KV_BYTES is above that pin."""
+    if a.model != "inkling2-mini" or a.context is None or a.context <= INK_SERVED_CONTEXT:
+        return None
+    kv = INK_1M_KV_BYTES.get(profile_id)
+    if kv is None:
+        rows = " and ".join(INK_1M_KV_BYTES)
+        raise SetupError(f"--context {a.context:,} on {profile_id}: this row serves at most {INK_SERVED_CONTEXT:,} tokens; "
+                         f"the native 1M context is an opt-in on {rows} only (models/inkling2-mini/README.md)", 2)
+    have = (env.get("KV_BYTES") or "").strip()
+    if not have:
+        return str(kv)
+    if not have.isdigit() or int(have) > kv:
+        raise SetupError(f"--context {a.context:,} with KV_BYTES={have} exported: {ink_1m_note(profile_id)}", 2)
+    return None  # an exported pin at or under the 1M one stands
+
+
 THINKINGCAP_LICENCE = ("ThinkingCap's weights are BottleCap AI's, under the PolyForm Small Business 1.0.0 licence plus their personal-use "
                        "permission (not Apache-2.0): models/thinkingcap/licenses/ and the Hugging Face card state the terms; "
                        "downloading them means accepting those terms.")
@@ -1075,6 +1175,11 @@ def layouts(model: str, inv: pf.Inventory, repo: Path = REPO) -> list[Layout]:
             if pick is not None:
                 out[0].recommended, out[0].why = False, ""
                 pick.recommended, pick.why = True, NOP2P_TP1_WHY.format(n=len(idle), g=d.cards[0])
+    if model == "inkling2-mini" and len(d.cards) == 1:
+        first = next(g for g in inv.gpus if g.index == d.cards[0])
+        idle = S._idle([g for g in inv.gpus if S._class_of(g) == S._class_of(first)])
+        if len(idle) > 1 and inv.p2p_among([g.index for g in idle]) != "on":
+            out[0].why = INK_NOP2P_WHY.format(n=len(idle), g=d.cards[0])
     return out
 
 
@@ -1089,13 +1194,24 @@ def serve_plan(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[S.Plan]
     env.pop(KV_TIER_ENV, None)
     for k in L.FN_KV_HOST_TIER_NEEDS_ON:  # refused with the tier off; serve checks them against the real size
         env.pop(k, None)
-    if a.instances and a.instances > 1:
-        plans = S.plan_instances(a.model, str(a.checkpoint_dir()), None, inv, [], a.instances, repo, env, tp=a.tp)
-    else:
-        plans = [S.resolve(a.model, str(a.checkpoint_dir()), None, inv, [], repo, env, tp=a.tp)]
+
+    def resolve() -> list[S.Plan]:
+        if a.instances and a.instances > 1:
+            return S.plan_instances(a.model, str(a.checkpoint_dir()), None, inv, [], a.instances, repo, env, tp=a.tp)
+        return [S.resolve(a.model, str(a.checkpoint_dir()), None, inv, [], repo, env, tp=a.tp)]
+
+    plans = resolve()
+    pin = ink_context_pin(a, plans[0].profile_id, env)
+    if pin is not None:  # the plan (and the server) at the row's 1M pin, never the served one
+        env["KV_BYTES"] = a.kv_bytes = pin
+        plans = resolve()
     # Setup may not have downloaded config.json.
     if a.context is not None:
         for plan in plans:
+            if plan.vllm is not None and pin is not None and plan.profile_id in INK_1M_POOL:
+                plan.notes.append(f"context: {a.context:,} tokens at the row's 1M pin (KV_BYTES={pin}); the engine reported a "
+                                  f"pool of {INK_1M_POOL[plan.profile_id]:,} tokens there on the release box")
+                continue
             if plan.vllm is not None:
                 try:
                     flags = L._flag_values(plan.vllm.args + plan.vllm.extra)
@@ -1113,6 +1229,8 @@ def serve_env(a: Answers) -> dict[str, str]:
         env["PORT"] = str(a.port)
     if a.api_key:
         env["VLLM_API_KEY"] = a.api_key
+    if a.kv_bytes:
+        env["KV_BYTES"] = a.kv_bytes
     if tier_family(a.model):  # the tier comes from the answers (serve's --kv-ram-cache), never from a stale export
         env.pop(KV_TIER_ENV, None)
         env.pop(L.SWARM_ENV, None)  # so does the swarm cap (serve's --swarm)
@@ -1150,6 +1268,8 @@ def serve_argv(a: Answers, repo: Path = REPO) -> list[str]:
 def serve_words(a: Answers, repo: Path = REPO) -> list[str]:
     """The serve command's shell words (environment first; the key is read from its file, never printed)."""
     pre = [f"HOST={a.host}", f"PORT={a.port}"] + (["VLLM_API_KEY=\"$(cat .merlin/api-key)\""] if a.api_key else [])
+    if a.kv_bytes:
+        pre.append(f"KV_BYTES={a.kv_bytes}")
     if fn_family(a.model) and a.spec == "dflash2":
         pre.append(f"DFLASH2_MODEL={shlex.quote(str(drafter_dir(a)))}")
     return pre + [shlex.quote(x) for x in serve_argv(a, repo)]
@@ -1166,7 +1286,7 @@ def served_name(model: str) -> str:
     if FAMILY[model] == "flash-next":
         ck = reg.get("checkpoints", {}).get(model, {})
         return (ck.get("served_names") or reg["base"]["served_names"]).split()[0]
-    if FAMILY[model] in ("svl", "ornith"):
+    if FAMILY[model] in ("svl", "ornith") or model == "inkling2-mini":
         return reg["launch"]["served"]
     return reg["launch"]["checkpoints"][model]["served"]
 
@@ -2430,7 +2550,8 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
     if not fn_family(a.model):
         rows = []
         if tier_family(a.model) and a.kv_ram_cache_gib:
-            label = "untested ⚫ on Ornith 1.5" if FAMILY[a.model] == "ornith" else "experimental"  # 27B
+            label = {"ornith": "untested ⚫ on Ornith 1.5", "inkling2-mini": "untested ⚫ on Inkling 2 Mini"}.get(
+                FAMILY[a.model], "experimental")  # 27B
             rows.append(("KV RAM cache", f"{a.kv_ram_cache_gib}g per server ({label})", "--kv-ram-cache 0 to turn it off"))
         return rows + swarm_rows
     spec = "DFlash2" if a.spec == "dflash2" else "MTP"
@@ -2827,7 +2948,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
 
     # Host checks that cost no download.
     env = dict(os.environ)
-    problems = [p for p in (git_problem(repo, run, env, require_clean=False), gcc_problem(run, env, a), driver_problem(inv)) if p]
+    problems = [p for p in (git_problem(repo, run, env, require_clean=False), glibc_problem(a), gcc_problem(run, env, a), driver_problem(inv)) if p]
     if a.from_source:
         problems += source_build_problems(run, env)
     if report_problems(problems, ui):
@@ -2871,6 +2992,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     except S.CliError as e:
         report_problems([Problem("FAIL", "layout", f"{a.model} with {layout_label(a)} does not fit this host: {e}",
                                  "--spec mtp (the default) on this hardware" if fn_family(a.model) and a.spec == "dflash2"
+                                 else INK_HARDWARE if a.model == "inkling2-mini"
                                  else "./setup.sh --reconfigure picks a layout for the hardware found now")], ui)
         return 3
     cards = len(plans[0].cards)
@@ -2925,6 +3047,8 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         if FAMILY[a.model] in S.KV_TIER_UNTESTED:
             notes.append(S.KV_TIER_UNTESTED[FAMILY[a.model]])
     notes += [n.removeprefix("note: ") for n in cap_said if n.startswith("note: ")]
+    if a.model == "inkling2-mini" and plans and ink_1m_note(plans[0].profile_id):
+        notes.append(ink_1m_note(plans[0].profile_id))
     if fn_family(a.model) and a.spec == "dflash2":
         where = S.dflash2_location(a.base_dir())[1]
         notes.append(f"--spec dflash2: drafter {S.DFLASH2_REPO} -> {drafter_dir(a)} "
@@ -2995,7 +3119,6 @@ HY4_NOT_FLAGS = (
     ("tp", "--tp"),
     ("instances", "--instances"),
     ("ple", "--ple"),
-    ("ple_store", "--ple-store"),
     ("spec", "--spec"),
     ("context", "--context"),
 )
@@ -3010,17 +3133,20 @@ def hy4_flag_problem(args: argparse.Namespace) -> str | None:
     return (
         f"{', '.join(given)}: not for {H.MODEL}, whose row follows the card count "
         f"({H.supported_text()}) and is served as the profile has it; --models-dir, "
-        "--host, --api-key, --port, --kv-ram-cache and --swarm apply"
+        "--host, --api-key, --port, --engram, --ple-store and --kv-ram-cache apply "
+        "(--swarm is refused while the Hy4 swarm caps are provisional)"
     )
 
 
 def hy4_words(
-    a: Answers, repo: Path, profile_id: str, tier_per_rank: int, engram: str = H.ENGRAM_DEFAULT
+    a: Answers, repo: Path, profile_id: str, tier_per_rank: int, engram: str = H.ENGRAM_DEFAULT,
+    store: str = "ram",
 ) -> list[str]:
     """The launcher command's shell words (environment first; the key is read from its
     file, never printed)."""
     key = ['VLLM_API_KEY="$(cat .merlin/api-key)"'] if a.api_key else []
     pre = [f"HOST={a.host}", f"PORT={a.port}", f"{L.HY4_ENGRAM_ENV}={engram}"] + key
+    pre.append(f"{PS.STORE_ENV}={store}")  # always the answer: a stale export never wins
     if tier_per_rank:
         pre.append(f"{L.FN_KV_HOST_TIER}={tier_per_rank}")
     if a.swarm:
@@ -3072,13 +3198,17 @@ def hy4_main(
     dest = a.base_dir()
     # The pack: FP8 Engram tables unless --engram bf16
     engram = getattr(args, "engram", None) or H.ENGRAM_DEFAULT
+    # --ple-store disk maps the Engram tables from the pack's
+    # files instead of pinning them (launch.py PLE_STORE); never asked, the default is ram
+    store = getattr(args, "ple_store", None) or "ram"
     hf_repo, hf_revision = H.hub_source(engram)
     pack = H.pack_bytes(engram)
 
     ui.gap()
     ui.row("Model", f"{H.MODEL} - {H.TITLE}")
     ui.row("Engram", f"{engram.upper()} tables (--engram {engram}"
-           + (", the default)" if engram == H.ENGRAM_DEFAULT else ")"))
+           + (", the default)" if engram == H.ENGRAM_DEFAULT else ")")
+           + ("; on disk (--ple-store disk, experimental)" if store == "disk" else ""))
     choice = H.select_row(inv, reg)
     if choice.profile is None:
         report_problems([Problem("FAIL", "row", choice.why, "")], ui)
@@ -3124,8 +3254,9 @@ def hy4_main(
         )
     have, what = ram_budget(inv)
     checks = (
-        H.ram_check(have, what, per_rank * n_ranks, len(inv.gpus), engram),
-        H.memlock_check(*H.memlock_limit(inv), per_rank, engram),
+        H.ram_check(have, what, per_rank * n_ranks, len(inv.gpus), engram, store),
+        H.memlock_check(*H.memlock_limit(inv), per_rank, engram, store),
+        H.store_check(dest, store),
     )
     for c in checks:
         if c:
@@ -3197,7 +3328,7 @@ def hy4_main(
         problems.append(dirty)
     problems += disk_problems(plan, disk_free_for(inv))
 
-    lenv = H.launch_env(a.host, a.port, a.api_key, per_rank, engram)
+    lenv = H.launch_env(a.host, a.port, a.api_key, per_rank, engram, store)
     if a.swarm:
         lenv[L.SWARM_ENV] = "1"
     run_env = H.launcher_environ({**lenv, "MERLIN_HOME": str(repo)}, env)
@@ -3211,7 +3342,7 @@ def hy4_main(
     ui.gap()
     ui.say(render_plan(plan, args.dry_run, ui.color, ui.width).rstrip("\n"))
     ui.section("Serve", "(launch.py --profile: merlin serve does not list hy4flash)")
-    for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram), ui.width):
+    for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram, store), ui.width):
         ui.say(line)
     notes: list[str] = []
     if lplan is not None:
@@ -3226,7 +3357,7 @@ def hy4_main(
             n.split(": ", 1)[1] if n.split(": ", 1)[0] in levels and ": " in n else n
             for n in lplan.notes
         ]
-    notes += H.serve_hints(lplan is not None and H.dfly_on(lplan), engram)
+    notes += H.serve_hints(lplan is not None and H.dfly_on(lplan), engram, store)
     if hf_repo is None and not verified:
         notes.append(
             "the pack's Hugging Face repository is named at release; until then setup "
@@ -3298,7 +3429,7 @@ def hy4_main(
     if args.no_start:
         ui.gap()
         ui.say("Done. Start it with:")
-        for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram), ui.width):
+        for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram, store), ui.width):
             ui.say(line)
         return 0
     print_endpoint(a, ui, key_path)

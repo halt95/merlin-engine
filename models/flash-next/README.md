@@ -43,7 +43,22 @@ See the [0.32 measurement summary](benchmarks/2026-10-15/BENCH-CARD.md) for the 
 The cache-hit measurement has MTP off; it does not establish that result for the launcher's default MTP K=3.
 The concurrent decode workload is six **127K** sessions; six-131K residency was measured separately on 2026-10-20 (below).
 
-## Merlin 3.0.2.1 bench card (2026-11-12)
+## Merlin 3.0.2.3 bench card (2026-11-27)
+
+Maintainer measurements on 4× RTX 3090 (220 W, PCIe Gen4) with P2P and gpu-unlock, on vLLM 0.33.0; decode is one stream with thinking on at reasoning effort medium (tok/s after the first streamed token), prefill is one cold request, and the agent rows are 8 × 16K conversations. Method and every cell are in the bench card. Four cards, 4 × 24 GB (`fn-quad-3090`, [3.0.2.3 bench card](benchmarks/2026-11-27/BENCH-CARD.md)):
+
+| Measurement | Flash-Next, 4 × RTX 3090 |
+|---|---|
+| Decode, 4K / 131K / 262K prompt | 178 / 196 / 204 tok/s |
+| Cold prefill, 10K / 100K / 262K prompt | 6,605 / 7,013 / 6,818 tok/s |
+| Agents at once (8 × 16K conversations), total, thinking on / off | 606 tok/s (one run) / 641 tok/s (carried from 3.0.2.1) |
+| GSM8K-200 (5-shot), thinking on at medium / thinking off | 197 / 198 (carried from 3.0.2.1) |
+| KV pool | 924,993 tokens |
+| 4 × 20 GB, emulated (4 GiB held back per card) | decode 154 / 165 / 172 tok/s, prefill 5,094 / 5,421 / 5,277 tok/s; one 262K session; not measured on real 20 GB cards |
+
+The older cards below are earlier releases. Sessions held at once, 8 MP images and needles on 3.0.2.3 are in the bench card.
+
+## Previous release: Merlin 3.0.2.1 bench card (2026-11-12)
 
 Merlin 3.0.2.3 re-measured both rows (all but the thinking-off 8-agent row, the 4 × 24 GB GSM8K-200 and the quality panel): [3.0.2.3 bench card](benchmarks/2026-11-27/BENCH-CARD.md). Merlin 3.0.2.2 re-measured the 4 × 20 GB row: [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md). Every cell below is the 3.0.2.1 figure.
 
@@ -115,8 +130,10 @@ The measured hardware is four headless RTX 3090s with working PCIe peer-to-peer.
 performance have not been re-measured here on 0.32 or 0.33. Other cards that `tools/merlin/preflight.py` maps to a
 profile are **untested / community-validated**: RTX A5000, 3090 Ti and A10 (24 GB class, 3090 rows), A10G and L4 at
 22.5 GiB (AWS g5/g6, GCP g2: pin lowered to the reported VRAM, a quad holds one 262K session), RTX A6000 / A40 (48 GB)
-and the sm_80/sm_89 rows, except the 4 x RTX 4090 24 GB row and the 2- and 4-card CMP 170HX 64 GB rows: those are
-🟡 **testing** (full-model runs passed on cloud-hosted cards; kernel parity qualification is still to run). 12 GB cards (RTX 3080 Ti, 3080 12 GB) are refused. Four 20 GB cards have one ⚫ **untested** layout, TP2xPP2+EP with one 262K session and the static cold-expert offload on by default: `fn-quad-20g-sm86` (RTX 3080 20GB, RTX A4500) and `fn-quad-20g-sm89` (RTX 4000 Ada); other counts of 20 GB cards are refused. See the [hardware matrix](../../docs/merlin/hardware-matrix.md). Use the current repository-wide
+and the sm_80/sm_89 rows, including the 48 GB Ada rows (two, four and eight cards of RTX 6000 Ada, L40S or modified RTX 4090 48 GB:
+`fn-2x48g-pp2-sm89`, `fn-4x48g-tp2pp2-sm89`, `fn-4x48g-tp4-sm89`, `fn-8x48g-tp2pp4-sm89`; KV pools are estimates) and the 2- and 4-card
+CMP 170HX 64 GB rows (their cloud-hosted runs used BF16 KV, so the FP8 KV default is not tested on them), except the 4 x RTX 4090 24 GB row
+(`fn-quad-24g-sm89`): that one is 🟡 **testing** (full-model runs passed on cloud-hosted cards; kernel parity qualification is still to run). 12 GB cards (RTX 3080 Ti, 3080 12 GB) are refused. Four 20 GB cards have one ⚫ **untested** layout, TP2xPP2+EP with one 262K session and the static cold-expert offload on by default: `fn-quad-20g-sm86` (RTX 3080 20GB, RTX A4500) and `fn-quad-20g-sm89` (RTX 4000 Ada); other counts of 20 GB cards are refused. See the [hardware matrix](../../docs/merlin/hardware-matrix.md). Use the current repository-wide
 [install status](../../release/README.md) for the toolchain and build route.
 
 The imported provisioning guidance allocated 96 GB host RAM and at least 1 GB `/dev/shm`.
@@ -237,9 +254,9 @@ on 0.32. The [v3.0.0 notes](CHANGELOG.md#v300) and
 
 ## Documentation
 
-- [CHANGELOG.md](CHANGELOG.md): Merlin 3.0.2.1, 3.0.2, 3.0.1, 3.0.0 and historical recipe release notes.
+- [CHANGELOG.md](CHANGELOG.md): Merlin 3.0.2.1, 3.0.2, 3.0.1, 3.0.0 and historical recipe release notes (the repository [CHANGELOG](../../docs/CHANGELOG.md) has 3.0.2.3 and 3.0.2.2).
 - [docs/reference.md](docs/reference.md): launcher controls, capacity, deployment status and known behaviours.
-- [2026-11-12 bench card](benchmarks/2026-11-12/BENCH-CARD.md): the measured Merlin 3.0.2.1 claims; [2026-11-04 bench card](benchmarks/2026-11-04/BENCH-CARD.md): the measured Merlin 3.0.2 claims; [2026-11-02 bench card](benchmarks/2026-11-02/BENCH-CARD.md): the measured Merlin 3.0.1 claims; [2026-10-20 bench card](benchmarks/2026-10-20/BENCH-CARD.md): Merlin 3.0.0; [2026-10-15 0.32 summary](benchmarks/2026-10-15/BENCH-CARD.md): rc-build concurrency, cache-hit and identity runs.
+- [2026-11-27 bench card](benchmarks/2026-11-27/BENCH-CARD.md): the measured Merlin 3.0.2.3 claims; [2026-11-21 bench card](benchmarks/2026-11-21/BENCH-CARD.md): Merlin 3.0.2.2, the 4 x 20 GB row only; [2026-11-12 bench card](benchmarks/2026-11-12/BENCH-CARD.md): the measured Merlin 3.0.2.1 claims; [2026-11-04 bench card](benchmarks/2026-11-04/BENCH-CARD.md): the measured Merlin 3.0.2 claims; [2026-11-02 bench card](benchmarks/2026-11-02/BENCH-CARD.md): the measured Merlin 3.0.1 claims; [2026-10-20 bench card](benchmarks/2026-10-20/BENCH-CARD.md): Merlin 3.0.0; [2026-10-15 0.32 summary](benchmarks/2026-10-15/BENCH-CARD.md): rc-build concurrency, cache-hit and identity runs.
 - [v3.0.0 bench card](benchmarks/2026-10-09/BENCH-CARD.md): **v3.0.0 (0.30) figure** throughout.
 - [docs/topology-selector.md](docs/topology-selector.md): opt-in topology selection.
 - [docs/history.md](docs/history.md): earlier releases with their original measurement scope.

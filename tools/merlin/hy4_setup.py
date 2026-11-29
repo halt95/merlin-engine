@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import launch as L
+import ple_store as PS
 import preflight as pf
 import registry as R
 
@@ -219,7 +220,10 @@ def ram_check(
     tier_total_gib: int,
     cards: int,
     engram: str = ENGRAM_DEFAULT,
+    store: str = "ram",
 ) -> Check | None:
+    if store == "disk":
+        return _disk_ram_check(have, what, tier_total_gib, engram)
     need = ram_need_gib(tier_total_gib, engram)
     parts = (
         f"Engram {engram.upper()} tables ~{engram_gib(engram):.0f} GiB pinned + engine "
@@ -264,6 +268,58 @@ def ram_check(
     return None
 
 
+# With the Engram tables on disk (--ple-store disk) nothing of
+# them is pinned: the floor is the engine processes plus the KV RAM cache, and the page
+# cache holds what it can of the tables. No disk boot has been measured, so a host under
+# the pinned (RAM) need is a warning, never a refusal.
+def _disk_ram_check(
+    have: float | None, what: str, tier_total_gib: int, engram: str
+) -> Check | None:
+    floor = ENGINE_PROCS_GIB + tier_total_gib
+    pinned = ram_need_gib(tier_total_gib, engram)
+    parts = (
+        f"Engram {engram.upper()} tables on disk (--ple-store disk), engine processes "
+        f"~{ENGINE_PROCS_GIB:.0f} GiB"
+    )
+    if tier_total_gib:
+        parts += f" + the KV RAM cache {tier_total_gib} GiB"
+    if have is None:
+        return ("WARN", "ram", f"host RAM unknown; Hy4 Flash needs at least ~{floor:.0f} GiB ({parts})", "")
+    if have < floor:
+        fix = "add RAM (or raise the container's memory limit)"
+        if tier_total_gib:
+            fix = "--kv-ram-cache 0 (the KV RAM cache off), or " + fix
+        return (
+            "FAIL",
+            "ram",
+            f"{what} {have:.0f} GiB is below the ~{floor:.0f} GiB Hy4 Flash needs even with "
+            f"the Engram tables on disk ({parts}): the load would be OOM-killed",
+            fix,
+        )
+    if have < pinned:
+        return (
+            "WARN",
+            "ram",
+            f"{what} {have:.0f} GiB is below the ~{pinned:.0f} GiB the tables pinned in RAM "
+            f"need; with them on disk the need is unmeasured (at least ~{floor:.0f} GiB: "
+            f"{parts}), and a page cache smaller than the tables "
+            f"(~{engram_gib(engram):.0f} GiB) keeps reading them from disk",
+            "",
+        )
+    return None
+
+
+def store_check(dest: Path, store: str) -> Check | None:
+    """--ple-store disk on a folder that is not on local NVMe: a warning (it still runs,
+    as the launcher's own check says), with the reason the Flash-Next question gives."""
+    if store != "disk":
+        return None
+    why = PS.offer_reason(dest)
+    if why is None:
+        return None
+    return ("WARN", "ple-store", f"--ple-store disk: {why}; decode and prefill can be far slower", "--ple-store ram")
+
+
 def memlock_limit(
     inv: pf.Inventory, read: Callable[[str], str | None] | None = None
 ) -> tuple[int | None, bool]:
@@ -302,6 +358,7 @@ def memlock_check(
     known: bool,
     tier_per_rank_gib: int,
     engram: str = ENGRAM_DEFAULT,
+    store: str = "ram",
 ) -> Check | None:
     """The KV RAM cache arena is locked per rank and the engine refuses one above the
     limit (FAIL); the Engram tables are pinned too, so a limit below them is a warning
@@ -320,7 +377,7 @@ def memlock_check(
             "rank and the engine refuses it",
             MEMLOCK_FIX + "; or --kv-ram-cache 0",
         )
-    if limit < engram_gib(engram) * pf.GIB:
+    if store != "disk" and limit < engram_gib(engram) * pf.GIB:  # on disk nothing of them is pinned
         return (
             "WARN",
             "memlock",
@@ -415,7 +472,7 @@ def nvrtc_text(
 # --------------------------------------------------------------------------------------
 # Hints
 # --------------------------------------------------------------------------------------
-def serve_hints(dfly_on: bool, engram: str = ENGRAM_DEFAULT) -> list[str]:
+def serve_hints(dfly_on: bool, engram: str = ENGRAM_DEFAULT, store: str = "ram") -> list[str]:
     default = L.HY4_REASONING_EFFORT
     effort = (
         f"thinking control: send reasoning_effort {' / '.join(REASONING_EFFORTS)} per "
@@ -432,7 +489,13 @@ def serve_hints(dfly_on: bool, engram: str = ENGRAM_DEFAULT) -> list[str]:
         "explicitly"
     )
     # The other pack, named
-    if engram == ENGRAM_DEFAULT:
+    if store == "disk":
+        pack = (
+            f"Engram tables: {engram.upper()} on disk (--ple-store disk, experimental): "
+            "memory-mapped from the pack's files, none pinned in host RAM; first reads are "
+            f"slower (the default --ple-store ram pins ~{engram_gib(engram):.0f} GiB)"
+        )
+    elif engram == ENGRAM_DEFAULT:
         pack = (
             f"Engram tables: FP8 (~{ENGRAM_FP8_GIB:.0f} GiB pinned, the default); the "
             f"BF16 pack is --engram bf16 (~{ENGRAM_BF16_GIB:.0f} GiB pinned, "
@@ -457,11 +520,12 @@ def launch_env(
     api_key: str | None,
     tier_per_rank_gib: int,
     engram: str = ENGRAM_DEFAULT,
+    store: str = "ram",
 ) -> dict[str, str]:
-    """What setup exports for launch.py: the bind, the Engram variant and the KV RAM
-    cache. The cards, KV pin, chunk and every expert placement knob are the row's (the
+    """What setup exports for launch.py: the bind, the Engram variant and store and the KV
+    RAM cache. The cards, KV pin, chunk and every expert placement knob are the row's (the
     launcher resolves them)."""
-    env = {"HOST": host, "PORT": str(port), L.HY4_ENGRAM_ENV: engram}
+    env = {"HOST": host, "PORT": str(port), L.HY4_ENGRAM_ENV: engram, PS.STORE_ENV: store}
     if api_key:
         env["VLLM_API_KEY"] = api_key
     if tier_per_rank_gib:
@@ -499,6 +563,7 @@ ROW_KNOBS = (
     L.FN_KV_HOST_TIER,
     L.SWARM_ENV,
     L.HY4_ENGRAM_ENV,  # setup's --engram replaces a stale export
+    PS.STORE_ENV,  # and its --ple-store (ram unless given)
 )
 
 

@@ -440,9 +440,6 @@ def _ordered_candidates(reg: dict[str, Any], name: str, profile: str | None, tp:
     """Selection order: tested multi-card rows (most cards first), then the 27B no-P2P twins (most cards first), then the
     tested single-card rows, then the rest; rank (the registry's own preference) breaks ties."""
     cands = _profiles_for(name, reg)
-    # auto_select false must not become a fallback.
-    if reg["model"] == "inkling2-mini" and not profile:
-        raise CliError("Inkling rows are untested; select an explicit --profile", 2)
     if profile:
         cands = [p for p in cands if p["id"] == profile]
     if tp is not None:
@@ -1093,7 +1090,7 @@ def plan_instances(
                 names = (e.get("MODEL_NAME") or ck.get("served_names") or reg["base"]["served_names"]).split()
                 e["MODEL_NAME"] = " ".join(f"{x}-{i}" for x in names)
             else:
-                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith") else reg["launch"]["checkpoints"][name]["served"]
+                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith", "inkling2-mini") else reg["launch"]["checkpoints"][name]["served"]
                 e["SERVED"] = f"{e.get('SERVED') or default_served}-{i}"
         plan = resolve(name, path, p["id"], inv, extra, repo, e, tp)
         plan.env.update({k: e[k] for k in ("PORT", "MASTER_PORT", "VLLM_PORT", "CACHE_ROOT", "VLLM_CACHE_ROOT", "TRITON_CACHE_DIR",
@@ -1516,8 +1513,8 @@ def _serve_flags(args: argparse.Namespace, name: str, path: str | None) -> int |
         return None
     total = parse_kv_ram_cache(args.kv_ram_cache)
     if total and CHECKPOINTS[name] not in KV_TIER_FAMILIES:
-        raise CliError("--kv-ram-cache: the KV RAM cache is available for the Flash-Next family, the 27B and Ornith 1.5 "
-                       f"only, not {name}. Nothing started.")
+        raise CliError("--kv-ram-cache: the KV RAM cache is available for the Flash-Next family, the 27B, Ornith 1.5 and "
+                       f"Inkling 2 Mini only, not {name}. Nothing started.")
     return total
 
 

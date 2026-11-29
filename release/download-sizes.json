@@ -1,6 +1,6 @@
 {
   "_comment": "Download sizes setup.sh shows when the Hugging Face API is unreachable (bytes; 2026-10-20; ornith1.5 and nemotron-super-vl 2026-10-22: the whole Hub repository at the pinned revision, from the Hugging Face API). pending_publication (optional, per checkpoint; none is set in this release): marks a repository that is not public yet, so there is no revision to pin and setup serves only a local copy (--models-dir). checkpoints: the whole HF repository at the listed revision. packages: the Linux x86_64 / CPython 3.13 artifacts of release/requirements-0.33.lock (PyPI file sizes). wheel: release/merlin-wheel.sha256's wheel. venv_factor: installed size over download size, an estimate for the disk check. drafters: the speculative drafter setup.sh --spec dflash2 fetches (the whole Hub repository at the pinned revision, 2026-10-23, from the Hugging Face API; its checksum list is models/flash-next/dflash2.sha256).",
-  "wheel": {"bytes": 231388289},
+  "wheel": {"bytes": 231388507},
   "packages": {"count": 223, "bytes": 3966172119},
   "venv_factor": 3,
   "checkpoints": {
@@ -11,7 +11,7 @@
     "27b-thinkingcap": {"repo": "halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin", "files": 17, "bytes": 17049982310, "revision": "916246dd9059f3eee5d27b9c49b67f04bce363fb"},
     "nemotron-super-vl": {"repo": "halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin", "files": 94, "bytes": 72924407986, "revision": "a0c5c92c01ac87bee8fd94299897970bc83072bf"},
     "ornith1.5": {"repo": "halt95/Ornith-1.5-122B-A10B-W4A16-Merlin", "files": 135, "bytes": 71339932687, "revision": "7116c9e4c469286850f46230ce266edab8206c3f"},
-    "inkling2-mini": {"repo": "thinkingmachines/Inkling-2-Mini", "files": 14, "bytes": null, "revision": "ed40e7da625f594fc9c4990f5f66be24873c22d7", "_comment": "Setup withheld in this release. Total bytes are not yet listed; the vendor reports about 20.19 GB. Bytes stay null until a verified per-file sum exists."}
+    "inkling2-mini": {"repo": "thinkingmachines/Inkling-2-Mini", "files": 14, "bytes": 20191643294, "revision": "ed40e7da625f594fc9c4990f5f66be24873c22d7"}
   },
   "drafters": {
     "dflash2": {"repo": "incoai/Qwen3.8-Flash-Next-DFlash2", "files": 6, "bytes": 1206437758, "revision": "a22a1744e85c17364dcc54a6a420af7135d4c7f6"}

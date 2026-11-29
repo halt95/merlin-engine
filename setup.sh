@@ -39,16 +39,19 @@ system_py() {
   return 1
 }
 
-SIMULATE=0 DRY_RUN=0 HELP=0 NO_START=0
+SIMULATE=0 DRY_RUN=0 HELP=0 NO_START=0 FROM_SOURCE=0
 for a in "$@"; do
   case "$a" in
     -h|--help) HELP=1 ;;
+    --from-source) FROM_SOURCE=1 ;;
     --simulate|--simulate=*) SIMULATE=1 ;;  # testing on fabricated hardware: no nvidia-smi needed
     --dry-run) DRY_RUN=1 ;;
     --no-start) NO_START=1 ;;
   esac
 done
 [ "$SIMULATE" = 0 ] || [ "$NO_START" = 1 ] || DRY_RUN=1  # --simulate alone is a dry run (setup_cli does the same)
+# --from-source is a saved answer: a plain re-run of a source install keeps the source build's glibc floor.
+if grep -qs '"from_source": *true' "$MERLIN_DIR/setup.json"; then FROM_SOURCE=1; fi
 if [ "$HELP" = 1 ]; then
   if PY="$(system_py)"; then exec "$PY" -I "$REPO/tools/merlin/setup_cli.py" --help; fi
   sed -n '2,6p' "$0"; say "(python3 is not on PATH: ./setup.sh fetches Python 3.13 itself, then --help prints every option)"; exit 0
@@ -58,6 +61,20 @@ fi
 command -v curl >/dev/null || die "curl is missing. Fix (Debian/Ubuntu): sudo apt install curl"
 command -v tar >/dev/null || die "tar is missing. Fix (Debian/Ubuntu): sudo apt install tar"
 command -v git >/dev/null || die "git is missing. Fix (Debian/Ubuntu): sudo apt install git"
+# glibc: the release wheel's native libraries need GLIBC_2.34; the dependency lock alone (--from-source) needs 2.31.
+# setup_cli.py checks it again; an unreadable version is its warning, not a refusal here.
+GLIBC_MIN=2.34 GLIBC_WHY="the release wheel's native libraries need GLIBC_2.34, so the engine would fail at import"
+GLIBC_FIX="glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or newer)"
+if [ "$FROM_SOURCE" = 1 ]; then
+  GLIBC_MIN=2.31 GLIBC_WHY="the dependency lock needs it (llguidance ships manylinux_2_31 only)"
+  GLIBC_FIX="glibc 2.31 or newer (Ubuntu 20.04, Debian 11, RHEL 9 or newer)"
+fi
+GLIBC="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')" || GLIBC=""
+case "$GLIBC" in
+  [0-9]*.[0-9]*)
+    [ "$(printf '%s\n%s\n' "$GLIBC_MIN" "$GLIBC" | sort -V | head -n 1)" = "$GLIBC_MIN" ] \
+      || die "glibc $GLIBC is older than $GLIBC_MIN: $GLIBC_WHY. Use a distribution with $GLIBC_FIX; nothing was downloaded." ;;
+esac
 command -v sha256sum >/dev/null || die "sha256sum is missing. Fix (Debian/Ubuntu): sudo apt install coreutils"
 if [ "$SIMULATE" = 0 ] && ! command -v nvidia-smi >/dev/null; then
   die "nvidia-smi is missing: no NVIDIA driver is installed or it is not on PATH. Install the NVIDIA driver (R580 or later, CUDA 13) from your distribution or https://www.nvidia.com/drivers, reboot, then run ./setup.sh again."

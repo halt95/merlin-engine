@@ -32,7 +32,19 @@ not published, reviewed or endorsed by BottleCap AI or Qwen. Bare metal, sm_86 (
 Both checkpoints share the engine, port 8100, served name `qwen38-27b` and profile settings.
 The wrappers select the ThinkingCap checkpoint and forward the other variables; both checkpoints default to reasoning effort `medium`.
 
-## Merlin 3.0.2.1 bench card (2026-11-12)
+## Merlin 3.0.2.2 bench card, four cards (2026-11-21)
+
+Maintainer measurements on 4× RTX 3090 (220 W, PCIe Gen4) with P2P and gpu-unlock, on vLLM 0.33.0; decode is one stream with thinking on at reasoning effort medium (tok/s after the first streamed token), prefill is one cold request, and the agent rows are 8 × 16K conversations. Method and every cell are in the bench card. Four cards (TP4), [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md); the one- and two-card rows were not re-measured and stay on the 3.0.2.1 card below.
+
+| Measurement | 4× RTX 3090 (TP4) |
+|---|---|
+| Decode, 4K / 131K / 262K prompt | 315 / 296 / 267 tok/s |
+| Cold prefill, 10K / 100K / 262K prompt | 3,903 / 3,023 / 2,118 tok/s |
+| Agents at once (8 × 16K conversations), total, thinking on / off | 1,012 tok/s / 857 tok/s |
+| GSM8K-200 (5-shot), thinking on at medium / thinking off | 198 (carried from 3.0.2.1) / 195 |
+| KV pool | 2,012,105 tokens |
+
+## Previous release: Merlin 3.0.2.1 bench card (2026-11-12)
 
 Merlin 3.0.2.2 re-measured the four-card rows: [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md). The four-card (TP4) cells below are the 3.0.2.1 figures.
 

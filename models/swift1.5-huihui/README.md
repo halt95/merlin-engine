@@ -19,7 +19,9 @@ Huihui has its own [3.0.2.1 bench card](benchmarks/2026-11-12/BENCH-CARD.md), [3
 
 The 924,993-token KV pool was measured on this generated launcher (2026-10-16). Earlier quality and speed numbers are recorded in the [2026-10-12 bench card](benchmarks/2026-10-12/Huihui-BENCH-CARD.md); those vLLM 0.30 results do not qualify Merlin 3.0.0.
 
-## Merlin 3.0.2.1 bench card (2026-11-12)
+## Merlin 3.0.2.1 bench card (2026-11-12), current figures
+
+This lane was not re-measured on 3.0.2.2 or 3.0.2.3: the cells below are the current figures, carried forward from 3.0.2.1 after a spot check on 3.0.2.2 (4K decode and 100K prefill inside the run-to-run band; not re-measured on 3.0.2.3), as in the README table.
 
 Maintainer measurements on 4× RTX 3090 (220 W, PCIe Gen4) with P2P (the aikitoria patched driver) and the Zagitta [gpu-unlock](https://github.com/Zagitta/gpu-unlock) kernel module, on vLLM 0.33.0, fresh `merlin serve` boots, 2026-11-11, published wheel, except the thinking-off 8-agent row: its run on the published wheel ended early and was not used, so it comes from the previous build of that wheel (2026-11-11, without the new prefill schedule); method and every cell in the [bench card](benchmarks/2026-11-12/BENCH-CARD.md). Decode is one stream with thinking on at reasoning effort medium, the server default (tok/s after the first streamed token); prefill is one cold request. With thinking on, a 512-token agent follow-up may end inside the reasoning, and reasoning tokens count. Sessions held at once and the 8 MP image panels were not re-run; they stay on the earlier cards below.
 

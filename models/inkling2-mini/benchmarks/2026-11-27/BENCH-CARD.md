@@ -1,6 +1,6 @@
 # Inkling 2 Mini, one RTX 3090 — Merlin 3.0.2.3 bench card, 2026-11-27
 
-> **Provenance.** Maintainer measurements on the reference host: one RTX 3090 (card 0) at 220 W, PCIe Gen4, driver 610.43.02. Streams are client-timed; drivers, raw streams and boot logs are not published.
+> **Provenance.** Maintainer measurements on the reference host: one RTX 3090 (card 0) at 220 W with Zagitta's gpu-unlock, PCIe Gen4, driver 610.43.02. Streams are client-timed; drivers, raw streams and boot logs are not published.
 > Engine: Merlin 3.0.2.3 on vLLM 0.33.0 (release wheel `0.33.0+merlin3.0.2.3.9c24ea31fe`), measured on 2026-11-27 (UTC) on a tree that carries this release's engine code; the only later changes are to comments, docstrings, log strings and profile notes. No CUDA, C++ or Rust file differs.
 > Served by `merlin serve` with the shipped defaults, one fresh boot per section group (ladder, sessions and images, the remaining rows). Measured 2026-11-27 (UTC). Decode comparisons use medians; cold prefill is one request per depth.
 > Model: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), pinned commit `ed40e7da625f594fc9c4990f5f66be24873c22d7`; Apache-2.0 with the upstream Model Acceptable Use Policy, see the [model README](../../README.md).
@@ -67,10 +67,12 @@ figures.
 prompts per depth; both depths from a rerun of the cells on a fresh boot, because the first pass flagged the 131K cell
 as noisy, a coefficient of variation of 17 % over its 3 prompts; the rerun flags the same cell the same way):
 
-| prompt tokens | decode tok/s | TTFT s | prefill tok/s | follow-up TTFT s | follow-up cache reuse | ms/token | tokens/step | needle found |
-|---|---|---|---|---|---|---|---|---|
-| 32,036 | 152.8 | 12.76 | 2,508.1 | 0.21 | 99.3 % | 6.54 | 3.96 | 2/3 |
-| 130,890 | 138.0 | 79.47 | 1,649.4 | 0.62 | 99.9 % | 7.25 | 4.20 | 2/3 |
+| prompt tokens | decode tok/s | TTFT s | prefill tok/s | follow-up TTFT s | follow-up cache reuse | ms/token | tokens/step |
+|---|---|---|---|---|---|---|---|
+| 32,036 | 152.8 | 12.76 | 2,508.1 | 0.21 | 99.3 % | 6.54 | 3.96 |
+| 130,890 | 138.0 | 79.47 | 1,649.4 | 0.62 | 99.9 % | 7.25 | 4.20 |
+
+Decode cells: 512 tokens out; the model reasons first, so every send ends at the budget inside its reasoning, and these cells measure speed only. Retrieval is the image needle panel below: 131K 5/5 (no 262K panel on one card).
 
 The decode rate depends on the text: the three prompts at 131K read 100.3, 142.3 and 138.0 tok/s (the median is 138.0),
 and the three at 32K read 165.5, 129.0 and 152.8. Two other boots read 153.4 and 137.3 tok/s (an earlier run of the sessions rows) and

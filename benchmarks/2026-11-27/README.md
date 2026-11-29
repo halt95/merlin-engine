@@ -1,8 +1,9 @@
 # Merlin 3.0.2.3 bench cards — measured 2026-11-27
 
 Three lanes were benched on 3.0.2.3 on the reference host, on vLLM 0.33.0, on trees that carry this release's engine code;
-the only later non-comment engine changes are to the Inkling 2 Mini lane and to the Flash-Next launcher's handling of
-`--spec` other than `mtp`; no CUDA, C++ or Rust file differs. The Inkling 2 Mini two- and four-card cards booted through
+the later non-comment engine changes are to the Inkling 2 Mini lane, to the Flash-Next launcher's handling of
+`--spec` other than `mtp`, and for Hy4 Flash the router/down overlap fix (opt-in, not on by default), the logging of its stand-down and
+switches on rows the card did not run; none changes what the measured rows serve; no CUDA, C++ or Rust file differs. The Inkling 2 Mini two- and four-card cards booted through
 this release's launcher; the one-card card booted through the earlier card tree (same serving code). Every other lane keeps its card from
 [3.0.2.1](../2026-11-12/README.md) or [3.0.2.2](../2026-11-21/README.md), carried forward.
 Each card has the single-stream decode ladder, the exact 262K row (261,888 prompt tokens + 128 out), cold prefill, 8-agent

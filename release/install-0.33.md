@@ -1,8 +1,17 @@
 # Install Merlin on vLLM 0.33.0
 
-Use a fresh checkout of this repository and a new venv. The installer builds the
-CUDA extensions and installs the checkout editable; it never fetches an engine
-bundle, applies an engine patch series, or installs a stock vLLM wheel.
+Use a fresh checkout of this repository and a new venv.
+
+**Quickest route: the release wheel.** From the repository root, with GCC/G++ 11 or newer (11 and 12 install with a warning, as serving is untested below 13) and uv:
+
+```bash
+curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.3/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
+```
+
+The installer checks the wheel against `release/merlin-wheel.sha256` and compiles nothing. Without `MERLIN_WHEEL` it builds the
+CUDA extensions from source and installs the checkout editable (GCC/G++ 13 or newer); it never fetches an engine
+bundle, applies an engine patch series, or installs a stock vLLM wheel. `./setup.sh` does the wheel route for you.
 
 The dependency lock is complete: 223 exact pins with artifact SHA-256 hashes for
 CPython 3.13 on Linux x86_64 with glibc 2.31 or newer (llguidance 1.7.6 ships its x86_64
@@ -18,7 +27,8 @@ torch share one CUDA release (see "Why 13.0" below).
 vllm itself and flashinfer-jit-cache are excluded.
 
 Prerequisites: Linux x86_64, uv, Git (a clean checkout of this repository; a shallow clone is fine for installing and for
-building the wheel), GCC/G++ >=13
+building the wheel), GCC/G++ >=11 with the release wheel (11 and 12 warn),
+>=13 for a source build
 (the installer checks this before installing anything; the reference host uses GCC 14) and C++20 for native ops (sm_80/86/89), Cargo/Rust, Python 3.13 development
 headers, and a CUDA 13.x NVIDIA driver (R580 or later).
 
@@ -57,7 +67,15 @@ limits build concurrency. With `MERLIN_WHEEL` set to the release wheel the insta
 compiles nothing: it checks the wheel against `release/merlin-wheel.sha256` and takes the
 compiled engine from it.
 
-The FlashInfer 0.7.2.post1 tile tooling is integrated. From the repository root:
+The FlashInfer 0.7.2.post1 tile tooling is integrated. From the repository root, install with the prebuilt
+release wheel (about 1.5 minutes; the installer checks it against `release/merlin-wheel.sha256`):
+
+```bash
+curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.3/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
+```
+
+Without `MERLIN_WHEEL` the installer compiles the engine instead (about 1.5 hours on 8 cores):
 
 ```bash
 release/install-env.sh "$PWD/venv"

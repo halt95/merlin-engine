@@ -9,9 +9,9 @@ The recipe runs on **vLLM 0.33.0**, as in 3.0.2.2; the recipe version stays 3.0.
 [engine changelog](../../docs/CHANGELOG.md#merlin-3023) for the full release. This recipe's results are in the
 [2026-11-27 bench card](benchmarks/2026-11-27/BENCH-CARD.md).
 
-- **Four cards no longer crash when 5 or 7 requests mix prefill and decode with MTP.** The four-card draft head unpads its
+- **Four cards no longer crash when 5 or 7 requests mix prefill and decode with MTP.** This came with turning on the four-card draft head, which is new in this release. The draft head unpads its
   batch when a padded CUDA graph falls back to eager.
-- **`--spec dflash2` boots on `fn-quad-3090` again;** the row's two four-card draft-head switches now apply under MTP only.
+- **`--spec dflash2` boots on `fn-quad-3090` with the new four-card draft head on;** the row's two four-card draft-head switches now apply under MTP only.
   DFlash2 booted with the shipped profile and no KV byte override to an 815,203-token pool; its decode speed was not
   measured on this release.
 - **`fn-quad-3090` turns on the four-card draft head** (`VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1`,

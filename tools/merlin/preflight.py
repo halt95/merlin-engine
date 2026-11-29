@@ -1388,11 +1388,6 @@ def evaluate(
     # unset, the pick is over the model's own rows (the vanilla rows on the Flash-Next registry). A named
     # want_profile is taken as given.
     rep = Report(model=model, inventory=inv)
-    if model == "inkling2-mini" and not want_profile:
-        rep.no_profile_reason = "Inkling rows are untested; select an explicit --profile"
-        rep.add("FAIL", "profile", rep.no_profile_reason)
-        rep.exit_code = 3
-        return rep
     try:
         reg = R.with_kv_dtype(reg, kv_dtype)
     except R.ProfileError as e:

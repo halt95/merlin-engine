@@ -26,7 +26,9 @@ Extra arguments go to `vllm serve` after the launcher's own flags (later flags w
 Token embeddings: with `VLLM_HOST_EMBED_TABLE` unset, the target and MTP `embed_tokens` tables sit in pinned host RAM (V2 model
 runner; about 1 GiB of bf16 per full table, split across tensor-parallel ranks). `VLLM_HOST_EMBED_TABLE=0` keeps them on the GPU.
 
-## Merlin 3.0.2.1 bench card (2026-11-12)
+## Merlin 3.0.2.1 bench card (2026-11-12), current figures
+
+This lane was not re-measured on 3.0.2.2 or 3.0.2.3: the cells below are the current figures, carried forward from 3.0.2.1 after a spot check on 3.0.2.2 (4K decode and 100K prefill inside the run-to-run band; not re-measured on 3.0.2.3), as in the README table.
 
 Maintainer measurements on 4× RTX 3090 (220 W, PCIe Gen4) with P2P (the aikitoria patched driver) and the Zagitta [gpu-unlock](https://github.com/Zagitta/gpu-unlock) kernel module, on vLLM 0.33.0, fresh `merlin serve` boots, 2026-11-10 and 2026-11-11, on the previous build of the 3.0.2.1 wheel (built on 2026-11-10, before the prefill runs change; not re-measured on the published wheel); method and every cell in the [bench card](benchmarks/2026-11-12/BENCH-CARD.md). Decode is one stream with thinking on (this template has no effort levels) (tok/s after the first streamed token); prefill is one cold request. With thinking on, a 512-token agent follow-up may end inside the reasoning, and reasoning tokens count. Sessions held at once and the 8 MP image panels were not re-run; they stay on the earlier cards below.
 
