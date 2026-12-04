@@ -1501,6 +1501,7 @@ class Worker(WorkerBase):
         triton_preload.warm_num_accepted_kernels(self.model_runner)
         # compile/load before either monitor.
         triton_preload.warm_hy4_indexer_kernels(self.model_runner)
+        triton_preload.warm_hy4_prefill_kernels(self.model_runner)
         triton_preload.warm_post_update_kernel(self.model_runner)
         triton_preload.preload_boot_kernels()
 

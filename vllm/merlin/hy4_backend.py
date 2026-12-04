@@ -12,11 +12,15 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.merlin.hy4_kernels import (
     DECODE_MAX_ROWS,
+    P_MODES,
+    _sm_count,
     reserve_sparse_output,
     reserve_sparse_workspace,
     sparse_mla,
     sparse_mla_decode,
+    sparse_mla_prefill,
     sparse_split_32_enabled,
+    swa_decode_splits,
 )
 from vllm.merlin.hy4_kvshard import Hy4ReplicatedKVImplMixin
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -178,10 +182,11 @@ class Hy4TritonSWABackend(Hy4TritonSparseBackend):
         return True
 
 
-def sparse_decode_settings(environ=None) -> tuple[bool, int | None]:
-    """``MERLIN_HY4_SPARSE_DECODE`` (1 = decode path, unset/blank/0 = stock) and
+def sparse_decode_settings(environ=None) -> tuple[bool, int | None, str | None]:
+    """``MERLIN_HY4_SPARSE_DECODE`` (1 = decode path, unset/blank/0 = stock),
     ``MERLIN_HY4_SPARSE_DECODE_HEAD_BLOCK`` (16 or 32; unset = 32 when the layer
-    has at least 32 heads)."""
+    has at least 32 heads), and ``MERLIN_HY4_SPARSE_DECODE_P_MODE`` (``split`` /
+    ``ieee`` / ``input``; unset = kernel default ``split``)."""
     import os
 
     env = os.environ if environ is None else environ
@@ -193,14 +198,36 @@ def sparse_decode_settings(environ=None) -> tuple[bool, int | None]:
         raise ValueError(
             f"MERLIN_HY4_SPARSE_DECODE_HEAD_BLOCK must be 16 or 32 (got {block!r})"
         )
-    return raw == "1", int(block) if block else None
+    p_mode = (env.get("MERLIN_HY4_SPARSE_DECODE_P_MODE", "") or "").strip()
+    if p_mode and p_mode not in P_MODES:
+        raise ValueError(
+            f"MERLIN_HY4_SPARSE_DECODE_P_MODE must be one of {sorted(P_MODES)} "
+            f"(got {p_mode!r})"
+        )
+    return raw == "1", int(block) if block else None, p_mode or None
 
 
-_SPARSE_DECODE, _SPARSE_DECODE_HEAD_BLOCK = sparse_decode_settings()
+_SPARSE_DECODE, _SPARSE_DECODE_HEAD_BLOCK, _SPARSE_DECODE_P_MODE = sparse_decode_settings()
+
+
+def sparse_prefill_enabled(environ=None) -> bool:
+    """``MERLIN_HY4_SPARSE_PREFILL`` (1 = tiled SWA / compacted Sparse prefill,
+    unset/blank/0 = stock)."""
+    import os
+
+    raw = ((os.environ if environ is None else environ).get("MERLIN_HY4_SPARSE_PREFILL", "") or "").strip()
+    if raw not in ("", "0", "1"):
+        raise ValueError(f"MERLIN_HY4_SPARSE_PREFILL must be 0 or 1 (got {raw!r})")
+    return raw == "1"
+
+
+_SPARSE_PREFILL = sparse_prefill_enabled()
 
 
 class Hy4TritonSparseImpl(SparseMLACommonImpl):
     supports_dcp = True
+    is_swa_attention = False
+    sparse_decode_max_rows = DECODE_MAX_ROWS
     group_conversion_decode_only = True
     supports_dense_mha_prefill = False
     supports_quant_query_input = False
@@ -301,20 +328,55 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
         # Replicated SWA can have leading -1 holes, so lengths stays None there.
         # Under DCP, triton_filter_and_convert_dcp_index compacts valid slots to
         # [0, valid_counts) (sparse_utils.py), so valid_counts is a prefix length.
-        # Opt-in decode path (same contract)
-        if is_decode and _SPARSE_DECODE and q.shape[0] <= DECODE_MAX_ROWS:
+        dcp_lengths = (
+            valid_counts
+            if valid_counts is not None and getattr(self, "dcp_world_size", 1) > 1
+            else None
+        )
+        # Opt-in decode path (same contract): note that under DCP > 1
+        # backend.py:688-692 resets reorder_batch_threshold = 1, so speculative
+        # verify batches (K+1 tokens/req) and all target FULL CUDA graph
+        # captures enter with is_decode=False even during pure decode/verify.
+        # Both sparse_mla_decode and sparse_mla(..., swa_decode_splits) enforce
+        # exact per-token causality via topk_indices + sink, so gating directly
+        # on q.shape[0] <= DECODE_MAX_ROWS keeps prefills untouched while
+        # activating both fast paths inside every target FULL graph.
+        if _SPARSE_DECODE and q.shape[0] <= self.sparse_decode_max_rows:
             output, lse = sparse_mla_decode(
                 q, rows, topk_indices, self.scale, sinks=self.sinks,
+                lengths=dcp_lengths,
                 head_block=_SPARSE_DECODE_HEAD_BLOCK,
+                p_mode=_SPARSE_DECODE_P_MODE,
                 use_reserved_output=self._use_reserved_output,
             )
             return output, lse if self.need_to_return_lse_for_decode else None
+        if _SPARSE_PREFILL and q.shape[0] > DECODE_MAX_ROWS:
+            output, lse = sparse_mla_prefill(
+                q, rows, topk_indices, self.scale, sinks=self.sinks,
+                lengths=dcp_lengths,
+                use_reserved_output=self._use_reserved_output,
+                is_swa=self.is_swa_attention,
+            )
+            return output, lse if self.need_to_return_lse_for_decode else None
+        num_splits = None
+        if (
+            _SPARSE_DECODE
+            and self.sparse_decode_max_rows < DECODE_MAX_ROWS
+            and q.shape[0] <= DECODE_MAX_ROWS
+        ):
+            num_splits = swa_decode_splits(
+                q.shape[0],
+                (q.shape[1] + 15) // 16,
+                topk_indices.shape[1],
+                _sm_count(q.device),
+            )
         sparse_kwargs = {
             "sinks": self.sinks,
+            "num_splits": num_splits,
             "use_reserved_output": self._use_reserved_output,
         }
-        if valid_counts is not None and getattr(self, "dcp_world_size", 1) > 1:
-            sparse_kwargs["lengths"] = valid_counts
+        if dcp_lengths is not None:
+            sparse_kwargs["lengths"] = dcp_lengths
         if hasattr(self, "_split_32"):
             sparse_kwargs["split_32"] = self._split_32
         output, lse = sparse_mla(q, rows, topk_indices, self.scale, **sparse_kwargs)
@@ -342,3 +404,8 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
 
 class Hy4TritonSWAImpl(Hy4ReplicatedKVImplMixin, Hy4TritonSparseImpl):
     """Replicated SWA KV uses local TP heads and a local sink."""
+
+    # Inside CUDA graphs, dense SWA (k=512) beats sparse_mla_decode at t > 4
+    # when paired with 1xSM swa_decode_splits on stock sparse_mla.
+    is_swa_attention = True
+    sparse_decode_max_rows = 4
