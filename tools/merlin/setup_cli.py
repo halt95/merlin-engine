@@ -662,13 +662,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--swarm", action=argparse.BooleanOptionalAction, default=None,
                     help="the row's tested high-concurrency cap instead of its default (experimental): the Flash-Next 4 x 3090 profiles 24 "
                     "sessions (default 8), the 27B 4 x 3090 (TP4) profiles 32 (default 24). Needs the KV RAM cache at the size that cap was "
-                    "qualified at (48g per server): without --kv-ram-cache the cache is set to that size, a smaller one is refused. Asked once, "
+                    "qualified at (the row's own size, e.g. 48g on four cards, 24g on two; 12g on Hy4 Flash): without --kv-ram-cache the cache is set to that size, a smaller one is refused. Asked once, "
                     "default no, on rows that have a swarm cap; --no-swarm turns a saved one off. An exported SEQS still wins over every cap")
     ap.add_argument("--swarm=24", dest="swarm", action="store_const", const=24,
                     default=argparse.SUPPRESS, help="Inkling: untested 24-session swarm cap")
     ap.add_argument("--spec", choices=S.SPEC_CHOICES, help="Flash-Next: the drafter, mtp (default; bigger pool: 6 x 131K or "
                     f"3 x 262K) or dflash2 ({S.dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; downloads {S.DFLASH2_REPO}; Qwen4-35B-A3B on its two "
-                    f"tested RTX 3090 rows: {S.QWEN4_DFLASH2_REPO}, opt-in, untested on the box)")
+                    f"tested RTX 3090 rows: {S.QWEN4_DFLASH2_REPO}, opt-in, measured on the box; see docs/merlin/qwen4.md)")
     ap.add_argument("--engram", choices=list(H.ENGRAMS), default=None,
                     help=f"hy4flash: the Engram tables, fp8 (~{H.ENGRAM_FP8_GIB:.0f} GiB pinned in host RAM, the default) or "
                     f"bf16 (~{H.ENGRAM_BF16_GIB:.0f} GiB, ~{H.ram_need_gib(0, 'bf16'):.0f} GiB host RAM available): one pack each")

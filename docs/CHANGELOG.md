@@ -22,6 +22,19 @@ Figures under 3.0.0 and 3.0.1 were measured on vLLM 0.32; the 3.0.2 figures are 
 | [2](#v2) | 2026-09-17 | vLLM pre-0.30 | Flash-Next |
 | [1](#v1) | 2026-09 | vLLM 0.28.0 + patches | Flash-Next |
 
+## Unreleased (3.0.2.5)
+
+### New
+
+Each entry ends with its default (ON or OFF).
+
+- **`--swarm` on the two-card RTX 3090 row, tested (experimental).** `fn-qwen4-35b-2x3090` takes `--swarm` with its own cap: 16 seats (default 8) with the KV RAM cache at 12 GiB per rank or more (`--kv-ram-cache 24g` on two ranks) and a swarm KV pin of 8,849,981,440 B per card (1.25 GiB below the 8-seat pin). One run on 2 x RTX 3090 (2026-12-04): 16 seats for 12 rounds plus a concurrent 524,288-token session; 1,137 requests, 0 failed, 0 preemptions; total throughput 563-617 tok/s per agent round on tool loops (one round 286) and 229-384 on repo-fix rounds; time to first token about 1.5-1.8 s; KV pool 1,360,747 tokens; GPU free-memory floor never below 2,006 MiB against the 524 MiB bar, sampled every 20 ms; prefix-cache hit rate 87.8 %; the 524,288-token needle was found (time to first token 164.4 s); the KV RAM cache served 3,328 restores, the first host-tier restores seen on Qwen 4 (a small number). Qwen4 `--swarm` is now tested on 2 x RTX 3090 (16 seats) and on 4 x RTX 3090 with P2P (24 seats); 4 x RTX 3090 without P2P is still untested ⚫. Default: OFF.
+
+### Docs
+
+- **Qwen4 DFlash2 on two RTX 3090: quality, image floor and pool now measured (opt-in, unchanged).** One run on 2 x RTX 3090 (2026-12-04, effort high, greedy): paired GSM8K-100 gave 99 of 100 for MTP and 98 of 100 for DFlash2 (they differ on one question, so the two are equal); an 8 MP image smoke passed on DFlash2 with the GPU free memory never below 1,904 MiB against the 524 MiB bar; the DFlash2 KV pin of 9,592,158,720 B gives a 1,602,540-token pool (MTP pin: 1,564,859). The 3.0.2.4 note that these two checks were not run is superseded for the two-card row. On four RTX 3090 DFlash2 still works with its speed gain not established. Default: OFF.
+- **Docs fixes after the 3.0.2.4 audit.** The README's Qwen4 row labels its decode cell as 128K (262K was not measured) and its 8-agent cell as 8 streams at 4K; the README's Hy4 Flash entry links the 3.0.2.4 known limits and carries the 3.0.2.4 quad-row comparison; the Qwen4 bench card lists `--swarm` as tested on two RTX 3090 (16 seats) and on four with P2P (24 seats), four without P2P untested; the `--swarm` row of the serving guide gives the KV RAM cache per lane (12 GiB per card, 3 GiB on Hy4 Flash) instead of one 48g figure; the DFlash2 help text of `merlin serve` and setup calls the Qwen4 drafter measured on the box instead of untested.
+
 ## Merlin 3.0.2.4
 
 Released 2026-12-04. Engine: vLLM 0.33.0. Wheel: `vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl` (231,564,610 bytes, sha256 `e33c7366d9725531d4e34c17923281b89eb9642a5d04c76d6413412bf50416b6`), tag `merlin-v3.0.2.4`.

@@ -1489,8 +1489,8 @@ def dflash2_why(strict: bool = True, model: str | None = None) -> str:
     """Why --spec dflash2, with the pool figure read from the profiles' measured serve.dflash2 pool_tokens on use
     (never at import, so a broken Flash-Next profile cannot stop the other models). strict=False (help text only)
     leaves the figure out when the profiles cannot give it; the notes printed for a DFlash2 launch use strict."""
-    if model in L.QWEN4_CHECKPOINTS:  # no measured figure yet (box result pending)
-        return "an opt-in, untested on the box: RadixArk's block-8 drafter (K=7) beside the default MTP head (K=3)"
+    if model in L.QWEN4_CHECKPOINTS:  # measured on the box, no pool figure here
+        return "an opt-in, measured on the box (see docs/merlin/qwen4.md): RadixArk's block-8 drafter (K=7) beside the default MTP head (K=3)"
     try:
         pool = f"{R.dflash2_pool_tokens():,}-token "
     except (R.ProfileError, OSError, ValueError):
@@ -2402,7 +2402,7 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
                    "auto-YaRN past native, checked against the resolved KV pool; explicit --hf-overrides wins")
     s.add_argument("--swarm", action="store_true", help="the row's tested high-concurrency cap instead of its default (experimental): "
                    "the Flash-Next 4 x 3090 profiles 24 sessions (default 8), the 27B 4 x 3090 (TP4) profiles 32 (default 24). Needs the KV RAM cache "
-                   "at the size that cap was qualified at (48g per server): without --kv-ram-cache the cache is set to that size, a smaller "
+                   "at the size that cap was qualified at (the row's own size, e.g. 48g on four cards, 24g on two; 12g on Hy4 Flash): without --kv-ram-cache the cache is set to that size, a smaller "
                    "--kv-ram-cache is refused. Refused on rows with no swarm cap (the error names the rows that have one). An exported SEQS still "
                    "wins over every cap; the plan and the boot log say which cap applies (default, --swarm or SEQS)")
     # Exact alias preserves the positional-argument behavior of bare --swarm.
