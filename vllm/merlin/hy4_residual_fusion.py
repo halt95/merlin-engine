@@ -78,7 +78,7 @@ def _attention_reason(out, gate, *, max_tokens=None):
     cap = _attn_cap(max_tokens)
     if not (1 <= out.shape[0] <= cap):
         return "m_out_of_range"
-    if out.shape[1] not in (4096, 8192):
+    if out.shape[1] not in (1024, 2048, 4096, 8192):
         return "width"
     if gate.shape != out.shape:
         return "shape_mismatch"
