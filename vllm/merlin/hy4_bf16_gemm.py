@@ -11,27 +11,55 @@ logger = init_logger(__name__)
 # (M, N, K) -> deterministic split-K count. None explicitly selects stock.
 # The table is deliberately finite: M=1, larger M, vocab, FP32 and quantized
 # methods are not candidates. Delete a failing row or set its value to None.
-# Qualification on real captures, one RTX 3090, 2026-11-25 (1,552
-# cases). A row stays only if it is both accurate and faster; None runs
-# stock. "bar": failed the accuracy bar (per sample, no further from
-# the FP32 reference than stock). "slower": passed it but was slower than
-# stock in the same run's per-shape timing.
+# Qualification on RTX 3090 (sm_86 GA102): real captures M in (4, 6) + TP4 &
+# M in (4, 6, 8, 12, 16) CUDA-graph sweeps (68-SM and 82-SM utilization
+# checked). A row stays only if it passes the FP32 strict error bar and beats
+# stock cuBLAS; None runs stock. "# bar": failed the accuracy bar.
+# "# slower": passed accuracy but slower than stock.
 LINEAR_ROUTES = {
-    (4, 1536, 3072): 4, (6, 1536, 3072): None,  # latent down/gate-up; M=6 bar
-    (4, 3072, 1536): None, (6, 3072, 1536): None,  # latent up: bar
-    (4, 3072, 768): None, (6, 3072, 768): None,    # shared down: bar
-    (4, 1024, 3072): None, (6, 1024, 3072): None,  # q_a: slower (13.3 vs 9.1 us)
-    (4, 576, 3072): 8, (6, 576, 3072): 8,    # kv_a
-    (4, 2048, 1024): None, (6, 2048, 1024): None,  # index query: bar
-    (4, 128, 3072): 16, (6, 128, 3072): 16,  # index key
-    (4, 16, 3072): 24, (6, 16, 3072): 24,    # index head weights
+    # routed_expert_down_proj & TP2 shared_experts.gate_up_proj
+    (4, 1536, 3072): 12, (6, 1536, 3072): None, (8, 1536, 3072): 8,
+    (12, 1536, 3072): None, (16, 1536, 3072): None,  # M=6 bar; M>=12 marginal/slower
+    # routed_expert_up_proj: bar
+    (4, 3072, 1536): None, (6, 3072, 1536): None, (8, 3072, 1536): None,
+    (12, 3072, 1536): None, (16, 3072, 1536): None,
+    # TP4 shared_experts.gate_up_proj (strict max_err_ratio 0.55..0.68, +15..21%)
+    (4, 768, 3072): 16, (6, 768, 3072): 16, (8, 768, 3072): 16,
+    (12, 768, 3072): 16, (16, 768, 3072): 16,
+    # TP4 shared_experts.down_proj (+14..20%)
+    (4, 3072, 384): 12, (6, 3072, 384): 4, (8, 3072, 384): 4,
+    (12, 3072, 384): 4, (16, 3072, 384): 1,
+    # TP2 shared_experts.down_proj: bar
+    (4, 3072, 768): None, (6, 3072, 768): None, (8, 3072, 768): None,
+    (12, 3072, 768): None, (16, 3072, 768): None,
+    # q_a_proj: slower on real captures
+    (4, 1024, 3072): None, (6, 1024, 3072): None, (8, 1024, 3072): None,
+    (12, 1024, 3072): None, (16, 1024, 3072): None,
+    # kv_a_proj_with_mqa (strict max_err_ratio 0.62..0.70, +31..36%)
+    (4, 576, 3072): 16, (6, 576, 3072): 16, (8, 576, 3072): 16,
+    (12, 576, 3072): 16, (16, 576, 3072): 16,
+    # indexer.query_projection: bar
+    (4, 2048, 1024): None, (6, 2048, 1024): None, (8, 2048, 1024): None,
+    (12, 2048, 1024): None, (16, 2048, 1024): None,
+    # indexer.token_key_projection (strict max_err_ratio 0.65..0.81, +15..16%)
+    (4, 128, 3072): 24, (6, 128, 3072): 24, (8, 128, 3072): 24,
+    (12, 128, 3072): 24, (16, 128, 3072): 24,
+    # indexer.head_weight_projection (+77..79%)
+    (4, 16, 3072): 24, (6, 16, 3072): 24, (8, 16, 3072): 24,
+    (12, 16, 3072): 24, (16, 16, 3072): 24,
 }
 # (heads, M, N, K), logical [heads,M,K] @ [heads,K,N].
 BMM_ROUTES = {
-    (16, 4, 512, 192): 1, (16, 6, 512, 192): 1,
-    (32, 4, 512, 192): 1, (32, 6, 512, 192): 1,
-    (16, 4, 256, 512): None, (16, 6, 256, 512): None,  # bar (and slower)
-    (32, 4, 256, 512): None, (32, 6, 256, 512): None,  # slower (14.0 vs 13.7 us)
+    # TP4 q_absorb (+55..56%) and TP2 q_absorb (+19..40%)
+    (16, 4, 512, 192): 1, (16, 6, 512, 192): 1, (16, 8, 512, 192): 1,
+    (16, 12, 512, 192): 1, (16, 16, 512, 192): 1,
+    (32, 4, 512, 192): 1, (32, 6, 512, 192): 1, (32, 8, 512, 192): 1,
+    (32, 12, 512, 192): 1, (32, 16, 512, 192): 1,
+    # TP4 o_proj_absorb: bar; TP2 o_proj_absorb: slower
+    (16, 4, 256, 512): None, (16, 6, 256, 512): None, (16, 8, 256, 512): None,
+    (16, 12, 256, 512): None, (16, 16, 256, 512): None,
+    (32, 4, 256, 512): None, (32, 6, 256, 512): None, (32, 8, 256, 512): None,
+    (32, 12, 256, 512): None, (32, 16, 256, 512): None,
 }
 SUFFIXES = (
     ".routed_expert_down_proj", ".routed_expert_up_proj",
@@ -117,7 +145,6 @@ def routed_rows():
 def inert_reason():
     """Why the word, though set, changes nothing in this process, or None."""
     from vllm import envs
-    from vllm.distributed import get_tensor_model_parallel_world_size
     if envs.VLLM_BATCH_INVARIANT:
         return "batch-invariant mode is on"
     if not torch.cuda.is_available() or torch.version.hip is not None:
@@ -125,9 +152,6 @@ def inert_reason():
     capability = torch.cuda.get_device_capability()
     if capability != (8, 6):
         return f"the device is sm_{capability[0]}{capability[1]}, not sm_86"
-    tp_size = get_tensor_model_parallel_world_size()
-    if tp_size != 2:
-        return f"TP is {tp_size}, not 2"
     return None
 
 
