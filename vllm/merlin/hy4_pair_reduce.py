@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pack independent Hy4 sums without commuting a projection with a sum.
 
-MERLIN_HY4_PAIR_REDUCE (default off). On the Hy4
-Flash TP2 + EP row the MoE runs as MoE TP1/EP2; the latent routed output
-(M, 1536) and the shared-expert output (M, 3072) are then two independent TP2
-sums. With the switch on they travel in one all-reduce of a (3*M//2, 3072)
-buffer for even M (e.g. (6, 3072) at M=4, (12, 3072) at M=8, (48, 3072) at
-M=32) or a (3*M, 1536) buffer for odd M, strictly when that packed shape was
-prepared on the PCIe IPC workspace at boot. Any shape boot did not prepare
-retains the two incumbent reductions.
+MERLIN_HY4_PAIR_REDUCE (default off). On Hy4 Flash TP2/TP4 + EP layouts the MoE
+runs as MoE TP1/EP>=2; the latent routed output (M, 1536) and the
+shared-expert output (M, 3072) are then two independent TP sums. With the
+switch on they travel in one all-reduce of a (3*M//2, 3072) buffer for even M
+(e.g. (6, 3072) at M=4, (12, 3072) at M=8, (48, 3072) at M=32) or a (3*M, 1536)
+buffer for odd M, strictly when that packed shape was prepared on the PCIe IPC
+workspace at boot. Any shape boot did not prepare retains the two incumbent
+reductions.
 """
 from __future__ import annotations
 
@@ -145,7 +145,7 @@ def pair_reduce_eligible(
 ) -> bool:
     """The MoERunner gate: True when this step's two sums may share one collective.
 
-    ``cfg`` is the runner's moe_config (TP2 + EP is MoE TP1/EP2, not TP2/EP2);
+    ``cfg`` is the runner's moe_config (TP2 + EP is MoE TP1/EP2, TP4 + EP is MoE TP1/EP4);
     ``transform`` is the routed output transform, which carries
     ``merlin_pair_reduce`` from the model build."""
     if not getattr(transform, "merlin_pair_reduce", False):
@@ -153,7 +153,7 @@ def pair_reduce_eligible(
     if max_tokens is None:  # the model build stores the cap on the transform
         max_tokens = getattr(transform, "merlin_pair_reduce_cap", None)
     reason: str | None = None
-    if cfg.tp_size != 1 or cfg.ep_size != 2 or cfg.dp_size != 1 or cfg.pcp_size != 1:
+    if cfg.tp_size != 1 or cfg.ep_size < 2 or cfg.dp_size != 1 or cfg.pcp_size != 1:
         reason = "parallel_topology"
     elif cfg.is_sequence_parallel or cfg.skip_final_all_reduce:
         reason = "parallel_flag"
@@ -189,7 +189,7 @@ def note_paired() -> None:
     _taken += 1
     if _taken == 1:
         logger.info(
-            "HY4 paired TP2 reduction taken: routed (M, 1536) and shared (M, 3072) "
+            "HY4 paired EP>=2 reduction taken: routed (M, 1536) and shared (M, 3072) "
             "sums in one all-reduce (MERLIN_HY4_PAIR_REDUCE=1)"
         )
 
