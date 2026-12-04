@@ -1083,6 +1083,17 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
         text_config = vllm_config.model_config.hf_text_config
         if text_config.hc_count <= 1:
             raise ValueError("Qwen4Exp requires hc_count > 1")
+
+        # The env switch leaves num_experts=512 (model_config.is_moe stays
+        # True), so EP would be set up for a model with no MoE layer.
+        from vllm.models.qwen4_exp.common.dense_ffn import (
+            refuse_dense_expert_parallel,
+            refuse_dense_on_rocm,
+        )
+
+        refuse_dense_expert_parallel(text_config, vllm_config.parallel_config)
+        # Dense layers are CUDA-only
+        refuse_dense_on_rocm(text_config, current_platform.is_rocm())
         parallel_config = vllm_config.parallel_config
         # Same effective-SP predicate as nvidia/model.py.
         if parallel_config.tensor_parallel_size > 1 and (

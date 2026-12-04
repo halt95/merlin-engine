@@ -52,7 +52,8 @@ reset needs no reverse transition here. This module decides and issues copies:
   sources go to the FRONT of the GPU free queue (``end_demote``); anything
   else is released normally and stays dirty.
 * Admission gate (``WriteBack.admit``, installed on KVCacheManager). WAITING /
-  PREEMPTED allocations, plus running growth on Hy4's chunk-grid lane:
+  PREEMPTED allocations, plus running growth on Hy4's chunk-grid lane and
+  lanes with ``gate_running`` enabled:
   the gate simulates the allocation's pops
   (the next reclaims after the blocks it adopts) and, if they hold protected
   content (dirty and ready), returns a demotion wait (no blocks, shortfall 0,
@@ -86,6 +87,7 @@ deadlocked by the cap. Pinned restore sources are reported as
 ``promote_pins``.
 """
 
+import os
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -168,6 +170,10 @@ SEAT_HOLD_ENV = "MERLIN_KV_HOST_TIER__RESTORE_SEAT_HOLD"
 # is what D follows when COPY_CREDITS_D is unset, and COPY_CREDITS_D sets
 # another.
 DEFAULT_COPY_CREDITS_D = 64
+# Inkling's 128 KiB rows scale the default D row cap so demotion keeps up with
+# prefill churn while staying <= 128 MiB/step per rank (1024 rows at 128 KiB).
+INKLING_COPY_BYTES_D_TARGET = 128 << 20
+MAX_SCALED_COPY_CREDITS_D = 2048
 # An admission whose draw would reclaim the
 # GPU twin of a unit evicted early waits at most this many walks for the
 # unit's re-copy, then draws anyway (a veto, ``dup_first_draw_vetoes``).
@@ -191,8 +197,6 @@ def copy_credits_d() -> int | None:
     """Demotion-direction row credits: ``COPY_CREDITS_D`` when set; None =
     follow ``credits_cap`` when only ``COPY_CREDITS`` is set explicitly;
     64 when neither is set."""
-    import os
-
     from vllm.merlin.envs import _e2_positive_int
 
     if CREDITS_D_ENV in os.environ:
@@ -200,6 +204,34 @@ def copy_credits_d() -> int | None:
     if CREDITS_ENV in os.environ:
         return None
     return DEFAULT_COPY_CREDITS_D
+
+
+def default_copy_credits_d(
+    kv_cache_config: "KVCacheConfig | None",
+    row_bytes: int,
+) -> int:
+    """Per-lane default demotion row credits when neither COPY_CREDITS_D nor
+    COPY_CREDITS was set explicitly.
+
+    Non-Inkling lanes keep ``DEFAULT_COPY_CREDITS_D`` (64). Inkling's small
+    rows (128 KiB) scale to ``<= INKLING_COPY_BYTES_D_TARGET`` (128 MiB/step),
+    clamped to ``[DEFAULT_COPY_CREDITS_D, MAX_SCALED_COPY_CREDITS_D]``."""
+    if kv_cache_config is None or row_bytes <= 0:
+        return DEFAULT_COPY_CREDITS_D
+    from vllm.merlin.inkling2_kv_groups import loop_cache_alignment
+
+    if loop_cache_alignment(kv_cache_config, allow_eagle=True) is None:
+        return DEFAULT_COPY_CREDITS_D
+    scaled = INKLING_COPY_BYTES_D_TARGET // row_bytes
+    return max(DEFAULT_COPY_CREDITS_D, min(scaled, MAX_SCALED_COPY_CREDITS_D))
+
+
+def _is_running_request(request: Any) -> bool:
+    """Whether ``request`` is a RUNNING (not admitting) request. Only a
+    ``gate_running`` lane keeps its running growth out of the waiting head's
+    need; every other lane keeps the base behavior."""
+    status = getattr(request, "status", None)
+    return getattr(status, "name", None) == "RUNNING"
 
 
 def copy_bytes_d() -> int:
@@ -293,9 +325,13 @@ def derive_reserve(
     edge crossing, or an align-mode recurrent rotation); the walker adds one
     block per running request per such group, so independently aligned
     requests are not rounded down to one block."""
+    from vllm.merlin.inkling2_kv_groups import loop_cache_alignment
     from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
     from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec
 
+    # The token-budget sliding formula below is Inkling-only: every other lane
+    # (Flash-Next, Hy4, 27B) keeps the base ``window + 1`` reserve.
+    inkling = loop_cache_alignment(kv_cache_config, allow_eagle=True) is not None
     reserve = 0
     align_groups = 0
     for g in kv_cache_config.prefix_cacheable_groups:
@@ -307,12 +343,46 @@ def derive_reserve(
             reserve += 2
             align_groups += 1
         elif isinstance(spec, SlidingWindowSpec):
-            reserve += cdiv(spec.sliding_window, block_size) + 1
+            if spec.sconv_tail is not None:
+                _, rollback, lookahead = spec.sconv_tail
+                reserve += (
+                    cdiv(spec.num_retained_tokens + rollback + lookahead, block_size)
+                    + 1
+                )
+            elif not inkling:
+                reserve += cdiv(spec.sliding_window, block_size) + 1
+            else:
+                reserve += max(
+                    cdiv(spec.sliding_window, block_size) + 1,
+                    cdiv(max_num_batched_tokens, block_size),
+                )
             align_groups += 1
         else:
             reserve += cdiv(max_num_batched_tokens, block_size)
             align_groups += 1
     return reserve, align_groups
+
+
+def _has_conv_group_without_sconv_tail(cfg: "KVCacheConfig") -> bool:
+    """Whether an Inkling conv_state group lacks ``sconv_tail``."""
+    from vllm.v1.kv_cache_interface import (
+        SlidingWindowSpec,
+        UniformTypeKVCacheSpecs,
+    )
+
+    for g in cfg.kv_cache_groups:
+        spec = g.kv_cache_spec
+        for name in g.layer_names:
+            if ".conv_state" not in name:
+                continue
+            one = (
+                spec.kv_cache_specs[name]
+                if isinstance(spec, UniformTypeKVCacheSpecs)
+                else spec
+            )
+            if isinstance(one, SlidingWindowSpec) and one.sconv_tail is None:
+                return True
+    return False
 
 
 @dataclass
@@ -323,6 +393,8 @@ class WritebackCounters:
     demoted_units: int = 0  # mirrors UnitCounters.units_host_registered
     # ``room()`` calls (observational).
     room_calls: int = 0
+    # ``room()`` plans skipped: the walk's own unsatisfied plan, same table.
+    room_short_memo: int = 0
     demote_redemoted: int = 0  # mirrors TierBlockCounters.reclaimed_backed
     demote_missed_running: int = 0
     demote_missed_escape: int = 0
@@ -468,6 +540,11 @@ class WriteBack:
         # directions.
         # None = the D credits follow ``credits_cap`` (read live, so a
         # caller that changes ``credits_cap`` changes both).
+        self._credits_d_explicit = (
+            credits_cap is not None
+            or CREDITS_D_ENV in os.environ
+            or CREDITS_ENV in os.environ
+        )
         self._credits_d: int | None = (
             copy_credits_d() if credits_cap is None else None
         )
@@ -489,6 +566,11 @@ class WriteBack:
             self._diag = False
         # Host row bytes per rank (set by the runtime; 0 = rows only).
         self._row_bytes = 0
+        # Lane config captured by ``bind_manager`` for per-lane defaults.
+        self._kv_cache_config: KVCacheConfig | None = None
+        # When True, ``KVCacheManager.allocate_slots`` routes RUNNING requests
+        # through ``admit`` (bounded by escape + idle breaker; never deadlocks).
+        self.gate_running = False
         # True once the restore direction keeps its own credit account
         # (``plans.begin_tick`` does not subtract ``in_flight``; the planner
         # sets it). Until then the D budget also subtracts restore DMA.
@@ -588,6 +670,11 @@ class WriteBack:
         # stayed on the GPU): no progress for the idle breaker
         # (``_breaker_progress``).
         self._landed: dict[int, tuple[int, frozenset, int]] = {}
+        # The same memo for a published copy of ANY lane (copy-queue
+        # GRACE / PREEMPT / RUNNING included). Preserve mode's unbounded
+        # demotion wait (``_progress_in_flight``) counts any lane's first copy
+        # as progress, so it needs the re-copy history of every lane.
+        self._landed_any: dict[int, tuple[int, frozenset, int]] = {}
         # The current blocked head's deficit
         # episode. Per wait record (``_waits``, by identity): [record, walk
         # step first seen, walk step its current run of consecutive counted
@@ -621,6 +708,16 @@ class WriteBack:
         self._cap_now = 0
         self._head_need = 0
         self._last_head_need = 0
+        # The stuck-head re-copy rule (``_recopy_takes_short_head``): per
+        # request, the need of its last poll the gate released (not held)
+        # with a real shortfall; and, per request polled since the last walk
+        # that asks that need again still short (``_stuck``), the allocator's
+        # free-block floor (free blocks at the poll plus its shortfall) and
+        # the need, with the walk's copy (every stuck request, not only the
+        # last poll's).
+        self._short_released: dict[str, int] = {}
+        self._stuck: dict[str, tuple[int, int]] = {}
+        self._last_stuck: dict[str, tuple[int, int]] = {}
         # GPU blocks admissions drew since
         # the last walk (their restore destinations included;
         # ``note_draws``), and the previous walk's count: both widen the
@@ -671,10 +768,45 @@ class WriteBack:
             if hasattr(units, "twin_kind"):
                 units.twin_kind = self.copyq.twin_kind
 
+    def _apply_lane_defaults(self) -> None:
+        cfg = self._kv_cache_config
+        if cfg is None:
+            return
+        from vllm.merlin.inkling2_kv_groups import loop_cache_alignment
+
+        if loop_cache_alignment(cfg, allow_eagle=True) is not None:
+            # Gate running growth only on the degraded layout (a conv group
+            # without sconv_tail churns ~13K blocks/step); with sconv_tail
+            # on, a demotion wait would stall decode for nothing.
+            self.gate_running = _has_conv_group_without_sconv_tail(cfg)
+            if not self._credits_d_explicit and self._row_bytes > 0:
+                self._credits_d = default_copy_credits_d(cfg, self._row_bytes)
+
+    def _log_effective_credits(self) -> None:
+        """One boot line with the demotion credits in force (after the lane
+        defaults and any env override), for the box kit to read."""
+        rows = self._d_capacity()
+        logger.info(
+            "host-RAM KV tier: demotion copy credits D=%d rows/step "
+            "(%d bytes/step per rank, row %d bytes), running gate %s",
+            self.credits_d,
+            rows * self._row_bytes,
+            self._row_bytes,
+            "on" if self.gate_running else "off",
+        )
+
     def bind_manager(self, kv_cache_manager: Any) -> Any:
         """Give the copy scheduler the KVCacheManager (grace
         pins, SessionYield order, the coordinator) and return it for the
         manager's ``install_tier_hooks``. None without a unit table."""
+        coord = getattr(kv_cache_manager, "coordinator", None)
+        cfg = getattr(coord, "kv_cache_config", None) or getattr(
+            kv_cache_manager, "kv_cache_config", None
+        )
+        if cfg is not None:
+            self._kv_cache_config = cfg
+            self._apply_lane_defaults()
+            self._log_effective_credits()
         if self.copyq is None:
             return None
         self.copyq.bind_manager(kv_cache_manager)
@@ -748,7 +880,6 @@ class WriteBack:
         The pins go to ``pending`` and are applied (``touch``) after the walk:
         touching a free block unlinks it from the GPU free queue the walk is
         iterating (``iter_pool_reclaims``), which ended the walk there."""
-        tier = self.tier
         pin = []
         floor = headroom + (0 if self._preserve_units else self._last_head_need)
         cap = self._hold_cap()
@@ -756,12 +887,15 @@ class WriteBack:
         for b in blocks:
             if b.block_id in self._held_gpu or b.block_id in self.in_flight:
                 continue
-            if not tier.is_dirty(b) or not self._in_unit(b):
+            if not self._dirty(b) or not self._in_unit(b):
                 continue
             if not self._store_pins_fit([b], picked_ids):
                 continue
             if b.ref_cnt == 0:
                 if gpu_free - 1 < headroom:
+                    continue
+                if self._recopy_takes_short_head(b, gpu_free, headroom):
+                    self.counters.demote_held_capped += 1
                     continue
                 if gpu_free - 1 < floor or charged >= cap:
                     # The hold budget: never pin the blocks the
@@ -778,6 +912,47 @@ class WriteBack:
             c.demote_held += len(pin)
             c.demote_held_peak = max(c.demote_held_peak, len(self._held_gpu))
         return gpu_free
+
+    def _recopy_takes_short_head(
+        self, block: "KVCacheBlock", gpu_free: int, headroom: int
+    ) -> bool:
+        """Pinning free ``block`` for a re-copy would take a
+        block the waiting head needs while it is short of free blocks.
+
+        Preserve mode lets an urgent copy pin a free block below the head's
+        floor: the copy saves the head's dirty victim. A head refused for a
+        real shortfall (fewer free blocks than its need) that asks again,
+        still short, for the need a released poll did not fit
+        (``_stuck``, ``_note_short``) has no victim a copy can save; it
+        needs frees.
+        A re-copy, content that already landed under every key it carries
+        now (``_landed_any``, any waiting episode), frees nothing either: a
+        same-key twin storm re-copying the superseded twins pinned one free
+        block at every admission poll, so a head one block short whose plan
+        cannot be lowered (a fresh miss, or computed tokens) never got the
+        released pin. A first copy still pins as before, and so does any
+        copy for a head never released short, or released once and then
+        fitting (a plan that lowers its need fits on the next poll).
+
+        The floor is the allocator's own (the free blocks at the
+        stuck poll plus its shortfall: the watermark, reserved tails and
+        free prefix hits it adopts are in it), and at least the running
+        headroom plus the stuck need; every request stuck since the last
+        walk counts (a later poll in the same ``schedule()`` pass does not
+        clear it), and a unit started whole is not exempt (``take``)."""
+        if not (self._preserve_units and self._last_stuck) or block.ref_cnt:
+            return False
+        floor = max(
+            max(f, headroom + n) for f, n in self._last_stuck.values()
+        )
+        if gpu_free - 1 >= floor:
+            return False
+        rec = self._landed_any.get(block.block_id)
+        return (
+            rec is not None
+            and rec[0] == self.tier.generation[block.block_id]
+            and self._gpu_keys(block) <= rec[1]
+        )
 
     def _charged(self) -> int:
         """Held GPU blocks the hold budget charges: those whose only ref is
@@ -873,7 +1048,7 @@ class WriteBack:
         queued = {b.block_id for b in self.backlog}
         stale = [
             b for bid, b in self._held_gpu.items()
-            if bid not in queued or not tier.is_dirty(b) or not self._in_unit(b)
+            if bid not in queued or not self._dirty(b) or not self._in_unit(b)
         ]
         self._release_held(stale)
 
@@ -885,13 +1060,12 @@ class WriteBack:
         """Host rows ``units`` occupy once complete: their rows already on
         the host plus each GPU member not backed there (ready or not, copies
         in flight included)."""
-        tier = self.tier
         host: set[int] = set()
         for unit in units:
             host.update(b.block_id for b in self.units.host_members(unit))
         gpu = sum(
             1 for m in gpu_blocks
-            if m.block_id in self.in_flight or tier.is_dirty(m)
+            if m.block_id in self.in_flight or self._dirty(m)
         )
         return len(host) + gpu
 
@@ -1100,7 +1274,7 @@ class WriteBack:
                 b = self.gpu_pool.blocks[bid]
                 if (
                     bid not in queued
-                    or tier.generation[bid] != gen or not tier.is_dirty(b)
+                    or tier.generation[bid] != gen or not self._dirty(b)
                     or not self._in_unit(b)
                 ):
                     del todo[bid]
@@ -1313,12 +1487,22 @@ class WriteBack:
                     out.append(member)
         return out or [block]
 
+    def _dirty(self, block: "KVCacheBlock") -> bool:
+        """DIRTY and not a shadowed duplicate-key twin
+        (``BlockTierState.shadowed_twin``): the walker's copy predicate and the
+        gate's. A non-canonical twin's copy would only supersede the canonical
+        twin's host copy and re-dirty it (an endless re-copy pair); the
+        canonical twin keeps the key's restore point."""
+        tier = self.tier
+        return tier.is_dirty(block) and not tier.shadowed_twin(block)
+
     def _protected(self, block: "KVCacheBlock") -> bool:
-        """A reclaim destroys eligible content without current host backing."""
+        """A reclaim destroys eligible content without current host backing
+        (a shadowed duplicate-key twin destroys none, ``_dirty``)."""
         tier = self.tier
         # Hy4 must preserve a recorded dependency across a delayed writer ack.
         # Other layouts gate only content the walker can copy.
-        return tier.is_dirty(block) and (
+        return self._dirty(block) and (
             self._preserve_units or tier.is_ready(block)
         )
 
@@ -1544,13 +1728,19 @@ class WriteBack:
         host never had: progress)."""
         if not self._gate_relevant(block_id):
             return False
-        rec = self._landed.get(block_id)
+        return not self._recopy(block_id, self._landed)
+
+    def _recopy(self, block_id: int, memo: dict) -> bool:
+        """A copy of ``block_id`` is a re-copy by landing memo ``memo``:
+        its current content landed in the head's waiting episode under every
+        key it carries now (``_breaker_progress``)."""
+        rec = memo.get(block_id)
         if rec is None or rec[0] != self.tier.generation[block_id]:
-            return True
+            return False
         start = self._ep_start
         if start is None or rec[2] < start:
-            return True  # landed before this head waited
-        return not self._gpu_keys(self.gpu_pool.blocks[block_id]) <= rec[1]
+            return False  # landed before this head waited
+        return self._gpu_keys(self.gpu_pool.blocks[block_id]) <= rec[1]
 
     def _note_episode(self, step: int) -> None:
         """The current blocked head's deficit episode, for the
@@ -1630,8 +1820,27 @@ class WriteBack:
         steps. Waiting then only holds the waiters' pins against each other
         (seen as Running 0, Waiting 18, GPU KV 93-96 % held for an hour)."""
         return (
-            not (self._preserve_units and self.in_flight)
+            not (self._preserve_units and self._progress_in_flight())
             and self.idle_steps >= IDLE_BREAK_STEPS
+        )
+
+    def _progress_in_flight(self) -> bool:
+        """A transfer in flight that is progress for a waiter: a
+        restore DMA, or a demotion copy of any lane that is not a re-copy of
+        content already landed in the head's waiting episode
+        (``_recopy`` over ``_landed_any``). Hy4's preserve mode holds a
+        demotion wait without a step bound only while one is in flight. A
+        bare ``in_flight`` let a pure re-copy storm (duplicate-key twins
+        superseding each other's host copies) hold the head forever:
+        ``demoted`` == ``host_superseded``, the breaker and the escape count
+        both bypassed. Every lane counts, not only the breaker's
+        (``_gate_relevant``): a copy-queue GRACE copy of a still-referenced
+        source can release the host row that saves the head's victim, so a
+        slow ack of it must not let the head escape first."""
+        if self.promote_dma:
+            return True
+        return any(
+            not self._recopy(bid, self._landed_any) for bid in self.in_flight
         )
 
     def _gate_idle_for(self, rid: str) -> bool:
@@ -1672,7 +1881,7 @@ class WriteBack:
         demanded = [
             self.gpu_pool.blocks[bid] for bid in draw_victims
             if self.gpu_pool.blocks[bid].ref_cnt == 0
-            and tier.is_dirty(self.gpu_pool.blocks[bid])
+            and self._dirty(self.gpu_pool.blocks[bid])
         ]
         demand_ids = {b.block_id for b in demanded}
         # Lookahead: the reserve (the step's reuse) plus per-request edges
@@ -1708,6 +1917,7 @@ class WriteBack:
         self._last_headroom = headroom
         # The waiting head's need since the last walk (the hold budget).
         self._last_head_need, self._head_need = self._head_need, 0
+        self._last_stuck, self._stuck = self._stuck, {}
 
         # The demotion direction's own credits (rows, and
         # bytes per rank when ``bytes_d`` is set); restore DMA does not
@@ -1732,6 +1942,14 @@ class WriteBack:
         fresh_ok = 0
         fresh_short: int | None = None
         fresh_ids: set[int] = set()
+        # An unsatisfied ``UnitTable.plan`` is the same answer until the table
+        # moves (``plan_state``): (displace, units, state) -> the smallest
+        # shortfall (rows wanted beyond the idle ones) it fell short of. A
+        # full host with no row this lane may displace used to plan again for
+        # every offer and lone victim of the walk (1024 a step, ~40 ms each:
+        # steps of tens of seconds under a sustained fill). One walk, never
+        # kept across steps.
+        short_plans: dict[tuple, int] = {}
 
         def room(
             n: int, evict: bool = True, src=None, units=(),
@@ -1774,15 +1992,23 @@ class WriteBack:
                 # The idle check counts rows; it does not walk the queue.
                 have = self.units.idle_count(want)
                 if have < want:
-                    plan = self.units.plan(
-                        want, self.step, displace_published=displace,
-                        for_units=units,
-                    )
-                    if plan.satisfied and not plan.empty:
-                        self.units.apply(plan)
-                        # The plan freed rows and un-keyed others: rescan.
-                        fresh_ok, fresh_short = 0, None
-                    have = self.units.idle_count(want)
+                    memo = (displace, tuple(units), self.units.plan_state())
+                    if want - have >= short_plans.get(memo, want - have + 1):
+                        c.room_short_memo += 1
+                    else:
+                        plan = self.units.plan(
+                            want, self.step, displace_published=displace,
+                            for_units=units,
+                        )
+                        if plan.satisfied and not plan.empty:
+                            self.units.apply(plan)
+                            # The plan freed rows and un-keyed others: rescan.
+                            fresh_ok, fresh_short = 0, None
+                        elif not plan.satisfied:
+                            short_plans[memo] = min(
+                                want - have, short_plans.get(memo, want - have)
+                            )
+                        have = self.units.idle_count(want)
             finally:
                 if prev is not None:
                     self.units.lone_victims(prev)
@@ -1858,6 +2084,18 @@ class WriteBack:
             if not tier.is_ready(block):
                 c.demote_not_ready += 1
                 return True
+            if (
+                bid not in self._held_gpu
+                and self._recopy_takes_short_head(block, gpu_free, headroom)
+            ):
+                # Skipped, not a stop: a first copy further on still pins.
+                # A member of a unit started whole too: ``whole``
+                # waives the head floor for the copies that save its victims,
+                # and a re-copy saves none.
+                if not capped:
+                    capped = True
+                    c.demote_copy_capped += 1
+                return True
             refused = admission(block)
             if refused is not None:
                 if refused == "head" and not capped:
@@ -1901,7 +2139,7 @@ class WriteBack:
                 for m in order
                 if m.block_id not in picked_ids
                 and m.block_id not in self.in_flight
-                and tier.is_dirty(m)
+                and self._dirty(m)
                 and tier.is_ready(m)
             )
 
@@ -1955,7 +2193,7 @@ class WriteBack:
                 b for b in backlog[: len(backlog) - len(keep)]
                 if (b.block_id in self._held_gpu or b.block_id in self._res_members)
                 and b.block_id not in picked_ids
-                and tier.is_dirty(b) and not tier.is_ready(b)
+                and self._dirty(b) and not tier.is_ready(b)
             ]
             self.backlog = waiting + keep
 
@@ -1980,7 +2218,7 @@ class WriteBack:
                     bid in self._res_members and bid not in self.in_flight
                     and returns_to_head(block)
                     and block.ref_cnt == int(bid in self._held_gpu)
-                    and tier.is_dirty(block) and tier.is_ready(block)
+                    and self._dirty(block) and tier.is_ready(block)
                 )
 
             # Snapshot once per wait record. New reservations and re-copies
@@ -2046,7 +2284,7 @@ class WriteBack:
         def drop_credits(blocks) -> None:
             for m in blocks:
                 ident = (m.block_id, tier.generation[m.block_id])
-                if tier.is_dirty(m) and ident not in self._dropped_cr:
+                if self._dirty(m) and ident not in self._dropped_cr:
                     self._dropped_cr.add(ident)
                     c.demote_dropped_credits += 1
 
@@ -2087,7 +2325,7 @@ class WriteBack:
             for node, primary in victims():
                 if stopped:
                     break
-                if node.block_id in picked_ids or not tier.is_dirty(node):
+                if node.block_id in picked_ids or not self._dirty(node):
                     continue
                 if node.block_id in step_seen:
                     continue  # its unit was already judged this step
@@ -2103,7 +2341,7 @@ class WriteBack:
                     self._note_skip(node, "skipped_tiny")
                     for m in order:
                         ident = (m.block_id, tier.generation[m.block_id])
-                        if tier.is_dirty(m) and ident not in self._skipped:
+                        if self._dirty(m) and ident not in self._skipped:
                             self._skipped.add(ident)
                             c.demote_skipped_tiny += 1
                     continue
@@ -2198,7 +2436,7 @@ class WriteBack:
                         if m.block_id not in picked_ids
                         and m.block_id not in self.in_flight
                         and m.block_id not in self._res_members
-                        and tier.is_dirty(m)
+                        and self._dirty(m)
                     ]
                     if [m.block_id for m in again] != [m.block_id for m in fresh]:
                         self.units.protect(protected)
@@ -2283,7 +2521,7 @@ class WriteBack:
                         if b.block_id not in picked_ids
                         and b.block_id not in self.in_flight
                         and gen[b.block_id] == g
-                        and tier.is_dirty(b) and tier.is_ready(b)
+                        and self._dirty(b) and tier.is_ready(b)
                         and b.ref_cnt > 0
                         and not self.units.unit_of_block(b)
                     ][:cap]
@@ -2315,7 +2553,7 @@ class WriteBack:
                     if b.block_id not in picked_ids
                     and b.block_id not in self.in_flight
                     and gen[b.block_id] == g
-                    and tier.is_dirty(b) and tier.is_ready(b)
+                    and self._dirty(b) and tier.is_ready(b)
                 ]
                 if not members:
                     continue
@@ -2472,6 +2710,7 @@ class WriteBack:
     def row_bytes(self, value: int) -> None:
         self._check_byte_cap(self._bytes_d, int(value))
         self._row_bytes = int(value)
+        self._apply_lane_defaults()
 
     @staticmethod
     def _check_byte_cap(bytes_d: int, row_bytes: int) -> None:
@@ -2493,6 +2732,7 @@ class WriteBack:
 
     @credits_d.setter
     def credits_d(self, value: int | None) -> None:
+        self._credits_d_explicit = True
         self._credits_d = value
 
     def _d_capacity(self) -> int:
@@ -2598,6 +2838,9 @@ class WriteBack:
             ids = getattr(self, name)
             setattr(self, name, {i for i in ids if gen[i[0]] == i[1]})
         self._landed = {b: r for b, r in self._landed.items() if gen[b] == r[0]}
+        self._landed_any = {
+            b: r for b, r in self._landed_any.items() if gen[b] == r[0]
+        }
 
     def issue(self, txn_id: int, gpu_block_ids: list[int]) -> None:
         tickets, self._staged = self._staged, []
@@ -2730,6 +2973,9 @@ class WriteBack:
                 if offer is not None:
                     acked.setdefault(offer.offer_id, (offer, []))[1].append(bool(ok))
         done = self.tier.end_demote(txn.tickets, landed, front_ok)
+        # What this batch's landings published, before a later
+        # same-key landing of the batch superseded it.
+        published = self.tier.take_published()
         # An old epoch's copy (kept lane identity across reset) is no
         # lane outcome: the copy queue it was offered by was reset.
         if self.copyq is not None and txn.epoch == self.epoch:
@@ -2741,11 +2987,21 @@ class WriteBack:
             1 for t, r in zip(txn.tickets, relevant) if r and id(t) in done_ids
         )
         for t, r in zip(txn.tickets, relevant):
-            if r and id(t) in done_ids:
-                # Re-copy memo, with the keys it covered
-                self._landed[t.block.block_id] = (
-                    t.gen, self._landed_keys(t.block, t.cid), self.step
+            if id(t) in done_ids:
+                # Re-copy memo, with the keys it covered (every
+                # lane in ``_landed_any``). The keys this landing published
+                # count even when a later landing of the same batch already
+                # superseded them: three same-key twins copied two
+                # at a time otherwise each looked like a first copy again.
+                rec = (
+                    t.gen,
+                    self._landed_keys(t.block, t.cid)
+                    | (self._gpu_keys(t.block) & published.get(t.cid, set())),
+                    self.step,
                 )
+                self._landed_any[t.block.block_id] = rec
+                if r:
+                    self._landed[t.block.block_id] = rec
         c.demoted += len(done)
         c.demote_discarded += len(txn.tickets) - len(done)
         self._update_credits()
@@ -2769,7 +3025,7 @@ class WriteBack:
         self.counters.thrash_demoted += 1
 
     def unit_lost(self, blocks: Sequence["KVCacheBlock"]) -> None:
-        if any(self.tier.is_dirty(b) for b in blocks):
+        if any(self._dirty(b) for b in blocks):
             self.counters.thrash_unit_lost += 1
 
     # -- reclaim accounting --------------------------------------------------
@@ -2828,10 +3084,9 @@ class WriteBack:
         pending = self.units._dup_first_pending
         for uid in [u for u in forced if u not in pending]:
             del forced[uid]
-        tier = self.tier
         return [
             b for b in self.units.dup_first_twins(forced)
-            if b.ref_cnt == 0 and tier.is_dirty(b)
+            if b.ref_cnt == 0 and self._dirty(b)
         ]
 
     def _dup_first_hold(
@@ -2890,7 +3145,9 @@ class WriteBack:
         dfc.dup_first_draw_wait_max = max(dfc.dup_first_draw_wait_max, held[1])
         for uid in uids:
             self._df_forced.setdefault(uid)
-        self._head_need = num_new_blocks
+        if not (self.gate_running and _is_running_request(request)):
+            self._head_need = num_new_blocks
+            self._stuck.pop(rid, None)
         # The walk's window covers this draw too.
         self.demand_hint = max(self.demand_hint, num_new_blocks)
         return True
@@ -2974,7 +3231,7 @@ class WriteBack:
             if m.block_id not in picked_ids
             and m.block_id not in self.in_flight
             and m.block_id not in self._res_members
-            and tier.is_dirty(m)
+            and self._dirty(m)
         ]
         whole = False
         start = (node_units, rows, key, owned, fresh, whole)
@@ -3063,7 +3320,7 @@ class WriteBack:
         for u in node_units:
             host.update(b.block_id for b in units.host_members(u))
         gpu = sum(
-            1 for m in order if m.block_id in self.in_flight or tier.is_dirty(m)
+            1 for m in order if m.block_id in self.in_flight or self._dirty(m)
         )
         keys = list(units._keys_of(self.gpu_pool, node))
         key_parts = [
@@ -3243,20 +3500,25 @@ class WriteBack:
         return self.units.can_reserve(1, self.step)
 
     def _effective_copies(
-        self, block: "KVCacheBlock", ctx: dict | None = None, why=None
+        self, block: "KVCacheBlock", ctx: dict | None = None, why=None,
+        wait_transient: bool = False,
     ) -> list["KVCacheBlock"]:
         """The members the walker would copy when it meets ``block`` (its
         selection, without side effects): the unit's ready dirty members, or
         nothing when the unit is tiny, the walk would stop at it (credits,
         running headroom), or its rows cannot be reserved now. ``why``: a
         list that gets ``"host_full"`` when a unit-less block's copy is
-        refused for want of a row it may take (``_unitless_row_ok``)."""
+        refused for want of a row it may take (``_unitless_row_ok``).
+        ``wait_transient``: an admission gate that may wait (a WAITING /
+        PREEMPTED allocation: waiting never stalls a running request) treats
+        a unit the walker defers for a transient reason as a reason to wait,
+        as a ``gate_running`` lane does (see below)."""
         tier = self.tier
 
         def copyable(m: "KVCacheBlock") -> bool:
             return (
                 m.block_id not in self.in_flight
-                and tier.is_dirty(m)
+                and self._dirty(m)
                 and tier.is_ready(m)
             )
 
@@ -3291,11 +3553,20 @@ class WriteBack:
                     self.units.lone_victims(prev)
             if ctx is None:
                 ctx = self._gate_context()
-            if not self._store_pins_fit([block]):
-                return []
-            if ctx["budget"] <= 0:
-                # The walk stops: no credits. (A copyable victim is then
-                # admitted silently, a running miss: pre-existing.)
+            if not self._store_pins_fit([block]) or ctx["budget"] <= 0:
+                # The walk stops: the store-pin cap, or no credits. An owned
+                # victim (a unit's last GPU member) on a gate that may wait
+                # is waited for like a multi-member unit's deferral
+                # (``_start_verdict`` "credits" / "held_capped"), bounded by
+                # ESCAPE_STEPS and the idle breaker, since the draw would
+                # un-key the unit. Otherwise a copyable victim is admitted
+                # silently (a running miss: pre-existing).
+                if (
+                    not unitless
+                    and (self.gate_running or wait_transient)
+                    and (self.backlog or self.in_flight)
+                ):
+                    return copies
                 return []
             if block.ref_cnt == 0 and ctx["gpu_free"] - 1 < (
                 ctx["headroom"] + ctx.get("head_need", 0)
@@ -3312,6 +3583,15 @@ class WriteBack:
             block, order, len(copies), **ctx
         )
         if verdict is not None:
+            # A running-gated lane waits briefly for in-flight or backlog copies
+            # that will release holds and return CLEAN blocks to the queue front.
+            # Bounded by ESCAPE_STEPS and the idle breaker (_preserve_units=False).
+            if (
+                (self.gate_running or wait_transient)
+                and verdict in ("credits", "held_capped", "assembly")
+                and (self.backlog or self.in_flight)
+            ):
+                return copies
             # The walker will not start it now: not a reason to wait.
             return []
         if fresh:
@@ -3333,6 +3613,7 @@ class WriteBack:
         exclude: frozenset[int] = frozenset(),
         *,
         mirror: bool = True,
+        wait_transient: bool = False,
         refused: list[int] | None = None,
         victims: list["KVCacheBlock"] | None = None,
     ) -> int:
@@ -3375,7 +3656,9 @@ class WriteBack:
                 why: list[str] = []
                 chosen = decided[ident] = frozenset(
                     m.block_id
-                    for m in self._effective_copies(block, ctx_box[0], why)
+                    for m in self._effective_copies(
+                        block, ctx_box[0], why, wait_transient
+                    )
                 )
                 if why:
                     host_full.add(ident)
@@ -3430,9 +3713,49 @@ class WriteBack:
             # can make progress, so the record goes and the break is counted.
             self._waits.pop(rid, None)
             self.counters.gate_idle_breaks += 1
+            self._note_short(request, num_new_blocks, shortfall, held=False)
             return
-        if 0 < shortfall <= self._soon_free() and not self._escaping(rid):
+        held = 0 < shortfall <= self._soon_free() and not self._escaping(rid)
+        if held:
             self._wait(rid, num_new_blocks, scope=shortfall)
+        self._note_short(request, num_new_blocks, shortfall, held=held)
+
+    def _note_short(
+        self, request: "Request", num_new_blocks: int, shortfall: int,
+        held: bool,
+    ) -> None:
+        """The head poll's short-release history
+        (``_recopy_takes_short_head``). A poll short of free blocks that asks
+        at least the need of this request's last released short poll is
+        stuck: the release did not let it fit (a fixed need, not a plan that
+        lowers). A poll that fits and is not held forgets the history.
+
+        So is a poll that the gate holds with no shortfall (its
+        dirty victims) asking at least that need: a stuck head alternated
+        between a short poll (protected) and a held one at the pin's release
+        (not), so every other walk re-pinned the block, and the alternation
+        restarted its wait's run before the escape bound. Kept per request
+        until the walk: a later poll in the same pass (another request, a
+        running decode drawing nothing) does not clear it."""
+        if self.gate_running and _is_running_request(request):
+            return
+        rid = request.request_id
+        if shortfall <= 0 and not held:
+            self._stuck.pop(rid, None)
+            self._short_released.pop(rid, None)
+            return
+        last = self._short_released.get(rid)
+        if last is not None and num_new_blocks >= last:
+            # The allocator's floor: it refuses until the free count reaches
+            # the free blocks now plus the shortfall.
+            self._stuck[rid] = (
+                self.gpu_pool.get_num_free_blocks() + max(0, shortfall),
+                num_new_blocks,
+            )
+        else:
+            self._stuck.pop(rid, None)
+        if shortfall > 0 and not held:
+            self._short_released[rid] = num_new_blocks
 
     def admit(
         self,
@@ -3464,6 +3787,11 @@ class WriteBack:
         if df and self._dup_first_hold(request, num_new_blocks, adopted):
             return 0, True
         got = self._admit(request, num_new_blocks, shortfall, adopted)
+        if (
+            self.gpu_pool is not None
+            and 0 < num_new_blocks <= self.gpu_pool.num_gpu_blocks
+        ):
+            self._note_short(request, num_new_blocks, shortfall, held=got[1])
         if df and got[0] <= 0 and not got[1]:
             self._df_holds.pop(request.request_id, None)
             self.note_draws(num_new_blocks)
@@ -3486,7 +3814,8 @@ class WriteBack:
         # The waiting queue's head as of this admission pass: the
         # latest admission since the last walk; admission is
         # in queue order and stops at the first request that cannot go.
-        self._head_need = num_new_blocks
+        if not (self.gate_running and _is_running_request(request)):
+            self._head_need = num_new_blocks
         if self._gate_idle_for(rid):
             # Idle breaker: no wait can make progress. Release this
             # request's wait and let the allocator (and the scheduler's pin
@@ -3504,7 +3833,7 @@ class WriteBack:
             # Soon-free only for the real-shortfall test.
             if (
                 shortfall <= self._soon_free()
-                or (self._preserve_units and self.in_flight)
+                or (self._preserve_units and self._progress_in_flight())
             ) and not self._escaping(rid):
                 # A multi-batch unit may hold sources beyond this DMA batch.
                 # Completion plus the next hold sweep can satisfy the deficit;
@@ -3532,7 +3861,7 @@ class WriteBack:
         dirty = self.protected_victims(
             num_new_blocks, exclude,
             mirror=not self._preserve_units and self.can_progress(),
-            refused=refused, victims=victims,
+            refused=refused, victims=victims, wait_transient=True,
         )
         # A unit-less victim the walker refuses
         # (no row it may take) waits like any demotion wait, but only
@@ -3573,7 +3902,7 @@ class WriteBack:
         ``can_progress`` is false."""
         # Scheduler passes are not a DMA deadline. A transfer keeps its
         # sources and destinations leased until every rank has quiesced.
-        if self._preserve_units and self.in_flight:
+        if self._preserve_units and self._progress_in_flight():
             return False
         capacity = self._d_capacity()
         if capacity <= 0:
@@ -3611,7 +3940,7 @@ class WriteBack:
         self._escaped.pop(rid, None)  # a later escape is a new one
         cur = self._progress if scope is None else scope
         waited = self._waits.setdefault(rid, [0, -1, num_new_blocks, cur, 0])
-        if self._preserve_units and self.in_flight:
+        if self._preserve_units and self._progress_in_flight():
             # Do not bank a timeout during healthy async work, then spend it
             # on the first allocation after the final completion.
             waited[0], waited[3], waited[4] = 0, cur, 0
@@ -3642,6 +3971,8 @@ class WriteBack:
         self._waits.pop(rid, None)
         self._escaped.pop(rid, None)
         self._df_holds.pop(rid, None)
+        self._short_released.pop(rid, None)
+        self._stuck.pop(rid, None)
 
     # -- reset --------------------------------------------------------------
     def reset(self) -> None:
@@ -3663,12 +3994,16 @@ class WriteBack:
         self._dropped.clear()
         self._dropped_cr.clear()
         self._landed.clear()  # host keys are gone: any copy is a first one
+        self._landed_any.clear()
         self._born.clear()  # the wait records are gone too
         self._ep_start = None
         self._started.clear()
         self._cap_step = -1
         self._head_need = 0
         self._last_head_need = 0
+        self._short_released.clear()
+        self._stuck.clear()
+        self._last_stuck = {}
         self._df_holds.clear()
         self._df_forced.clear()
         self._lone_owners.clear()
@@ -3706,6 +4041,7 @@ __all__ = [
     "WriteBack",
     "WritebackCounters",
     "copy_credits",
+    "default_copy_credits_d",
     "derive_reserve",
     "escape_steps",
 ]

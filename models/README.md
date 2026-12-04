@@ -1,4 +1,4 @@
-# Model recipes for Merlin 3.0.2.3
+# Model recipes for Merlin 3.0.2.4
 
 Each directory contains a model launcher, KV-scale sidecar, checkpoint checksums,
 licences, benchmark cards and documentation. The repository root contains the
@@ -16,8 +16,9 @@ installation and build instructions are in [release/](../release/README.md).
 | [ornith1.5/](ornith1.5/README.md) | 3.0.0 | [Ornith 1.5](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) | 4× RTX 3090 (sm_86), with or without peer-to-peer | [serve.sh](ornith1.5/serve.sh) | New in 3.0.0, **tested on the reference host** (`ornith-quad-3090`); the no-P2P row `ornith-quad-3090-nop2p` is tested on a 4× RTX 3090 host without P2P. Ornith's own chat template and sampling; uniform verify on; 3 × 262K by the engine's fit (not a residency test) |
 | [hy4flash/](hy4flash/README.md) | none | [Hy4 Flash](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) | 4× RTX 3090 (sm_86), peer-to-peer; untested rows for 8× RTX 3090 and 4× or 8× 48 GB Ada | `./setup.sh --model hy4flash` (`tools/merlin/launch.py`) | New in 3.0.2.2, **testing** on four RTX 3090s (bench card 3.0.2.3), Tencent Hy License 1.0 |
 | [inkling2-mini/](inkling2-mini/README.md) | none | [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (official checkpoint, pinned revision) | 1, 2 or 4× RTX 3090 (sm_86); untested rows for 48 GB Ada | `./setup.sh --model inkling2-mini`, `merlin serve inkling2-mini` | New in 3.0.2.3, experimental, **testing** (bench cards), Apache-2.0 |
+| [qwen4-35b-a3b/](qwen4-35b-a3b/README.md) | none | [Qwen4-35B-A3B](https://huggingface.co/halt95/Qwen4-35B-A3B-W4A16-Merlin) | 4× or 2× RTX 3090 (sm_86) tested; 60 rows for 1, 2, 3, 4 and 8 cards, the rest untested | [serve.sh](qwen4-35b-a3b/serve.sh) (`./setup.sh --model qwen4-35b-a3b`) | New in 3.0.2.4: effort high by default, 8 MP images, FP8 or BF16 n-gram table; [bench card](qwen4-35b-a3b/benchmarks/2026-12-04/BENCH-CARD.md) |
 
-Recipe versions stay at 3.0.0 in Merlin 3.0.2.3 (the VERSION files are unchanged); the recipe changes are in the
+Recipe versions stay at 3.0.0 in Merlin 3.0.2.4 (the VERSION files are unchanged); the recipe changes are in the
 [changelog](../docs/CHANGELOG.md). A hardware recipe is not a claim of validation on every GPU
 with the same memory capacity. Swift-family pools of 924,993 tokens were measured on both generated launchers (2026-10-16); session-residency targets inherited from
 0.30 are not new 0.32 or 0.33 measurements.

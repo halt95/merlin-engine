@@ -22,6 +22,9 @@ class BlockTables:
     # Set by the elastic EP warmup so KV writes land in the null block.
     redirect_writes_to_null_block = False
 
+    # Groups with a ring row (see __init__); empty for a table built without one.
+    _ring_groups: frozenset[int] = frozenset()
+
     def __init__(
         self,
         block_sizes: list[int],
@@ -35,6 +38,8 @@ class BlockTables:
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
+
+        ring: list[bool] | None = None,
     ):
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
@@ -65,6 +70,30 @@ class BlockTables:
         assert len(sliding_window_reach) == self.num_kv_cache_groups
         self._sliding_window_reach = sliding_window_reach
         self.has_sliding_window_groups = any(r > 0 for r in sliding_window_reach)
+
+        # Ring groups (Inkling sconv_tail conv states) keep only the newest
+        # row-width logical columns of each request: logical column l lives at
+        # column l % width, and num_blocks still counts logical columns. Every
+        # reader of such a group (append_block_ids, the gather, the slot
+        # mapping and the Inkling2 conv lookup) indexes it modulo the width.
+        # The width must hold every column a step can touch (see
+        # SlidingWindowSpec.ring_block_table_width). An overrun fails closed:
+        # append_block_ids raises before a write clobbers a column a step can
+        # still read (when given the request's computed count), and the gather
+        # counts SITE_BT_RING_OVERRUN, an always-fatal guard site.
+        if ring is None:
+            ring = [False] * self.num_kv_cache_groups
+        assert len(ring) == self.num_kv_cache_groups
+        assert cp_size == 1 or not any(ring), "ring block tables need cp_size 1"
+        # The gather's sliding-window mask is what tells it which logical
+        # columns a step can read; without a reach it cannot check the ring.
+        assert all(
+            sliding_window_reach[i] > 0 for i, r in enumerate(ring) if r
+        ), "ring block tables need a sliding-window reach"
+        self._ring = ring
+        self._ring_groups = frozenset(i for i, r in enumerate(ring) if r)
+        # (group, req_index) ring rows appended since the last apply.
+        self._ring_appended: set[tuple[int, int]] = set()
 
         # num_kv_cache_groups x [max_num_reqs, max_num_blocks]
         self.block_tables: list[StagedWriteTensor] = []
@@ -97,6 +126,10 @@ class BlockTables:
             dtype=torch.int64,
             device=self.device,
         )
+        # Every column at or past this
+        # bound holds PAD_SLOT_ID in every group row. The buffer starts as zeros
+        # (slot 0 is a real slot), so the first step pads the whole width.
+        self._slot_pad_hw = self.max_num_batched_tokens
 
         self.init_block_table_layout_tensors()
 
@@ -124,6 +157,8 @@ class BlockTables:
         self.sliding_window_reach = torch.tensor(
             self._sliding_window_reach, dtype=torch.int32, device=self.device
         )
+
+        self.ring = torch.tensor(self._ring, dtype=torch.bool, device=self.device)
         self.input_block_table_ptrs = self._make_ptr_tensor(self.input_block_tables)
 
     def append_block_ids(
@@ -131,7 +166,22 @@ class BlockTables:
         req_index: int,
         new_block_ids: tuple[list[int], ...],
         overwrite: bool,
+
+        num_computed_tokens: int | None = None,
     ) -> None:
+
+        """Stage new block ids for a request row.
+
+        Precondition on ring groups: at most one call per req_index between two
+        apply_staged_writes (asserted below). The staged writes of one apply
+        run in parallel, and a second call on a ring row could stage columns
+        the first call already covers.
+
+        num_computed_tokens is the scheduler's count, which is never below the
+        worker's first position, so a hit here is a hit on the GPU too. With it,
+        a ring group refuses a write that would overwrite a column the step can
+        still read, before apply_staged_writes does it.
+        """
         for i in range(self.num_kv_cache_groups):
             start = self.num_blocks.np[i, req_index] if not overwrite else 0
             block_ids = new_block_ids[i]
@@ -139,6 +189,18 @@ class BlockTables:
                 block_ids = [0] * len(block_ids)
             end = start + len(block_ids)
             row_capacity = self.block_tables[i].gpu.shape[1]
+
+            if i in self._ring_groups:
+                assert (i, req_index) not in self._ring_appended, (
+                    f"two appends for request {req_index}, ring group {i}, "
+                    "before apply_staged_writes"
+                )
+                if num_computed_tokens is not None:
+                    self._check_ring_overrun(i, req_index, end, num_computed_tokens)
+                self._ring_appended.add((i, req_index))
+                self._stage_ring_write(i, req_index, start, block_ids)
+                self.num_blocks.np[i, req_index] = end
+                continue
             if end > row_capacity:
                 raise RuntimeError(
                     f"Block table write for request {req_index}, group {i} exceeds "
@@ -147,7 +209,64 @@ class BlockTables:
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
 
+
+    def _check_ring_overrun(
+        self, group: int, req_index: int, end: int, num_computed_tokens: int
+    ) -> None:
+        """Raise if a write ending at logical column `end` would overwrite a
+        column the step can still read.
+
+        The write leaves only the newest `width` logical columns; columns
+        [num_null, end) are readable (num_null as in the gather).
+        """
+        width = self.block_tables[group].gpu.shape[1]
+        reach = self._sliding_window_reach[group]
+        num_null = (
+            max(num_computed_tokens - reach, 0) // self.block_sizes[group]
+            if reach > 0
+            else 0
+        )
+        if end - width > num_null:
+            raise RuntimeError(
+                f"Ring block table overrun for request {req_index}, group "
+                f"{group}: logical columns [{num_null}, {end}) are readable "
+                f"({end - num_null} > ring width {width})"
+            )
+
+
+    def _stage_ring_write(
+        self, group: int, req_index: int, start: int, block_ids: list[int]
+    ) -> None:
+        """Stage logical columns [start, start + len(block_ids)) of a ring row.
+
+        Column l goes to l % width. The writes of one apply run in parallel, so
+        the staged ranges must not overlap: a run of at least `width` columns
+        is folded on the host into one whole-row write of its newest `width`
+        columns (the older ones would be overwritten anyway); a shorter run is
+        at most two disjoint ranges, the second one wrapping to column 0.
+        """
+        table = self.block_tables[group]
+        width = table.gpu.shape[1]
+        n = len(block_ids)
+        if n == 0:
+            return
+        end = start + n
+        if n >= width:
+            newest = list(block_ids[n - width :])
+            # newest[k] is logical column end - width + k, at (end + k) % width.
+            shift = end % width
+            table.stage_write(
+                req_index, 0, newest[width - shift :] + newest[: width - shift]
+            )
+            return
+        col = start % width
+        first = min(n, width - col)
+        table.stage_write(req_index, col, block_ids[:first])
+        if first < n:
+            table.stage_write(req_index, 0, block_ids[first:])
+
     def apply_staged_writes(self) -> None:
+        self._ring_appended.clear()
         if self.num_kv_cache_groups == 0:
             return
         if self.num_kv_cache_groups == 1:
@@ -209,9 +328,14 @@ class BlockTables:
             guard_telemetry.counter(
                 guard_telemetry.SITE_BT_GATHER, idx_mapping.device
             ),
+
+            guard_telemetry.counter(
+                guard_telemetry.SITE_BT_RING_OVERRUN, idx_mapping.device
+            ),
             num_computed_tokens,
             self.sliding_window_reach,
             self.block_sizes_tensor,
+            self.ring,
             MASK_SLIDING_WINDOW=mask_sliding_window,
             BLOCK_SIZE=1024,  # type: ignore
         )
@@ -246,8 +370,17 @@ class BlockTables:
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
         slot_mappings = self.slot_mappings if out is None else out
+        # Pad to this step's padded
+        # width plus whatever an earlier, wider step left, not the whole
+        # max_num_batched_tokens row (4096 columns x every group per decode step
+        # at chunk 4096). A caller-owned `out` keeps the full-width pad.
+        pad_end = (
+            self.slot_pad_end(num_tokens_padded)
+            if out is None
+            else slot_mappings.shape[1]
+        )
         _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
-            slot_mappings.shape[1],
+            pad_end,
             idx_mapping,
             query_start_loc,
             positions,
@@ -260,6 +393,7 @@ class BlockTables:
             self.block_sizes_tensor,
             self.slot_mapping_enabled,
             self.dcp_sharded,
+            self.ring,
             slot_mappings,
             slot_mappings.stride(0),
             self.cp_rank,
@@ -270,11 +404,33 @@ class BlockTables:
         )
         return slot_mappings[:, :num_tokens_padded]
 
+    def slot_pad_end(self, num_tokens_padded: int) -> int:
+        """Where the pad of a full rewrite of columns [0, num_tokens_padded)
+        must end so every column past num_tokens_padded is PAD afterwards: the
+        larger of the two widths (an earlier, wider step's tail is cleared once).
+        Every group row is rewritten, so the bound drops to num_tokens_padded."""
+        width = self.slot_mappings.shape[1]
+        n = min(int(num_tokens_padded), width)
+        end = max(n, self._slot_pad_hw)
+        self._slot_pad_hw = n
+        return end
+
+    def slot_pad_end_partial(self, num_tokens_padded: int) -> int:
+        """The same bound for a writer that rewrites [0, num_tokens_padded) of
+        only some group rows (the DSpark query slots): the bound never drops,
+        since the other rows keep what they hold."""
+        width = self.slot_mappings.shape[1]
+        n = min(int(num_tokens_padded), width)
+        end = max(n, self._slot_pad_hw)
+        self._slot_pad_hw = end
+        return end
+
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         # Fill the entire slot_mappings tensor, not just the first `num_tokens` entries.
         # This is because the padding logic is complex and kernels may access beyond
         # the requested range.
         self.slot_mappings.fill_(PAD_SLOT_ID)
+        self._slot_pad_hw = 0
         # NOTE(woosuk): The output may be used for CUDA graph capture.
         # Therefore, this method must return the persistent tensor
         # with the same memory address as that used during the model's forward pass,
@@ -292,9 +448,11 @@ def _gather_block_tables_kernel(
     num_blocks_stride,
     num_reqs,  # actual number of requests (for padding)
     guard_ctr,  # bounds-guard instrumentation: persistent int64[3]
+    ring_guard_ctr,  # SITE_BT_RING_OVERRUN counter
     num_computed_tokens_ptr,  # [max_num_reqs]
     sliding_window_reach_ptr,  # [num_kv_cache_groups]
     block_sizes_ptr,  # [num_kv_cache_groups]
+    ring_ptr,  # [num_kv_cache_groups] bool
     MASK_SLIDING_WINDOW: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -330,6 +488,25 @@ def _gather_block_tables_kernel(
 
     group_num_blocks_ptr = num_blocks_ptr + group_id * num_blocks_stride
     num_blocks = tl.load(group_num_blocks_ptr + req_idx)
+
+    if tl.load(ring_ptr + group_id):
+        _gather_ring_row(
+            src_block_table_ptrs,
+            group_id,
+            req_idx,
+            batch_idx,
+            stride,
+            dst_row_ptr,
+            num_blocks,
+            guard_ctr,
+            ring_guard_ctr,
+            num_computed_tokens_ptr,
+            sliding_window_reach_ptr,
+            block_sizes_ptr,
+            MASK_SLIDING_WINDOW,
+            BLOCK_SIZE,
+        )
+        return
     # A row count wider than the table would copy past the end of both rows.
     #
     # Clamp UNCONDITIONALLY and record conditionally. Doing the clamp inside
@@ -374,6 +551,67 @@ def _gather_block_tables_kernel(
 
 
 @triton.jit
+def _gather_ring_row(
+    src_block_table_ptrs,
+    group_id,
+    req_idx,
+    batch_idx,
+    width,  # the row stride, which is the ring width
+    dst_row_ptr,
+    num_blocks,  # logical columns of the request (may exceed width)
+    guard_ctr,
+    ring_guard_ctr,  # SITE_BT_RING_OVERRUN: an always-fatal site
+    num_computed_tokens_ptr,
+    sliding_window_reach_ptr,
+    block_sizes_ptr,
+    MASK_SLIDING_WINDOW: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # Ring column c holds the newest logical column l < num_blocks with
+    # l % width == c. A full-width row holds the same id at column l and the
+    # gather nulls it below num_null; ring column c is nulled when its l is.
+    if num_blocks < 0:
+        tl.atomic_add(guard_ctr, 1)
+        tl.atomic_max(guard_ctr + 1, (batch_idx).to(tl.int64) + _GUARD_BIAS)
+        tl.atomic_max(guard_ctr + 2, (num_blocks).to(tl.int64) + _GUARD_BIAS)
+    logical_end = tl.maximum(num_blocks, 0).to(tl.int64)
+    num_cols = tl.minimum(logical_end, width)
+    num_null = logical_end * 0
+    if MASK_SLIDING_WINDOW:
+        reach = tl.load(sliding_window_reach_ptr + group_id)
+        first_pos = tl.load(num_computed_tokens_ptr + req_idx)
+        block_size = tl.load(block_sizes_ptr + group_id)
+        num_null = tl.where(
+            reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0
+        ).to(tl.int64)
+        # Columns [num_null, logical_end) are readable this step: the ring
+        # must still hold every one of them.
+        if num_null < logical_end - width:
+            tl.atomic_add(ring_guard_ctr, 1)
+            tl.atomic_max(ring_guard_ctr + 1, (batch_idx).to(tl.int64) + _GUARD_BIAS)
+            tl.atomic_max(ring_guard_ctr + 2, logical_end - num_null + _GUARD_BIAS)
+    else:
+        # No mask, so no way to tell which columns are readable: only a row
+        # that never wrapped is known to be intact.
+        if logical_end > width:
+            tl.atomic_add(ring_guard_ctr, 1)
+            tl.atomic_max(ring_guard_ctr + 1, (batch_idx).to(tl.int64) + _GUARD_BIAS)
+            tl.atomic_max(ring_guard_ctr + 2, logical_end + _GUARD_BIAS)
+    src_row_ptr = (
+        _load_ptr(src_block_table_ptrs + group_id, tl.int32) + req_idx * width
+    )
+    for i in tl.range(0, num_cols, BLOCK_SIZE):
+        offset = i + tl.arange(0, BLOCK_SIZE)
+        logical = offset + (logical_end - 1 - offset) // width * width
+        block_ids = tl.load(
+            src_row_ptr + offset,
+            mask=(logical >= num_null) & (offset < num_cols),
+            other=0,
+        )
+        tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_cols)
+
+
+@triton.jit
 def _compute_slot_mappings_kernel(
     max_num_tokens,
     idx_mapping,  # [num_reqs]
@@ -386,6 +624,7 @@ def _compute_slot_mappings_kernel(
     block_sizes,  # [num_kv_cache_groups]
     slot_mapping_enabled,  # [num_kv_cache_groups]
     dcp_sharded,  # [num_kv_cache_groups]
+    ring_ptr,  # [num_kv_cache_groups] bool
     slot_mappings_ptr,  # [num_kv_cache_groups, max_num_tokens]
     slot_mappings_stride,
     cp_rank,
@@ -414,6 +653,7 @@ def _compute_slot_mappings_kernel(
     block_table_stride = tl.load(block_table_strides + group_id)
     kv_block_size = tl.load(block_sizes + group_id)
     mapping_enabled = tl.load(slot_mapping_enabled + group_id)
+    is_ring = tl.load(ring_ptr + group_id)
     if CP_SIZE != 1:
         sharded = tl.load(dcp_sharded + group_id)
 
@@ -460,6 +700,9 @@ def _compute_slot_mappings_kernel(
             is_local = ~sharded | is_local
 
         block_indices = tl.where(mapping_enabled, local_positions // kv_block_size, 0)
+
+        if is_ring:  # uniform per program: only ring groups pay for the modulo
+            block_indices = block_indices % block_table_stride
         block_offsets = local_positions % kv_block_size
         block_numbers = tl.load(
             block_table_ptr + req_state_idx * block_table_stride + block_indices,

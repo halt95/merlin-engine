@@ -1131,6 +1131,11 @@ def get_max_concurrency_for_kv_cache_config(
 
     Host groups use a separate pool; the smaller concurrency limit applies.
     """
+    # Split device pools: the smaller pool limit.
+    if kv_cache_config.merlin_pool_of_group is not None:
+        from vllm.merlin.hy4_indexpage import two_pool_concurrency
+
+        return two_pool_concurrency(vllm_config, kv_cache_config)
     num_blocks_per_request = 0
     host_blocks_per_request = 0
     shared_blocks = 0

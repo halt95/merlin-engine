@@ -39,6 +39,10 @@ from torch import nn
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.merlin.hy4_rope import (
+    rope_forward_scope,
+    share_hy4_rope_inv_freq,
+)
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -395,6 +399,9 @@ class HYV4DFlyModel(nn.Module):
                 if self.declared_ffn_width is not None
                 else config.intermediate_size
             )
+        # Alias byte-identical inv_freq
+        # buffers across DFly draft layers.
+        share_hy4_rope_inv_freq(self)
 
     @property
     def layers(self) -> HYV4DFlyLayers:
@@ -443,8 +450,11 @@ class HYV4DFlyModel(nn.Module):
             assert self.embed_tokens is not None, "DFly embedding is not bound"
             inputs_embeds = self.embed_tokens(input_ids)
         hidden, residual = inputs_embeds, None
-        for layer in self.dfly_layers:
-            hidden, residual = layer(positions, hidden, residual)
+        # Scope RoPE cos/sin reuse to one
+        # model invocation owning immutable positions.
+        with rope_forward_scope(positions):
+            for layer in self.dfly_layers:
+                hidden, residual = layer(positions, hidden, residual)
         return self.dfly_layers.final_norm(hidden + residual)
 
 

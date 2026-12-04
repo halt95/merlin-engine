@@ -1921,6 +1921,24 @@ class UnitTable:
         prev, self._lone_mode = self._lone_mode, bool(on)
         return prev
 
+    def plan_state(self) -> tuple:
+        """Everything an unsatisfied ``plan`` read besides its arguments
+        (``need_rows``, ``displace_published``, ``for_units``): the directory,
+        structure, claim and lease versions, the GPU reach, rule A and the
+        protected rows, and the host free queue's epoch (a row an owned unit
+        holds returning to the queue makes the unit evictable before
+        ``_leased_version`` catches up). Equal states answer the same
+        victims, so a plan that fell short in one is short for any need that is not smaller, until a
+        mutation moves it (a walk's own ``room`` memo, which only ever
+        shrinks what could be freed, is the user). Runs the deferred un-key
+        work first, as ``plan`` does, so its bumps are in the state."""
+        self.flush()
+        return (
+            self._dir_version, self._struct_version, self._claim_version,
+            self._leased_version, self._reach if self.dup_first else None,
+            self._lone_mode, self._protected_rows, self._queue_epoch,
+        )
+
     def protect(self, row_ids) -> frozenset[int]:
         """Set the host rows ``plan`` never frees (a unit is skipped when any
         of its EXCLUSIVE rows is protected; a protected shared row protects
@@ -4103,7 +4121,7 @@ def mount(
 
     from vllm.merlin.inkling2_kv_groups import loop_cache_alignment
 
-    alignment = loop_cache_alignment(kv_cache_config)
+    alignment = loop_cache_alignment(kv_cache_config, allow_eagle=True)
     allow_eagle_sliding = False
     if alignment is not None:
         from vllm.merlin.inkling2_sm86 import is_sm86_path
@@ -4112,6 +4130,8 @@ def mount(
             alignment = None
         elif set(group_ids) != set(range(len(kv_cache_config.kv_cache_groups))):
             raise ValueError("Inkling host tier must include every pass cache")
+        else:
+            allow_eagle_sliding = True
     # Reuse the Inkling complete-tail policy.
     if alignment is None:
         from vllm.merlin.hy4_kv_tier import restore_alignment

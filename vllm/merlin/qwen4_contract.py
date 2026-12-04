@@ -70,7 +70,7 @@ def check_prefill_lookahead(count, aligned):
 
 def check_mtp_layer_types(config, allowed):
     nested = value(config, "mtp")
-    count = value(config, "mtp_num_hidden_layers", 1)
+    count = value(config, "mtp_num_hidden_layers", value(config, "num_nextn_predict_layers", 1))  # qwen4-day1
     if value(nested, "num_hidden_layers", count) != count:
         raise ValueError("conflicting MTP module counts")
     for kinds in (value(config, "mtp_layer_types"), value(nested, "layer_types")):

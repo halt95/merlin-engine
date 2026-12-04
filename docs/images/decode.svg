@@ -1,34 +1,34 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1960" viewBox="0 0 1280 1960" role="img" aria-labelledby="ttl dsc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="2122" viewBox="0 0 1280 2122" role="img" aria-labelledby="ttl dsc">
 <title id="ttl">Decode speed at 4K, 131K and the full 262K context</title>
-<desc id="dsc">One stream, thinking on, median of 3 (ThinkingCap 2× at 262K: median of 12). Measured on Merlin 3.0.2.3 for Flash-Next, Hy4 Flash and Inkling 2 Mini, and on 3.0.2.2 for the Qwen3.8-27B and ThinkingCap four-card rows and Ornith 1.5; the other rows are the 3.0.2.1 figures, carried forward. RTX 3090s at 220 W. Flash-Next 4× 3090 (3.0.2.3): 178 at 4K, 196 at 131K, 204 at 262K; Swift1.5 4× 3090 (3.0.2.1): 180 at 4K, 185 at 131K, 182 at 262K; Swift1.5-Huihui 4× 3090 (3.0.2.1): 178 at 4K, 190 at 131K, 203 at 262K; Qwen3.8-27B 1× 3090 (3.0.2.1): 131 at 4K, 102 at 131K, 75 at 262K; Qwen3.8-27B 2× 3090 (3.0.2.1): 248 at 4K, 197 at 131K, 160 at 262K; Qwen3.8-27B 4× 3090: 315 at 4K, 296 at 131K, 267 at 262K; ThinkingCap 2× 3090 (3.0.2.1): 244 at 4K, 179 at 131K, 163 at 262K; ThinkingCap 4× 3090: 287 at 4K, 277 at 131K, 274 at 262K; Nemotron 3.5 Super VL 4× 3090 (3.0.2.1): 105 at 4K, 102 at 131K, 101 at 262K; Ornith 1.5 4× 3090: 152 at 4K, 106 at 131K, 106 at 262K; Hy4 Flash 4× 3090 (testing; thinking on at effort high, median of 3 sends, K=3): 112 at 4K, 103 at a 130K prompt (130,175 tokens), 109 at 262K; Inkling 2 Mini 1× 3090 (testing; thinking on, median of 3 sends): 198 at 4K, 144 at a 136K prompt (136,515 tokens, the deepest its one-card pool holds), no 262K row (KV pool 138,982 tokens); Inkling 2 Mini 2× 3090 (testing; same method): 294 at 4K, 205 at a 136K prompt (136,515 tokens), 137 at 262K; Inkling 2 Mini 4× 3090 (testing; same method): 367 at 4K, 283 at a 136K prompt (136,515 tokens), 193 at 262K (tok/s).</desc>
+<desc id="dsc">One stream, thinking on, median of 3 (ThinkingCap 2× at 262K: median of 12). Measured on Merlin 3.0.2.4 for Qwen4-35B-A3B (4K only, single runs), on 3.0.2.3 for Flash-Next, Hy4 Flash and Inkling 2 Mini, and on 3.0.2.2 for the Qwen3.8-27B and ThinkingCap four-card rows and Ornith 1.5; the other rows are the 3.0.2.1 figures, carried forward. RTX 3090s at 220 W. Flash-Next 4× 3090 (3.0.2.3): 178 at 4K, 196 at 131K, 204 at 262K; Swift1.5 4× 3090 (3.0.2.1): 180 at 4K, 185 at 131K, 182 at 262K; Swift1.5-Huihui 4× 3090 (3.0.2.1): 178 at 4K, 190 at 131K, 203 at 262K; Qwen3.8-27B 1× 3090 (3.0.2.1): 131 at 4K, 102 at 131K, 75 at 262K; Qwen3.8-27B 2× 3090 (3.0.2.1): 248 at 4K, 197 at 131K, 160 at 262K; Qwen3.8-27B 4× 3090: 315 at 4K, 296 at 131K, 267 at 262K; ThinkingCap 2× 3090 (3.0.2.1): 244 at 4K, 179 at 131K, 163 at 262K; ThinkingCap 4× 3090: 287 at 4K, 277 at 131K, 274 at 262K; Nemotron 3.5 Super VL 4× 3090 (3.0.2.1): 105 at 4K, 102 at 131K, 101 at 262K; Ornith 1.5 4× 3090: 152 at 4K, 106 at 131K, 106 at 262K; Hy4 Flash 4× 3090 (testing; thinking on at effort high, median of 3 sends, K=3): 112 at 4K, 103 at a 130K prompt (130,175 tokens), 109 at 262K; Inkling 2 Mini 1× 3090 (testing; thinking on, median of 3 sends): 198 at 4K, 144 at a 136K prompt (136,515 tokens, as measured on the 3.0.2.3 card), no 262K row (KV pool 164,666 tokens since 3.0.2.4); Inkling 2 Mini 2× 3090 (testing; same method): 294 at 4K, 205 at a 136K prompt (136,515 tokens), 137 at 262K; Inkling 2 Mini 4× 3090 (testing; same method): 367 at 4K, 283 at a 136K prompt (136,515 tokens), 193 at 262K; Qwen4-35B-A3B 4× 3090 (TP2×PP2; 3.0.2.4, single run, effort high, MTP on): 192.6 at 4K; Qwen4-35B-A3B 2× 3090 (TP2; 3.0.2.4, single run, same method): 178.3 at 4K; no 131K or 262K row charted for Qwen4 (tok/s).</desc>
 <defs>
 <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0a0f24"/><stop offset="0.55" stop-color="#121638"/><stop offset="1" stop-color="#1d1145"/></linearGradient>
 <radialGradient id="glow" cx="0.9" cy="0.05" r="0.5"><stop offset="0" stop-color="#5b6cff" stop-opacity="0.22"/><stop offset="1" stop-color="#5b6cff" stop-opacity="0"/></radialGradient>
-<clipPath id="card"><rect width="1280" height="1960" rx="18"/></clipPath>
+<clipPath id="card"><rect width="1280" height="2122" rx="18"/></clipPath>
 </defs>
 <style>text{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif;font-variant-numeric:tabular-nums}</style>
 <g clip-path="url(#card)">
-<rect width="1280" height="1960" fill="url(#bg)"/>
-<rect width="1280" height="1960" fill="url(#glow)"/>
+<rect width="1280" height="2122" fill="url(#bg)"/>
+<rect width="1280" height="2122" fill="url(#glow)"/>
 <text x="56" y="76" font-size="36" font-weight="700" fill="#ffffff">Decode speed at 4K, 131K and the full 262K context</text>
-<text x="56" y="114" font-size="22" fill="#9aa4bf">One stream, thinking on. 3.0.2.3: Flash-Next, Hy4, Inkling; 3.0.2.2: 27B 4×, ThinkingCap 4×, Ornith; rest 3.0.2.1.</text>
+<text x="56" y="114" font-size="22" fill="#9aa4bf">One stream, thinking on. 3.0.2.4: Qwen4; 3.0.2.3: Flash-Next, Hy4, Inkling; 3.0.2.2: 27B 4×, TCap 4×, Ornith; rest 3.0.2.1.</text>
 <rect x="56" y="142" width="20" height="20" rx="5" fill="#3f4fa8"/>
 <text x="86" y="159" font-size="20" fill="#c9d1e6">4K prompt</text>
 <rect x="222.79999999999998" y="142" width="20" height="20" rx="5" fill="#6f7fe8"/>
 <text x="252.79999999999998" y="159" font-size="20" fill="#c9d1e6">131K prompt</text>
 <rect x="401.5999999999999" y="142" width="20" height="20" rx="5" fill="#b9a4ff"/>
 <text x="431.5999999999999" y="159" font-size="20" fill="#c9d1e6">262K context (261,888 + 128)</text>
-<line x1="428.0" y1="216" x2="428.0" y2="1874" stroke="#ffffff" stroke-opacity="0.16"/>
-<text x="428.0" y="1904" font-size="18" fill="#7f88a6" text-anchor="middle">0</text>
-<line x1="611.0" y1="216" x2="611.0" y2="1874" stroke="#ffffff" stroke-opacity="0.06"/>
-<text x="611.0" y="1904" font-size="18" fill="#7f88a6" text-anchor="middle">100</text>
-<line x1="794.0" y1="216" x2="794.0" y2="1874" stroke="#ffffff" stroke-opacity="0.06"/>
-<text x="794.0" y="1904" font-size="18" fill="#7f88a6" text-anchor="middle">200</text>
-<line x1="977.0" y1="216" x2="977.0" y2="1874" stroke="#ffffff" stroke-opacity="0.06"/>
-<text x="977.0" y="1904" font-size="18" fill="#7f88a6" text-anchor="middle">300</text>
-<line x1="1160.0" y1="216" x2="1160.0" y2="1874" stroke="#ffffff" stroke-opacity="0.06"/>
-<text x="1160.0" y="1904" font-size="18" fill="#7f88a6" text-anchor="middle">400</text>
-<text x="1160.0" y="1932" font-size="18" fill="#7f88a6" text-anchor="end">tok/s</text>
+<line x1="428.0" y1="216" x2="428.0" y2="2036" stroke="#ffffff" stroke-opacity="0.16"/>
+<text x="428.0" y="2066" font-size="18" fill="#7f88a6" text-anchor="middle">0</text>
+<line x1="611.0" y1="216" x2="611.0" y2="2036" stroke="#ffffff" stroke-opacity="0.06"/>
+<text x="611.0" y="2066" font-size="18" fill="#7f88a6" text-anchor="middle">100</text>
+<line x1="794.0" y1="216" x2="794.0" y2="2036" stroke="#ffffff" stroke-opacity="0.06"/>
+<text x="794.0" y="2066" font-size="18" fill="#7f88a6" text-anchor="middle">200</text>
+<line x1="977.0" y1="216" x2="977.0" y2="2036" stroke="#ffffff" stroke-opacity="0.06"/>
+<text x="977.0" y="2066" font-size="18" fill="#7f88a6" text-anchor="middle">300</text>
+<line x1="1160.0" y1="216" x2="1160.0" y2="2036" stroke="#ffffff" stroke-opacity="0.06"/>
+<text x="1160.0" y="2066" font-size="18" fill="#7f88a6" text-anchor="middle">400</text>
+<text x="1160.0" y="2094" font-size="18" fill="#7f88a6" text-anchor="end">tok/s</text>
 <text x="56" y="236" font-size="16" font-weight="700" fill="#7f88a6" letter-spacing="1.2">FLASH-NEXT FAMILY  ·  125B MOE</text>
 <text x="56" y="303.0" font-size="23" font-weight="600" fill="#eef1fb">Flash-Next<tspan font-weight="400" fill="#7f88a6" dx="10">4× 3090</tspan></text>
 <path d="M428.0,260.0 H748.7 Q753.7,260.0 753.7,265.0 V275.0 Q753.7,280.0 748.7,280.0 H428.0 Z" fill="#3f4fa8"/>
@@ -124,7 +124,7 @@
 <path d="M428.0,1613.0 H686.5 Q691.5,1613.0 691.5,1618.0 V1628.0 Q691.5,1633.0 686.5,1633.0 H428.0 Z" fill="#6f7fe8"/>
 <text x="701.5" y="1630.0" font-size="19" font-weight="500" fill="#9aa4bf">144</text>
 <text x="747.5" y="1630.0" font-size="17" fill="#7f88a6">136K prompt</text>
-<text x="438.0" y="1655.0" font-size="19" fill="#7f88a6">no 262K on one card (KV pool 138,982 tokens)</text>
+<text x="438.0" y="1655.0" font-size="19" fill="#7f88a6">no 262K on one card (KV pool 164,666 tokens)</text>
 <text x="56" y="1729.0" font-size="23" font-weight="600" fill="#eef1fb">Inkling 2 Mini<tspan font-weight="400" fill="#7f88a6" dx="10">2× 3090 · testing</tspan></text>
 <path d="M428.0,1686.0 H961.0 Q966.0,1686.0 966.0,1691.0 V1701.0 Q966.0,1706.0 961.0,1706.0 H428.0 Z" fill="#3f4fa8"/>
 <text x="976.0" y="1703.0" font-size="19" font-weight="500" fill="#9aa4bf">294</text>
@@ -141,6 +141,17 @@
 <text x="1001.9" y="1826.0" font-size="17" fill="#7f88a6">136K prompt</text>
 <path d="M428.0,1834.0 H776.2 Q781.2,1834.0 781.2,1839.0 V1849.0 Q781.2,1854.0 776.2,1854.0 H428.0 Z" fill="#b9a4ff"/>
 <text x="791.2" y="1851.0" font-size="21" font-weight="700" fill="#ffffff">193</text>
-<text x="56" y="1932" font-size="17" fill="#7f88a6">Hy4 Flash: middle bar is a 130K prompt (130,175 tokens). Inkling 2 Mini: middle bar is a 136K prompt (136,515 tokens).</text>
+<text x="56" y="2094" font-size="17" fill="#7f88a6">Hy4 Flash: middle bar is a 130K prompt (130,175 tokens). Inkling 2 Mini: middle bar is a 136K prompt (136,515 tokens).</text>
+<line x1="56" y1="1876" x2="1224" y2="1876" stroke="#ffffff" stroke-opacity="0.08"/>
+<text x="56" y="1912" font-size="16" font-weight="700" fill="#7f88a6" letter-spacing="1.2">QWEN4-35B-A3B  ·  MOE  ·  4K ONLY</text>
+<text x="56" y="1954.0" font-size="23" font-weight="600" fill="#eef1fb">Qwen4-35B-A3B<tspan font-weight="400" fill="#7f88a6" dx="10">4× 3090</tspan></text>
+<path d="M428.0,1936.0 H825.8 Q830.8,1936.0 830.8,1941.0 V1951.0 Q830.8,1956.0 825.8,1956.0 H428.0 Z" fill="#3f4fa8"/>
+<text x="840.8" y="1953.0" font-size="19" font-weight="500" fill="#9aa4bf">192.6</text>
+<text x="906.8" y="1953.0" font-size="17" fill="#7f88a6">single run · TP2×PP2</text>
+<text x="56" y="1994.0" font-size="23" font-weight="600" fill="#eef1fb">Qwen4-35B-A3B<tspan font-weight="400" fill="#7f88a6" dx="10">2× 3090</tspan></text>
+<path d="M428.0,1976.0 H795.9 Q800.9,1976.0 800.9,1981.0 V1991.0 Q800.9,1996.0 795.9,1996.0 H428.0 Z" fill="#3f4fa8"/>
+<text x="810.9" y="1993.0" font-size="19" font-weight="500" fill="#9aa4bf">178.3</text>
+<text x="876.9" y="1993.0" font-size="17" fill="#7f88a6">single run · TP2</text>
+<text x="438.0" y="2020.0" font-size="19" fill="#7f88a6">effort high, MTP on; no 131K or 262K row charted</text>
 </g>
 </svg>

@@ -114,8 +114,9 @@ def qualification(checkpoint: str, profile: str, spec: str, factor: float) -> st
     return "\u26ab untested model/layout/drafter x YaRN factor"
 
 
-def pool_note(plan, size: int, flags: dict) -> str:
-    """Conservative pool estimate at the resolved pin, never counting host RAM."""
+def resolved_pool(plan, flags: dict) -> int:
+    """The row's KV pool in tokens at the resolved pin (the registry's replay capacity scaled to the pin), never counting
+    host RAM."""
     srv = plan.profile["serve"]
     spec = plan.caller_env.get("SPEC") or "mtp"
     dfl = srv.get("dflash2") if spec == "dflash2" else None
@@ -156,6 +157,13 @@ def pool_note(plan, size: int, flags: dict) -> str:
         pool = pool * resolved_blocks // blocks
     else:
         pool = pool * pin // reference
+    return pool
+
+
+def pool_note(plan, size: int, flags: dict) -> str:
+    """Conservative pool estimate at the resolved pin, never counting host RAM."""
+    spec = plan.caller_env.get("SPEC") or "mtp"
+    pool = resolved_pool(plan, flags)
     if size > pool:
         raise ValueError(
             f"context {size:,} does not fit the resolved KV pool (~{pool:,} "

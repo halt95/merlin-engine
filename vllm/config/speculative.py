@@ -950,11 +950,8 @@ class SpeculativeConfig:
             hf_config.model_type = flashnext_family.MTP_MODEL_TYPE
         if hf_config.model_type == flashnext_family.MTP_MODEL_TYPE:
             text_config = get_hf_text_config(hf_config)
-            n_predict = getattr(
-                text_config,
-                "mtp_num_hidden_layers",
-                getattr(text_config, "num_nextn_predict_layers", None),
-            )
+            # The drafter reads the same count
+            n_predict = flashnext_family.mtp_layer_count(text_config)
             share_mtp_indices = getattr(
                 text_config, "index_share_for_mtp_iteration", False
             )

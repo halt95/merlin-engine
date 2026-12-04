@@ -1141,8 +1141,12 @@ def rel_decode_attention(
     softmax_scale: float,
     is_local: bool,
     num_splits: int,
+    v_scale: float = 1.0,
 ) -> None:
     """Write the gated bf16 `(T, H * D)` attention output for small batches.
+
+    `softmax_scale` carries the layer's FP8 KV K scale and `v_scale` its V
+    scale (unit scale is the default).
 
     Split-KV relative attention on `_rel_verify_kernel` (see
     `plan_decode_attention`) reading the sheared relative logits. With more
@@ -1173,6 +1177,7 @@ def rel_decode_attention(
         softmax_scale,
         extent if is_local else 0,
         num_splits,
+        v_scale,
     )
 
 
@@ -1227,6 +1232,7 @@ def _decode_attention(
     softmax_scale: float,
     window: int,
     num_splits: int,
+    v_scale: float = 1.0,
 ) -> None:
     """Launch `_rel_verify_kernel` (and the combine for several splits);
     `rel_gate_sinks` None is the draft mode, `window` 0 a full layer."""
@@ -1254,6 +1260,8 @@ def _decode_attention(
         (0 if fuse_gate else num_splits, num_tokens, num_heads), dtype=torch.float32
     )
     if use_sm100_kernels():
+        # FP8 KV is not served on the Blackwell data-center kernels.
+        assert v_scale == 1.0, "calibrated FP8 KV scales need the Triton attention kernels"
         _launch_rel_verify(
             q,
             key_cache,
@@ -1291,6 +1299,7 @@ def _decode_attention(
             window=window,
             num_splits=num_splits,
             mode=MODE_GATED if fuse_gate else MODE_PARTIAL,
+            v_scale=v_scale,
         )
     if fuse_gate:
         out[num_actual_tokens:].zero_()

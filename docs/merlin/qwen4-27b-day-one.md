@@ -7,6 +7,58 @@ shows anything else, stop at that step: the remedy is code, not configuration.
 Nothing below is qualified. A profile row made from it stays `untested` until the gates in step 6 pass on the target GPUs
 and the run is recorded.
 
+## 0. Official Qwen 4 names: built in (transformers PR 51678)
+
+transformers PR 51678 ("Add qwen4", head 386593fb8c) defines Qwen 4 on the **Qwen4Exp lineage**, not the Qwen3.5 one:
+hyper-connections, GDN linear attention and QSA indexed attention on every model, PLE on MoE linear layers.
+
+- `qwen4_moe` / `qwen4_moe_text` (`Qwen4MoeForCausalLM`, `Qwen4MoeForConditionalGeneration`) is Qwen4Exp unchanged,
+  with the QSA indexer on by default (4 heads, budget 2048, ratio 4).
+- `qwen4` / `qwen4_text` (`Qwen4ForCausalLM`, `Qwen4ForConditionalGeneration`) is the same text model with a dense
+  SiLU MLP (`intermediate_size`) instead of the MoE block and no PLE (indexer 16 heads).
+- `full_attention` in `layer_types` means `indexed_attention` (the checkpoints say `full_attention`), and an unset
+  `layer_types` is linear/indexed every 4 layers.
+
+These names are built into the Flash-Next family (`vllm/flashnext_family.py` `BUILTIN_ALIASES`): the model registry
+serves them with `vllm/models/qwen4_exp`, every Flash-Next gate includes them, and their config classes
+(`vllm/transformers_utils/configs/qwen4.py`) load with the pinned transformers 5.20. Dense Qwen 4 sets
+`num_experts=0`, which selects the Qwen4Exp dense FFN path (`vllm/models/qwen4_exp/common/dense_ffn.py`,
+docs/merlin/qwen4exp-dense.md). No env alias and no `QWEN4_ROUTE` is needed; an old
+`VLLM_FLASHNEXT_FAMILY_ALIASES` entry with the same mapping is ignored, and `QWEN4_ROUTE=27b` is refused for them.
+
+`merlin serve <dir>` identifies such a checkpoint as `flash-next` (tested on Qwen 4 MoE weights on the 4 x and 2 x RTX 3090 rows, see [the Qwen4-35B-A3B page](qwen4.md); a dense Qwen 4 is untested), serves the
+checkpoint's own chat template and generation config when it ships one, and passes `--reasoning-parser qwen4
+--tool-call-parser qwen4` (the Qwen3 grammar; thinking is off for `thinking=false`, `enable_thinking=false` or
+`reasoning_effort` `off`/`none`; a call opens only on the `<tool_call>` token). The Flash-Next FP8 KV scales and
+capacity pins do not carry over: calibrate (`SCALES=`) and size with `KV_BYTES=auto`. A checkpoint without PLE layers
+skips the FP8 PLE table check. On the Flash-Next rows:
+
+- **Dense Qwen 4** drops the row's expert parallelism (`--enable-expert-parallel`; the engine refuses EP on a model
+  without MoE layers) and keeps its TP x PP shape. Dense Qwen4Exp layers are CUDA-only: ROCm refuses them at config time.
+- **MTP** only when the checkpoint has an MTP head: a declared count (`mtp_num_hidden_layers`, else
+  `num_nextn_predict_layers`; the engine plans and loads with this same count) and `mtp.*` weights in the tensor index.
+  transformers' Qwen 4 configs declare none, so such a checkpoint serves without speculative decoding (a note says so);
+  `SPEC=mtp` on it is refused.
+- **Depth:** a checkpoint whose layer count differs from the row's 48-layer PP partition gets the engine's even split
+  (`PP_PARTITION=<counts>` summing to its own layer count names another).
+- **Chat template:** a checkpoint that ships no Jinja template (a native-encoder-only one) gets Merlin's Qwen 4 template,
+  `models/flash-next/templates/qwen4-chat.jinja` (the Qwen4Exp checkpoint template plus Qwen 4's thinking switches),
+  never Froggeric's Qwen3.8 one; `USE_CKPT_TEMPLATE=0` also picks it. With the qwen4 parsers, `thinking` and
+  `reasoning_effort` `off`/`none` are settled before rendering (`enable_thinking=false`, the effort dropped), so a
+  checkpoint template whose effort list has no `off` renders them too.
+- **Setup:** `./setup.sh --model flash-next --models-dir <dir>` (and `merlin pull`) take a local official Qwen 4 folder
+  as it is: no release checksum list names it, so nothing is downloaded or hashed, and serve says it is unverified.
+- **PLE table: FP8 by default, BF16 as an opt-in.** The Flash-Next rows serve the FP8 PLE table. A Qwen 4 MoE
+  checkpoint that carries a BF16 PLE table serves with `PLE_TABLE=bf16` (host RAM about 38 GiB for the table, against
+  about 19 GiB for the FP8 default) and verifies with `merlin verify --ple bf16` against its own checksum list; without
+  the switch the launcher refuses it and says so. Setup does not convert a table
+  (`models/flash-next/make-e1-config.py` only declares a table that is already FP8 in config.json).
+
+Not ported: upstream vLLM PR 71659's native Qwen 4 renderer (`--tokenizer-mode qwen4`, the checkpoint's own Python chat
+encoder); the Jinja template above stands in for it.
+
+The rest of this page covers a Qwen-4-named checkpoint outside these names (the 27B recipe route).
+
 ## 1. Read the architecture in config.json
 
 Read `config.json` (and `generation_config.json`, `chat_template*`, `tokenizer_config.json`,
@@ -29,35 +81,31 @@ tokenizer classes named in the checkpoint. If they need a newer transformers, st
 
 The Qwen3.5-lineage names live in one table, `vllm/qwen35_family.py`. Every Merlin gate reads it: the 27B sm_86
 series patches, the Inductor reduction pin, RecoverSSM and its PP rule, the host-embed table, the GDN warm-up and the
-MTP rewrite. With no env set the table holds today's `Qwen3_5*` names plus these Qwen 4 candidates:
+MTP rewrite. With no env set the table holds today's `Qwen3_5*` names. (It used to list the Qwen 4 names as
+candidates; they are Flash-Next names now, see step 0, so the candidate list is empty.)
 
-- dense: `Qwen4ForCausalLM`, `Qwen4ForConditionalGeneration`;
-- MoE: `Qwen4MoeForCausalLM`, `Qwen4MoeForConditionalGeneration`;
-- model types: `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text`.
-
-Candidates only join the gates. The engine still has to know the class, so a new name needs an alias:
+The engine has to know the class, so a new name needs an alias:
 
 ```bash
-export MERLIN_QWEN35_ARCH_ALIASES="Qwen4ForConditionalGeneration=Qwen3_5ForConditionalGeneration,qwen4=qwen3_5"
+export MERLIN_QWEN35_ARCH_ALIASES="Qwen4_5ForConditionalGeneration=Qwen3_5ForConditionalGeneration,qwen4_5=qwen3_5"
 ```
 
 - `alias=canonical` serves the alias with the canonical class. It adds the alias to the model registry and the
   config-hook map, and loads the aliased `model_type` with the Qwen3.5 HF config class. After loading, the
-  `model_type` is renamed to the canonical one; the text config follows (`qwen4_text` becomes `qwen3_5_text`). A text
+  `model_type` is renamed to the canonical one; the text config follows (`qwen4_5_text` becomes `qwen3_5_text`). A text
   config with an alias of its own is renamed to its target even when the parent is already canonical (a `qwen3_5`
-  parent over `qwen4_text` needs `qwen4_text=qwen3_5_text`). The rename runs again after `--hf-overrides`, nested
+  parent over `qwen4_5_text` needs `qwen4_5_text=qwen3_5_text`). The rename runs again after `--hf-overrides`, nested
   `text_config` overrides included, so an override cannot bring the alias back.
 - Canonical names: `Qwen3_5ForCausalLM`, `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForCausalLM`,
   `Qwen3_5MoeForConditionalGeneration`; model types `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`.
 - A bare `Name` joins the gates only. Use it when the engine already registers the class, for example after porting an
   upstream PR.
-- `-Name` drops a default candidate. Drop a candidate if a Qwen 4 class of that name turns out not to be on the
-  Qwen3.5 lineage.
+- `-Name` drops a default candidate (there are none today).
 - Names that are all lower case are model types. Names with an upper-case letter are architectures.
 - Refused at import: an alias that already names an architecture the engine registers (model registry or
   config-hook map; `Qwen3ForCausalLM=Qwen3_5ForCausalLM` would re-point real Qwen3) or a model type HF already maps;
   the same alias with two different targets; a model-type alias whose `_text` suffix differs from its target's
-  (`qwen4_text=qwen3_5` is refused, `qwen4_text=qwen3_5_text` is right); a name both added and dropped
+  (`qwen4_5_text=qwen3_5` is refused, `qwen4_5_text=qwen3_5_text` is right); a name both added and dropped
   (`Qwen4ForCausalLM=Qwen3_5ForCausalLM,-Qwen4ForCausalLM`); `--Name`; and `qwen3_5_mtp`, the MTP rewrite's output.
 
 Flash-Next names win. A name in `VLLM_FLASHNEXT_FAMILY_ALIASES` (or a `Qwen4Exp*` name) is never a Qwen3.5 name, and
@@ -175,9 +223,9 @@ Use the proposal's `env` and `argv` for the target-only control. For a verified 
 set `USE_CKPT_TEMPLATE=1` to retain the checkpoint's template and generation settings. For a text-only QSA
 checkpoint, use `qsa_calibrate.py traffic --text-only`. Multimodal calibration includes the image requests.
 
-The dense Qwen4Exp branch reuses the existing Qwen dense MLP and the HC/GDN/attention backbone. It requires explicit
-`num_experts=0` and `intermediate_size`; EP and HC/MoE sequence parallelism are refused. This is a candidate variant,
-not evidence that an unreleased Qwen 4 checkpoint implements it. Final model names are not registered automatically.
+The dense Qwen4Exp branch (docs/merlin/qwen4exp-dense.md) reuses the Qwen dense MLP and the HC/GDN/attention
+backbone; a config with `num_experts=0` (the built-in `qwen4_text` class sets it) selects it. The official Qwen 4 names
+are registered automatically (step 0).
 
 For a new Flash-family profile registry, `base.n_layers` replaces the historical 48-layer validation default.
 A `checkpoints.NAME.n_layers` override applies only to rows naming that checkpoint. Pins and capacities still require

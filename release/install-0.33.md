@@ -1,17 +1,8 @@
 # Install Merlin on vLLM 0.33.0
 
-Use a fresh checkout of this repository and a new venv.
-
-**Quickest route: the release wheel.** From the repository root, with GCC/G++ 11 or newer (11 and 12 install with a warning, as serving is untested below 13) and uv:
-
-```bash
-curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.3/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
-```
-
-The installer checks the wheel against `release/merlin-wheel.sha256` and compiles nothing. Without `MERLIN_WHEEL` it builds the
-CUDA extensions from source and installs the checkout editable (GCC/G++ 13 or newer); it never fetches an engine
-bundle, applies an engine patch series, or installs a stock vLLM wheel. `./setup.sh` does the wheel route for you.
+Use a fresh checkout of this repository and a new venv. The installer builds the
+CUDA extensions and installs the checkout editable; it never fetches an engine
+bundle, applies an engine patch series, or installs a stock vLLM wheel.
 
 The dependency lock is complete: 223 exact pins with artifact SHA-256 hashes for
 CPython 3.13 on Linux x86_64 with glibc 2.31 or newer (llguidance 1.7.6 ships its x86_64
@@ -27,10 +18,10 @@ torch share one CUDA release (see "Why 13.0" below).
 vllm itself and flashinfer-jit-cache are excluded.
 
 Prerequisites: Linux x86_64, uv, Git (a clean checkout of this repository; a shallow clone is fine for installing and for
-building the wheel), GCC/G++ >=11 with the release wheel (11 and 12 warn),
->=13 for a source build
-(the installer checks this before installing anything; the reference host uses GCC 14) and C++20 for native ops (sm_80/86/89), Cargo/Rust, Python 3.13 development
-headers, and a CUDA 13.x NVIDIA driver (R580 or later).
+building the wheel), GCC/G++ >=11 for the release wheel (`MERLIN_WHEEL`: it compiles no native code, but serving JIT-compiles
+FlashInfer and Triton code with it; 11 and 12 are accepted with a warning, untested) and a CUDA 13.x NVIDIA driver (R580 or later).
+A source build (no `MERLIN_WHEEL`) additionally needs GCC/G++ >=13 and C++20 for the native ops (sm_80/86/89), Cargo/Rust, CMake, ninja and Python 3.13 development
+headers. The installer checks the compiler before installing anything; the reference host uses GCC 14.
 
 Reference host: NVIDIA driver 610.43.02 (reports CUDA 13.3). The release lock selects a matched CUDA 13.0 toolkit (nvcc, crt, nvvm, nvJitLink 13.0.88, cccl 13.0.85, runtime 13.0.96, the pair torch 2.14.0 cu130 ships with); the 3.0.0 release wheel (vLLM 0.32.0) was served on it by every recipe (2026-10-20); the 3.0.2 wheel was served on it on 2026-11-04 by Flash-Next, Qwen3.8-27B (1, 2 and 4 GPUs), Nemotron 3.5 Super VL and Ornith 1.5, each with a 262K request. Other CUDA 13.x drivers (R580 or later) are expected to work through CUDA minor-version compatibility, but are untested.
 The reference host reports CUDA UMD Version 13.3 in `nvidia-smi`.
@@ -71,8 +62,8 @@ The FlashInfer 0.7.2.post1 tile tooling is integrated. From the repository root,
 release wheel (about 1.5 minutes; the installer checks it against `release/merlin-wheel.sha256`):
 
 ```bash
-curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.3/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.3.9c24ea31fe-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
+curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.4/vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
 ```
 
 Without `MERLIN_WHEEL` the installer compiles the engine instead (about 1.5 hours on 8 cores):

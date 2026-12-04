@@ -5,6 +5,7 @@
 import torch
 
 from vllm.logger import init_logger
+from vllm.merlin.hy4_decode_cap import decode_token_cap, stand_down_once
 from vllm.utils.multi_stream_utils import execute_in_parallel
 
 logger = init_logger(__name__)
@@ -43,26 +44,51 @@ def capture_allows_overlap():
 
 
 class RouterDownOverlap:
-    def __init__(self, stream, events):
+    def __init__(self, stream, events, max_tokens=None):
         self.stream = stream
         self.events = events
+        # Built by the model under the engine config; the forward runs without it.
+        self.max_tokens = decode_token_cap() if max_tokens is None else max_tokens
+        self.overlapped_count = 0
 
     def accepts(self, x):
-        return (
-            x.is_cuda and x.dtype == torch.bfloat16
-            and x.shape == (4, 3072) and x.is_contiguous()
-        )
+        cap = self.max_tokens
+        reason = None
+        if not x.is_cuda:
+            reason = "not_cuda"
+        elif x.dtype != torch.bfloat16:
+            reason = "dtype"
+        elif len(x.shape) != 2:
+            reason = "ndim"
+        elif not (1 <= x.shape[0] <= cap):
+            reason = "m_out_of_range"
+        elif x.shape[1] != 3072:
+            reason = "width"
+        elif not x.is_contiguous():
+            reason = "noncontiguous"
+        if reason is not None:
+            stand_down_once(
+                logger,
+                "router_down_overlap",
+                reason,
+                f"shape={tuple(x.shape)} dtype={x.dtype} cap={cap}",
+            )
+            return False
+        return True
 
     def __call__(self, owner, x):
+        enable = capture_allows_overlap()
         gate, down = execute_in_parallel(
             lambda: owner.gate(x),
             [lambda: owner.routed_expert_down_proj(x)],
             self.events[0],
             [self.events[1]],
             [self.stream],
-            enable=capture_allows_overlap(),
+            enable=enable,
             default_first=True,
         )
+        if enable:
+            self.overlapped_count += 1
         latent = down[0][0]
         if latent.is_cuda:
             # The latent is allocated on aux and consumed by the main-stream MoE.

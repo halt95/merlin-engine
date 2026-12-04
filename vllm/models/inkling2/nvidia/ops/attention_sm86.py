@@ -69,6 +69,7 @@ def rel_attention(
     window: int,
     num_splits: int,
     mode: int,
+    v_scale: float = 1.0,
 ) -> None:
     """`attention_sm90.rel_attention` with sm8x FP8 KV load view routing.
 
@@ -93,4 +94,5 @@ def rel_attention(
         window=window,
         num_splits=num_splits,
         mode=mode,
+        v_scale=v_scale,
     )

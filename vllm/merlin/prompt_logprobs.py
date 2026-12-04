@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
     from vllm.v1.outputs import LogprobsTensors
 
 
@@ -169,6 +171,184 @@ def prompt_logprobs_chunk_size(config: VllmConfig) -> int:
     return budget.effective_chunk_size
 
 
+# Dtypes of the retained tensors: token ids int64, FP32 scores, int64 ranks. The
+# worker pins them on CUDA, and the pinned host allocator rounds each block up
+# to a power of two, so every tensor is charged at its rounded size (an upper
+# bound for unpinned memory too).
+_ID_BYTES = 8
+_SCORE_BYTES = 4
+_RANK_BYTES = 8
+# Fixed-ID scoring keeps FP32 scores plus an int64 ID copy and a bool pad copy.
+_FIXED_ID_TENSOR_BYTES = (4, 8, 1)
+
+
+def _pinned_size(nbytes: int) -> int:
+    """Bytes the pinned host allocator reserves for an ``nbytes`` tensor."""
+    return 1 << (nbytes - 1).bit_length() if nbytes > 0 else 0
+
+
+def prompt_score_host_bytes(
+    params: SamplingParams | None,
+    num_prompt_tokens: int,
+    vocab_size: int,
+    replicas: int = 1,
+) -> int:
+    """Upper bound of the host bytes one request's retained prompt scores take.
+
+    Zero for a request that does not score its prompt. It is the preallocated
+    result of every worker that scores (``replicas``: one per tensor-parallel
+    rank), each tensor at its pinned-allocator size. The engine-side tensors
+    only: the frontend's decoded copy is outside this count.
+    """
+    if params is None:
+        return 0
+    rows = max(num_prompt_tokens - 1, 0)
+    total = 0
+    if params.prompt_logprobs is not None and rows:
+        k = vocab_size if params.prompt_logprobs == -1 else params.prompt_logprobs
+        width = k + 1
+        total += _pinned_size(rows * width * _ID_BYTES)
+        total += _pinned_size(rows * width * _SCORE_BYTES)
+        total += _pinned_size(rows * _RANK_BYTES)
+    fixed_ids = params.prompt_logprob_token_ids
+    if fixed_ids is not None:
+        total += sum(
+            _pinned_size(int(fixed_ids.size) * b) for b in _FIXED_ID_TENSOR_BYTES
+        )
+    return total * max(replicas, 1)
+
+
+class HostScoreBudget:
+    """Host-byte budget for retained prompt scores (scheduler side).
+
+    A scoring request reserves its bytes when the scheduler admits it and gives
+    them back as soon as its scores have been handed to the output (or when it
+    finishes, aborts, errors, or ends a streaming turn, whichever is first). A
+    request that does not fit the remainder waits. One bigger than the whole
+    budget is admitted alone, when nothing else holds bytes. Nothing is refused.
+
+    Waiting is per scheduling pass. ``begin_pass`` clears the waiter set; within
+    the pass, the first scoring request the budget refuses holds back every
+    later scoring request the queue presents (so a large request is not
+    overtaken forever), and the refused ones are the pass's waiters. A request
+    an earlier admission gate (blocked-wait, stale output, LoRA, ...) skips
+    never reaches the budget, so it is no waiter and blocks nobody. Scoring
+    requests are therefore served in the order the queue presents them: arrival
+    order under the FCFS policy, the priority order under the priority policy.
+
+    The reservation is transactional: ``try_admit`` may take bytes before the
+    later admission gates have run, and ``settle`` returns the bytes of every
+    request those gates then kept out. The scheduler settles before it judges
+    the next request (so a request skipped by a later gate never holds bytes
+    against the ones behind it in the same pass) and again at the end of the
+    pass, so an idle request never holds any.
+    """
+
+    def __init__(self, total_bytes: int, vocab_size: int, replicas: int = 1) -> None:
+        if total_bytes <= 0:
+            raise ValueError("host score budget must be positive")
+        self.total_bytes = total_bytes
+        self.vocab_size = vocab_size
+        self.replicas = replicas
+        self.held_bytes = 0
+        self._held: dict[str, int] = {}
+        self._delivered: set[str] = set()
+        self._tentative: set[str] = set()
+        # Requests the budget refused in the current pass: request id -> bytes.
+        self._waiting: dict[str, int] = {}
+        self._blocked = False
+        self._announced: set[str] = set()
+
+    @property
+    def num_waiting(self) -> int:
+        return len(self._waiting)
+
+    def is_waiting(self, request_id: str) -> bool:
+        return request_id in self._waiting
+
+    def holds(self, request_id: str) -> bool:
+        return request_id in self._held
+
+    def begin_pass(self) -> None:
+        """Start of an admission pass: nobody is waiting on the budget yet."""
+        self._waiting.clear()
+        self._blocked = False
+
+    def _need(self, request: Request) -> int:
+        return prompt_score_host_bytes(
+            request.sampling_params,
+            request.num_prompt_tokens,
+            self.vocab_size,
+            self.replicas,
+        )
+
+    def try_admit(self, request: Request) -> bool:
+        """Whether ``request`` may be scheduled now; reserves on the first yes."""
+        request_id = request.request_id
+        if request_id in self._held or request_id in self._delivered:
+            return True
+        need = self._need(request)
+        if need <= 0:
+            return True
+        fits = self.held_bytes == 0 or self.held_bytes + need <= self.total_bytes
+        if self._blocked or not fits:
+            if request_id not in self._announced:
+                self._announced.add(request_id)
+                logger.info(
+                    "Prompt-scoring request %s waits for host score budget: needs "
+                    "%d bytes, %d of %d held.",
+                    request_id,
+                    need,
+                    self.held_bytes,
+                    self.total_bytes,
+                )
+            self._blocked = True
+            self._waiting[request_id] = need
+            return False
+        self._held[request_id] = need
+        self._tentative.add(request_id)
+        self.held_bytes += need
+        return True
+
+    def settle(self, is_scheduled: Callable[[str], bool]) -> None:
+        """Return the bytes of every request reserved since the last settle that
+        the later gates did not schedule. Reservations held from before (earlier
+        iterations or passes) are never touched."""
+        for request_id in list(self._tentative):
+            if not is_scheduled(request_id):
+                self.release(request_id)
+        self._tentative.clear()
+
+    def mark_delivered(self, request_id: str) -> None:
+        """The request's scores were handed to the output: give the bytes back.
+        Later admissions of the same request (after preemption) take none."""
+        if request_id in self._held:
+            self.held_bytes -= self._held.pop(request_id)
+            self._tentative.discard(request_id)
+            self._delivered.add(request_id)
+
+    def release(self, request_id: str) -> None:
+        """Forget the request entirely (finish, abort, error, end of turn);
+        safe to call any number of times."""
+        self._waiting.pop(request_id, None)
+        self._announced.discard(request_id)
+        self._tentative.discard(request_id)
+        self._delivered.discard(request_id)
+        self.held_bytes -= self._held.pop(request_id, 0)
+
+
+def host_score_budget_from_config(config: VllmConfig) -> HostScoreBudget | None:
+    """The scheduler's host score budget, or ``None`` when it is off (0)."""
+    mib = envs.VLLM_MERLIN_PROMPT_LOGPROBS_HOST_BUDGET_MIB
+    if mib <= 0 or config.model_config.runner_type != "generate":
+        return None
+    return HostScoreBudget(
+        mib * 1024**2,
+        config.model_config.get_vocab_size(),
+        config.parallel_config.tensor_parallel_size,
+    )
+
+
 def prompt_logprobs_to_host(
     logprobs: LogprobsTensors, *, pin_memory: bool = False
 ) -> LogprobsTensors:
@@ -197,13 +377,103 @@ def prompt_logprobs_to_host(
     )
 
 
+class PromptScoreBuffer:
+    """One preallocated host result for a chunked prompt's retained scores.
+
+    Each partial is copied straight into the next rows, so no second buffer
+    holds the whole result when the prompt finishes. A partial that does not
+    fit (more rows than planned, another width or dtype) is copied standalone
+    and the buffer stops joining: ``result()`` is then ``None`` and the caller
+    concatenates the partials as before.
+    """
+
+    __slots__ = ("capacity", "filled", "token_ids", "scores", "ranks", "_joins")
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.filled = 0
+        self.token_ids: torch.Tensor | None = None
+        self.scores: torch.Tensor | None = None
+        self.ranks: torch.Tensor | None = None
+        self._joins = capacity > 0
+
+    def append(
+        self, logprobs: LogprobsTensors, *, pin_memory: bool = False
+    ) -> LogprobsTensors:
+        """Start the non-blocking copies of one slice; return its host rows."""
+        import torch
+
+        from vllm.v1.outputs import LogprobsTensors
+
+        rows = logprobs.logprobs.shape[0]
+        if self._joins and self.token_ids is None:
+            pin = pin_memory and logprobs.logprobs.device.type == "cuda"
+            width = logprobs.logprobs.shape[1]
+            self.token_ids = torch.empty(
+                (self.capacity, width),
+                dtype=logprobs.logprob_token_ids.dtype,
+                pin_memory=pin,
+            )
+            self.scores = torch.empty(
+                (self.capacity, width), dtype=logprobs.logprobs.dtype, pin_memory=pin
+            )
+            self.ranks = torch.empty(
+                (self.capacity,),
+                dtype=logprobs.selected_token_ranks.dtype,
+                pin_memory=pin,
+            )
+        if (
+            not self._joins
+            or self.token_ids is None
+            or self.scores is None
+            or self.ranks is None
+            or self.filled + rows > self.capacity
+            or logprobs.logprobs.shape[1] != self.scores.shape[1]
+            or logprobs.logprobs.dtype != self.scores.dtype
+            or logprobs.logprob_token_ids.dtype != self.token_ids.dtype
+            or logprobs.selected_token_ranks.dtype != self.ranks.dtype
+        ):
+            self._joins = False
+            return prompt_logprobs_to_host(logprobs, pin_memory=pin_memory)
+        window = slice(self.filled, self.filled + rows)
+        self.token_ids[window].copy_(
+            logprobs.logprob_token_ids.contiguous(), non_blocking=True
+        )
+        self.scores[window].copy_(logprobs.logprobs.contiguous(), non_blocking=True)
+        self.ranks[window].copy_(
+            logprobs.selected_token_ranks.contiguous(), non_blocking=True
+        )
+        self.filled += rows
+        return LogprobsTensors(
+            self.token_ids[window], self.scores[window], self.ranks[window]
+        )
+
+    def result(self) -> LogprobsTensors | None:
+        """The joined host rows, or ``None`` if any partial did not join."""
+        from vllm.v1.outputs import LogprobsTensors
+
+        if not self._joins or self.token_ids is None:
+            return None
+        assert self.scores is not None and self.ranks is not None
+        rows = slice(0, self.filled)
+        return LogprobsTensors(
+            self.token_ids[rows], self.scores[rows], self.ranks[rows]
+        )
+
+
 class PendingPromptLogprobs:
     """Host partials of a finished prompt whose copies may still be in flight."""
 
-    __slots__ = ("partials",)
+    __slots__ = ("partials", "joined")
 
-    def __init__(self, partials: list[LogprobsTensors]) -> None:
+    def __init__(
+        self,
+        partials: list[LogprobsTensors],
+        joined: LogprobsTensors | None = None,
+    ) -> None:
         self.partials = tuple(partials)
+        # The partials as one preallocated buffer, when they were written into one.
+        self.joined = joined
 
     def to_cpu_nonblocking(self) -> PendingPromptLogprobs:
         return self
@@ -211,6 +481,8 @@ class PendingPromptLogprobs:
     def resolve(self) -> LogprobsTensors:
         from vllm.v1.outputs import LogprobsTensors
 
+        if self.joined is not None:
+            return self.joined
         return LogprobsTensors.cat(self.partials)
 
 

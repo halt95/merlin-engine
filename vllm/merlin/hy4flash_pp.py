@@ -202,6 +202,11 @@ def verify_and_update_hy4flash_config(vllm_config: Any) -> None:
     text = model_config.hf_text_config
     if getattr(text, "model_type", None) != "hy_v4_flash":
         return
+    # Two KV pools: refuse what they do not route.
+    from vllm.merlin import hy4_indexpage
+
+    if hy4_indexpage.enabled():
+        hy4_indexpage.check_supported(vllm_config)
     vllm_config.attention_config.sparse_mla_force_mqa = True
     pp = vllm_config.parallel_config.pipeline_parallel_size
     if pp > 1:

@@ -12,57 +12,67 @@ path (``vllm/v1/attention/ops/dcp.py``):
   ``group.reduce_scatter(out, dim=1)`` (a movedim copy, NCCL ReduceScatter and a
   second movedim copy).
 
-With the switch on, the two all-gathers and the reduce-scatter become pushes
-into fixed peer buffers (CUDA IPC, PCIe P2P), the pattern of FlashInfer's
-``pcie_ipc`` ``ipc_tp2_remote_push_kernel``: each rank writes its share straight
-into its peer's memory, publishes a per-CTA epoch flag, and waits for the
-peer's flag. Everything else is the stock code, called as is:
-``mask_dcp_empty_shards_`` and ``correct_attn_out`` (same kernel, same inputs).
+With the switch on, the query gather and the out/LSE combine run as direct P2P
+pushes into fixed peer buffers (CUDA IPC, PCIe P2P), following the pattern of
+FlashInfer's ``pcie_ipc`` ``ipc_tp2_remote_push_kernel``: each rank writes its
+share straight into its peer's memory, publishes a per-CTA epoch flag, and
+waits for the peer's flag.
+
+For the combine (``Hy4DcpIpcWorkspace.combine``), a single fused Triton kernel
+(``_hy4_ipc_combine_kernel``) replaces the three-phase chain
+(``mask_dcp_empty_shards_`` + ``KIND_LSE`` gather + ``correct_attn_out`` +
+``KIND_OUT`` reduce-scatter):
+
+* Each rank only pushes its peer's owned head-half (``[B, Hl, D]`` BF16 partial
+  and ``[B, Hl]`` FP32 masked LSE) into double-buffered peer slots indexed by
+  ``epoch & 1``, cutting one PCIe P2P spin barrier per sparse/DFly layer,
+  avoiding the full ``[B, 2*Hl, D]`` HBM round-trip and ``vlse`` allocation of
+  ``correct_attn_out``, and fusing the empty-shard row mask.
+* Double-buffering (``COMBINE_SLOTS = 2``) guarantees WAR safety even when
+  ``combine`` (or ``reduce_heads``) is invoked back-to-back with no intervening
+  ``gather_query`` barrier: rank r cannot start epoch ``e + 2`` (reusing slot
+  ``e & 1``) until it acquires the peer's epoch ``e + 1`` release, which only
+  executes after the peer finished all epoch ``e`` reads of slot ``e & 1``.
 
 Bit-identical to stock by construction, for DCP world size 2 only:
 
-* the two gathers are byte copies into the same layout the NCCL gather
-  produces (query ``[B, 2*Hl, Dq]`` with rank r's heads at ``r*Hl``; LSE
-  ``[2, B, H]`` rank-major);
-* the correction is the stock kernel on the stock layout;
-* the reduce-scatter of two ranks is one addition per element. NCCL's BF16 sum
-  is ``__hadd`` (``fma.rn.bf16 a, 1, b`` on sm_80+): the correctly rounded
-  ``a + b``. Here each output is ``cvt.rn.bf16(add.rn.f32(a, b))``: an FP32
-  sum of two BF16 values rounded once more to BF16 is the correctly rounded BF16
-  sum (FP32 has more than 2p+2 bits for BF16's p = 8, so the double rounding
-  is innocuous, subnormals included: both formats share the exponent range and
-  ``add.rn.f32`` is written out so nothing flushes). Addition is commutative, so
-  which rank's half comes first does not matter. World size 4 would make the
-  summation order NCCL's ring order: not handled, stock.
+* the query gather is a byte copy into the same layout the NCCL gather produces
+  (``[B, 2*Hl, Dq]`` with rank r's heads at ``r*Hl``);
+* the fused combine computes the exact FP32 LSE normalization, sanitization,
+  zero-factor masking, and BF16 rounding of ``CorrectAttnCPOutKernel`` for both
+  ranks' contributions to each owned head, then adds them with
+  ``cvt.rn.bf16(add.rn.f32(a, b))``: an FP32 sum of two BF16 values rounded
+  once more to BF16 is the correctly rounded BF16 sum (FP32 has more than
+  2p+2 bits for BF16's p = 8, so double rounding is innocuous, subnormals
+  included: both formats share the exponent range and ``add.rn.f32`` is written
+  out so nothing flushes). Addition is commutative, so rank order does not
+  matter. World size 4 would make the summation order NCCL's ring order: not
+  handled, stock.
 
 Publication contract:
 
-1. One IPC buffer per rank per layout (flags | LSE gather | output receive |
-   query gather), zeroed before the handles are exchanged.
+1. One IPC buffer per rank per layout (flags | LSE slots | double-buffered
+   output receive slots | query gather), zeroed before the handles are
+   exchanged.
 2. A kernel of kind k runs a fixed grid of CTAs. CTA c reads
    ``e = epoch[k, c] + 1`` (local device memory; a trap below ``MAX_EPOCH``
    guards the signed range), writes its fixed chunk of the payload to the peer
    with ordinary stores, ``bar.sync``, then ``st.release.sys`` e into the
    peer's flag ``(k, c, my_rank)``; it then spins with ``ld.acquire.sys`` until
-   its own flag ``(k, c, peer)`` is >= e, reads (OUT only) the peer's chunk c,
-   and stores ``epoch[k, c] = e``. The release/acquire pair orders the payload:
-   no claim rests on single-copy atomicity of a data word. The chunk of CTA c is
-   the same element set on both ranks (same shapes), so a CTA only ever reads
-   what the matching peer CTA wrote. (Flag-in-data was tried
-   for the LSE and dropped: Triton's ``tl.store`` is a weak ``st.global``, so
-   the payload-plus-tag word has no single-copy atomicity guarantee against the
-   polling reader.)
+   its own flag ``(k, c, peer)`` is >= e, reads (OUT / combine) the peer's
+   chunk c with ``.cg`` cache bypass, and stores ``epoch[k, c] = e``. The
+   release/acquire pair orders the payload: no claim rests on single-copy
+   atomicity of a data word. The chunk of CTA c is the same element set on both
+   ranks (same shapes), so a CTA only ever reads what the matching peer CTA
+   wrote.
 3. Epochs live in device memory and only the kernels advance them: a CUDA graph
    replay and an eager call advance the same counter, no host value is baked
    into a graph, and no host sync is needed.
-4. Buffer reuse: the next write into a peer slot of kind k happens only after
-   the peer finished reading it, because every Q push is followed by the same
-   layer's LSE and OUT exchanges, each of which waits for a flag the peer sets
-   after its stream finished the reads (attention reads Q before LSE is
-   pushed; the correction reads LSE before OUT is pushed; OUT is read inside its
-   own kernel before the next layer's LSE push). The stock NCCL fallback keeps
-   the same ordering (an NCCL collective also needs the peer's stream past the
-   read). ``tests/merlin_cpu/test_hy4_dcp_ipc.py`` model-checks this. A gather
+4. Buffer reuse: every Q push is followed by the same layer's combine (or stock
+   NCCL fallback), which waits for a flag the peer sets after attention finished
+   reading Q; and combine/reduce-scatter alternate between two disjoint slots
+   (``slot = e & 1``) so even back-to-back combines never overwrite unread peer
+   data. ``tests/merlin_cpu/test_hy4_dcp_ipc.py`` model-checks this. A gather
    with no such chain around it (the S3b indexer candidates) carries its own
    consumption acknowledgement instead (``_hy4_ipc_gather_staged_kernel``).
 5. Both ranks take the same branch on every call: the choice depends only on
@@ -80,6 +90,7 @@ callables: the token cap is the decode workspace size
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -100,6 +111,12 @@ NUM_KINDS = 3
 MAX_CTAS = 16
 CTAS = {KIND_Q: 16, KIND_LSE: 1, KIND_OUT: 16}
 BLOCKS = {KIND_Q: 1024, KIND_LSE: 512, KIND_OUT: 1024}
+COMBINE_SLOTS = 2
+COMBINE_BLOCK_D = 512
+COMBINE_SEARCH_SMALL_MAX = 127
+COMBINE_SEARCH_SMALL_STEPS = 7
+COMBINE_SEARCH_LARGE_MAX = 131_071
+COMBINE_SEARCH_LARGE_STEPS = 17
 NUM_WARPS = 4
 ALIGN = 256
 MAX_SPINS = 1 << 30
@@ -125,12 +142,21 @@ def _round_up(x: int, a: int = ALIGN) -> int:
     return -(-x // a) * a
 
 
+def _next_power_of_2(n: int) -> int:
+    """Plain-Python power-of-two helper (safe under CPU TritonPlaceholder)."""
+    return 1 << (max(1, int(n)) - 1).bit_length()
+
+
 @dataclass(frozen=True)
 class Hy4IpcLayout:
     """Byte layout of one rank's IPC buffer (the same on every rank).
 
     ``q_heads``: local query heads (Hl); ``q_dim``: MQA query width (576);
     ``out_dim``: latent output width (512). Gathered heads are ``WORLD * q_heads``.
+    The output receive region holds ``COMBINE_SLOTS`` (2) aligned slots for
+    double-buffered single-push combine (and ``reduce_heads``); ``lse_bytes``
+    likewise holds at least ``COMBINE_SLOTS`` aligned peer-LSE slots as well as
+    the full ``[2, max_tokens, heads]`` view for direct ``gather_lse`` callers.
     """
 
     max_tokens: int
@@ -163,16 +189,27 @@ class Hy4IpcLayout:
         return self.flags_off + self.flags_bytes
 
     @property
+    def lse_slot_bytes(self) -> int:
+        return _round_up(self.max_tokens * self.q_heads * 4)
+
+    @property
     def lse_bytes(self) -> int:
-        return _round_up(self.world * self.max_tokens * self.heads * 4)
+        return max(
+            _round_up(self.world * self.max_tokens * self.heads * 4),
+            COMBINE_SLOTS * self.lse_slot_bytes,
+        )
 
     @property
     def out_off(self) -> int:
         return self.lse_off + self.lse_bytes
 
     @property
-    def out_bytes(self) -> int:
+    def out_slot_bytes(self) -> int:
         return _round_up(self.max_tokens * self.q_heads * self.out_dim * 2)
+
+    @property
+    def out_bytes(self) -> int:
+        return COMBINE_SLOTS * self.out_slot_bytes
 
     @property
     def q_off(self) -> int:
@@ -205,6 +242,42 @@ def cta_starts(n_elems: int, num_ctas: int, block: int, cta: int) -> list[int]:
 def row_aligned(width: int, block: int) -> bool:
     """Every block of a ``[rows, width]`` payload lies inside one row."""
     return width % block == 0
+
+
+def combine_row_partition(num_rows: int, num_ctas: int, cta: int) -> list[int]:
+    """Head-rows ``(b, hl)`` owned by CTA ``cta`` in ``_hy4_ipc_combine_kernel``."""
+    return list(range(cta, num_rows, num_ctas))
+
+
+def combine_search_steps(num_seqs: int) -> int | None:
+    """Fixed binary-search step count for fused empty-shard masking, or None
+    when ``num_seqs`` exceeds the supported cap (caller falls back to
+    ``mask_dcp_empty_shards_``)."""
+    if num_seqs < 1:
+        return 0
+    if num_seqs <= COMBINE_SEARCH_SMALL_MAX:
+        return COMBINE_SEARCH_SMALL_STEPS
+    if num_seqs <= COMBINE_SEARCH_LARGE_MAX:
+        return COMBINE_SEARCH_LARGE_STEPS
+    return None
+
+
+def combine_warmup_cases(max_num_seqs: int = 0) -> tuple[tuple[bool, bool, int], ...]:
+    """``(HAS_MASK, EMPTY_SEQS, SEARCH_STEPS)`` variants reachable at serving.
+
+    Because ``num_tokens``, ``num_seqs``, ``own_h0``, ``peer_h0``, ``my_slot``,
+    and ``peer_slot`` are in ``do_not_specialize``, one compiled binary per
+    mask-mode constexpr tuple covers every decode/short-prefill batch size and
+    both DCP ranks.
+    """
+    cases: list[tuple[bool, bool, int]] = [
+        (True, False, COMBINE_SEARCH_SMALL_STEPS),
+        (False, False, 0),
+        (False, True, 0),
+    ]
+    if max_num_seqs > COMBINE_SEARCH_SMALL_MAX:
+        cases.append((True, False, COMBINE_SEARCH_LARGE_STEPS))
+    return tuple(cases)
 
 
 def static_reason(
@@ -447,6 +520,34 @@ def _wait(local_flag_addr, slot, pid, target, WORLD_C: tl.constexpr,
 
 
 @triton.jit
+def _is_empty_shard_row(
+    b,
+    seq_lens_ptr,
+    qsl_ptr,
+    num_seqs,
+    SEARCH_STEPS: tl.constexpr,
+):
+    """Branchless fixed-step match for ``mask_dcp_empty_shards_`` on row ``b``
+    (requires ``num_seqs >= 1`` and ``SEARCH_STEPS`` covering ``num_seqs``)."""
+    b64 = tl.full((), 0, tl.int64) + b
+    total_toks = tl.load(qsl_ptr + num_seqs).to(tl.int64)
+    lo = tl.full((), 0, tl.int32)
+    hi = tl.full((), 0, tl.int32) + num_seqs
+    last = hi - 1
+    for _ in tl.static_range(SEARCH_STEPS):
+        active = lo < hi
+        mid = tl.minimum((lo + hi) // 2, last)
+        val = tl.load(qsl_ptr + 1 + mid).to(tl.int64)
+        go_right = active & (val <= b64)
+        go_left = active & (val > b64)
+        lo = tl.where(go_right, mid + 1, lo)
+        hi = tl.where(go_left, mid, hi)
+    seq_idx = tl.minimum(lo, last)
+    seq_len = tl.load(seq_lens_ptr + seq_idx).to(tl.int64)
+    return (b64 >= total_toks) | (seq_len == 0)
+
+
+@triton.jit
 def _hy4_ipc_gather_kernel(
     src_ptr,
     dst_ptr,
@@ -503,6 +604,7 @@ def _hy4_ipc_reduce_kernel(
     src_row_stride,
     own_off,
     peer_off,
+    out_slot_elems,
     my_slot,
     peer_slot,
     NUM_CTAS: tl.constexpr,
@@ -513,10 +615,12 @@ def _hy4_ipc_reduce_kernel(
     MAX_EPOCH_C: tl.constexpr,
 ):
     """Reduce-scatter of two ranks over heads: push the peer's head half of the
-    corrected output into the peer's receive buffer, then own half + received
-    half (one correctly rounded BF16 addition) into ``res``."""
+    corrected output into the peer's double-buffered receive slot (``e & 1``),
+    then own half + received half (one correctly rounded BF16 addition) into
+    ``res``."""
     pid = tl.program_id(0)
     e = _next_epoch(epoch_ptr, pid, MAX_EPOCH_C)
+    slot_off = (e & 1) * out_slot_elems
     lanes = tl.arange(0, BLOCK)
     for start in range(pid * BLOCK, n_elems, NUM_CTAS * BLOCK):
         idx = start + lanes
@@ -528,7 +632,7 @@ def _hy4_ipc_reduce_kernel(
             row = idx // width
             src = row * src_row_stride + (idx - row * width)
         vals = tl.load(out_ptr + src + peer_off, mask=mask)
-        tl.store(peer_recv_ptr + idx, vals, mask=mask)
+        tl.store(peer_recv_ptr + slot_off + idx, vals, mask=mask)
     _release(peer_flag_addr, my_slot, pid, e, WORLD_C)
     _wait(local_flag_addr, peer_slot, pid, e, WORLD_C, MAX_SPINS_C)
     for start in range(pid * BLOCK, n_elems, NUM_CTAS * BLOCK):
@@ -541,9 +645,192 @@ def _hy4_ipc_reduce_kernel(
             row = idx // width
             src = row * src_row_stride + (idx - row * width)
         own = tl.load(out_ptr + src + own_off, mask=mask).to(tl.float32)
-        got = tl.load(recv_ptr + idx, mask=mask, cache_modifier=".cg").to(tl.float32)
+        got = tl.load(
+            recv_ptr + slot_off + idx, mask=mask, cache_modifier=".cg"
+        ).to(tl.float32)
         tl.store(res_ptr + idx, _add_rn_f32(own, got).to(res_ptr.dtype.element_ty),
                  mask=mask)
+    tl.store(epoch_ptr + pid, e)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "num_seqs",
+        "own_h0",
+        "peer_h0",
+        "my_slot",
+        "peer_slot",
+    ]
+)
+def _hy4_ipc_combine_kernel(
+    out_ptr,
+    lse_ptr,
+    out_recv_ptr,
+    peer_out_recv_ptr,
+    lse_recv_ptr,
+    peer_lse_recv_ptr,
+    res_ptr,
+    epoch_ptr,
+    local_flag_addr,
+    peer_flag_addr,
+    seq_lens_ptr,
+    qsl_ptr,
+    num_tokens,
+    num_seqs,
+    q_heads,
+    own_h0,
+    peer_h0,
+    out_slot_elems,
+    lse_slot_elems,
+    my_slot,
+    peer_slot,
+    NUM_CTAS: tl.constexpr,
+    OUT_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    IS_BASE_E: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    EMPTY_SEQS: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr,
+    WORLD_C: tl.constexpr,
+    MAX_SPINS_C: tl.constexpr,
+    MAX_EPOCH_C: tl.constexpr,
+):
+    """Single-push DCP2 combine: push peer's owned head-half (BF16 partial +
+    masked FP32 LSE) into peer's double-buffered slot (``e & 1``), synchronize
+    once per CTA, then apply the exact ``CorrectAttnCPOutKernel`` FP32 LSE
+    normalization + BF16 rounding and ``_add_rn_f32`` BF16 sum into ``res``."""
+    pid = tl.program_id(0)
+    e = _next_epoch(epoch_ptr, pid, MAX_EPOCH_C)
+    slot = e & 1
+    out_slot_off = slot * out_slot_elems
+    lse_slot_off = slot * lse_slot_elems
+    heads = q_heads * WORLD_C
+    num_rows = num_tokens * q_heads
+
+    # Phase 1: push peer's head half (output + masked LSE) into peer's slot.
+    for row_idx in range(pid, num_rows, NUM_CTAS):
+        b = row_idx // q_heads
+        hl = row_idx - b * q_heads
+        row64 = tl.full((), 0, tl.int64) + row_idx
+        b64 = tl.full((), 0, tl.int64) + b
+        hl64 = tl.full((), 0, tl.int64) + hl
+        peer_h = b64 * heads + peer_h0 + hl64
+        peer_lse = tl.load(lse_ptr + peer_h).to(tl.float32)
+        if EMPTY_SEQS:
+            peer_lse = tl.full((), float("-inf"), tl.float32)
+        elif HAS_MASK:
+            is_empty = _is_empty_shard_row(
+                b, seq_lens_ptr, qsl_ptr, num_seqs, SEARCH_STEPS
+            )
+            peer_lse = tl.where(is_empty, float("-inf"), peer_lse)
+        tl.store(peer_lse_recv_ptr + lse_slot_off + row64, peer_lse)
+
+        src_base = peer_h * OUT_DIM
+        dst_base = out_slot_off + row64 * OUT_DIM
+        for d_base in tl.static_range(0, OUT_DIM, BLOCK_D):
+            d_offs = d_base + tl.arange(0, BLOCK_D)
+            if OUT_DIM % BLOCK_D == 0:
+                vals = tl.load(out_ptr + src_base + d_offs)
+                tl.store(peer_out_recv_ptr + dst_base + d_offs, vals)
+            else:
+                d_mask = d_offs < OUT_DIM
+                vals = tl.load(out_ptr + src_base + d_offs, mask=d_mask)
+                tl.store(peer_out_recv_ptr + dst_base + d_offs, vals, mask=d_mask)
+
+    _release(peer_flag_addr, my_slot, pid, e, WORLD_C)
+    _wait(local_flag_addr, peer_slot, pid, e, WORLD_C, MAX_SPINS_C)
+
+    # Phase 2: exact CorrectAttnCPOutKernel FP32 LSE weighting + BF16 sum.
+    for row_idx in range(pid, num_rows, NUM_CTAS):
+        b = row_idx // q_heads
+        hl = row_idx - b * q_heads
+        row64 = tl.full((), 0, tl.int64) + row_idx
+        b64 = tl.full((), 0, tl.int64) + b
+        hl64 = tl.full((), 0, tl.int64) + hl
+        own_h = b64 * heads + own_h0 + hl64
+        lse_own_raw = tl.load(lse_ptr + own_h).to(tl.float32)
+        if EMPTY_SEQS:
+            lse_own_raw = tl.full((), float("-inf"), tl.float32)
+        elif HAS_MASK:
+            is_empty = _is_empty_shard_row(
+                b, seq_lens_ptr, qsl_ptr, num_seqs, SEARCH_STEPS
+            )
+            lse_own_raw = tl.where(is_empty, float("-inf"), lse_own_raw)
+        lse_peer_raw = tl.load(
+            lse_recv_ptr + lse_slot_off + row64, cache_modifier=".cg"
+        ).to(tl.float32)
+
+        l0 = tl.where(
+            (lse_own_raw != lse_own_raw) | (lse_own_raw == float("inf")),
+            float("-inf"),
+            lse_own_raw,
+        )
+        l1 = tl.where(
+            (lse_peer_raw != lse_peer_raw) | (lse_peer_raw == float("inf")),
+            float("-inf"),
+            lse_peer_raw,
+        )
+        lse_max = tl.maximum(l0, l1)
+        lse_max = tl.where(lse_max == float("-inf"), 0.0, lse_max)
+        d0 = l0 - lse_max
+        d1 = l1 - lse_max
+        if IS_BASE_E:
+            lse_acc = tl.exp(d0) + tl.exp(d1)
+            lse_total = tl.log(lse_acc)
+        else:
+            lse_acc = tl.exp2(d0) + tl.exp2(d1)
+            lse_total = tl.log2(lse_acc)
+        lse_total += lse_max
+
+        lse_f_own = lse_own_raw - lse_total
+        lse_f_own = tl.where(
+            (lse_f_own != lse_f_own) | (lse_f_own == float("inf")),
+            float("-inf"),
+            lse_f_own,
+        )
+        factor_own = tl.exp(lse_f_own) if IS_BASE_E else tl.exp2(lse_f_own)
+
+        lse_f_peer = lse_peer_raw - lse_total
+        lse_f_peer = tl.where(
+            (lse_f_peer != lse_f_peer) | (lse_f_peer == float("inf")),
+            float("-inf"),
+            lse_f_peer,
+        )
+        factor_peer = tl.exp(lse_f_peer) if IS_BASE_E else tl.exp2(lse_f_peer)
+
+        own_base = own_h * OUT_DIM
+        recv_base = out_slot_off + row64 * OUT_DIM
+        res_base = row64 * OUT_DIM
+        for d_base in tl.static_range(0, OUT_DIM, BLOCK_D):
+            d_offs = d_base + tl.arange(0, BLOCK_D)
+            d_mask = d_offs < OUT_DIM
+            if OUT_DIM % BLOCK_D == 0:
+                own_out = tl.load(out_ptr + own_base + d_offs)
+                got_out = tl.load(
+                    out_recv_ptr + recv_base + d_offs, cache_modifier=".cg"
+                )
+            else:
+                own_out = tl.load(out_ptr + own_base + d_offs, mask=d_mask)
+                got_out = tl.load(
+                    out_recv_ptr + recv_base + d_offs,
+                    mask=d_mask,
+                    cache_modifier=".cg",
+                )
+            own_scaled = own_out * factor_own
+            own_corr = tl.where(factor_own == 0.0, 0.0, own_scaled).to(
+                tl.bfloat16
+            ).to(tl.float32)
+            got_scaled = got_out * factor_peer
+            got_corr = tl.where(factor_peer == 0.0, 0.0, got_scaled).to(
+                tl.bfloat16
+            ).to(tl.float32)
+            combined = _add_rn_f32(own_corr, got_corr).to(res_ptr.dtype.element_ty)
+            if OUT_DIM % BLOCK_D == 0:
+                tl.store(res_ptr + res_base + d_offs, combined)
+            else:
+                tl.store(res_ptr + res_base + d_offs, combined, mask=d_mask)
+
     tl.store(epoch_ptr + pid, e)
 
 
@@ -828,11 +1115,10 @@ class Hy4DcpIpcWorkspace:
         half = heads // WORLD
         width = half * dim
         res = out.new_empty((num_tokens, half, dim))
-        recv = self.out_recv[: num_tokens * width]
         kind, block = KIND_OUT, BLOCKS[KIND_OUT]
         _hy4_ipc_reduce_kernel[(CTAS[kind],)](
             out,
-            recv,
+            self.out_recv,
             self._peer_out,
             res,
             self.epochs[kind],
@@ -843,6 +1129,7 @@ class Hy4DcpIpcWorkspace:
             heads * dim,
             self.rank * width,
             self.peer * width,
+            self.layout.out_slot_bytes // 2,
             flag_slot(kind, 0, self.rank),
             flag_slot(kind, 0, self.peer),
             NUM_CTAS=CTAS[kind],
@@ -863,17 +1150,85 @@ class Hy4DcpIpcWorkspace:
         seq_lens: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
     ) -> torch.Tensor:
-        """The stock ``cp_lse_ag_out_rs`` (return_lse False) with its two NCCL
-        collectives on peer buffers; mask and correction are the stock calls."""
-        from vllm.v1.attention.ops.dcp import correct_attn_out, mask_dcp_empty_shards_
-
-        lse = partial_lse.contiguous()
-        mask_dcp_empty_shards_(lse, seq_lens, query_start_loc)
-        lses = self.gather_lse(lse)
-        out, _ = correct_attn_out(
-            partial_output, lses, self.rank, None, is_lse_base_on_e=is_lse_base_on_e
+        """Single-push DCP2 combine: pushes peer's head-half (BF16 partial +
+        masked FP32 LSE) into double-buffered peer slots (``epoch & 1``),
+        synchronizes once per CTA, and applies the exact
+        ``CorrectAttnCPOutKernel`` + ``_add_rn_f32`` reduction."""
+        from vllm.v1.attention.ops.dcp import (
+            _validate_dcp_empty_shard_args,
+            mask_dcp_empty_shards_,
         )
-        return self.reduce_heads(out)
+
+        partial_output = partial_output.contiguous()
+        lse = partial_lse.contiguous()
+        has_mask = _validate_dcp_empty_shard_args(seq_lens, query_start_loc)
+        empty_seqs = False
+        search_steps = 0
+        fused_mask = False
+        num_seqs = 0
+        if has_mask:
+            assert seq_lens is not None and query_start_loc is not None
+            num_seqs = int(seq_lens.shape[0])
+            if num_seqs == 0:
+                empty_seqs = True
+                fused_mask = True
+            else:
+                steps = combine_search_steps(num_seqs)
+                if (
+                    steps is not None
+                    and seq_lens.is_contiguous()
+                    and query_start_loc.is_contiguous()
+                    and seq_lens.device == lse.device
+                    and query_start_loc.device == lse.device
+                ):
+                    search_steps = steps
+                    fused_mask = True
+                else:
+                    mask_dcp_empty_shards_(lse, seq_lens, query_start_loc)
+
+        num_tokens, heads, out_dim = partial_output.shape
+        q_heads = heads // WORLD
+        res = partial_output.new_empty((num_tokens, q_heads, out_dim))
+        kind = KIND_OUT
+        block_d = min(COMBINE_BLOCK_D, max(16, _next_power_of_2(out_dim)))
+        use_mask_ptrs = fused_mask and not empty_seqs
+        seq_lens_arg = seq_lens if use_mask_ptrs else lse
+        qsl_arg = query_start_loc if use_mask_ptrs else lse
+        _hy4_ipc_combine_kernel[(CTAS[kind],)](
+            partial_output,
+            lse,
+            self.out_recv,
+            self._peer_out,
+            self.lse_buf,
+            self._peer_lse,
+            res,
+            self.epochs[kind],
+            self._local_flags,
+            self._peer_flags,
+            seq_lens_arg,
+            qsl_arg,
+            num_tokens,
+            num_seqs,
+            q_heads,
+            self.rank * q_heads,
+            self.peer * q_heads,
+            self.layout.out_slot_bytes // 2,
+            self.layout.lse_slot_bytes // 4,
+            flag_slot(kind, 0, self.rank),
+            flag_slot(kind, 0, self.peer),
+            NUM_CTAS=CTAS[kind],
+            OUT_DIM=out_dim,
+            BLOCK_D=block_d,
+            IS_BASE_E=bool(is_lse_base_on_e),
+            HAS_MASK=use_mask_ptrs,
+            EMPTY_SEQS=empty_seqs,
+            SEARCH_STEPS=search_steps,
+            WORLD_C=WORLD,
+            MAX_SPINS_C=MAX_SPINS,
+            MAX_EPOCH_C=MAX_EPOCH,
+            num_warps=NUM_WARPS,
+        )
+        return res
 
     def close(self) -> None:
         self.buf.close()
@@ -992,6 +1347,128 @@ def get_workspace(group, device: torch.device, layout: Hy4IpcLayout):
     return agreed_workspace(group, device, layout, Hy4DcpIpcWorkspace)
 
 
+def _warm_combine_case(
+    ws: Hy4DcpIpcWorkspace,
+    is_lse_base_on_e: bool,
+    has_mask: bool,
+    empty_seqs: bool,
+    search_steps: int,
+) -> None:
+    """Compile-only warmup of one ``_hy4_ipc_combine_kernel`` specialization."""
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+        TritonWarmupTensor,
+    )
+
+    bf16 = TritonWarmupTensor(torch.bfloat16)
+    fp32 = TritonWarmupTensor(torch.float32)
+    meta = TritonWarmupTensor(torch.int32) if has_mask else fp32
+    L = ws.layout
+    kind = KIND_OUT
+    block_d = min(COMBINE_BLOCK_D, max(16, _next_power_of_2(L.out_dim)))
+    dev_ctx = (
+        torch.cuda.device(ws.device)
+        if ws.device.type == "cuda"
+        else contextlib.nullcontext()
+    )
+    with dev_ctx:
+        _hy4_ipc_combine_kernel.warmup(
+            bf16,
+            fp32,
+            ws.out_recv,
+            ws._peer_out,
+            ws.lse_buf,
+            ws._peer_lse,
+            bf16,
+            ws.epochs[kind],
+            ws._local_flags,
+            ws._peer_flags,
+            meta,
+            meta,
+            4,
+            2 if has_mask else 0,
+            L.q_heads,
+            ws.rank * L.q_heads,
+            ws.peer * L.q_heads,
+            L.out_slot_bytes // 2,
+            L.lse_slot_bytes // 4,
+            flag_slot(kind, 0, ws.rank),
+            flag_slot(kind, 0, ws.peer),
+            NUM_CTAS=CTAS[kind],
+            OUT_DIM=L.out_dim,
+            BLOCK_D=block_d,
+            IS_BASE_E=bool(is_lse_base_on_e),
+            HAS_MASK=has_mask,
+            EMPTY_SEQS=empty_seqs,
+            SEARCH_STEPS=search_steps,
+            WORLD_C=WORLD,
+            MAX_SPINS_C=MAX_SPINS,
+            MAX_EPOCH_C=MAX_EPOCH,
+            num_warps=NUM_WARPS,
+            grid=(CTAS[kind],),
+        )
+
+
+_COMBINE_WARMUP_KERNEL: Any = None
+
+
+def _get_combine_warmup_kernel():
+    global _COMBINE_WARMUP_KERNEL
+    if _COMBINE_WARMUP_KERNEL is None:
+        from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+
+        class _Hy4IpcCombineWarmupKernel(VllmJitKernel[tuple[Any, ...]]):
+            def get_warmup_keys(
+                self,
+                ws: Hy4DcpIpcWorkspace,
+                *,
+                is_lse_base_on_e: bool,
+                max_num_seqs: int = 0,
+            ) -> list[tuple[Any, ...]]:
+                return [
+                    (ws, bool(is_lse_base_on_e), has_mask, empty_seqs, steps)
+                    for has_mask, empty_seqs, steps in combine_warmup_cases(
+                        max_num_seqs
+                    )
+                ]
+
+            def compile(self, compile_key: tuple[Any, ...]) -> None:
+                ws, is_base_e, has_mask, empty_seqs, steps = compile_key
+                _warm_combine_case(ws, is_base_e, has_mask, empty_seqs, steps)
+
+        _COMBINE_WARMUP_KERNEL = _Hy4IpcCombineWarmupKernel()
+    return _COMBINE_WARMUP_KERNEL
+
+
+def warm_combine_kernel(
+    ws: Hy4DcpIpcWorkspace,
+    *,
+    is_lse_base_on_e: bool,
+    max_num_seqs: int = 0,
+) -> int:
+    """Compile all serving mask-mode specializations of ``_hy4_ipc_combine_kernel``
+    (compile-only; ``triton_preload.preload_boot_kernels`` loads them before READY)."""
+    kernel = _get_combine_warmup_kernel()
+    keys = kernel.get_warmup_keys(
+        ws, is_lse_base_on_e=is_lse_base_on_e, max_num_seqs=max_num_seqs
+    )
+    kernel.compile_many(keys)
+    return len(keys)
+
+
+def register_combine_warmup(
+    ws: Hy4DcpIpcWorkspace,
+    *,
+    is_lse_base_on_e: bool,
+    max_num_seqs: int = 0,
+) -> None:
+    """Register ``_hy4_ipc_combine_kernel`` with the active ``JitWarmupRegistry``."""
+    _get_combine_warmup_kernel().register_warmup(
+        ws,
+        is_lse_base_on_e=bool(is_lse_base_on_e),
+        max_num_seqs=int(max_num_seqs),
+    )
+
+
 def install(
     manager,
     vllm_config,
@@ -1054,6 +1531,15 @@ def install(
     manager.combine = make_combine(ws, stock_combine, is_lse_base_on_e)
     manager.query_gather = make_query_gather(ws, manager.query_gather)
     manager.hy4_dcp_ipc = ws
+    kernel_cfg = getattr(vllm_config, "kernel_config", None)
+    if isinstance(ws, Hy4DcpIpcWorkspace) and getattr(
+        kernel_cfg, "enable_jit_warmup", False
+    ):
+        sched_cfg = getattr(vllm_config, "scheduler_config", None)
+        max_seqs = int(getattr(sched_cfg, "max_num_seqs", 0) or 0)
+        register_combine_warmup(
+            ws, is_lse_base_on_e=is_lse_base_on_e, max_num_seqs=max_seqs
+        )
     return True
 
 
@@ -1141,4 +1627,3 @@ def install_indexer(indexer, vllm_config, device) -> bool:
     indexer._hy4_ipc_gather = make_candidate_gather(ws, dcp_all_gather())
     indexer._hy4_ipc_max_tokens = cap
     return True
-

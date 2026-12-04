@@ -1,11 +1,81 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Host-side eligibility for Inkling2's target vocab-parallel greedy path."""
+"""Host-side eligibility for target vocab-parallel greedy argmax."""
 
 import numpy as np
 
 import vllm.envs as envs
-from vllm.merlin.vocab_parallel_argmax import greedy_verify_tokens
+from vllm.merlin.vocab_parallel_argmax import (
+    NAN_REJECTION,
+    NAN_SAMPLER,
+    greedy_verify_tokens,
+)
+
+HY4_TARGET_ARGMAX_ENV = "MERLIN_HY4_TARGET_ARGMAX"
+_INKLING2_ARCHS = frozenset({
+    "Inkling2ForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration",
+})
+
+_VOCAB_PARALLEL_SAMPLE_COUNT = 0
+
+
+def vocab_parallel_sample_count() -> int:
+    """Host-side counter of completed vocab-parallel greedy sample calls."""
+    return _VOCAB_PARALLEL_SAMPLE_COUNT
+
+
+def reset_vocab_parallel_sample_count() -> None:
+    """Clear the vocab-parallel greedy sample counter (for tests)."""
+    global _VOCAB_PARALLEL_SAMPLE_COUNT
+    _VOCAB_PARALLEL_SAMPLE_COUNT = 0
+
+
+def _is_hy4_model(runner) -> bool:
+    model = getattr(runner, "model", None)
+    if model is None:
+        return False
+    return getattr(model, "vocab_parallel_argmax_env", None) == HY4_TARGET_ARGMAX_ENV
+
+
+def _is_inkling2_model(runner) -> bool:
+    """True only for Inkling2 models (never Hy4 or other architectures)."""
+    model = getattr(runner, "model", None)
+    if model is None:
+        return False
+    if getattr(model, "vocab_parallel_argmax_env", None) is not None:
+        return False
+    cls = type(model)
+    if cls.__name__ in _INKLING2_ARCHS:
+        return True
+    if getattr(cls, "__module__", "").startswith("vllm.models.inkling2."):
+        return True
+    model_cfg = getattr(getattr(runner, "vllm_config", None), "model_config", None)
+    archs = getattr(model_cfg, "architectures", None) or ()
+    return any(arch in _INKLING2_ARCHS for arch in archs)
+
+
+def vocab_parallel_argmax_enabled(runner) -> bool:
+    """True when the runner should take the vocab-parallel greedy path.
+
+    - Inkling2 models are gated strictly by ``VLLM_INKLING2_VOCAB_PARALLEL_ARGMAX``.
+    - Hy4 models (declaring ``vocab_parallel_argmax_env = "MERLIN_HY4_TARGET_ARGMAX"``)
+      are gated strictly by default-zero ``MERLIN_HY4_TARGET_ARGMAX`` and require
+      ``TP > 1`` (at TP1 there is no full-vocab logits AllGather to skip).
+    Neither switch enables the other model family.
+    """
+    if _is_hy4_model(runner):
+        from vllm.merlin.envs import read_registered
+
+        if not bool(read_registered(HY4_TARGET_ARGMAX_ENV)):
+            return False
+        parallel = getattr(
+            getattr(runner, "vllm_config", None), "parallel_config", None
+        )
+        return getattr(parallel, "tensor_parallel_size", 1) > 1
+    if _is_inkling2_model(runner):
+        return bool(envs.VLLM_INKLING2_VOCAB_PARALLEL_ARGMAX)
+    return False
 
 
 def greedy_batch_eligible(
@@ -30,7 +100,7 @@ def try_vocab_parallel_sample(runner, hidden_states, input_batch, grammar_output
     Evaluated afresh on the active request-state indices, outside the
     forward CUDA graph. Every TP rank makes the same collective decision.
     """
-    if not envs.VLLM_INKLING2_VOCAB_PARALLEL_ARGMAX:
+    if not vocab_parallel_argmax_enabled(runner):
         return None
 
     from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
@@ -93,7 +163,14 @@ def try_vocab_parallel_sample(runner, hidden_states, input_batch, grammar_output
     ):
         return None
 
-    target = compute(hidden_states[input_batch.logits_indices])
+    global _VOCAB_PARALLEL_SAMPLE_COUNT
+    rows = hidden_states[input_batch.logits_indices]
+    if _is_hy4_model(runner):
+        # Order all-NaN blocks like the sampler this path replaces.
+        target = compute(rows, nan_mode=NAN_REJECTION if verify else NAN_SAMPLER)
+    else:
+        target = compute(rows)
+    _VOCAB_PARALLEL_SAMPLE_COUNT += 1
     if verify:
         drafts, _ = gather_draft_sampled(
             input_batch.input_ids,

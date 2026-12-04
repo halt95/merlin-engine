@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import torch.nn as nn
 
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.logger import init_logger
+from vllm.merlin.script_guard import ScriptGuardLogitsProcessor
 from vllm.model_executor.warmup.jit_warmup import WarmupChoices
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     DispatchSpec,
@@ -204,8 +206,19 @@ class RejectionSampler(nn.Module):
             sampling_metadata,
         )
 
+
+        draft_token_ids = metadata.draft_token_ids
+        for processor in sampling_metadata.logitsprocs.non_argmax_invariant:
+            if isinstance(processor, ScriptGuardLogitsProcessor):
+                draft_token_ids = processor.mask_unsupported_draft_tokens(
+                    draft_token_ids,
+                    target_logits,
+                    metadata.num_draft_tokens,
+                    sampling_metadata.spec_token_ids,
+                )
+
         output_token_ids = rejection_sample(
-            metadata.draft_token_ids,
+            draft_token_ids,
             metadata.num_draft_tokens,
             metadata.max_spec_len,
             metadata.cu_num_draft_tokens,
@@ -373,6 +386,13 @@ class RejectionSampler(nn.Module):
             if isinstance(processor, MinTokensLogitsProcessor):
                 logits = processor.apply_with_spec_decode(
                     logits, metadata.num_draft_tokens
+                )
+
+            elif isinstance(processor, ScriptGuardLogitsProcessor):
+                logits = processor.apply_with_spec_decode(
+                    logits,
+                    metadata.num_draft_tokens,
+                    sampling_metadata.spec_token_ids,
                 )
         holder = sampling_metadata.thinking_budget_state_holder
         if holder is not None and holder.has_tracked_requests():

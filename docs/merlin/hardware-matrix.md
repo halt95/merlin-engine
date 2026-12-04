@@ -1,6 +1,6 @@
 # Merlin engine hardware matrix (v3)
 
-Applies to Flash-Next and the other recipes on the Merlin engine (Merlin 3.0.2.3, vLLM 0.33 base).
+Applies to Flash-Next and the other recipes on the Merlin engine (Merlin 3.0.2.4, vLLM 0.33 base).
 
 This page says, for every GPU platform the v3 engine is meant to run on: the layout to use, the concurrency cap, how much
 context fits, whether peer-to-peer (P2P) is needed, and **how much evidence there is**. Every row carries one of four labels:
@@ -24,11 +24,21 @@ A leading `~` in a number means an **estimate** (see "Where the numbers come fro
 
 | Platform | Model | Layout (profile) | max-num-seqs | Context fit (pool) | P2P | Label |
 |---|---|---|---|---|---|---|
-| 4 x RTX 3090 24 GB (the reference host) | Flash-Next | TP2xPP2+EP, partition 25,23 (`fn-quad-3090`) | 8 | 3 x 262K or 6 x 131K (924,993) | needed for the tested numbers | **tested on the reference host** |
+| 4 x RTX 3090 24 GB (the reference host) | Flash-Next | TP2xPP2+EP, partition 25,23 (`fn-quad-3090`; restore points every 16,384 tokens, `--prefix-cache-retention-interval 16384`; 16 seats is the named opt-in row `--profile fn-quad-3090-seats16` (untested, same pin and pool)) | 8 (16 on the opt-in row) | 3 x 262K or 6 x 131K (924,993) | needed for the tested numbers | **tested on the reference host** |
 | 4 x RTX 3090, no P2P | Flash-Next | the same launcher (`fn-quad-3090-nop2p`, the default); PP4 x TP1 as the named prefill alternative (`--profile fn-quad-3090-nop2p-pp4`, 250-block pin: c1 prefill +47-53 %, real-text c1 decode -14 % against the default) | 8 (32) | ~3 x 262K / ~6 x 131K (PP4: 3 x / 6 x, 906,581 measured) | off | default: untested / community-validated; PP4: **tested on the reference host with P2P off** (2026-10-19) |
 | **8 x RTX 3090 24 GB (octo)** | Flash-Next | **TP2xPP4+EP, partition 12,12,12,12** (`fn-octo-3090-tp2pp4`); TP4xPP2+EP as the latency alternative (`fn-octo-3090-tp4pp2`) | **32** (20) | untested registry estimates: ~17 x 262K / ~31 x 131K (~4.66M; with the 11.55 GiB pin ~32, ~4.78M); alt ~11 / ~20 (~2.96M) | on or off | untested / community-validated |
-| 4 x RTX 3090 24 GB | Hy4 Flash (launch.py lane) | TP2xPP2+EP, DCP2, partition 21,21 (`hy4flash-quad-3090`), cold experts on layers 28/30/33 at hot 0.375 | 8 | engine fit at the 1.6e9 B pin and chunk 1024: 2 x 262K / 4 x 128K (609,398 measured with this cold-expert layout) | needed | testing: full-model runs on 4 x RTX 3090 at the 1.6e9 B pin with this cold-expert layout gave the same tokens as the previous layout on serial prompts; kernel parity qualification pending |
-| **8 x RTX 3090 24 GB (octo)** | Hy4 Flash (launch.py lane) | TP4xPP2+EP, DCP2, partition 21,21 (`hy4flash-octo-3090`), max_model_len 1M | 8 | **untested on hardware (pool is an estimate)**: 4 x 1M / 13 x 262K (4,196,751 at the 1.08e10 B pin; 4,196,751 tokens is 16.0 x 262K, but each request also holds 648 context-independent sliding-window blocks, so a 262K request takes 3,164 of the 42,872 blocks, not a quarter of a 1M request's 10,712, and 13 fit) | needed | untested |
+| 4 x RTX 3090 24 GB | Hy4 Flash (launch.py lane) | TP2xPP2+EP, DCP2, partition 21,21 (`hy4flash-quad-3090`), cold experts on layers 28/30/33 at hot 0.375, RoPE computed on the fly (`MERLIN_HY4_ROPE_ON_THE_FLY=1`) | 8 (16 with `--swarm`, experimental, 16 seats tested: 3 GiB of KV host cache per card, CUDA-graph capture capped at 64; the 24-seat arm failed at admission; the admission fix is in this release, 16 seats are proven and 24 stays untested) | engine fit at the 1.6e9 B pin and chunk 1024: 2 x 262K / 4 x 128K (609,398 measured with this cold-expert layout) | needed | testing: full-model runs on 4 x RTX 3090 at the 1.6e9 B pin with this cold-expert layout gave the same tokens as the previous layout on serial prompts; kernel parity qualification pending |
+| 4 x RTX 3090, no P2P | Hy4 Flash (launch.py lane) | the quad row with the interconnect off (`hy4flash-quad-3090-nop2p`, named: `launch.py --profile hy4flash-quad-3090-nop2p`); NCCL carries the LatentMoE latent all-reduce and the DCP2 gathers, so `MERLIN_LATENT_IPC`, `MERLIN_HY4_DCP_IPC` and `MERLIN_HY4_DCP_IPC_INDEXER` are not set | 8 | the quad row's pin and fit (1.6e9 B, 2 x 262K / 4 x 128K, 609,398 measured with P2P on); takes the quad row's long-prefill workspace; no P2P-off reading | off | untested |
+| 4 x RTX 3090 24 GB | Hy4 Flash (launch.py lane) | 16 seats as the named opt-in row `hy4flash-quad-3090-seats16` (`launch.py --profile hy4flash-quad-3090-seats16`): CUDA-graph ladder to 64, KV pin lowered to 1.4e9 B for the extra graphs, takes the quad row's long-prefill workspace, no KV RAM cache cap | 16 | engine replay at the 1.4e9 B pin and chunk 1024: 5,557 blocks, 533,211 tokens, 2 x 262K / 3 x 131K (the 8-seat row's pool at 1.6e9 B is 609,398 and 4 x 128K) | needed | untested |
+| **8 x RTX 3090 24 GB (octo)** | Hy4 Flash (launch.py lane) | TP4xPP2+EP, DCP2, partition 21,21 (`hy4flash-octo-3090`), max_model_len 1M | 8 | **untested on hardware (pool is an estimate)**: 3 x 1M / 13 x 262K (4,145,665 at the 1.08e10 B pin; a fourth 1M session needs 43,377 blocks, a pin of about 1.1e10 B) | needed | untested |
+| 4 x RTX 3090 24 GB (the reference host) | Qwen4-35B-A3B ([Qwen4 page](qwen4.md)) | the Qwen4-35B-A3B pack on its own quad row (`fn-qwen4-35b-quad-3090`, TP2xPP2+EP, partition 21,19, FP8 KV, MTP K=3, effort high by default); the 1M native context is the row's `max_model_len`; 16 seats is the named opt-in row `fn-qwen4-35b-quad-3090-seats16` (262K context) | 8 at once (16 on the opt-in row; the 16 x 262K below is an estimated KV fit) | **the pool varies by boot, read at boot (one run each): 4,306,651 tokens at the 262K speed boot, 4,602,528 at the 1M quality boot (the registry estimate is the same figure)**; by division ~16 x 262K / ~4 x 1M (each count is a separate fit of the pool, not a mix of lengths, and the session counts were not run) | needed for the row as written | tested: boot, smoke, paired GSM8K (294 / 300 against 293 / 300 for the BF16 reference) and a 1M needle passed on the reference host; the single-run readings are on the [Qwen4 bench card](../../models/qwen4-35b-a3b/benchmarks/2026-12-04/BENCH-CARD.md) |
+| 4 x RTX 3090, no P2P | Qwen4-35B-A3B | the same launcher without the interconnect (`fn-qwen4-35b-quad-3090-nop2p`); PP4 x TP1 as the named alternative (`fn-qwen4-35b-quad-3090-nop2p-pp4`, 32 seats) | 8 (32) | estimates, not measured (each count is a separate fit of the pool, not a mix of lengths): ~4,602,528 tokens, ~16 x 262K / ~29 x 131K / ~4 x 1M; PP4 ~4,590,521 | off | untested |
+| **8 x RTX 3090 24 GB (octo)** | Qwen4-35B-A3B | TP2xPP4+EP (`fn-qwen4-35b-octo-3090-tp2pp4`) | 32 | estimates, not measured (each count is a separate fit of the pool, not a mix of lengths): ~10,541,790 tokens, ~37 x 262K / ~67 x 131K / ~10 x 1M | on or off | untested |
+| 2 x RTX 3090 24 GB (also 2 x 24 GB sm_89, 2 x 32 GB sm_89) | Qwen4-35B-A3B | TP2+EP (`fn-qwen4-35b-2x3090`, `fn-qwen4-35b-2x24g-sm89`, `fn-qwen4-35b-2x32g-sm89`); images up to 8 MP | 8 | 2 x 24 GB **1,564,859 tokens read at boot (one run)**, ~5 x 262K / ~10 x 131K / ~1 x 1M by division; (each count is a separate fit of the pool, not a mix of lengths); 2 x 32 GB an estimate, ~2,953,622 tokens, ~10 x 262K / ~18 x 131K / ~2 x 1M | on (3090) / any | tested on 2 x RTX 3090 (boot, 262K and 1M needles); untested on the other cards |
+| 1 x 32 / 40 / 48 / 64 / 80 GB (sm_89 32 GB; sm_86 and sm_89 48 GB; sm_80 40, 64 and 80 GB) | Qwen4-35B-A3B | TP1 (`fn-qwen4-35b-1x32g-sm89`, `fn-qwen4-35b-1x48g-sm86`, `fn-qwen4-35b-1x48g-sm89`, `fn-qwen4-35b-sm80-40g-x1`, `fn-qwen4-35b-sm80-64g-x1`, `fn-qwen4-35b-sm80-80g-x1`); images up to 8 MP; **no one-card 24 GB row** (the GPU-resident weights are about 23 GiB and 1M of KV does not fit beside them) | 8 | estimates, not measured (each count is a separate fit of the pool, not a mix of lengths): 32 GB ~614,165 tokens, ~2 x 262K / ~4 x 131K; 48 GB sm_86 ~2,057,130, ~7 x 262K / ~13 x 131K / ~1 x 1M; 48 GB sm_89 ~1,708,938, ~6 x 262K / ~10 x 131K / ~1 x 1M; 40 GB ~1,312,721, ~4 x 262K / ~8 x 131K / ~1 x 1M; 64 GB ~3,461,901, ~12 x 262K / ~22 x 131K / ~3 x 1M; 80 GB ~4,862,671, ~17 x 262K / ~31 x 131K / ~4 x 1M | any | untested |
+| 2 / 4 x 48 GB (sm_86 and sm_89) | Qwen4-35B-A3B | PP2 x TP1 (`fn-qwen4-35b-2x48g-pp2-sm86`, `-sm89`); TP2xPP2+EP (`fn-qwen4-35b-4x48g-tp2pp2-sm86`, `-sm89`); 8 x 48 GB sm_89 TP2xPP4+EP (`fn-qwen4-35b-8x48g-tp2pp4-sm89`) | 9 / 32 / 32 | estimates, not measured (each count is a separate fit of the pool, not a mix of lengths): 2 cards ~5,354,941 tokens, ~18 x 262K / ~34 x 131K / ~5 x 1M; 4 cards ~11,798,481, ~41 x 262K / ~75 x 131K / ~11 x 1M | any | untested |
+| 4 x 24 GB sm_89 (RTX 4090, L4), 4 x 20 GB, 4 x 32 GB sm_89, 4 x A30 24 GB | Qwen4-35B-A3B | TP2xPP2+EP (`fn-qwen4-35b-quad-24g-sm89`, `-quad-20g-sm86`, `-quad-20g-sm89`, `-quad-32g-sm89`, `-quad-24g-sm80`); PP4 x TP1 (`-quad-24g-sm89-pp4`) | 8 / 8 / 8 / 19 / 3 | estimates, not measured (each count is a separate fit of the pool, not a mix of lengths): 24 GB ~4,602,528 tokens, ~16 x 262K / ~29 x 131K / ~4 x 1M; 20 GB ~3,389,862, ~11 x 262K / ~21 x 131K / ~3 x 1M; 32 GB ~6,939,812, ~24 x 262K / ~44 x 131K / ~6 x 1M | any | untested |
+| sm_80 80 / 64 / 40 / 32 GB (A100 80 GB; CMP 170HX 64 GB and 32 GB; 40 GB cards) | Qwen4-35B-A3B | 1 x 80 GB TP1 (`fn-qwen4-35b-sm80-80g-x1`); 2 x 80 GB TP2+EP or PP2 (`-sm80-80g-x2-tp2`, `-x2-pp2`); 4 x 80 GB TP2xPP2+EP (`-sm80-80g-x4-tp2pp2`); 2 x 64 GB PP2 (`-sm80-64g-x2-pp2`); 4 x 64 GB PP4 (`-sm80-64g-x4-pp4`); 4 x 40 GB PP4 (`-sm80-40g-x4-pp4`); 3 / 4 x 32 GB PP3 / PP4 (`-sm80-32g-x3-pp3`, `-sm80-32g-x4-pp4`) | 2 / 20 / 19 / 32 / 12 / 8 / 14 / 3 / 8 | estimates, not measured (each count is a separate fit of the pool, not a mix of lengths): 1 x 80 GB ~4,862,671 tokens, ~17 x 262K / ~31 x 131K / ~4 x 1M; 4 x 80 GB ~21,511,816, ~75 x 262K / ~137 x 131K / ~20 x 1M; see the complete table below for the rest | any (TP2: on) | untested |
 | 2 x 48 GB sm_86 (RTX A6000, A40) | Flash-Next | PP2 x TP1, fp8 KV default, bf16 selectable (`fn-2x48g-pp2-sm86`) | 9 | ~5 x 262K / ~9 x 131K | any | untested / community-validated |
 | 4 x 48 GB sm_86 | Flash-Next | TP2xPP2+EP, fp8 KV default, bf16 selectable (`fn-4x48g-tp2pp2-sm86`) | 32 | ~25 / ~46 | any | untested / community-validated |
 | 4 x NVIDIA A10 / A10G 22.5 GiB as reported (sm_86; AWS g5.12xlarge, g5.24xlarge) | Flash-Next | the no-P2P quad (`fn-quad-3090-nop2p`) with the **KV pin lowered by the ~1.5 GiB these cards lack against a 3090** (preflight's runtime estimate at 22.49 GiB reported VRAM: 2.31 GiB per card, `KV_BYTES`, printed by preflight; registry profile pin 3.82 GiB / 4.1e9 bytes) | 8 | estimate at 22.49 GiB reported VRAM: ~559K pool, ~1 x 262K / ~3 x 131K (untested, linear from the sizing); registry profile pool ~924,993 (~3 / 6) | off (AWS does not document P2P; probe with `nvidia-smi topo -p2p r`) | untested / community-validated |
@@ -36,16 +46,18 @@ A leading `~` in a number means an **estimate** (see "Where the numbers come fro
 | 4 x NVIDIA L4 22.5 GiB (sm_89; AWS g6.12xlarge, GCP g2-standard-48) | Flash-Next | the sm_89 quad (`fn-quad-24g-sm89`), fp8 KV default, bf16 selectable; preflight lowers the pin to 2.31 GiB (estimate at 22.49 GiB reported VRAM; registry profile pin 3.82 GiB) | 8 | estimate at 22.49 GiB reported VRAM: ~560K pool, ~1 x 262K / ~3 x 131K (untested); registry profile pool ~924,993 (~3 / 6) | off by default | untested / community-validated |
 | 4 x RTX A5000 / RTX 3090 Ti / other sm_86 24 GB (24,564 MiB) | Flash-Next, 27B, Super VL, Ornith 1.5 | the 3090 rows (`fn-quad-3090`, `27b-tp2-3090`, `27b-tp4-3090`, `svl-quad-3090`, `ornith-quad-3090`); matching is by arch + VRAM class + P2P, not by name | as the 3090 rows | as the 3090 rows | needed for the tested numbers | **untested / community-validated** (the "tested on the reference host" label applies to the RTX 3090 only) |
 | 4 x RTX 4090 24 GB (sm_89) | Flash-Next | the quad layout, **fp8 KV default**, bf16 selectable (`fn-quad-24g-sm89`, the default); PP4 x TP1 as the named no-P2P prefill alternative (`--profile fn-quad-24g-sm89-pp4`, 2.5e9 pin; ~3x c1 prefill on cloud-hosted RTX 4090s) | 8 (bf16: 3; PP4: 32) | ~3 x 262K / ~6 x 131K (bf16: ~1 / ~3; PP4: ~1 / ~3); the cloud-hosted cards booted the fp8 pin to 924,993 tokens | 4090: off by default | fp8: 🟡 testing (cloud-hosted 4 x RTX 4090, 2026-10-18; at chunk 1024); bf16 and PP4: untested / community-validated |
-| 4 x 20 GB sm_86 / sm_89 (RTX 3080 20GB, RTX A4500; RTX 4000 Ada) | Flash-Next | the quad layout, TP2xPP2+EP, partition 25,23, chunk 1024, with a 1 x 262K KV pin and static cold-expert offload of MoE layers 11, 12, 19, 20, 37 at half the experts (`fn-quad-20g-sm86`, `fn-quad-20g-sm89`) | 8 | ~1 x 262K / ~2 x 131K (~265,888) | any | untested / community-validated. Measured only in a 20 GB emulation (4 x RTX 3090 holding 4,096 MiB of ballast each, sm_86, 2026-11-06; none on sm_89): fits with 363-769 MiB free per card including the boot, c1 7.01 ms per output token, c8 61.9 tok/s aggregate, 262K prefill 56.2 s, tokens and logprobs identical to the 24 GB row (six-layer set; the shipped five-layer set fits three boots with 317-377 MiB free and prefilled 262K 6 % faster than the six-layer set in the same 2026-11-07 run, 55.0 s against 58.5 s; the 3.0.2.1 bench card's 20 GB row, five-layer set on the previous build, reads 57.5 s). The offload pins ~8 GiB more host RAM (`MERLIN_COLD_EXPERTS=0` turns it off) |
+| 4 x 20 GB sm_86 / sm_89 (RTX 3080 20GB, RTX A4500; RTX 4000 Ada) | Flash-Next | the quad layout, TP2xPP2+EP, partition 25,23, chunk 1024, with a 1 x 262K KV pin and static cold-expert offload of MoE layers 11, 12, 19, 20, 37 at half the experts (`fn-quad-20g-sm86`, `fn-quad-20g-sm89`) | 8 | ~1 x 262K / ~1 x 131K (~265,888) | any | untested / community-validated. Measured only in a 20 GB emulation (4 x RTX 3090 holding 4,096 MiB of ballast each, sm_86, 2026-11-06; none on sm_89): fits with 363-769 MiB free per card including the boot, c1 7.01 ms per output token, c8 61.9 tok/s aggregate, 262K prefill 56.2 s, tokens and logprobs identical to the 24 GB row (six-layer set; the shipped five-layer set fits three boots with 317-377 MiB free and prefilled 262K 6 % faster than the six-layer set in the same 2026-11-07 run, 55.0 s against 58.5 s; the 3.0.2.1 bench card's 20 GB row, five-layer set on the previous build, reads 57.5 s). The offload pins ~8 GiB more host RAM (`MERLIN_COLD_EXPERTS=0` turns it off) |
 | 4 x A30 24 GB (sm_80) | Flash-Next | the quad layout, **FP8 KV default** (`fn-quad-24g-sm80`; byte decoder) | 3 | FP8 engine-fit estimate: ~921,248-token pool, ~3 x 262K / ~6 x 131K (not measured) | off by default; on if the driver reports P2P | ⚫ untested |
-| 1 x RTX 3090 24 GB | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | TP1 resident experts, DSpark K=7, FP8 KV, 8 MP images (`inkling2-mini-tp1-spec-3090`) | 1 | 138,982-token pool measured at the 3,193,176,064 B pin; one request, no 262K context on one card | n/a (one card) | testing: full-model runs passed; kernel parity qualification pending |
-| 2 x RTX 3090 24 GB | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | TP2 + EP, DSpark K=7, FP8 KV, 8 MP images, long-prefill threshold 512, PCIe all-reduce on, up to four images per prompt (`inkling2-mini-tp2-3090`); 262,144-token context by default, 1M opt-in (`MAXLEN=1048576 KV_BYTES=11350000000`) | 8 | 1,052,074-token pool measured at the 12,100,000,000 B pin: 4 x 262K / 8 x 131K in the pool (3 x 262K and 6 x 131K held at once); one 1M request at the opt-in pin (pool 1,075,286) | on | testing: bench card measured (release build, shipped settings); kernel parity qualification pending |
-| 4 x RTX 3090 24 GB | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | TP4 + EP, DSpark K=7, FP8 KV, 8 MP images, long-prefill threshold 512, PCIe all-reduce on, up to four images per prompt (`inkling2-mini-tp4-3090`); 262,144-token context by default, 1M opt-in (`MAXLEN=1048576 KV_BYTES=14950000000`) | 8 | 2,747,953-token pool measured at the 16,000,000,000 B pin: 10 x 262K / 20 x 131K in the pool (3 x 262K and 6 x 131K held at once); two 1M requests at the opt-in pin (pool 2,823,073) | on | testing: bench card measured (release build, shipped settings); kernel parity qualification pending |
-| 1 / 2 / 4 x 48 GB Ada (RTX 6000 Ada, L40S, modified RTX 4090 48 GB) | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | one card with DSpark, TP1 (`inkling2-mini-tp1-spec-48g-sm89`); TP2 + EP (`inkling2-mini-tp2-48g-sm89`); TP4 + EP (`inkling2-mini-tp4-48g-sm89`); FP8 KV, BF16 DSpark K=7 | 8 / 8 / 8 | estimates only: ~4 / ~7 / ~12 x 262K by pool blocks (the admission cap applies); ~1.13M / ~2.07M / ~3.40M pool tokens at 262,144-token context | any / any / any | untested |
+| 1 x RTX 3090 24 GB | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | TP1 resident experts, DSpark K=7, FP8 KV, 8 MP images (`inkling2-mini-tp1-spec-3090`) | 1 | 164,666-token pool measured at the 3,719,036,928 B pin (3.0.2.4; 138,982 at the 3,193,176,064 B pin of 3.0.2.3); one request, no 262K context on one card | n/a (one card) | testing: full-model runs passed; kernel parity qualification pending |
+| 2 x RTX 3090 24 GB | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | TP2 + EP, DSpark K=7, FP8 KV, 8 MP images, long-prefill threshold 512, PCIe all-reduce on, up to four images per prompt (`inkling2-mini-tp2-3090`); 1,048,576-token context by default (`MAXLEN=262144` for 262K, an optional override) | 8 (24 with `--swarm`, experimental, untested: the 24-seat run stalled on two cards; needs the KV host cache at 12 GiB per rank) | 1,146,340-token pool measured at the 12,100,000,000 B pin and 1M context (3.0.2.4; 1,052,074 on the 3.0.2.3 bench card at 262K context): one 1M request, 4 x 262K / 7 x 131K by the engine replay (8 x 131K by pool tokens alone; 3 x 262K and 6 x 131K held at once on the card); 1M floor minimum 930 MiB | on | testing: bench card measured (release build, shipped settings); kernel parity qualification pending |
+| 4 x RTX 3090 24 GB | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | TP4 + EP, DSpark K=7, FP8 KV, 8 MP images, long-prefill threshold 512, PCIe all-reduce on, up to four images per prompt (`inkling2-mini-tp4-3090`); 1,048,576-token context by default (`MAXLEN=262144` for 262K, an optional override), chunk 4,096 | 8 (24 with `--swarm`, experimental; the 24-seat run passed (floor 706 MiB, no stall) and the swarm label is tested; needs the KV host cache at 12 GiB per rank) | 2,971,967-token pool measured at the 16,000,000,000 B pin, chunk 4,096 and 1M context (3.0.2.4; 2,591,296 at 262K context, 2,747,953 on the 3.0.2.3 bench card at 262K and chunk 2,048): two 1M requests, 9 x 262K / 16 x 131K by the engine replay (3 x 262K and 6 x 131K held at once on the card); 1M floor minimum 1,306 MiB | on | testing: bench card measured (release build, shipped settings); kernel parity qualification pending |
+| 2 / 4 x RTX 3090 24 GB, no P2P | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | TP2 / TP4 + EP with the interconnect off (`inkling2-mini-tp2-3090-nop2p`, `inkling2-mini-tp4-3090-nop2p`): the P2P rows' pin, chunk, 1M context and words except the PCIe all-reduce (NCCL moves the all-reduce; named only: `merlin serve inkling2-mini <folder> --profile inkling2-mini-tp4-3090-nop2p` (or `-tp2-`); no automatic path picks it, so a no-P2P host keeps the one-card default until it is run on hardware) | 8 | the P2P rows' pools at the same pins: 1,146,340 (TP2) and 2,971,967 (TP4) tokens, from the sibling's engine reading; no P2P-off boot | off | untested |
+| 2 / 4 x RTX 3090 24 GB | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | 16 seats as the named opt-in rows `inkling2-mini-tp2-3090-seats16`, `inkling2-mini-tp4-3090-seats16` (`merlin serve inkling2-mini <folder> --profile <row>`; never picked automatically): the 8-seat rows' pin and words, CUDA-graph ladder to 128; TP1 stays at its one resident sequence | 16 | the 8-seat rows' pools (the engine replay reads the same blocks at 16 seats); extra graph memory not measured | on | untested |
+| 1 / 2 / 4 x 48 GB Ada (RTX 6000 Ada, L40S, modified RTX 4090 48 GB) | Inkling 2 Mini (experimental; `./setup.sh --model inkling2-mini`) | one card with DSpark, TP1 (`inkling2-mini-tp1-spec-48g-sm89`); TP2 + EP (`inkling2-mini-tp2-48g-sm89`); TP4 + EP (`inkling2-mini-tp4-48g-sm89`); FP8 KV, BF16 DSpark K=7; TP2 / TP4 at 1M context, PCIe all-reduce, long-prefill threshold 512 and (TP4) chunk 4,096 like their 3090 siblings, untested | 8 / 8 / 8 | estimates only: ~4 / ~10 / ~21 x 262K by pool blocks (the admission cap applies); ~1.13M pool tokens at 262,144-token context (one card), ~3.06M / ~6.58M at 1M context (engine replay at the estimated pin) | any / any / any | untested |
 | 2 / 4 x 48 GB Ada (RTX 6000 Ada, L40S) | Flash-Next | PP2 x TP1 (`fn-2x48g-pp2-sm89`); TP2xPP2+EP (`fn-4x48g-tp2pp2-sm89`); fp8 KV default, bf16 selectable | 9 / 32 (bf16: 4 / 8) | ~5 / ~9 and ~25 / ~46 (bf16: ~2 / ~4 and ~13 / ~24) | off by default | untested / community-validated |
 | 4 x 32 GB Ada (modified RTX 4080 Super) | Flash-Next | TP2xPP2+EP, fp8 KV default, bf16 selectable (`fn-quad-32g-sm89`) | 19 (bf16: 8) | ~10 / ~19 (bf16: ~5 / ~10) | off by default | untested / community-validated |
-| 1 / 2 / 4 x A100 80 GB (sm_80) | Flash-Next | TP1 (`fn-sm80-80g-x1`); TP2+EP or PP2 (`fn-sm80-80g-x2-tp2`, `-pp2`); TP2xPP2+EP (`fn-sm80-80g-x4-tp2pp2`); **FP8 KV default** | 2 / 20 (PP2: 19) / 32 | FP8 engine-fit estimates (not measured): ~670,339 (~2 / ~4); ~5,632,351 (~21 / ~39; PP2: ~5,542,473, ~21 / ~38); ~14,552,736 (~55 / ~102) | `-x1`: n/a (one card); `-x2-tp2` and `-x4-tp2pp2`: on by default (NVLink / PCIe), off selectable; `-x2-pp2`: off only | ⚫ untested |
-| 2 x CMP 170HX 64 GB (sm_80) | Flash-Next | PP2 x TP1, **FP8 KV default** (`fn-sm80-64g-x2-pp2`) | 12 | FP8 engine-fit estimate: ~3,475,280 tokens, ~13 x 262K / ~24 x 131K (not measured; the earlier BF16 default measured 1,790,069 tokens on a 4-card host) | off (stock) | ⚫ untested on FP8 (the BF16 runs were 🟡 testing: cloud-hosted 4 x CMP 170HX 64 GB, 2026-10-19) |
+| 1 / 2 / 4 x A100 80 GB (sm_80) | Flash-Next | TP1 (`fn-sm80-80g-x1`); TP2+EP or PP2 (`fn-sm80-80g-x2-tp2`, `-pp2`); TP2xPP2+EP (`fn-sm80-80g-x4-tp2pp2`); **FP8 KV default** | 2 / 20 (PP2: 19) / 32 | FP8 engine-fit estimates (not measured): ~670,339 (~2 / ~4); ~5,632,351 (~21 / ~38; PP2: ~5,542,473, ~21 / ~37); ~14,552,736 (~55 / ~99) | `-x1`: n/a (one card); `-x2-tp2` and `-x4-tp2pp2`: on by default (NVLink / PCIe), off selectable; `-x2-pp2`: off only | ⚫ untested |
+| 2 x CMP 170HX 64 GB (sm_80) | Flash-Next | PP2 x TP1, **FP8 KV default** (`fn-sm80-64g-x2-pp2`) | 12 | FP8 engine-fit estimate: ~3,475,280 tokens, ~13 x 262K / ~23 x 131K (not measured; the earlier BF16 default measured 1,790,069 tokens on a 4-card host) | off (stock) | ⚫ untested on FP8 (the BF16 runs were 🟡 testing: cloud-hosted 4 x CMP 170HX 64 GB, 2026-10-19) |
 | 3 or 4 x CMP 170HX 32 GB, 4 x 40 GB | Flash-Next | PP3 / PP4 x TP1, **FP8 KV default** (`fn-sm80-32g-x3-pp3`, `-x4-pp4`, `fn-sm80-40g-x4-pp4`) | 3 / 8 / 14 | FP8 engine-fit estimates (not measured): ~913,863 / ~2,370,218 / ~4,121,486 tokens, ~3 / ~9 / ~15 x 262K | off (stock) | ⚫ untested |
 | 1 x RTX 3090 24 GB | 27B | TP1 with vision (`27b-tp1-3090`) | 2 | 1 x 262K or 2 x 131K (271,506; measured at the row's release check, 2026-10-21); 4 MP images with the single-card memory settings (558-563 MiB free at 4 MP, 2026-10-21); 8 MP does not fit on one card | n/a | **tested on the reference host** (2026-10-21) |
 | 2 x RTX 3090 24 GB | 27B | TP2 (`27b-tp2-3090`) | 16 | 3 x 262K or 6 x 131K (826,689) | needed for the tested numbers | **tested on the reference host** |
@@ -94,7 +106,7 @@ All rows below are **untested / community-validated** except the 4 x RTX 4090 24
 | 2 x RTX 4090 48 GB (modified) | `fn-2x48g-pp2-sm89` | `fn-swift1.5-2x48g-pp2-sm89`, `fn-swift1.5-huihui-2x48g-pp2-sm89` | `27b-tp2-sm89-48g`, `27b-tp1-sm89-48g` | refused: no two-card Super VL layout |
 | 4 x RTX 4090 48 GB (modified) | `fn-4x48g-tp2pp2-sm89` | `fn-swift1.5-4x48g-tp2pp2-sm89`, `fn-swift1.5-huihui-4x48g-tp2pp2-sm89` | `27b-tp4-sm89-48g`, `27b-tp2-sm89-48g`, `27b-tp1-sm89-48g` | `svl-quad-sm89-48g` |
 
-Sizing rules. Flash-Next uses its existing rows. The Swift and Huihui rows clone the vanilla row's layout, partition and per-card KV pin (fp8 KV only; no bf16 variant is offered for the checkpoint profiles) with P2P-off exports; they were previously refused on any host without P2P. The 27B and Super VL rows keep the 3090 rows' **per-card KV pins unchanged**, so their pools are the 3090 pools by construction; the extra VRAM of the 32 / 48 GB classes is headroom (image peak, transients), not a larger pool, and the 8 MP image floor is never lowered. The 27B series patches and the FlashInfer 32-row verify tile are sm_86 only, so sm_89 takes the stock paths, whose numerics are not parity-qualified; Super VL ran on cloud-hosted 4 x RTX 4090 24 GB without P2P (2026-10-18 and 2026-10-20, in its 262K mode), and the 32 / 48 GB Ada rows have not run. The 27B and Super VL launchers take `P2P=on\|off`; `merlin serve` and preflight set it.
+Sizing rules. Flash-Next uses its existing rows. The Swift and Huihui rows clone the vanilla row's layout, partition and per-card KV pin with P2P-off exports; they were previously refused on any host without P2P. They are fp8 KV only, except the four 4 x RTX 3090 Swift / Huihui rows: these carry every fn-quad-3090 word, namely the four-card draft head, restore points every 16,384 tokens, the bf16 variant and the DFlash2 geometry, plus a named 16-seat opt-in row on P2P hosts. Those words are untested on these checkpoints until they are run on hardware. The 27B and Super VL rows keep the 3090 rows' **per-card KV pins unchanged**, so their pools are the 3090 pools by construction; the extra VRAM of the 32 / 48 GB classes is headroom (image peak, transients), not a larger pool, and the 8 MP image floor is never lowered. The 27B series patches and the FlashInfer 32-row verify tile are sm_86 only, so sm_89 takes the stock paths, whose numerics are not parity-qualified; Super VL ran on cloud-hosted 4 x RTX 4090 24 GB without P2P (2026-10-18 and 2026-10-20, in its 262K mode), and the 32 / 48 GB Ada rows have not run. The 27B and Super VL launchers take `P2P=on\|off`; `merlin serve` and preflight set it.
 
 ### L40S-class additions
 
@@ -108,27 +120,29 @@ Pool sizes are estimates.
 | Flash-Next | 4 | `fn-4x48g-tp4-sm89` (TP4 x PP1, named only) | 25,211,437,056 | 3,074,574 |
 | Swift1.5 | 8 | `fn-swift1.5-8x48g-tp2pp4-sm89` | 33,549,189,120 | 12,939,719 |
 | Swift1.5-Huihui | 8 | `fn-swift1.5-huihui-8x48g-tp2pp4-sm89` | 33,549,189,120 | 12,939,719 |
-| Hy4 Flash W4A16 | 4 | `hy4flash-4x48g-tp2pp2-sm89` | 21,300,000,000 | 8,113,414 |
-| Hy4 Flash W4A16 | 8 | `hy4flash-8x48g-tp4pp2-sm89` | 32,300,000,000 | 12,303,400 |
+| Hy4 Flash W4A16 | 4 | `hy4flash-4x48g-tp2pp2-sm89` (1M context, chunk 4096) | 20,300,000,000 | 7,792,377 |
+| Hy4 Flash W4A16 | 8 | `hy4flash-8x48g-tp4pp2-sm89` (1M context, chunk 4096) | 31,400,000,000 | 12,053,209 |
 | Ornith 1.5 | 4 | `ornith-quad-sm89-48g` | 25,232,932,864 | 6,339,087 |
 | Inkling 2 Mini | 1 | `inkling2-mini-tp1-spec-48g-sm89` | 24,668,012,544 | 1,131,456 |
-| Inkling 2 Mini | 2 | `inkling2-mini-tp2-48g-sm89` | 32,212,254,720 | 2,074,462 |
-| Inkling 2 Mini | 4 | `inkling2-mini-tp4-48g-sm89` | 35,433,480,192 | 3,404,446 |
+| Inkling 2 Mini | 2 | `inkling2-mini-tp2-48g-sm89` | 32,212,254,720 | 3,060,365 |
+| Inkling 2 Mini | 4 | `inkling2-mini-tp4-48g-sm89` | 35,433,480,192 | 6,581,714 |
 
 The three Inkling 2 Mini rows belong to an experimental lane (`./setup.sh` and `merlin serve` pick them by card count on
 48 GB Ada, as the other lanes' 48 GB rows) and are untested: no 48 GB
 Ada card has run Inkling 2 Mini, and every figure above is an estimate, not a measured pool. They keep the lane's
-settings: FP8 KV, BF16 full-vocabulary DSpark K=7, reasoning effort medium, 8 MP images, 262,144-token context. The
+settings: FP8 KV, BF16 full-vocabulary DSpark K=7, reasoning effort medium, 8 MP images, 262,144-token context (1,048,576 on the TP2 and TP4 rows, as on the 3090 rows). The
 one-card pin is the DSpark guard budget measured on a 3090 (3,193,184,768 B) plus the 20 GiB between the 24 and 44 GiB
 classes, in whole 262,144-B pool blocks (94,101), the rule of the one-card 3090 row; the one-card Ada row is unlocked to
 eight slots and a 2,048-token chunk in 3.0.2.3 (the 3090 row admits one request). The TP2 and
 TP4 pins are the 44 GiB class minus the non-KV memory the 3090 TP2 and TP4 runs showed per card, a 524 MiB floor and
-1 GiB of slack (30 and 33 GiB). The pool figures scale the one-card row's measured per-request need (20,480 B per token
-divided by the tensor-parallel size, plus a fixed part scaled by the prefill chunk). Unlike the other rows in this
+1 GiB of slack (30 and 33 GiB). The TP2 and TP4 pool figures (3,060,365 and 6,581,714 tokens at 1M context) are the engine replay of the
+row's launch plan at that pin (`tests/merlin_cpu/test_registry_fit_engine_replay.py`); they replace the one-card block arithmetic of 3.0.2.3
+(2,074,462 and 3,404,446 at 262K context), which read low. Unlike the other rows in this
 table, TP2 and TP4 keep P2P on by default, and `merlin serve` sets it from the cards' detected peer access: an L40S or
 RTX 6000 Ada ships with it off, and on those cards the two rows also accept P2P off, with NCCL and the PCIe all-reduce
-forced off (the 3090 TP2 and TP4 rows still refuse P2P off). The rows serve 262,144 tokens by default and up to four images
-per prompt; the native 1,048,576-token context is an opt-in at a lower KV pin
+forced off (the 3090 TP2 and TP4 rows still refuse P2P off). With P2P on the TP2 and TP4 rows carry their 3090 siblings' PCIe
+all-reduce (`MERLIN_INKLING2_PCIE_IPC_AR=1`) and long-prefill threshold 512, and the TP4 row chunk 4,096, all untested. The rows
+serve the native 1,048,576-token context by default (`MAXLEN=262144` for 262K) and up to four images per prompt
 (`fit_1m` in the profile). On sm_89 cards the FP8 KV decode reads the cache with the hardware E4M3 conversion (the 3090's
 sm_86 path is unchanged); none of this has run on 48 GB Ada hardware.
 
@@ -146,6 +160,7 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-quad-3090-nop2p` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 8 | fp8 | ~924,993 | ~3 / 6 | untested / community-validated |
 | `fn-quad-3090-nop2p kv-bf16` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 3 | bf16 | ~486,838 | ~1 / 3 | untested / community-validated |
 | `fn-quad-3090-nop2p-pp4` | 4 x 24 GB | sm_86 | off | TP1xPP4 | 32 | fp8 | 906,581 | 3 / 6 | tested on the reference host with P2P off (2026-10-19) |
+| `fn-quad-3090-seats16` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 16 | fp8 | ~924,993 | ~3 / 6 | untested / community-validated |
 | `fn-octo-3090-tp2pp4` | 8 x 24 GB | sm_86 | any | TP2xPP4+EP | 32 | fp8 | ~4,656,696 | ~17 / 31 | untested / community-validated |
 | `fn-octo-3090-tp4pp2` | 8 x 24 GB | sm_86 | any | TP4xPP2+EP | 20 | fp8 | ~2,962,227 | ~11 / 20 | untested / community-validated |
 | `fn-2x48g-pp2-sm86` | 2 x 48 GB | sm_86 | any | TP1xPP2 | 9 | fp8 | ~1,419,322 | ~5 / 9 | untested / community-validated |
@@ -155,8 +170,8 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-quad-24g-sm89` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~924,993 | ~3 / 6 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-quad-24g-sm89 kv-bf16` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 3 | bf16 | ~486,838 | ~1 / 3 | untested / community-validated |
 | `fn-quad-24g-sm89-pp4` | 4 x 24 GB | sm_89 | off | TP1xPP4 | 32 | fp8 | ~506,083 | ~1 / 3 | untested / community-validated |
-| `fn-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 2 | untested / community-validated |
-| `fn-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 2 | untested / community-validated |
+| `fn-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
+| `fn-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
 | `fn-quad-24g-sm80` | 4 x 24 GB | sm_80 | any | TP2xPP2+EP | 3 | fp8 | ~921,248 | ~3 / 6 | untested / community-validated |
 | `fn-2x48g-pp2-sm89` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 9 | fp8 | ~1,419,322 | ~5 / 9 | untested / community-validated |
 | `fn-2x48g-pp2-sm89 kv-bf16` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 4 | bf16 | ~726,513 | ~2 / 4 | untested / community-validated |
@@ -165,56 +180,122 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-quad-32g-sm89` | 4 x 32 GB | sm_89 | any | TP2xPP2+EP | 19 | fp8 | ~2,868,604 | ~10 / 19 | untested / community-validated |
 | `fn-quad-32g-sm89 kv-bf16` | 4 x 32 GB | sm_89 | any | TP2xPP2+EP | 8 | bf16 | ~1,516,690 | ~5 / 10 | untested / community-validated |
 | `fn-sm80-80g-x1` | 1 x 80 GB | sm_80 | any | TP1xPP1 | 2 | fp8 | ~670,339 | ~2 / 4 | untested / community-validated |
-| `fn-sm80-80g-x2-tp2` | 2 x 80 GB | sm_80 | on | TP2xPP1+EP | 20 | fp8 | ~5,632,351 | ~21 / 39 | untested / community-validated |
-| `fn-sm80-80g-x2-pp2` | 2 x 80 GB | sm_80 | off | TP1xPP2 | 19 | fp8 | ~5,542,473 | ~21 / 38 | untested / community-validated |
-| `fn-sm80-80g-x4-tp2pp2` | 4 x 80 GB | sm_80 | any | TP2xPP2+EP | 32 | fp8 | ~14,552,736 | ~55 / 102 | untested / community-validated |
-| `fn-sm80-64g-x2-pp2` | 2 x 64 GB | sm_80 | any | TP1xPP2 | 12 | fp8 | ~3,475,280 | ~13 / 24 | untested / community-validated |
-| `fn-sm80-32g-x4-pp4` | 4 x 32 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~2,370,218 | ~9 / 16 | untested / community-validated |
+| `fn-sm80-80g-x2-tp2` | 2 x 80 GB | sm_80 | on | TP2xPP1+EP | 20 | fp8 | ~5,632,351 | ~21 / 38 | untested / community-validated |
+| `fn-sm80-80g-x2-pp2` | 2 x 80 GB | sm_80 | off | TP1xPP2 | 19 | fp8 | ~5,542,473 | ~21 / 37 | untested / community-validated |
+| `fn-sm80-80g-x4-tp2pp2` | 4 x 80 GB | sm_80 | any | TP2xPP2+EP | 32 | fp8 | ~14,552,736 | ~55 / 99 | untested / community-validated |
+| `fn-sm80-64g-x2-pp2` | 2 x 64 GB | sm_80 | any | TP1xPP2 | 12 | fp8 | ~3,475,280 | ~13 / 23 | untested / community-validated |
+| `fn-sm80-32g-x4-pp4` | 4 x 32 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~2,370,218 | ~9 / 15 | untested / community-validated |
 | `fn-sm80-32g-x3-pp3` | 3 x 32 GB | sm_80 | any | TP1xPP3 | 3 | fp8 | ~913,863 | ~3 / 6 | untested / community-validated |
-| `fn-sm80-40g-x4-pp4` | 4 x 40 GB | sm_80 | any | TP1xPP4 | 14 | fp8 | ~4,121,486 | ~15 / 28 | untested / community-validated |
-| `fn-sm80-64g-x4-pp4` | 4 x 64 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~9,007,559 | ~34 / 61 | untested / community-validated |
+| `fn-sm80-40g-x4-pp4` | 4 x 40 GB | sm_80 | any | TP1xPP4 | 14 | fp8 | ~4,121,486 | ~15 / 27 | untested / community-validated |
+| `fn-sm80-64g-x4-pp4` | 4 x 64 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~9,007,559 | ~34 / 60 | untested / community-validated |
 | `fn-swift1.5-quad-3090` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 8 | fp8 | 924,993 | 3 / 6 | tested on the reference host |
+| `fn-swift1.5-quad-3090 kv-bf16` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 3 | bf16 | ~486,838 | ~1 / 3 | untested / community-validated |
+| `fn-swift1.5-quad-3090-seats16` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 16 | fp8 | ~924,993 | ~3 / 6 | untested / community-validated |
 | `fn-swift1.5-huihui-quad-3090` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 8 | fp8 | 924,993 | 3 / 6 | tested on the reference host |
+| `fn-swift1.5-huihui-quad-3090 kv-bf16` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 3 | bf16 | ~486,838 | ~1 / 3 | untested / community-validated |
+| `fn-swift1.5-huihui-quad-3090-seats16` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 16 | fp8 | ~924,993 | ~3 / 6 | untested / community-validated |
 | `fn-swift1.5-quad-3090-nop2p` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 8 | fp8 | ~924,993 | ~3 / 6 | untested / community-validated |
+| `fn-swift1.5-quad-3090-nop2p kv-bf16` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 3 | bf16 | ~486,838 | ~1 / 3 | untested / community-validated |
 | `fn-swift1.5-quad-24g-sm89` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~924,993 | ~3 / 6 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-swift1.5-quad-32g-sm89` | 4 x 32 GB | sm_89 | any | TP2xPP2+EP | 19 | fp8 | ~2,868,604 | ~10 / 19 | untested / community-validated |
 | `fn-swift1.5-2x48g-pp2-sm89` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 9 | fp8 | ~1,419,322 | ~5 / 9 | untested / community-validated |
 | `fn-swift1.5-4x48g-tp2pp2-sm89` | 4 x 48 GB | sm_89 | any | TP2xPP2+EP | 32 | fp8 | ~6,767,060 | ~25 / 46 | untested / community-validated |
 | `fn-swift1.5-huihui-quad-3090-nop2p` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 8 | fp8 | ~924,993 | ~3 / 6 | untested / community-validated |
+| `fn-swift1.5-huihui-quad-3090-nop2p kv-bf16` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 3 | bf16 | ~486,838 | ~1 / 3 | untested / community-validated |
 | `fn-swift1.5-huihui-quad-24g-sm89` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~924,993 | ~3 / 6 | untested / community-validated |
 | `fn-swift1.5-huihui-quad-32g-sm89` | 4 x 32 GB | sm_89 | any | TP2xPP2+EP | 19 | fp8 | ~2,868,604 | ~10 / 19 | untested / community-validated |
 | `fn-swift1.5-huihui-2x48g-pp2-sm89` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 9 | fp8 | ~1,419,322 | ~5 / 9 | untested / community-validated |
 | `fn-swift1.5-huihui-4x48g-tp2pp2-sm89` | 4 x 48 GB | sm_89 | any | TP2xPP2+EP | 32 | fp8 | ~6,767,060 | ~25 / 46 | untested / community-validated |
 | `fn-swift1.5-2x48g-pp2-sm86` | 2 x 48 GB | sm_86 | any | TP1xPP2 | 9 | fp8 | ~1,419,322 | ~5 / 9 | untested / community-validated |
 | `fn-swift1.5-4x48g-tp2pp2-sm86` | 4 x 48 GB | sm_86 | any | TP2xPP2+EP | 32 | fp8 | ~6,767,060 | ~25 / 46 | untested / community-validated |
-| `fn-swift1.5-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 2 | untested / community-validated |
-| `fn-swift1.5-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 2 | untested / community-validated |
+| `fn-swift1.5-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
+| `fn-swift1.5-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
 | `fn-swift1.5-quad-24g-sm80` | 4 x 24 GB | sm_80 | any | TP2xPP2+EP | 3 | fp8 | ~921,248 | ~3 / 6 | untested / community-validated |
 | `fn-swift1.5-sm80-80g-x1` | 1 x 80 GB | sm_80 | any | TP1xPP1 | 2 | fp8 | ~670,339 | ~2 / 4 | untested / community-validated |
-| `fn-swift1.5-sm80-80g-x2-tp2` | 2 x 80 GB | sm_80 | on | TP2xPP1+EP | 20 | fp8 | ~5,632,351 | ~21 / 39 | untested / community-validated |
-| `fn-swift1.5-sm80-80g-x2-pp2` | 2 x 80 GB | sm_80 | off | TP1xPP2 | 19 | fp8 | ~5,542,473 | ~21 / 38 | untested / community-validated |
-| `fn-swift1.5-sm80-80g-x4-tp2pp2` | 4 x 80 GB | sm_80 | any | TP2xPP2+EP | 32 | fp8 | ~14,552,736 | ~55 / 102 | untested / community-validated |
-| `fn-swift1.5-sm80-64g-x2-pp2` | 2 x 64 GB | sm_80 | any | TP1xPP2 | 12 | fp8 | ~3,475,280 | ~13 / 24 | untested / community-validated |
-| `fn-swift1.5-sm80-32g-x4-pp4` | 4 x 32 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~2,370,218 | ~9 / 16 | untested / community-validated |
+| `fn-swift1.5-sm80-80g-x2-tp2` | 2 x 80 GB | sm_80 | on | TP2xPP1+EP | 20 | fp8 | ~5,632,351 | ~21 / 38 | untested / community-validated |
+| `fn-swift1.5-sm80-80g-x2-pp2` | 2 x 80 GB | sm_80 | off | TP1xPP2 | 19 | fp8 | ~5,542,473 | ~21 / 37 | untested / community-validated |
+| `fn-swift1.5-sm80-80g-x4-tp2pp2` | 4 x 80 GB | sm_80 | any | TP2xPP2+EP | 32 | fp8 | ~14,552,736 | ~55 / 99 | untested / community-validated |
+| `fn-swift1.5-sm80-64g-x2-pp2` | 2 x 64 GB | sm_80 | any | TP1xPP2 | 12 | fp8 | ~3,475,280 | ~13 / 23 | untested / community-validated |
+| `fn-swift1.5-sm80-32g-x4-pp4` | 4 x 32 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~2,370,218 | ~9 / 15 | untested / community-validated |
 | `fn-swift1.5-sm80-32g-x3-pp3` | 3 x 32 GB | sm_80 | any | TP1xPP3 | 3 | fp8 | ~913,863 | ~3 / 6 | untested / community-validated |
-| `fn-swift1.5-sm80-40g-x4-pp4` | 4 x 40 GB | sm_80 | any | TP1xPP4 | 14 | fp8 | ~4,121,486 | ~15 / 28 | untested / community-validated |
+| `fn-swift1.5-sm80-40g-x4-pp4` | 4 x 40 GB | sm_80 | any | TP1xPP4 | 14 | fp8 | ~4,121,486 | ~15 / 27 | untested / community-validated |
 | `fn-swift1.5-huihui-2x48g-pp2-sm86` | 2 x 48 GB | sm_86 | any | TP1xPP2 | 9 | fp8 | ~1,419,322 | ~5 / 9 | untested / community-validated |
 | `fn-swift1.5-huihui-4x48g-tp2pp2-sm86` | 4 x 48 GB | sm_86 | any | TP2xPP2+EP | 32 | fp8 | ~6,767,060 | ~25 / 46 | untested / community-validated |
-| `fn-swift1.5-huihui-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 2 | untested / community-validated |
-| `fn-swift1.5-huihui-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 2 | untested / community-validated |
+| `fn-swift1.5-huihui-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
+| `fn-swift1.5-huihui-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
 | `fn-swift1.5-huihui-quad-24g-sm80` | 4 x 24 GB | sm_80 | any | TP2xPP2+EP | 3 | fp8 | ~921,248 | ~3 / 6 | untested / community-validated |
 | `fn-swift1.5-huihui-sm80-80g-x1` | 1 x 80 GB | sm_80 | any | TP1xPP1 | 2 | fp8 | ~670,339 | ~2 / 4 | untested / community-validated |
-| `fn-swift1.5-huihui-sm80-80g-x2-tp2` | 2 x 80 GB | sm_80 | on | TP2xPP1+EP | 20 | fp8 | ~5,632,351 | ~21 / 39 | untested / community-validated |
-| `fn-swift1.5-huihui-sm80-80g-x2-pp2` | 2 x 80 GB | sm_80 | off | TP1xPP2 | 19 | fp8 | ~5,542,473 | ~21 / 38 | untested / community-validated |
-| `fn-swift1.5-huihui-sm80-80g-x4-tp2pp2` | 4 x 80 GB | sm_80 | any | TP2xPP2+EP | 32 | fp8 | ~14,552,736 | ~55 / 102 | untested / community-validated |
-| `fn-swift1.5-huihui-sm80-64g-x2-pp2` | 2 x 64 GB | sm_80 | any | TP1xPP2 | 12 | fp8 | ~3,475,280 | ~13 / 24 | untested / community-validated |
-| `fn-swift1.5-huihui-sm80-32g-x4-pp4` | 4 x 32 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~2,370,218 | ~9 / 16 | untested / community-validated |
+| `fn-swift1.5-huihui-sm80-80g-x2-tp2` | 2 x 80 GB | sm_80 | on | TP2xPP1+EP | 20 | fp8 | ~5,632,351 | ~21 / 38 | untested / community-validated |
+| `fn-swift1.5-huihui-sm80-80g-x2-pp2` | 2 x 80 GB | sm_80 | off | TP1xPP2 | 19 | fp8 | ~5,542,473 | ~21 / 37 | untested / community-validated |
+| `fn-swift1.5-huihui-sm80-80g-x4-tp2pp2` | 4 x 80 GB | sm_80 | any | TP2xPP2+EP | 32 | fp8 | ~14,552,736 | ~55 / 99 | untested / community-validated |
+| `fn-swift1.5-huihui-sm80-64g-x2-pp2` | 2 x 64 GB | sm_80 | any | TP1xPP2 | 12 | fp8 | ~3,475,280 | ~13 / 23 | untested / community-validated |
+| `fn-swift1.5-huihui-sm80-32g-x4-pp4` | 4 x 32 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~2,370,218 | ~9 / 15 | untested / community-validated |
 | `fn-swift1.5-huihui-sm80-32g-x3-pp3` | 3 x 32 GB | sm_80 | any | TP1xPP3 | 3 | fp8 | ~913,863 | ~3 / 6 | untested / community-validated |
-| `fn-swift1.5-huihui-sm80-40g-x4-pp4` | 4 x 40 GB | sm_80 | any | TP1xPP4 | 14 | fp8 | ~4,121,486 | ~15 / 28 | untested / community-validated |
+| `fn-swift1.5-huihui-sm80-40g-x4-pp4` | 4 x 40 GB | sm_80 | any | TP1xPP4 | 14 | fp8 | ~4,121,486 | ~15 / 27 | untested / community-validated |
 | `fn-8x48g-tp2pp4-sm89` | 8 x 48 GB | sm_89 | any | TP2xPP4+EP | 32 | fp8 | ~12,939,719 | ~48 / 86 | untested / community-validated |
 | `fn-swift1.5-8x48g-tp2pp4-sm89` | 8 x 48 GB | sm_89 | any | TP2xPP4+EP | 32 | fp8 | ~12,939,719 | ~48 / 86 | untested / community-validated |
 | `fn-swift1.5-huihui-8x48g-tp2pp4-sm89` | 8 x 48 GB | sm_89 | any | TP2xPP4+EP | 32 | fp8 | ~12,939,719 | ~48 / 86 | untested / community-validated |
 | `fn-4x48g-tp4-sm89` | 4 x 48 GB | sm_89 | any | TP4xPP1 | 16 | fp8 | ~3,074,574 | ~11 / 21 | untested / community-validated |
+| `fn-qwen4-35b-quad-3090` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 8 | fp8 | ~4,602,528 | ~16 / 29 | tested on the reference host |
+| `fn-qwen4-35b-quad-3090-nop2p` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 8 | fp8 | ~4,602,528 | ~16 / 29 | untested / community-validated |
+| `fn-qwen4-35b-quad-3090-nop2p-pp4` | 4 x 24 GB | sm_86 | off | TP1xPP4 | 32 | fp8 | ~4,590,521 | ~16 / 29 | untested / community-validated |
+| `fn-qwen4-35b-quad-3090-seats16` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 16 | fp8 | ~4,235,498 | ~16 / 28 | untested / community-validated |
+| `fn-qwen4-35b-octo-3090-tp2pp4` | 8 x 24 GB | sm_86 | any | TP2xPP4+EP | 32 | fp8 | ~10,541,790 | ~37 / 67 | untested / community-validated |
+| `fn-qwen4-35b-2x48g-pp2-sm86` | 2 x 48 GB | sm_86 | any | TP1xPP2 | 9 | fp8 | ~5,354,941 | ~18 / 34 | untested / community-validated |
+| `fn-qwen4-35b-4x48g-tp2pp2-sm86` | 4 x 48 GB | sm_86 | any | TP2xPP2+EP | 32 | fp8 | ~11,798,481 | ~41 / 75 | untested / community-validated |
+| `fn-qwen4-35b-quad-24g-sm89` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~4,602,528 | ~16 / 29 | untested / community-validated |
+| `fn-qwen4-35b-quad-24g-sm89-pp4` | 4 x 24 GB | sm_89 | off | TP1xPP4 | 32 | fp8 | ~4,590,521 | ~16 / 29 | untested / community-validated |
+| `fn-qwen4-35b-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~3,389,862 | ~11 / 21 | untested / community-validated |
+| `fn-qwen4-35b-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~3,389,862 | ~11 / 21 | untested / community-validated |
+| `fn-qwen4-35b-quad-24g-sm80` | 4 x 24 GB | sm_80 | any | TP2xPP2+EP | 8 | fp8 | ~4,602,528 | ~16 / 29 | untested / community-validated |
+| `fn-qwen4-35b-2x48g-pp2-sm89` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 9 | fp8 | ~5,354,941 | ~18 / 34 | untested / community-validated |
+| `fn-qwen4-35b-4x48g-tp2pp2-sm89` | 4 x 48 GB | sm_89 | any | TP2xPP2+EP | 32 | fp8 | ~11,798,481 | ~41 / 75 | untested / community-validated |
+| `fn-qwen4-35b-quad-32g-sm89` | 4 x 32 GB | sm_89 | any | TP2xPP2+EP | 19 | fp8 | ~6,939,812 | ~24 / 44 | untested / community-validated |
+| `fn-qwen4-35b-sm80-80g-x1` | 1 x 80 GB | sm_80 | any | TP1xPP1 | 8 | fp8 | ~4,862,671 | ~17 / 31 | untested / community-validated |
+| `fn-qwen4-35b-sm80-80g-x2-tp2` | 2 x 80 GB | sm_80 | on | TP2xPP1+EP | 20 | fp8 | ~10,849,960 | ~38 / 69 | untested / community-validated |
+| `fn-qwen4-35b-sm80-80g-x2-pp2` | 2 x 80 GB | sm_80 | off | TP1xPP2 | 19 | fp8 | ~10,489,762 | ~36 / 67 | untested / community-validated |
+| `fn-qwen4-35b-sm80-80g-x4-tp2pp2` | 4 x 80 GB | sm_80 | any | TP2xPP2+EP | 32 | fp8 | ~21,511,816 | ~75 / 137 | untested / community-validated |
+| `fn-qwen4-35b-sm80-64g-x2-pp2` | 2 x 64 GB | sm_80 | any | TP1xPP2 | 12 | fp8 | ~7,928,355 | ~27 / 50 | untested / community-validated |
+| `fn-qwen4-35b-sm80-32g-x4-pp4` | 4 x 32 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~7,255,985 | ~25 / 46 | untested / community-validated |
+| `fn-qwen4-35b-sm80-32g-x3-pp3` | 3 x 32 GB | sm_80 | any | TP1xPP3 | 8 | fp8 | ~5,002,748 | ~17 / 32 | untested / community-validated |
+| `fn-qwen4-35b-sm80-40g-x4-pp4` | 4 x 40 GB | sm_80 | any | TP1xPP4 | 14 | fp8 | ~9,585,265 | ~33 / 61 | untested / community-validated |
+| `fn-qwen4-35b-sm80-64g-x4-pp4` | 4 x 64 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~17,541,635 | ~61 / 112 | untested / community-validated |
+| `fn-qwen4-35b-8x48g-tp2pp4-sm89` | 8 x 48 GB | sm_89 | any | TP2xPP4+EP | 32 | fp8 | ~22,684,460 | ~79 / 145 | untested / community-validated |
+| `fn-qwen4-35b-2x3090` | 2 x 24 GB | sm_86 | on | TP2xPP1+EP | 8 | fp8 | ~1,564,859 | ~5 / 10 | tested on the reference host |
+| `fn-qwen4-35b-2x24g-sm89` | 2 x 24 GB | sm_89 | any | TP2xPP1+EP | 8 | fp8 | ~1,564,859 | ~5 / 10 | untested / community-validated |
+| `fn-qwen4-35b-2x32g-sm89` | 2 x 32 GB | sm_89 | any | TP2xPP1+EP | 8 | fp8 | ~2,953,622 | ~10 / 18 | untested / community-validated |
+| `fn-qwen4-35b-1x32g-sm89` | 1 x 32 GB | sm_89 | any | TP1xPP1 | 8 | fp8 | ~614,165 | ~2 / 4 | untested / community-validated |
+| `fn-qwen4-35b-1x48g-sm86` | 1 x 48 GB | sm_86 | any | TP1xPP1 | 8 | fp8 | ~2,057,130 | ~7 / 13 | untested / community-validated |
+| `fn-qwen4-35b-1x48g-sm89` | 1 x 48 GB | sm_89 | any | TP1xPP1 | 8 | fp8 | ~1,708,938 | ~6 / 10 | untested / community-validated |
+| `fn-qwen4-35b-sm80-64g-x1` | 1 x 64 GB | sm_80 | any | TP1xPP1 | 8 | fp8 | ~3,461,901 | ~12 / 22 | untested / community-validated |
+| `fn-qwen4-35b-2x20g-sm86` | 2 x 20 GB | sm_86 | any | TP2xPP1+EP | 8 | fp8 | ~902,524 | ~3 / 6 | untested / community-validated |
+| `fn-qwen4-35b-3x20g-pp3-sm86` | 3 x 20 GB | sm_86 | any | TP1xPP3 | 8 | fp8 | ~2,285,255 | ~8 / 14 | untested / community-validated |
+| `fn-qwen4-35b-8x20g-tp2pp4-sm86` | 8 x 20 GB | sm_86 | any | TP2xPP4+EP | 8 | fp8 | ~8,448,640 | ~29 / 54 | untested / community-validated |
+| `fn-qwen4-35b-3x24g-pp3-sm86` | 3 x 24 GB | sm_86 | any | TP1xPP3 | 8 | fp8 | ~3,249,785 | ~11 / 20 | untested / community-validated |
+| `fn-qwen4-35b-3x48g-pp3-sm86` | 3 x 48 GB | sm_86 | any | TP1xPP3 | 8 | fp8 | ~9,036,964 | ~31 / 57 | untested / community-validated |
+| `fn-qwen4-35b-8x48g-tp2pp4-sm86` | 8 x 48 GB | sm_86 | any | TP2xPP4+EP | 8 | fp8 | ~25,449,980 | ~89 / 163 | untested / community-validated |
+| `fn-qwen4-35b-2x20g-sm89` | 2 x 20 GB | sm_89 | any | TP2xPP1+EP | 8 | fp8 | ~902,524 | ~3 / 6 | untested / community-validated |
+| `fn-qwen4-35b-3x20g-pp3-sm89` | 3 x 20 GB | sm_89 | any | TP1xPP3 | 8 | fp8 | ~2,285,255 | ~8 / 14 | untested / community-validated |
+| `fn-qwen4-35b-8x20g-tp2pp4-sm89` | 8 x 20 GB | sm_89 | any | TP2xPP4+EP | 8 | fp8 | ~8,448,640 | ~29 / 54 | untested / community-validated |
+| `fn-qwen4-35b-3x24g-pp3-sm89` | 3 x 24 GB | sm_89 | any | TP1xPP3 | 8 | fp8 | ~3,249,785 | ~11 / 20 | untested / community-validated |
+| `fn-qwen4-35b-8x24g-tp2pp4-sm89` | 8 x 24 GB | sm_89 | any | TP2xPP4+EP | 8 | fp8 | ~10,877,975 | ~38 / 69 | untested / community-validated |
+| `fn-qwen4-35b-3x32g-pp3-sm89` | 3 x 32 GB | sm_89 | any | TP1xPP3 | 8 | fp8 | ~5,178,844 | ~18 / 33 | untested / community-validated |
+| `fn-qwen4-35b-8x32g-tp2pp4-sm89` | 8 x 32 GB | sm_89 | any | TP2xPP4+EP | 8 | fp8 | ~15,736,644 | ~55 / 100 | untested / community-validated |
+| `fn-qwen4-35b-3x48g-pp3-sm89` | 3 x 48 GB | sm_89 | any | TP1xPP3 | 8 | fp8 | ~9,036,964 | ~31 / 57 | untested / community-validated |
+| `fn-qwen4-35b-sm80-24g-x2-tp2` | 2 x 24 GB | sm_80 | any | TP2xPP1+EP | 8 | fp8 | ~1,564,859 | ~5 / 10 | untested / community-validated |
+| `fn-qwen4-35b-sm80-24g-x3-pp3` | 3 x 24 GB | sm_80 | any | TP1xPP3 | 8 | fp8 | ~3,249,785 | ~11 / 20 | untested / community-validated |
+| `fn-qwen4-35b-sm80-24g-x8-tp2pp4` | 8 x 24 GB | sm_80 | any | TP2xPP4+EP | 8 | fp8 | ~10,877,975 | ~38 / 69 | untested / community-validated |
+| `fn-qwen4-35b-sm80-32g-x1` | 1 x 32 GB | sm_80 | any | TP1xPP1 | 8 | fp8 | ~614,165 | ~2 / 4 | untested / community-validated |
+| `fn-qwen4-35b-sm80-32g-x2-tp2` | 2 x 32 GB | sm_80 | any | TP2xPP1+EP | 8 | fp8 | ~2,953,622 | ~10 / 18 | untested / community-validated |
+| `fn-qwen4-35b-sm80-32g-x8-tp2pp4` | 8 x 32 GB | sm_80 | any | TP2xPP4+EP | 8 | fp8 | ~15,736,644 | ~55 / 100 | untested / community-validated |
+| `fn-qwen4-35b-sm80-40g-x1` | 1 x 40 GB | sm_80 | any | TP1xPP1 | 8 | fp8 | ~1,312,721 | ~4 / 8 | untested / community-validated |
+| `fn-qwen4-35b-sm80-40g-x2-tp2` | 2 x 40 GB | sm_80 | any | TP2xPP1+EP | 8 | fp8 | ~4,194,304 | ~14 / 26 | untested / community-validated |
+| `fn-qwen4-35b-sm80-40g-x3-pp3` | 3 x 40 GB | sm_80 | any | TP1xPP3 | 8 | fp8 | ~6,987,838 | ~24 / 44 | untested / community-validated |
+| `fn-qwen4-35b-sm80-40g-x8-tp2pp4` | 8 x 40 GB | sm_80 | any | TP2xPP4+EP | 8 | fp8 | ~20,287,144 | ~71 / 129 | untested / community-validated |
+| `fn-qwen4-35b-sm80-64g-x3-pp3` | 3 x 64 GB | sm_80 | any | TP1xPP3 | 8 | fp8 | ~12,891,081 | ~45 / 82 | untested / community-validated |
+| `fn-qwen4-35b-sm80-64g-x8-tp2pp4` | 8 x 64 GB | sm_80 | any | TP2xPP4+EP | 8 | fp8 | ~35,163,315 | ~123 / 225 | untested / community-validated |
+| `fn-qwen4-35b-sm80-80g-x3-pp3` | 3 x 80 GB | sm_80 | any | TP1xPP3 | 8 | fp8 | ~16,749,200 | ~58 / 107 | untested / community-validated |
+| `fn-qwen4-35b-sm80-80g-x8-tp2pp4` | 8 x 80 GB | sm_80 | any | TP2xPP4+EP | 8 | fp8 | ~44,876,651 | ~157 / 287 | untested / community-validated |
 <!-- END matrix -->
 
 The Super VL row is the reference entry in `tools/merlin/profiles/nemotron-super-vl.json`; its launcher is [`models/nemotron-super-vl/serve.sh`](../../models/nemotron-super-vl/serve.sh).
@@ -227,6 +308,7 @@ the single-card profile is [`models/qwen38-27b/serve-1card.sh`](../../models/qwe
 
 | Figures | Provenance | What is established |
 |---|---|---|
+| Qwen4 `fn-qwen4-35b-quad-3090` pool: ~4,602,528 in the profile table above; 4,306,651 in the Qwen4 page and README | The registry estimate (4,602,528, also read at the 1M quality-gate boot on 2026-12-04) and the speed-run boot (4,306,651 read at boot, 2026-12-04) | Two different boots on 4 x RTX 3090. The pool varies by boot, 4.3 to 4.6 million tokens (one run each); the table keeps the registry estimate and the docs quote the speed-run boot. |
 | Flash-Next reference pool 924,993; pin 4.1e9 bytes; block 4,096; nominal 3 x 262K / 6 x 131K fit | Historical v3.0.0 qualification, 2026-10-10, plus notes from 2026-10-15 giving the same pool and pin on vLLM 0.32 | The reference pool is measured. The rounded context fits are capacity summaries, not a claim that all requests use exactly those prompt lengths. |
 | Flash-Next design concurrency; 27B TP4 design concurrency | Design-point concurrency run, 2026-10-15, a pre-release engine build (vLLM 0.32), 4 x RTX 3090 at 220 W | Flash-Next: six concurrent prompts of 126,976 tokens with 512 generated tokens each, zero preemptions. 27B TP4: fourteen at that depth with 1,536 generated tokens each, zero preemptions, on the RecoverSSM-off line that the shipped TP4 geometry replaced. No 27B TP2 design cell ran. |
 | 27B reference pool 826,689 (TP2) and its nominal fit; TP4 2,012,105 | TP2: 27B v1.3.0 evidence index and benchmark results, 2026-10-08. TP4: the shipped TP4 geometry (RecoverSSM on, block 1024, chunk 4096, pin 17,923,833,856 B) | TP2: historical pool evidence, not a fresh pool measurement in the 2026-10-15 design-point run. TP4: logged at boot in the geometry run with every correctness check passed; the 2026-10-20 release bench card then measured the pool and decode 252.4 / 235.4 / 224.0 tok/s at 32K / 131K / 259K (thinking on), after the pre-release bench run (2026-10-17: 27B pair PASS, decode 198.7 / 172.6 / 157.7 tok/s at 32K / 131K / 258K; ThinkingCap check PASS, 32/32 checks). The TP1 pool (271,506) and fit were measured at the single-card release check on the 0.32 engine, 2026-10-21. |
@@ -290,7 +372,7 @@ Same for every Flash-Next row unless noted. The preflight checks all of them. Th
 
 | Requirement | Value | Source |
 |---|---|---|
-| Host RAM | **96 GiB (98,304 MiB)** allocation. The FP8 PLE table occupies about 47.7 GiB of host memory; pinned embedding tables are separate. The roughly 69 GiB resident floor was measured on v2.0.1 and has not been re-measured on vLLM 0.32 or 0.33. Additional-worker RAM is estimated by preflight, not measured. `--ple-store disk` (experimental) reads the table from NVMe instead, which raised free memory by 47.7–47.8 GiB (FP8) and 38.8–38.9 GiB (INT6) on a 4× RTX 3090 run; costs and limits are in [How to serve](../how-to-serve.md#the-ple-table-on-nvme-experimental). | Notes from 2026-09-25 and 2026-10-15 |
+| Host RAM | **96 GiB (98,304 MiB)** allocation. The FP8 PLE table occupies about 47.7 GiB of host memory; pinned embedding tables are separate. The roughly 69 GiB resident floor was measured on v2.0.1 and has not been re-measured on vLLM 0.32 or 0.33. Additional-worker RAM is estimated by preflight, not measured. Qwen4-35B-A3B's PLE table is smaller: about 19 GiB of host RAM for the FP8 table (the default) and about 38 GiB for the BF16 variant (`PLE_TABLE=bf16`), about 20 GiB and 39 GiB with its token embedding; the whole-server host RAM figure has not been measured. `--ple-store disk` (experimental) reads the table from NVMe instead, which raised free memory by 47.7–47.8 GiB (FP8) and 38.8–38.9 GiB (INT6) on a 4× RTX 3090 run; costs and limits are in [How to serve](../how-to-serve.md#the-ple-table-on-nvme-experimental). | Notes from 2026-09-25 and 2026-10-15 |
 | `/dev/shm` | Preflight warns below 1 GiB; container recipes allocate 8 GiB. This is a sizing policy, not a measured boot peak. | Flash-Next reference and preflight |
 | Driver | Preflight's 580-series check matches the CUDA 13.x floor. Reference host: NVIDIA driver 610.43.02 (reports CUDA 13.3). The release lock selects a matched CUDA 13.0 toolkit (nvcc, crt, nvvm, nvJitLink 13.0.88, cccl 13.0.85, runtime 13.0.96, the pair torch 2.14.0 cu130 ships with); the 3.0.0 release wheel was served on it by every recipe (2026-10-20); the 3.0.2 wheel was served on it on 2026-11-04 by Flash-Next, Qwen3.8-27B (1, 2 and 4 GPUs), Nemotron 3.5 Super VL and Ornith 1.5, each with a 262K request. Other CUDA 13.x drivers (R580 or later) are expected to work through CUDA minor-version compatibility, but are untested. See the [driver requirements](../../release/install-0.33.md). | Reference-host qualification, 2026-10-15; current lock; preflight |
 | GPU state | Headless, with no other CUDA process. Use the image-run minima above rather than a generic per-card headroom claim. | Image-floor run, 2026-10-15 |
@@ -467,7 +549,7 @@ hardware -> launcher-file table, `merlin doctor [args]` runs `tools/merlin/prefl
 (P2P-qualified rows without P2P, pins under the launcher's 1 GiB minimum) and, on a live host, applies serve's
 available-RAM check.
 
-- **Checkpoint.** A name (`flash-next`, `swift1.5`, `swift1.5-huihui`, `27b`, `27b-thinkingcap`, `nemotron-super-vl`, `ornith1.5`, `inkling2-mini`; Hy4 Flash is not a `merlin serve` name: start it with `./setup.sh --model hy4flash` or `tools/merlin/launch.py --profile hy4flash-quad-3090`)
+- **Checkpoint.** A name (`flash-next`, `swift1.5`, `swift1.5-huihui`, `27b`, `27b-thinkingcap`, `nemotron-super-vl`, `ornith1.5`, `inkling2-mini`, `hy4flash`)
   or just the directory: `config.json` and the recipes' `checkpoint.sha256` lists identify it (27B and ThinkingCap share
   every small file, so that pair is taken from the directory name with a note; pass the name to be explicit).
 - **Profile.** With no `--profile`, the largest **tested** layout that fits a homogeneous card class on this host; if no

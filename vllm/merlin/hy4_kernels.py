@@ -64,6 +64,7 @@ def _sparse_partial(
     LENGTHS,
     PART,
     LOGS,
+    SINK,
     Q0,
     Q1,
     K0,
@@ -77,6 +78,8 @@ def _sparse_partial(
     SCALE: tl.constexpr,
     PACKED: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
+    DIRECT_OUT: tl.constexpr,
+    HAS_SINK: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     # The latent dimension is processed in NG chunks of C <= 128 columns (the
@@ -110,13 +113,13 @@ def _sparse_partial(
     span = tl.cdiv(K, SPLITS)
     begin = split * span
     end = tl.minimum(begin + span, K)
-    usable = K
     if HAS_LENGTHS:
         usable = tl.minimum(tl.maximum(tl.load(LENGTHS + row), 0), K)
+        end = tl.minimum(end, usable).to(begin.dtype)
     for start in range(begin, end, BLOCK_N):
         column = start + tl.arange(0, BLOCK_N)
         index = tl.load(IDX + row * I0 + column, column < end, -1).to(tl.int64)
-        valid = (column < end) & (column < usable) & (index >= 0) & (index < N)
+        valid = (column < end) & (index >= 0) & (index < N)
         rows = KV + index * K0
         k0 = _latent_chunk(rows, valid, c, 0, C, PACKED, q0.dtype)
         score = tl.dot(q0, tl.trans(k0), out_dtype=tl.float32)
@@ -155,15 +158,62 @@ def _sparse_partial(
         maximum + tl.log2(safe_denominator),
         float("-inf"),
     )
-    state = (row * H + heads.to(tl.int64)) * SPLITS + split
-    out = PART + state[:, None] * D + c[None]
-    tl.store(out, acc0 / safe_denominator[:, None], live)
-    if NG >= 2:
-        tl.store(out + C, acc1 / safe_denominator[:, None], live)
-    if NG >= 4:
-        tl.store(out + 2 * C, acc2 / safe_denominator[:, None], live)
-        tl.store(out + 3 * C, acc3 / safe_denominator[:, None], live)
-    tl.store(LOGS + state, logsum, heads < H)
+    if DIRECT_OUT:
+        head_live = heads < H
+        if HAS_SINK:
+            sink = tl.load(SINK + heads, head_live, float("-inf")) * LOG2E
+        else:
+            sink = tl.full((16,), float("-inf"), tl.float32)
+        final_max = tl.maximum(logsum, sink)
+        shift = tl.where(final_max == float("-inf"), 0.0, final_max)
+        w = tl.exp2(logsum - shift)
+        sink_w = tl.exp2(sink - shift)
+        final_denom = w + sink_w
+        safe_final_denom = tl.where(final_denom > 0, final_denom, 1.0)
+        state = row * H + heads.to(tl.int64)
+        out = PART + state[:, None] * D + c[None]
+        tl.store(
+            out,
+            ((acc0 / safe_denominator[:, None]) * w[:, None])
+            / safe_final_denom[:, None],
+            live,
+        )
+        if NG >= 2:
+            tl.store(
+                out + C,
+                ((acc1 / safe_denominator[:, None]) * w[:, None])
+                / safe_final_denom[:, None],
+                live,
+            )
+        if NG >= 4:
+            tl.store(
+                out + 2 * C,
+                ((acc2 / safe_denominator[:, None]) * w[:, None])
+                / safe_final_denom[:, None],
+                live,
+            )
+            tl.store(
+                out + 3 * C,
+                ((acc3 / safe_denominator[:, None]) * w[:, None])
+                / safe_final_denom[:, None],
+                live,
+            )
+        total = tl.where(
+            final_denom > 0,
+            (shift + tl.log2(safe_final_denom)) * LN2,
+            float("-inf"),
+        )
+        tl.store(LOGS + state, total, head_live)
+    else:
+        state = (row * H + heads.to(tl.int64)) * SPLITS + split
+        out = PART + state[:, None] * D + c[None]
+        tl.store(out, acc0 / safe_denominator[:, None], live)
+        if NG >= 2:
+            tl.store(out + C, acc1 / safe_denominator[:, None], live)
+        if NG >= 4:
+            tl.store(out + 2 * C, acc2 / safe_denominator[:, None], live)
+            tl.store(out + 3 * C, acc3 / safe_denominator[:, None], live)
+        tl.store(LOGS + state, logsum, heads < H)
 
 
 @triton.jit(do_not_specialize=["H"])
@@ -444,13 +494,77 @@ def shared_memory_limit(device):
     return int(properties["max_shared_mem"])
 
 
-def partial_config(args, grid, device, d, r, packed, dtype):
+def _device_cache_index(device):
+    if device.index is not None:
+        return device.index
+    if device.type == "cuda":
+        return torch.cuda.current_device()
+    return None
+
+
+def partial_config_key(
+    device,
+    d,
+    r,
+    packed,
+    dtype,
+    *,
+    direct_out: bool = False,
+    part_dtype: torch.dtype = torch.float32,
+    has_sink: bool = False,
+    has_lengths: bool = False,
+    splits: int = 1,
+) -> tuple:
+    """Cache key including every _sparse_partial specialization affecting resources."""
+    return (
+        _device_cache_index(device),
+        d,
+        r,
+        packed,
+        dtype,
+        bool(direct_out),
+        part_dtype,
+        bool(has_sink),
+        bool(has_lengths),
+        int(splits),
+    )
+
+
+def partial_config(
+    args,
+    grid,
+    device,
+    d,
+    r,
+    packed,
+    dtype,
+    *,
+    direct_out: bool = False,
+    part_dtype: torch.dtype = torch.float32,
+    has_sink: bool = False,
+    has_lengths: bool = False,
+    splits: int = 1,
+):
     """Pick the first BLOCK_N whose compiled kernel fits this device's shared memory.
 
     Uses Triton's own allocation (``metadata.shared`` of the warmed-up binary),
-    so the check is the one the launcher enforces, not an estimate.
+    so the check is the one the launcher enforces, not an estimate. Each kernel
+    variant (direct epilogue, output dtype, sink, lengths, split count) is cached
+    and checked independently so a cache hit never skips a fit check.
     """
-    key = (device.index, d, r, packed, dtype)
+    dev_idx = _device_cache_index(device)
+    key = partial_config_key(
+        device,
+        d,
+        r,
+        packed,
+        dtype,
+        direct_out=direct_out,
+        part_dtype=part_dtype,
+        has_sink=has_sink,
+        has_lengths=has_lengths,
+        splits=splits,
+    )
     config = _partial_configs.get(key)
     if config is not None:
         return config
@@ -470,6 +584,10 @@ def partial_config(args, grid, device, d, r, packed, dtype):
         if shared <= limit:
             config = PartialConfig(block_n, num_warps, 1, shared, limit)
             _partial_configs[key] = config
+            # Mirror into the legacy 5-tuple slot for diagnostic callers that
+            # inspect _partial_configs[(dev, d, r, packed, dtype)] directly;
+            # lookups above always use the full variant key.
+            _partial_configs[(dev_idx, d, r, packed, dtype)] = config
             return config
     raise ValueError(
         f"no sparse MLA config fits {limit} B of shared memory ({', '.join(tried)})"
@@ -542,6 +660,30 @@ def _sparse_scratch(device, t: int, h: int, splits: int, d: int):
             torch.empty((t, h, splits), dtype=torch.float32, device=device))
 
 
+def sparse_split_32_enabled() -> bool:
+    """Strict 0/1 check for MERLIN_HY4_SPARSE_SPLIT_32 (default off)."""
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered("MERLIN_HY4_SPARSE_SPLIT_32"))
+
+
+def sparse_mla_num_splits(t: int, k: int, *, split_32: bool | None = None) -> int:
+    """Default split-K factor for ``sparse_mla`` (8 for small-batch decode, else 1).
+
+    With ``MERLIN_HY4_SPARSE_SPLIT_32=1`` (or ``split_32=True``), ``t == 32``
+    (c8 K=3 spec-verify) uses 8-way split-K instead of falling back to 1 split.
+    Off keeps stock ``t < 32``.
+    """
+    if k <= 256:
+        return 1
+    if t < 32:
+        return 8
+    if t == 32:
+        enabled = sparse_split_32_enabled() if split_32 is None else bool(split_32)
+        return 8 if enabled else 1
+    return 1
+
+
 def sparse_mla(
     q,
     kv,
@@ -553,6 +695,7 @@ def sparse_mla(
     sink_owner=True,
     lengths=None,
     num_splits=None,
+    split_32=None,
     output_dtype=None,
     use_reserved_output=True,
 ):
@@ -593,7 +736,11 @@ def sparse_mla(
     q = q if q.stride(-1) == 1 else q.contiguous()
     indices = indices if indices.stride(-1) == 1 else indices.contiguous()
     k = indices.shape[1]
-    splits = num_splits if num_splits is not None else (8 if t < 32 and k > 256 else 1)
+    splits = (
+        num_splits
+        if num_splits is not None
+        else sparse_mla_num_splits(t, k, split_32=split_32)
+    )
     _require(splits in (1, 2, 4, 8), "num_splits must be 1,2,4,8")
     dtype = q.dtype if output_dtype is None else output_dtype
     _require(
@@ -602,15 +749,25 @@ def sparse_mla(
     output, lse = _sparse_outputs(q.device, t, h, d, dtype, use_reserved_output)
     if not t:
         return output, lse
-    partial, logs = _sparse_scratch(q.device, t, h, splits, d)
+    direct_out = splits == 1
+    has_sink = sinks is not None and sink_owner
+    if direct_out:
+        part_out, logs_out = output, lse
+        sink_arg = sinks if sinks is not None else lse
+        has_sink_partial = has_sink
+    else:
+        part_out, logs_out = _sparse_scratch(q.device, t, h, splits, d)
+        sink_arg = logs_out
+        has_sink_partial = False
     grid = (t, triton.cdiv(h, 16), splits)
     args = (
         q,
         kv,
         indices,
         lengths if lengths is not None else indices,
-        partial,
-        logs,
+        part_out,
+        logs_out,
+        sink_arg,
         q.stride(0),
         q.stride(1),
         kv.stride(0),
@@ -624,26 +781,42 @@ def sparse_mla(
         float(scale),
         packed,
         lengths is not None,
+        direct_out,
+        has_sink_partial,
     )
-    config = partial_config(args, grid, q.device, d, r, packed, q.dtype)
+    config = partial_config(
+        args,
+        grid,
+        q.device,
+        d,
+        r,
+        packed,
+        q.dtype,
+        direct_out=direct_out,
+        part_dtype=part_out.dtype,
+        has_sink=has_sink_partial,
+        has_lengths=lengths is not None,
+        splits=splits,
+    )
     _sparse_partial[grid](
         *args,
         BLOCK_N=config.block_n,
         num_warps=config.num_warps,
         num_stages=config.num_stages,
     )
-    _sparse_finish[(t, h)](
-        partial,
-        logs,
-        sinks if sinks is not None else q,
-        output,
-        lse,
-        h,
-        d,
-        splits,
-        sinks is not None and sink_owner,
-        num_warps=4,
-    )
+    if not direct_out:
+        _sparse_finish[(t, h)](
+            part_out,
+            logs_out,
+            sinks if sinks is not None else q,
+            output,
+            lse,
+            h,
+            d,
+            splits,
+            has_sink,
+            num_warps=4,
+        )
     return output, lse
 
 
@@ -1153,7 +1326,17 @@ def write_index_pool(cache, slots, quant, scales):
 
 
 def paged_mqa_logits(
-    q, cache, weights, owners, upper, table, max_groups, *, early_exit=False, out=None
+    q,
+    cache,
+    weights,
+    owners,
+    upper,
+    table,
+    max_groups,
+    *,
+    early_exit=False,
+    out=None,
+    tiled=False,
 ):
     _require(
         q.ndim == 3
@@ -1189,6 +1372,14 @@ def paged_mqa_logits(
     )
     if not t or not max_groups:
         return output
+    # Opt-in multi-row page-aligned prefill scorer.
+    if tiled:
+        from vllm.merlin import hy4_indexer_a2 as A2
+
+        if A2.can_use_tiled_scorer(t, cache.shape[1], max_groups):
+            return A2.paged_mqa_logits_tiled(
+                q, cache, weights, owners, upper, table, max_groups, out=output
+            )
     q = q if q.stride(-1) == 1 else q.contiguous()
     weights = weights.contiguous()
     table = table if table.stride(-1) == 1 else table.contiguous()

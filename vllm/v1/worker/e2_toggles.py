@@ -2,13 +2,12 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Per-rank determinism-toggle line (log-only; changes no behaviour).
 
-The effective state of the four determinism toggles and the three persistent_topk
-switches must be attributable to a RANK and a PID. The kernel's own stderr line
-(``[merlin] persistent_topk tie policy: ...``) is printed once per process with
-no tag, and FULL_K / QSA_SORT have no log producer at all. Every GPU worker
-therefore logs exactly one line::
+The effective state of the determinism switches must be attributable to a RANK
+and a PID. The kernel's own stderr line (``[merlin] persistent_topk tie policy:
+...``) is printed once per process with no tag, and FULL_K / QSA_SORT have no
+log producer at all. Every GPU worker therefore logs exactly one line::
 
-    e2-toggles[PP<p>_TP<t>]: pid=<pid> MERLIN_FULL_K=<raw> MERLIN_QSA_SORT=<raw>
+    e2-toggles[PP<p>_TP<t>]: pid=<pid> MERLIN_QSA_SORT=<raw>
     ... (the other raw names)
     effective: full_k=<0|1> qsa_sort=<0|1|invalid> tie_det=<0|1> ...
     cpp-cache: <full_k=... tie_det=... | n-a reason=<why>>
@@ -20,9 +19,11 @@ outside ``[!-~]`` (and ``"`` / ``\\``) hex-escaped, so the line always splits on
 whitespace.
 
 Sections:
-* ``effective:`` -- what each switch resolves to. The seven C++ switches are
-  folded in csrc, so they report the compiled value whatever the environment
-  says; the raw section still shows a set variable, which the kernel ignores.
+* ``effective:`` -- what each switch resolves to. The C++ switches are folded
+  in csrc, so they report the compiled value whatever the environment says.
+  Full-K, tie-det and tie-recent have no environment variable at all, so they
+  have no raw entry; the other four C++ switches keep a raw entry, which shows
+  a set variable the kernel ignores.
   QSA_SORT is the vllm/merlin/envs.py reader's result (``invalid`` where that
   reader raises). Nothing may branch on this section.
 * ``cpp-cache:`` -- the kernel's switches as the C++ statics cached them, read
@@ -64,12 +65,17 @@ from vllm.v1.worker.e2_identity import _rank_tag
 
 logger = init_logger(__name__)
 
+# (key, compiled value) of the fixed policy: the csrc getters return these
+# constants (topk.cu, ops.cu merlin_full_k()) and no environment variable
+# exists for them.
+FIXED_POLICY: tuple[tuple[str, bool], ...] = (
+    ("full_k", True),
+    ("tie_det", True),
+    ("tie_recent", True),
+)
 # (variable, key, compiled value): the csrc getters return these constants
-# (topk.cu *_enabled(), ops.cu merlin_full_k()); none reads the variable.
+# (topk.cu *_enabled()); none reads the variable.
 CXX_SWITCHES: tuple[tuple[str, str, bool], ...] = (
-    ("MERLIN_FULL_K", "full_k", True),
-    ("MERLIN_TIE_DET", "tie_det", True),
-    ("MERLIN_TIE_RECENT", "tie_recent", True),
     ("MERLIN_TOPK_EXACT_MEDIUM", "exact_medium", True),
     ("MERLIN_TOPK_EXACT_DECODE", "exact_decode", True),
     ("MERLIN_TOPK_DET_LARGE", "det_large", True),
@@ -77,10 +83,7 @@ CXX_SWITCHES: tuple[tuple[str, str, bool], ...] = (
 )
 QSA_SORT_NAME = "MERLIN_QSA_SORT"
 RAW_ORDER = (
-    "MERLIN_FULL_K",
     "MERLIN_QSA_SORT",
-    "MERLIN_TIE_DET",
-    "MERLIN_TIE_RECENT",
     "MERLIN_TOPK_EXACT_MEDIUM",
     "MERLIN_TOPK_EXACT_DECODE",
     "MERLIN_TOPK_DET_LARGE",
@@ -175,7 +178,7 @@ def environ_view(
 ) -> tuple[dict[str, str], dict[str, str]]:
     """(raw value by name, effective map) from one read of the environment."""
     raw: dict[str, str] = {}
-    flags: dict[str, bool] = {}
+    flags: dict[str, bool] = dict(FIXED_POLICY)
     for name, key, compiled in CXX_SWITCHES:
         raw[name] = encode_raw(cxx_getenv(name))
         flags[key] = compiled

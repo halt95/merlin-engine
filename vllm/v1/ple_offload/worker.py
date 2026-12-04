@@ -878,6 +878,14 @@ class PleOffloadWorker:
                 "PLE offload host-mapped pull: CUDA initialized in this process = %s",
                 torch.cuda.is_initialized(),
             )
+            # Base order: READY first, the warm runs behind it. MERLIN_PLE_WARM_THREADS
+            # >= 1 opts into finishing the warm before READY.
+            warm_disk = envs.VLLM_E2_PLE_STORE == "disk"
+            warm_before_ready = warm_disk and envs.MERLIN_PLE_WARM_THREADS > 0
+            if warm_before_ready:
+                runner.start_ple_store_warm(shutdown_event, wait=True)
+                if shutdown_event.is_set():
+                    raise _PleShutdownRequested
             ready_writer.send(
                 {
                     "status": PleOffloadWorker.READY_STR,
@@ -887,8 +895,8 @@ class PleOffloadWorker:
             ready_writer.close()
             ready_writer = None  # type: ignore[assignment]
 
-            if envs.VLLM_E2_PLE_STORE == "disk":
-                runner.start_ple_store_warm(shutdown_event)
+            if warm_disk and not warm_before_ready:
+                runner.start_ple_store_warm(shutdown_event, wait=False)
             runner.busy_loop(pull_socket, shutdown_event)
         except _PleShutdownRequested:
             logger.debug("PLE offload shutdown requested")
@@ -951,15 +959,32 @@ class PleOffloadRunner:
         """Return PleOffloadLayer names in model traversal order."""
         return list(self._layers)
 
-    def start_ple_store_warm(self, shutdown_event: threading.Event) -> None:
-        """``--ple-store disk``: warm each file-backed table after READY."""
+    def start_ple_store_warm(
+        self, shutdown_event: threading.Event, *, wait: bool = False
+    ) -> None:
+        """``--ple-store disk``: warm each file-backed table.
+
+        ``wait=False`` (base): start the warm threads and return, after READY.
+        ``wait=True`` (MERLIN_PLE_WARM_THREADS >= 1): return once every warm has ended.
+        """
         from vllm.merlin.kv_host_tier import _ranks_on_this_host
 
         ranks = _ranks_on_this_host(self.vllm_config.parallel_config)
+        tables = []
         for layer in self._layers.values():
             table = layer.__dict__.get("_ple_file_table")
             if table is not None:
                 table.start_warm(shutdown_event, envs.MERLIN_KV_HOST_TIER_GIB, ranks)
+                tables.append(table)
+        if wait:
+            for table in tables:
+                wait_fn = getattr(table, "wait_warm", None)
+                if wait_fn is not None:
+                    wait_fn()
+                else:
+                    thread = getattr(table, "_warm_thread", None)
+                    if thread is not None:
+                        thread.join()
 
     def _load_weights(self) -> None:
         """Load only :class:`PleOffloadLayer` subtrees into CPU memory.

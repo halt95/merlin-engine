@@ -7,11 +7,112 @@ RoPE keeps Torch's inverse frequencies and separate FP32 multiply/add steps.
 Pooling is qualified separately: ATen reduction trees vary by Torch build.
 """
 
+from typing import Any
+
 import torch
 
 from vllm.merlin.hy4_kernels import _cuda_tensors, _integer_vector, _require
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
+
+# (device, rope_dim, float(theta)) -> (inverse_tensor, ready_event_or_None, producer_stream_id)
+_INVERSE_CACHE: dict[tuple[torch.device, int, float], tuple[torch.Tensor, Any, int]] = {}
+_INVERSE_COMPUTE_COUNT = 0
+_INVERSE_CACHE_HIT_COUNT = 0
+_INVERSE_PREBUILT_HIT_COUNT = 0
+_INVERSE_EVENT_WAIT_COUNT = 0
+
+
+def _normalize_device(device: torch.device | str) -> torch.device:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _compute_indexer_inverse(
+    device: torch.device, rope_dim: int, theta_f: float
+) -> torch.Tensor:
+    global _INVERSE_COMPUTE_COUNT
+    _INVERSE_COMPUTE_COUNT += 1
+    # Keep the exact Torch expression, including its FP32 division and pow.
+    return theta_f ** (
+        -torch.arange(0, rope_dim, 2, device=device, dtype=torch.float32) / rope_dim
+    )
+
+
+def prepare_indexer_inverse(
+    device: torch.device | str, rope_dim: int, theta: float
+) -> torch.Tensor:
+    """Build and establish cross-stream readiness for the immutable FP32 inverse vector.
+
+    Called during ``FlashCompressedIndexer.__init__`` so serving streams and
+    cold CUDA graph captures read a ready device vector without computing or
+    allocating in forward and without a device-wide synchronization.
+    """
+    dev = _normalize_device(device)
+    theta_f = float(theta)
+    key = (dev, rope_dim, theta_f)
+    entry = _INVERSE_CACHE.get(key)
+    if entry is not None:
+        inv, ready_event, _ = entry
+        if ready_event is None:
+            return inv
+        if dev.type == "cuda" and not torch.cuda.is_current_stream_capturing():
+            ready_event.synchronize()
+            _INVERSE_CACHE[key] = (inv, None, 0)
+        return inv
+    inv = _compute_indexer_inverse(dev, rope_dim, theta_f)
+    if dev.type == "cuda":
+        if torch.cuda.is_current_stream_capturing():
+            return inv
+        # Single-stream sync (not device-wide) during model init establishes
+        # visibility for every serving stream and capture on this device.
+        torch.cuda.current_stream(dev).synchronize()
+    _INVERSE_CACHE[key] = (inv, None, 0)
+    return inv
+
+
+def _indexer_inverse(
+    device: torch.device, rope_dim: int, theta: float
+) -> torch.Tensor:
+    """Return the exact FP32 inverse-frequency vector with cross-stream readiness."""
+    global _INVERSE_CACHE_HIT_COUNT, _INVERSE_EVENT_WAIT_COUNT
+    dev = _normalize_device(device)
+    theta_f = float(theta)
+    key = (dev, rope_dim, theta_f)
+    compiling = torch.compiler.is_compiling()
+    capturing = dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if not compiling:
+        entry = _INVERSE_CACHE.get(key)
+        if entry is not None:
+            inv, ready_event, producer_stream_id = entry
+            if ready_event is None:
+                _INVERSE_CACHE_HIT_COUNT += 1
+                return inv
+            if ready_event.query():
+                _INVERSE_CACHE[key] = (inv, None, 0)
+                _INVERSE_CACHE_HIT_COUNT += 1
+                return inv
+            if not capturing:
+                cur_stream = torch.cuda.current_stream(dev)
+                if cur_stream.cuda_stream != producer_stream_id:
+                    cur_stream.wait_event(ready_event)
+                    _INVERSE_EVENT_WAIT_COUNT += 1
+                _INVERSE_CACHE_HIT_COUNT += 1
+                return inv
+            # Capturing stream cannot wait on an external incomplete event.
+            return _compute_indexer_inverse(dev, rope_dim, theta_f)
+    inv = _compute_indexer_inverse(dev, rope_dim, theta_f)
+    if not compiling and not capturing:
+        if dev.type == "cuda":
+            cur_stream = torch.cuda.current_stream(dev)
+            ev = torch.cuda.Event()
+            ev.record(cur_stream)
+            _INVERSE_CACHE[key] = (inv, ev, cur_stream.cuda_stream)
+        else:
+            _INVERSE_CACHE[key] = (inv, None, 0)
+    return inv
 
 
 @triton.jit
@@ -114,7 +215,8 @@ def _rotate(X, P, INV, OUT, X0, X1, X2, P0, P1,
     tl.store(OUT + (token * H + head) * 128 + d, result)
 
 
-def rotate_indexer_fused(x, positions, rope_dim, parameters):
+def rotate_indexer_fused(x, positions, rope_dim, parameters, *, inverse=None):
+    global _INVERSE_PREBUILT_HIT_COUNT
     if rope_dim == 0:
         return x
     _require(parameters.get("rope_type", "default") == "default",
@@ -141,14 +243,22 @@ def rotate_indexer_fused(x, positions, rope_dim, parameters):
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if not x.numel():
         return out
-    # Keep the exact Torch expression, including its FP32 division and pow.
     theta = parameters.get("rope_theta", 10000.0)
-    inverse = theta ** (
-        -torch.arange(0, rope_dim, 2, device=x.device, dtype=torch.float32) / rope_dim
-    )
+    if (
+        inverse is not None
+        and inverse.is_cuda
+        and inverse.device == x.device
+        and inverse.dtype == torch.float32
+        and inverse.shape == (rope_dim // 2,)
+        and inverse.is_contiguous()
+    ):
+        _INVERSE_PREBUILT_HIT_COUNT += 1
+        inv = inverse
+    else:
+        inv = _indexer_inverse(x.device, rope_dim, theta)
     heads = x.shape[1] if x.ndim == 3 else 1
     _rotate[(rows, heads)](
-        x, positions, inverse, out, x.stride(0),
+        x, positions, inv, out, x.stride(0),
         x.stride(1) if x.ndim == 3 else 0, x.stride(-1), p0, p1,
         heads, rope_dim, mrope, parameters.get("mrope_interleaved", True),
         *(section if mrope else (0, 0, 0)),

@@ -2,6 +2,22 @@
 
 Release notes of the Swift1.5-Huihui recipe, newest first. See the [README](README.md).
 
+## Merlin 3.0.2.4
+
+The recipe runs on **vLLM 0.33.0**, as in 3.0.2.3; the recipe version stays 3.0.0. See the
+[engine changelog](../../docs/CHANGELOG.md#merlin-3024) for the full release. This lane was not re-measured on 3.0.2.4:
+its figures stay those of the 3.0.2.2 and 3.0.2.1 cards, and the quad-row changes below were measured only on
+Flash-Next's `fn-quad-3090`.
+
+- **The four-card RTX 3090 rows take the `fn-quad-3090` words:** the four-card draft head and its kernel
+  (`VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1`, `VLLM_MERLIN_DRAFT_HEAD_KERNEL=1`; `=0` turns either off; `SPEC=dflash2` and `SPEC=none`
+  drop both), a restore point every 16,384 tokens, and the `kv_alt` bf16 variant of that row. On `fn-quad-3090` they gave the same
+  tokens and unchanged draft acceptance, with edited turns at about 125K answering in 2.09 s instead of 18.67 s. They have not been run on this checkpoint.
+  The `-nop2p` rows carry the draft-head words and restore points too.
+- **New opt-in row `fn-swift1.5-huihui-quad-3090-seats16`:** 16 seats, named only (`merlin serve swift1.5-huihui <folder> --profile
+  fn-swift1.5-huihui-quad-3090-seats16`), untested; the 8-seat row stays the default.
+- **Capacity claims corrected** on the sm_80 and 20 GB rows: the 131K session counts were overstated by one to three sessions and now follow the engine's KV sizing. No pin or pool changed.
+
 ## Merlin 3.0.2.3
 
 The recipe runs on **vLLM 0.33.0**, as in 3.0.2.2; the recipe version stays 3.0.0. See the

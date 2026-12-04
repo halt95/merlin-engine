@@ -1,0 +1,390 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
+"""On-the-fly RoPE cos/sin computation for Hy4 Flash target and DFly2 draft.
+
+Replaces the ``[max_model_len, rotary_dim]`` cos/sin table (32 MiB per
+distinct ``rope_theta`` at 262K, 128 MiB at 1M; 64 MiB / 256 MiB per card
+for sparse + SWA) with a 128-byte FP32 ``inv_freq`` buffer and per-step
+cos/sin calculation inside an opaque custom op, then calls the stock
+``rotary_embedding`` kernel with step-local indices ``0..num_tokens-1``.
+Bitwise identical to cached ``RotaryEmbedding`` when ``MERLIN_HY4_ROPE_ON_THE_FLY=1``;
+off leaves stock ``get_rope`` untouched.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
+
+import torch
+from torch import nn
+
+from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
+from vllm.utils.torch_utils import direct_register_custom_op
+
+ENV_NAME = "MERLIN_HY4_ROPE_ON_THE_FLY"
+
+
+class _RopeForwardScope:
+    """Per-model-invocation cache for immutable ``positions`` and shared ``inv_freq``."""
+
+    __slots__ = (
+        "positions",
+        "cos_sin",
+        "step_pos",
+        "inv_freqs",
+        "cos_sin_hits",
+        "cos_sin_misses",
+        "step_pos_hits",
+        "step_pos_misses",
+    )
+
+    def __init__(self, positions: torch.Tensor) -> None:
+        self.positions = positions
+        self.cos_sin: dict[Any, torch.Tensor] = {}
+        self.step_pos: dict[Any, torch.Tensor] = {}
+        self.inv_freqs: list[torch.Tensor] = []
+        self.cos_sin_hits: int = 0
+        self.cos_sin_misses: int = 0
+        self.step_pos_hits: int = 0
+        self.step_pos_misses: int = 0
+
+
+_ACTIVE_ROPE_SCOPE: ContextVar[_RopeForwardScope | None] = ContextVar(
+    "_merlin_hy4_rope_scope", default=None
+)
+
+
+def rope_on_the_fly_enabled() -> bool:
+    """Strict 0/1 check for MERLIN_HY4_ROPE_ON_THE_FLY (default off)."""
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered(ENV_NAME))
+
+
+@contextmanager
+def rope_forward_scope(positions: torch.Tensor):
+    """Scope per-step RoPE cos/sin and step_pos reuse to one model invocation.
+
+    Only callers that own an immutable ``positions`` tensor across their layer
+    loop (``HYV4FlashModel.forward``, ``HYV4DFlyModel.forward``) enter this
+    scope. Outside it, or when a caller passes a different ``positions``
+    object, ``OnTheFlyRotaryEmbedding`` takes the uncached path.
+    """
+    if torch.compiler.is_compiling():
+        yield None
+        return
+    scope = _RopeForwardScope(positions)
+    token = _ACTIVE_ROPE_SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _ACTIVE_ROPE_SCOPE.reset(token)
+
+
+def share_hy4_rope_inv_freq(module: nn.Module) -> int:
+    """Alias byte-identical ``inv_freq`` buffers across ``OnTheFlyRotaryEmbedding`` layers.
+
+    Only aliases two modules when their ``inv_freq`` tensors have matching
+    ``(rotary_dim, dtype, device, shape)`` AND identical raw bytes. Never
+    aliases buffers that differ by even one bit (e.g. after a dtype cast or
+    different initialization devices). Returns the number of layers aliased.
+    """
+    canonical: dict[
+        tuple[int, torch.dtype, torch.device, tuple[int, ...]],
+        list[torch.Tensor],
+    ] = {}
+    aliased = 0
+    for sub in module.modules():
+        if not isinstance(sub, OnTheFlyRotaryEmbedding):
+            continue
+        buf = sub.inv_freq
+        bucket_key = (sub.rotary_dim, buf.dtype, buf.device, tuple(buf.shape))
+        bucket = canonical.setdefault(bucket_key, [])
+        buf_bytes = buf.detach().contiguous().view(torch.uint8)
+        matched = None
+        for existing in bucket:
+            if existing is buf:
+                matched = existing
+                break
+            if torch.equal(
+                buf_bytes, existing.detach().contiguous().view(torch.uint8)
+            ):
+                matched = existing
+                break
+        if matched is None:
+            bucket.append(buf)
+        elif matched is not buf:
+            sub.inv_freq = matched
+            aliased += 1
+    return aliased
+
+
+def _is_cuda_capturing(tensor: torch.Tensor) -> bool:
+    return tensor.is_cuda and torch.cuda.is_current_stream_capturing()
+
+
+def _hy4_rope_cos_sin_impl(
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    t = positions.flatten().to(torch.float32)
+    freqs = torch.einsum("i,j -> ij", t, inv_freq)
+    cos = freqs.cos()
+    sin = freqs.sin()
+    return torch.cat((cos, sin), dim=-1).to(out_dtype)
+
+
+def _hy4_rope_cos_sin_fake(
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return positions.new_empty(
+        (positions.flatten().shape[0], inv_freq.shape[0] * 2),
+        dtype=out_dtype,
+    )
+
+
+direct_register_custom_op(
+    op_name="hy4_rope_cos_sin",
+    op_func=_hy4_rope_cos_sin_impl,
+    fake_impl=_hy4_rope_cos_sin_fake,
+    dispatch_key="CompositeExplicitAutograd",
+)
+
+
+class OnTheFlyRotaryEmbedding(RotaryEmbedding):
+    """Default RotaryEmbedding that computes per-step cos/sin on the fly.
+
+    Avoids allocating the ``[max_position_embeddings, rotary_dim]`` cache
+    table while producing bitwise-identical cos/sin rows and rotated Q/K
+    tensors (same ``inv_freq``, same FP32 outer product + ``cos``/``sin`` +
+    ``cat`` + cast, and same ``ops.rotary_embedding`` / ``forward_static``
+    rotation kernel).
+    """
+
+    def __init__(
+        self,
+        head_size: int,
+        rotary_dim: int,
+        max_position_embeddings: int,
+        base: float,
+        is_neox_style: bool,
+        dtype: torch.dtype,
+    ) -> None:
+        super().__init__(
+            head_size=head_size,
+            rotary_dim=rotary_dim,
+            max_position_embeddings=max_position_embeddings,
+            base=base,
+            is_neox_style=is_neox_style,
+            dtype=dtype,
+            init_cache=False,
+        )
+        self.inv_freq: torch.Tensor
+        self.register_buffer(
+            "inv_freq", self._compute_inv_freq(self.base), persistent=False
+        )
+
+    def _match_inv_freq_device(self, device: torch.device) -> torch.Tensor:
+        inv_freq = self.inv_freq
+        if inv_freq.device == device:
+            return inv_freq
+        inv_freq = inv_freq.to(device)
+        if torch.compiler.is_compiling():
+            return inv_freq
+        self.inv_freq = inv_freq
+        return inv_freq
+
+    def compute_cos_sin(
+        self, positions: torch.Tensor, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Compute ``[num_tokens, rotary_dim]`` cos/sin rows for ``positions``.
+
+        Reuses a previously computed tensor only inside an active
+        ``rope_forward_scope(positions)`` where ``positions`` is the scope's
+        exact immutable tensor object and the layer's resolved ``inv_freq``
+        buffer shares identical storage, layout, dtype and device. Keeps
+        ``inv_freq`` alive on the scope for the duration of the invocation so
+        its storage address cannot be recycled. Outside that scope (or while
+        compiling), always runs the uncached op.
+        """
+        inv_freq = self._match_inv_freq_device(positions.device)
+        scope = (
+            None if torch.compiler.is_compiling() else _ACTIVE_ROPE_SCOPE.get()
+        )
+        if scope is not None and positions is scope.positions:
+            key = (
+                inv_freq.data_ptr(),
+                tuple(inv_freq.shape),
+                tuple(inv_freq.stride()),
+                inv_freq.dtype,
+                inv_freq.device,
+                dtype,
+                _is_cuda_capturing(positions),
+            )
+            cached = scope.cos_sin.get(key)
+            if cached is not None:
+                scope.cos_sin_hits += 1
+                return cached
+            cos_sin = torch.ops.vllm.hy4_rope_cos_sin(
+                positions, inv_freq, dtype
+            )
+            scope.inv_freqs.append(inv_freq)
+            scope.cos_sin[key] = cos_sin
+            scope.cos_sin_misses += 1
+            return cos_sin
+        return torch.ops.vllm.hy4_rope_cos_sin(positions, inv_freq, dtype)
+
+    @staticmethod
+    def _step_positions(positions: torch.Tensor) -> torch.Tensor:
+        scope = (
+            None if torch.compiler.is_compiling() else _ACTIVE_ROPE_SCOPE.get()
+        )
+        if scope is not None:
+            key = (
+                tuple(positions.shape),
+                positions.device,
+                _is_cuda_capturing(positions),
+            )
+            step_pos = scope.step_pos.get(key)
+            if step_pos is not None:
+                scope.step_pos_hits += 1
+                return step_pos
+            step_pos = torch.arange(
+                positions.numel(), device=positions.device, dtype=torch.int64
+            ).reshape(positions.shape)
+            scope.step_pos[key] = step_pos
+            scope.step_pos_misses += 1
+            return step_pos
+        return torch.arange(
+            positions.numel(), device=positions.device, dtype=torch.int64
+        ).reshape(positions.shape)
+
+    def forward_native(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        cos_sin = self.compute_cos_sin(positions, query.dtype)
+        return self.forward_static(
+            self._step_positions(positions),
+            query,
+            key,
+            self.head_size,
+            self.rotary_dim,
+            cos_sin,
+            self.is_neox_style,
+        )
+
+    def forward_cuda(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        from vllm import _custom_ops as ops
+
+        cos_sin = self.compute_cos_sin(positions, query.dtype)
+        ops.rotary_embedding(
+            self._step_positions(positions),
+            query,
+            key,
+            self.head_size,
+            cos_sin,
+            self.is_neox_style,
+        )
+        return query, key
+
+    def forward_hip(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return self.forward_cuda(positions, query, key)
+
+    def forward_cpu(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        from vllm import _custom_ops as ops
+
+        cos_sin = self.compute_cos_sin(positions, query.dtype)
+        ops.rotary_embedding(
+            self._step_positions(positions),
+            query,
+            key,
+            self.head_size,
+            cos_sin,
+            self.is_neox_style,
+        )
+        return query, key
+
+    def get_cos_sin(self, seqlen: int) -> tuple[torch.Tensor, torch.Tensor]:
+        positions = torch.arange(
+            seqlen, device=self.inv_freq.device, dtype=torch.int64
+        )
+        cos_sin = self.compute_cos_sin(positions, self.dtype)
+        cos, sin = cos_sin.chunk(2, dim=-1)
+        return cos, sin
+
+
+def get_hy4_rope(
+    head_size: int,
+    max_position: int,
+    rope_parameters: dict[str, Any] | None = None,
+    is_neox_style: bool = False,
+    dtype: torch.dtype | None = None,
+) -> RotaryEmbedding:
+    """Build Hy4 Flash RoPE: on-the-fly when MERLIN_HY4_ROPE_ON_THE_FLY=1,
+    else stock ``get_rope``."""
+    if not rope_on_the_fly_enabled():
+        return get_rope(
+            head_size,
+            max_position=max_position,
+            rope_parameters=rope_parameters,
+            is_neox_style=is_neox_style,
+            dtype=dtype,
+        )
+    params = rope_parameters or {}
+    scaling_type = params.get("rope_type", "default")
+    if (
+        scaling_type != "default"
+        or "mrope_section" in params
+        or params.get("use_fope", False)
+    ):
+        return get_rope(
+            head_size,
+            max_position=max_position,
+            rope_parameters=rope_parameters,
+            is_neox_style=is_neox_style,
+            dtype=dtype,
+        )
+    if dtype is None:
+        dtype = torch.get_default_dtype()
+    base = params.get("rope_theta", 10000)
+    if rotary_dim := params.get("rope_dim", None):
+        pass
+    else:
+        partial_rotary_factor = params.get("partial_rotary_factor", 1.0)
+        if partial_rotary_factor <= 0.0 or partial_rotary_factor > 1.0:
+            raise ValueError(
+                f"{partial_rotary_factor=} must be between 0.0 and 1.0"
+            )
+        rotary_dim = int(head_size * partial_rotary_factor)
+    return OnTheFlyRotaryEmbedding(
+        head_size=head_size,
+        rotary_dim=rotary_dim,
+        max_position_embeddings=max_position,
+        base=base,
+        is_neox_style=is_neox_style,
+        dtype=dtype,
+    )

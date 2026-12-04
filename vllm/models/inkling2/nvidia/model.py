@@ -25,6 +25,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.merlin.inkling2_kv_scales import finish as finish_kv_scales
 from vllm.merlin.inkling2_sm86 import is_sm86_path
 from vllm.merlin.vocab_parallel_argmax import vocab_parallel_argmax
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -578,6 +579,7 @@ class Inkling2ForConditionalGeneration(
 
             model_cls = Inkling2LoopModel
         self.model = model_cls(text_config, quant_config, f"{prefix}model")
+        finish_kv_scales(vllm_config)
         self.lm_head = ParallelLMHead(
             text_config.padded_vocab_size, text_config.hidden_size
         )

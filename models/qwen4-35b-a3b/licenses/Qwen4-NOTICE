@@ -1,0 +1,15 @@
+Qwen4-35B-A3B-W4A16-Merlin: notice for the Qwen4-35B-A3B checkpoint
+
+The Qwen4-35B-A3B lane (tools/merlin/launch.py, tools/merlin/profiles/flash-next.json, the fn-qwen4-35b-* rows and
+models/qwen4-35b-a3b/) serves the checkpoint halt95/Qwen4-35B-A3B-W4A16-Merlin. This file covers that checkpoint; the
+engine and the rest of the repository are covered by NOTICE and LICENSE at the root.
+
+That checkpoint is a quantised derivative of Qwen4-35B-A3B by the Qwen team (Qwen/Qwen4-35B-A3B on Hugging Face, pinned
+revision c06f0c19d9411aba77f8d5948f69ae825c7161cb), quantised with the recipe of Intel's AutoRound (routed experts INT4,
+group size 128, symmetric; the model README lists the rest). The base model's licence is the Apache License, Version 2.0
+(license: apache-2.0 in the model card at that revision). LICENSE-Apache-2.0-Qwen.txt next to this file is that
+repository's LICENSE file, as read anonymously from the Hub on 2026-12-04 (blob f938136e3adacfd92be087f6e113b5d6d97f678f,
+11,544 bytes with CRLF line ends, stored here with LF; the file is the same at the pinned revision and at the repository head 849378c8db). Its copyright line reads
+"Copyright 2026 Alibaba Cloud". The Apache-2.0 terms apply to the quantised checkpoint as a derivative work.
+
+"Qwen" and "Alibaba Cloud" are their owners' names, used here only to describe the origin of the weights.

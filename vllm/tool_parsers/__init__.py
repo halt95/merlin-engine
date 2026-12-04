@@ -208,6 +208,11 @@ _TOOL_PARSERS_TO_REGISTER = {
         "qwen3_engine_tool_parser",
         "Qwen3EngineToolParser",
     ),
+    # Upstream vLLM PR 71659 (Qwen3-Coder XML calls)
+    "qwen4": (
+        "qwen4_engine_tool_parser",
+        "Qwen4EngineToolParser",
+    ),
     # TODO: Qwen2.5/QwQ/Qwen3 JSON tool calls. Aliased to `hermes` for now;
     # a dedicated parser should treat the template's newline before and
     # between `<tool_call>` blocks as framing, as the Rust frontend does.

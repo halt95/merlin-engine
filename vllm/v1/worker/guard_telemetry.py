@@ -178,7 +178,9 @@ SITE_GDN_RECURRENT_STATE = 8
 SITE_QSA_ROPE_POS = 9
 SITE_QSA_RING_SKIP = 10
 SITE_QSA_RING_UNCOMMITTED = 11
-NUM_SITES = 12
+# A ring block-table row that no longer holds a column a step can read.
+SITE_BT_RING_OVERRUN = 12
+NUM_SITES = 13
 
 # Bit layout of the SITE_QSA_RING_UNCOMMITTED record (before GUARD_BIAS).
 RING_RECORD_POS_BITS = 32
@@ -224,6 +226,9 @@ SITE_NAMES = {
     "UNCOMMITTED (tag != logical_position + 1; group load, RoPE tail and "
     "compressed-slot store masked; slot 1 = packed first-offender record, "
     "slot 2 = the tag its row held)",
+    SITE_BT_RING_OVERRUN: "_gather_block_tables_kernel ring row overrun (a column "
+    "the step can read was overwritten; slot 1 = batch index, "
+    "slot 2 = readable column count)",
 }
 
 
@@ -455,6 +460,10 @@ _ALWAYS_FATAL_SITES: set[int] = set()
 _ALWAYS_FATAL_SITES.add(SITE_QSA_ROPE_POS)
 
 _ALWAYS_FATAL_SITES.add(SITE_QSA_RING_UNCOMMITTED)
+
+# The ring row's columns were overwritten before the readers ran: the conv
+# state reads and writes already went to the wrong blocks.
+_ALWAYS_FATAL_SITES.add(SITE_BT_RING_OVERRUN)
 
 
 def _normalize(device: torch.device) -> torch.device:

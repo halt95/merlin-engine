@@ -960,6 +960,43 @@ class SlidingWindowSpec(AttentionSpec):
         # [XXCD][EF] to store the 6-token window [CDEF].
         return cdiv(num_tokens, self.block_size) + 1
 
+
+    def ring_block_table_width(self, vllm_config: VllmConfig) -> int | None:
+        """Row width of the V2 worker's ring block table for an sconv_tail
+        group (BlockTables(ring=...)), or None to keep a position-indexed row.
+
+        A ring row keeps logical column l at l % width, so the width must hold
+        every column one step can touch for a request: from the lowest
+        readable column, (first position - num_retained_tokens) // block_size,
+        up to the request's logical column count. The scheduler allocates the
+        step's tokens plus the lookahead slots past the scheduler's computed
+        count, which can run ahead of the worker's first position by one
+        rollback per concurrent batch:
+
+            span <= tokens per step + lookahead + steps * rollback
+                    + num_retained_tokens + 2 * block_size (both ends unaligned)
+
+        The width below adds one more rollback and one more block, then rounds
+        up to a power of two (at most 2x more; the gather counts a guard fault
+        if the bound is ever wrong).
+        """
+        if self.sconv_tail is None:
+            return None
+        steps, rollback, lookahead = self.sconv_tail
+        sched = vllm_config.scheduler_config
+        tokens_per_step = max(
+            sched.max_num_batched_tokens, sched.max_num_scheduled_tokens or 0
+        )
+        span = (
+            tokens_per_step
+            + lookahead
+            + (steps + 1) * rollback
+            + self.num_retained_tokens
+            + 2 * self.block_size
+        )
+        columns = cdiv(span, self.block_size) + 1
+        return 1 << (columns - 1).bit_length()
+
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         assert (
             not self.dcp_sharded
@@ -1581,6 +1618,12 @@ class KVCacheConfig:
     merlin_kv_host_tier_num_blocks: int | None = None
     """Scheduler host-block count, sized from the widest PP stage."""
 
+    # Device pools (vllm/merlin/hy4_indexpage.py).
+    merlin_pool_of_group: tuple[int, ...] | None = None
+    """Device pool of each group; None = one pool (``num_blocks``)."""
+    merlin_pool_num_blocks: tuple[int, ...] | None = None
+    """Blocks per device pool; entry 0 is ``num_blocks`` (the main pool)."""
+
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:
         """IDs of cache groups that participate in external KV transfer."""
@@ -1656,6 +1699,11 @@ class KVCacheConfig:
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing ``tensor``."""
+        # Split device pools: the tensor's pool.
+        if self.merlin_pool_num_blocks is not None:
+            from vllm.merlin.hy4_indexpage import tensor_pool
+
+            return self.merlin_pool_num_blocks[tensor_pool(self, tensor)]
         if not tensor.host_resident:
             return self.num_blocks * tensor.slots_per_block
         assert self.hisparse_host_num_blocks is not None

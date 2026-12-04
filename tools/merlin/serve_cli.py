@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hy4_setup as H  # noqa: E402
 import launch as L  # noqa: E402
 import preflight as pf  # noqa: E402
 import registry as R  # noqa: E402
@@ -48,8 +49,10 @@ import registry as R  # noqa: E402
 REPO = Path(__file__).resolve().parents[2]
 PLACEHOLDER = "<checkpoint-dir>"
 LAUNCHER = "tools/merlin/launch.py"
-# name -> registry key (launch.CHECKPOINTS is the source)
-CHECKPOINTS: dict[str, str] = {k: v[0] for k, v in L.CHECKPOINTS.items()}
+# name -> registry key (launch.CHECKPOINTS is the source). Hy4 Flash (launch.LAUNCH_ONLY_CHECKPOINTS) is listed last: it has
+# no recipe folder checksum list of the Flash-Next kind, so setup_cli keeps it out of its own MODELS (it offers it by name)
+CHECKPOINTS: dict[str, str] = {**{k: v[0] for k, v in L.CHECKPOINTS.items()}, **{k: v[0] for k, v in L.LAUNCH_ONLY_CHECKPOINTS.items()}}
+HY4 = H.MODEL  # "hy4flash": the registry key and the checkpoint name are one
 # the launcher files that pin a profile exactly (every other row starts through merlin serve --profile)
 SHIMS: dict[tuple[str, str], str] = {
     ("flash-next", R.REFERENCE_ID): "models/flash-next/serve.sh",
@@ -442,10 +445,14 @@ def _ordered_candidates(reg: dict[str, Any], name: str, profile: str | None, tp:
     cands = _profiles_for(name, reg)
     if profile:
         cands = [p for p in cands if p["id"] == profile]
+    elif reg.get("model") == R.HY4_MODEL:
+        cands = [p for p in cands if R.default_row(reg, p)]  # Hy4's named-only rows (DIAG, 1M) need --profile, whatever --tp says
+    else:
+        cands = [p for p in cands if not R.named_only(p)]  # a named-only row runs only by --profile
     if tp is not None:
         cands = [p for p in cands if (p.get("layout") or {}).get("tp", p["serve"].get("tensor_parallel")) == tp]
     def tier(p: dict[str, Any]) -> int:
-        if not profile and not R.auto_selectable(p):
+        if not profile and not R.default_row(reg, p):
             return 4  # a named alternative (auto_select false): last
         if p["status"] == "tested":
             return 0 if p["match"]["cards"] > 1 else 2
@@ -493,7 +500,7 @@ def choose(
             for p in _ordered_candidates(reg, name, profile, tp):
                 if status_pass == "tested" and p["status"] != "tested" and not _no_p2p_twin(p):
                     continue  # the untested pass retries tested rows too: on other card names they run untested
-                named = not profile and not R.auto_selectable(p)
+                named = not profile and not R.default_row(reg, p)
                 if status_pass == "tested" and named:
                     continue  # a named alternative waits for the last pass
                 if not _fits_class(p, group):
@@ -645,8 +652,8 @@ def _hint_set(reg: dict[str, Any], name: str, inv: pf.Inventory, p: dict[str, An
     refused: list[str] = []
     for q in sized:
         if not _fits_ram(reg, inv, [*beside, q["match"]["cards"]]):
-            refused.append(f"host RAM {_ram_budget_gib(inv):.0f} GiB holds no {q['match']['cards']}-card Flash-Next server beside the "
-                           f"one started (~{pf.ram_floor_gib(q['match']['cards'], inv.kv_tier_gib, inv.ple_table_gib):.0f} GiB more"
+            refused.append(f"host RAM {_ram_budget_gib(inv):.0f} GiB holds no {q['match']['cards']}-card {_ram_family(reg)} server beside the "
+                           f"one started (~{_server_ram_gib(reg, inv, q['match']['cards']):.0f} GiB more"
                            f"{pf.ram_tier_text(q['match']['cards'], inv.kv_tier_gib)})")
             continue
         pick = _pick_subset(inv, q, pool, q["match"]["cards"], _want_p2p(reg, q, inv, group), budget)
@@ -675,12 +682,29 @@ def _ram_budget_gib(inv: pf.Inventory) -> float | None:
     return None if ram is None else pf._gib(ram)
 
 
+def _server_ram_gib(reg: dict[str, Any], inv: pf.Inventory, cards: int) -> float | None:
+    """The host RAM one server of ``cards`` ranks needs resident (None: this family has no host-RAM gate). Flash-Next:
+    preflight's measured floor. Hy4 Flash: the pack's pinned Engram tables plus the engine processes
+    (hy4_setup.ram_need_gib; with the tables on disk the processes alone), plus the KV RAM cache arenas, per rank."""
+    if reg["model"] == "flash-next":
+        return pf.ram_floor_gib(cards, inv.kv_tier_gib, inv.ple_table_gib)
+    if reg["model"] == HY4:
+        tier_total = max(0, inv.kv_tier_gib) * cards
+        return H.ENGINE_PROCS_GIB + tier_total if inv.hy4_store == "disk" else H.ram_need_gib(tier_total, inv.hy4_engram)
+    return None
+
+
+def _ram_family(reg: dict[str, Any]) -> str:
+    return "Hy4 Flash" if reg["model"] == HY4 else "Flash-Next"
+
+
 def _fits_ram(reg: dict[str, Any], inv: pf.Inventory, sizes: list[int]) -> bool:
-    """Whether Flash-Next servers of these card counts fit the host RAM together (other families pin no host table)."""
-    if reg["model"] != "flash-next":
+    """Whether servers of these card counts fit the host RAM together (the families that pin a host table: Flash-Next's
+    PLE table and Hy4 Flash's Engram tables; the others pin none)."""
+    if _server_ram_gib(reg, inv, 1) is None:
         return True
     budget = _ram_budget_gib(inv)
-    return budget is None or sum(pf.ram_floor_gib(s, inv.kv_tier_gib, inv.ple_table_gib) for s in sizes) <= budget
+    return budget is None or sum(_server_ram_gib(reg, inv, s) for s in sizes) <= budget  # type: ignore[misc]
 
 
 def _default_port(reg: dict[str, Any]) -> int:
@@ -703,6 +727,25 @@ def _emulate_vram_class(inv: pf.Inventory, env_in: dict[str, str]) -> tuple[pf.I
     return replace(inv, gpus=gpus), got[1]
 
 
+def _with_hy4_tables(reg: dict[str, Any], inv: pf.Inventory, env_in: dict[str, str], ckpt: str | None) -> pf.Inventory:
+    """Hy4 Flash: the Engram pack (ENGRAM, checked against the checkpoint's table dtype as the launcher checks it) and the
+    table store (PLE_STORE) the host-RAM gates are sized for. Other families: unchanged."""
+    if reg["model"] != HY4:
+        return inv
+    try:
+        engram = L.hy4_engram(env_in, ckpt)
+    except L.LaunchError as e:
+        raise CliError(str(e), e.code) from None
+    return replace(inv, hy4_engram=engram, hy4_store=pf.hy4_env(env_in)[1], hy4_dfly_k=pf.hy4_dfly_env(env_in))
+
+
+def _refuse_qwen4_tp(name: str, tp: int | None) -> None:
+    """--tp above 2 on Qwen4-35B-A3B: refused with the launcher's text (its rows stop at TP2, with pipeline parallel)."""
+    why = L.qwen4_tp_refusal(tp) if tp is not None and name in L.QWEN4_CHECKPOINTS else None
+    if why:
+        raise CliError(f"--tp {tp}: {L.QWEN4_TP_REFUSAL}. Nothing started.")
+
+
 def resolve(
     name: str,
     path: str | None,
@@ -713,6 +756,7 @@ def resolve(
     environ: dict[str, str] | None = None,
     tp: int | None = None,
 ) -> Plan:
+    _refuse_qwen4_tp(name, tp)
     env_in = os.environ if environ is None else environ
     try:
         reg = R.with_kv_dtype(_load(name), env_in.get("KV_DTYPE"))
@@ -722,6 +766,7 @@ def resolve(
     inv, emulation = _emulate_vram_class(inv, env_in)
     # the RAM gates count the KV host tier this launch asks for and the PLE table this checkpoint carries (INT6 g32)
     inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), ple_table_gib=pf.ple_table_gib_of(ckpt, inv.ple_table_gib, env_in.get("PLE_STORE")))
+    inv = _with_hy4_tables(reg, inv, env_in, None if ckpt == PLACEHOLDER else ckpt)
     if not (repo / LAUNCHER).is_file():
         raise CliError(f"{LAUNCHER} is not in this tree ({repo}); nothing started.")
     sel = _gpu_selection(env_in)
@@ -845,6 +890,13 @@ def _plan_from_report(
         avail = _mem_available_mib()
         if avail is not None and pf._gib(avail) < pf.ram_floor_gib(len(cards), inv.kv_tier_gib, inv.ple_table_gib):
             raise CliError(pf.ram_available_text(len(cards), avail, inv.kv_tier_gib, inv.ple_table_gib) + ". Nothing started.")
+    if check_live_ram and model == HY4 and inv.source == "probe":
+        avail = _mem_available_mib()
+        if avail is not None:  # what the host has left now, against this row (hy4_setup.ram_check, the installer's gate)
+            for level, code, text, _fix in pf.hy4_host_problems(
+                    replace(inv, gpus=rep.inventory.gpus), p, pf._gib(avail), "host memory available now (MemAvailable, capped by the cgroup)"):
+                if level == "FAIL" and code == "ram":
+                    raise CliError(text + ". Nothing started.")
     if model in ("27b", "svl"):
         if p["match"]["cards"] > 1 and p["match"]["p2p"] == "on" and rep.effective_p2p != "on":
             raise CliError(
@@ -962,7 +1014,7 @@ def _allocate_instances(
     sizes: list[int | None] = [None] if profile or tp is not None else sorted(
         {q["match"]["cards"] for q in _profiles_for(name, reg)}, reverse=True)
     budget = _Budget()
-    ram_budget = _ram_budget_gib(inv) if reg["model"] == "flash-next" else None
+    ram_budget = _ram_budget_gib(inv) if _server_ram_gib(reg, inv, 1) is not None else None
     attempts: list[tuple[list[tuple[dict[str, Any], list[int]]], int, list[str], list[str], list[tuple[list[pf.Gpu], str]], int]] = []
     for size in sizes:
         sets: list[tuple[dict[str, Any], list[int]]] = []
@@ -995,11 +1047,11 @@ def _allocate_instances(
                 want = _want_p2p(reg, p, inv, group)
                 k_max = min(len(pool) // need, remaining)
                 if ram_budget is not None:
-                    each = pf.ram_floor_gib(need, inv.kv_tier_gib, inv.ple_table_gib)
+                    each = _server_ram_gib(reg, inv, need)
                     k_ram = int((ram_budget - ram_used) // each)
                     if k_ram < k_max:
                         short.append(f"host RAM {ram_budget:.0f} GiB holds {int(ram_budget // each)} x {need}-card "
-                                     f"Flash-Next server(s) (~{each:.0f} GiB each{pf.ram_tier_text(need, inv.kv_tier_gib)})")
+                                     f"{_ram_family(reg)} server(s) (~{each:.0f} GiB each{pf.ram_tier_text(need, inv.kv_tier_gib)})")
                         k_max = k_ram
                 if k_max < 1:
                     break
@@ -1027,7 +1079,7 @@ def _allocate_instances(
                 tested_n += len(got) if (ch.rep.status == "tested" or _no_p2p_twin(p)) else 0
                 have.append(f"{len(got)} x {p['id']} on GPUs " + " / ".join(",".join(map(str, c)) for c in got))
                 remaining -= len(got)
-                ram_used += len(got) * pf.ram_floor_gib(need, inv.kv_tier_gib, inv.ple_table_gib)
+                ram_used += len(got) * (_server_ram_gib(reg, inv, need) or 0.0)
                 used = {c for cards in got for c in cards}
                 pool = [g for g in pool if g.index not in used]
         attempts.append((sets, tested_n, have, short, left_out, size or 0))
@@ -1037,7 +1089,8 @@ def _allocate_instances(
         return sets[:n], [f"{_gpus_of(group)} not used: {why}" for group, why in left_out]
     used = {c for _, cards in sets for c in cards}
     unused = [g.index for group in groups for g in _idle(group) if g.index not in used]
-    lines = [f"{_gpus_of(group)}: {why}" for group, why in left_out] + short
+    ram_short = [x for a in attempts for x in a[3] if x.startswith("host RAM")]  # why a layout of another size was left out
+    lines = [f"{_gpus_of(group)}: {why}" for group, why in left_out] + short + ram_short
     raise CliError(f"--instances {n}: this host holds {len(sets)} instance(s): {'; '.join(have) or 'none'}"
                    + (f"; unused GPUs {','.join(map(str, unused))}" if unused else "")
                    + "".join(f"\n  {ln}" for ln in dict.fromkeys(lines)))
@@ -1052,6 +1105,7 @@ def plan_instances(
     ``MASTER_PORT`` / ``VLLM_PORT`` from ``launch.distributed_ports(PORT)`` (exported on every family; a single
     Flash-Next or 27B launch exports none) and, after the first instance, ``CACHE_ROOT``, ``VLLM_CACHE_ROOT`` and
     ``TRITON_CACHE_DIR`` under ``<cache root>/instance-<i>``."""
+    _refuse_qwen4_tp(name, tp)
     env_in = dict(os.environ if environ is None else environ)
     try:
         reg = R.with_kv_dtype(_load(name), env_in.get("KV_DTYPE"))
@@ -1060,6 +1114,7 @@ def plan_instances(
     inv = _emulate_vram_class(inv, env_in)[0]  # each instance's resolve notes it
     # every instance gets the same KV host tier and PLE table (the checkpoint's: INT6 g32 with --ple int6)
     inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), ple_table_gib=pf.ple_table_gib_of(path or env_in.get("MERLIN_CHECKPOINT_DIR"), inv.ple_table_gib, env_in.get("PLE_STORE")))
+    inv = _with_hy4_tables(reg, inv, env_in, path or env_in.get("MERLIN_CHECKPOINT_DIR"))
     if _gpu_selection(env_in) is not None:
         raise CliError("--instances partitions the host itself; unset GPUS / CUDA_VISIBLE_DEVICES (or start the instances by hand)")
     if n < 1:
@@ -1090,7 +1145,7 @@ def plan_instances(
                 names = (e.get("MODEL_NAME") or ck.get("served_names") or reg["base"]["served_names"]).split()
                 e["MODEL_NAME"] = " ".join(f"{x}-{i}" for x in names)
             else:
-                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith", "inkling2-mini") else reg["launch"]["checkpoints"][name]["served"]
+                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith", "inkling2-mini", HY4) else reg["launch"]["checkpoints"][name]["served"]
                 e["SERVED"] = f"{e.get('SERVED') or default_served}-{i}"
         plan = resolve(name, path, p["id"], inv, extra, repo, e, tp)
         plan.env.update({k: e[k] for k in ("PORT", "MASTER_PORT", "VLLM_PORT", "CACHE_ROOT", "VLLM_CACHE_ROOT", "TRITON_CACHE_DIR",
@@ -1153,9 +1208,12 @@ def plan_instances(
                     f"{pf.RAM_PER_EXTRA_WORKER_GIB:.0f} GiB per worker above four{tier_s}; ~{need_gib:.0f} GiB for {count}; "
                     f"{FN_RAM_WARN_GIB:.0f} GiB per instance is the qualified allocation). Start fewer instances."
                 )
-            if not inv.ple_table_gib and have < need_gib + pf.PS.CACHE_WARN_GIB:  # the instances share one page-cache copy
+            # The Qwen 4 BF16 table (PLE_TABLE=bf16) warns below its whole size
+            ple_dir = path or env_in.get("MERLIN_CHECKPOINT_DIR")
+            cache_gib = L.ple_cache_warn_gib(env_in, L._read_config(ple_dir) if ple_dir else None)
+            if not inv.ple_table_gib and have < need_gib + cache_gib:  # the instances share one page-cache copy
                 plans[0].warnings.append(
-                    f"ram: {what} {have:.0f} GiB leaves under {pf.PS.CACHE_WARN_GIB} GiB of page cache for the PLE table above "
+                    f"ram: {what} {have:.0f} GiB leaves under {cache_gib:g} GiB of page cache for the PLE table above "
                     f"the computed ~{need_gib:.0f} GiB{tier_s}; decode and prefill slow down"
                 )
             if inv.ple_table_gib and have < count * FN_RAM_WARN_GIB + tier_gib:
@@ -1200,8 +1258,8 @@ def _check_kv_host_tier_instances(reg: dict, inv: pf.Inventory, env: dict[str, s
             f"for this layout; needs at least {minimum} GiB per rank. "
             "Increase MERLIN_KV_HOST_TIER_GIB or set it to 0 to disable the tier."
         )
-    if reg["model"] == "flash-next":
-        # Its allocation and instance-count RAM gates already account for the arenas.
+    if reg["model"] in ("flash-next", HY4):
+        # Their allocation and instance-count RAM gates already account for the arenas (_server_ram_gib).
         return
     ranks = sum(rank_counts)
     tier_need = gib * ranks
@@ -1228,11 +1286,13 @@ KV_TIER_FAMILY = "flash-next"  # the Flash-Next family (PLE table, DFlash2)
 # The families whose RecoverSSM path the tier is qualified for (vllm/merlin/kv_host_tier.py): Flash-Next and the
 # dense 27B lanes, where the cache is experimental, and Ornith 1.5 (Qwen3.5 MoE), whose hardware qualification has not
 # run yet, so its plans say untested.
-KV_TIER_FAMILIES = ("flash-next", "27b", "ornith", "inkling2-mini")
+KV_TIER_FAMILIES = ("flash-next", "27b", "ornith", "inkling2-mini", HY4)  # hy4flash: the launcher refuses it on the rows without kv_tier_seqs
 # --swarm: the families that have rows with a qualified high-concurrency cap (profile ``serve.kv_tier_seqs``:
 # Flash-Next 4 x 3090 24 sessions, 27B TP4 32). A row without that block refuses --swarm and names the rows that have it.
-# inkling2-mini joins when a row qualifies its provisional cap (its --swarm is refused until then).
-SWARM_FAMILIES = ("flash-next", "27b")
+# inkling2-mini is a swarm family too: --swarm takes the launcher's swarm path (_swarm_prepare), which refuses every row
+# until one qualifies its provisional cap (INKSWARM24).
+# hy4flash is one too: the launcher's swarm gate admits the P2P quad row alone (16 seats, untested) and refuses every other Hy4 row.
+SWARM_FAMILIES = ("flash-next", "27b", "inkling2-mini", HY4)
 # The plan note per family besides Flash-Next (whose experimental note the launcher adds): 27B experimental, Ornith
 # untested.
 KV_TIER_UNTESTED = {"27b": "KV RAM cache on the 27B: experimental (RecoverSSM path only; a "
@@ -1410,13 +1470,27 @@ DFLASH2_DIRNAME = "flash-next-dflash2"
 # Where 3.0.2.1 and earlier always put it, whatever --models-dir said; still found
 # there (see dflash2_location()).
 DFLASH2_DEFAULT_DIR = "~/models/" + DFLASH2_DIRNAME
+# Qwen4-35B-A3B's drafter is RadixArk's own (block 8, K=7), a different repository and folder.
+QWEN4_DFLASH2_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
+QWEN4_DFLASH2_DIRNAME = "qwen4-35b-a3b-dflash2"
+
+
+def dflash2_repo(model: str | None = None) -> str:
+    """The Hugging Face repository of the model's DFlash2 drafter (Qwen4-35B-A3B: RadixArk's; the Flash-Next family: incoai's)."""
+    return QWEN4_DFLASH2_REPO if model in L.QWEN4_CHECKPOINTS else DFLASH2_REPO
+
+
+def dflash2_dirname(model: str | None = None) -> str:
+    return QWEN4_DFLASH2_DIRNAME if model in L.QWEN4_CHECKPOINTS else DFLASH2_DIRNAME
 DFLASH2_FILES = ("config.json", "model.safetensors")  # what serving reads (the checksum list's files)
 
 
-def dflash2_why(strict: bool = True) -> str:
+def dflash2_why(strict: bool = True, model: str | None = None) -> str:
     """Why --spec dflash2, with the pool figure read from the profiles' measured serve.dflash2 pool_tokens on use
     (never at import, so a broken Flash-Next profile cannot stop the other models). strict=False (help text only)
     leaves the figure out when the profiles cannot give it; the notes printed for a DFlash2 launch use strict."""
+    if model in L.QWEN4_CHECKPOINTS:  # no measured figure yet (box result pending)
+        return "an opt-in, untested on the box: RadixArk's block-8 drafter (K=7) beside the default MTP head (K=3)"
     try:
         pool = f"{R.dflash2_pool_tokens():,}-token "
     except (R.ProfileError, OSError, ValueError):
@@ -1427,7 +1501,7 @@ def dflash2_why(strict: bool = True) -> str:
 
 
 def dflash2_location(
-    base: Path | str | None = None, environ: dict[str, str] | None = None
+    base: Path | str | None = None, environ: dict[str, str] | None = None, model: str | None = None
 ) -> tuple[Path, str]:
     """The DFlash2 drafter's folder and why it was chosen, in this order:
 
@@ -1442,15 +1516,18 @@ def dflash2_location(
     4. otherwise the folder of step 2, where setup downloads it.
 
     Without ``base`` step 2's folder is the old location. "Holds the drafter" means
-    the DFLASH2_FILES are present."""
+    the DFLASH2_FILES are present. ``model`` = a Qwen4 checkpoint names RadixArk's drafter folder
+    (``qwen4-35b-a3b-dflash2``, beside the checkpoint folder and in ``~/models``) instead of the Flash-Next one."""
     env = os.environ if environ is None else environ
     if env.get("DFLASH2_MODEL"):
         return Path(env["DFLASH2_MODEL"]).expanduser(), "DFLASH2_MODEL"
-    old = Path(os.path.abspath(os.path.expanduser(DFLASH2_DEFAULT_DIR)))
+    dirname = dflash2_dirname(model)
+    old = Path(os.path.abspath(os.path.expanduser(
+        "~/models/" + dirname if model in L.QWEN4_CHECKPOINTS else DFLASH2_DEFAULT_DIR)))
     new = old
     if base:
         new = Path(os.path.abspath(os.path.expanduser(str(base)))).parent
-        new = new / DFLASH2_DIRNAME
+        new = new / dirname
     new_has = not dflash2_missing(new)
     old_has = new != old and not dflash2_missing(old)
     if new_has:
@@ -1462,10 +1539,10 @@ def dflash2_location(
 
 
 def dflash2_dir(
-    environ: dict[str, str] | None = None, base: Path | str | None = None
+    environ: dict[str, str] | None = None, base: Path | str | None = None, model: str | None = None
 ) -> Path:
     """The DFlash2 drafter's folder (dflash2_location())."""
-    return dflash2_location(base, environ)[0]
+    return dflash2_location(base, environ, model)[0]
 
 
 def dflash2_missing(d: Path) -> list[str]:
@@ -1487,16 +1564,22 @@ def _spec_env(
         return {"SPEC": "mtp"}  # what it runs anyway
     if spec == "mtp":
         return {"SPEC": "mtp"}
-    return {"SPEC": "dflash2", "DFLASH2_MODEL": str(dflash2_dir(base=ckpt))}
+    # Qwen4-35B-A3B takes RadixArk's drafter (its own folder), on the rows with a serve.qwen4_dflash2 geometry
+    return {"SPEC": "dflash2", "DFLASH2_MODEL": str(dflash2_dir(base=ckpt, model=name))}
 
 
 def _serve_flags(args: argparse.Namespace, name: str, path: str | None) -> int | None:
     """``--ple int6`` and ``--kv-ram-cache``: refused before anything resolves when this build or this checkpoint
     cannot take them. Returns the tier's GiB per server (0 = off), or None without ``--kv-ram-cache``."""
-    if getattr(args, "ple_store", None) == "disk" and CHECKPOINTS.get(name) != KV_TIER_FAMILY:
-        raise CliError(f"--ple-store disk: {name} has no PLE table; it applies to the Flash-Next family only. Nothing started.")
+    if getattr(args, "ple_store", None) == "disk" and CHECKPOINTS.get(name) not in (KV_TIER_FAMILY, HY4):
+        raise CliError(f"--ple-store disk: {name} has no PLE table; it applies to the Flash-Next family and the Hy4 Flash Engram tables only. "
+                       "Nothing started.")
     if getattr(args, "ple", "fp8") == "int6":
         import setup_cli
+
+        if name == HY4:
+            raise CliError("--ple int6: Hy4 Flash has no PLE table (its Engram tables are fp8 or bf16: ENGRAM=bf16 for the BF16 pack). "
+                           "Nothing started.")
 
         why = setup_cli.int6_reason(name, REPO)
         if why is None and path is not None:
@@ -1513,8 +1596,8 @@ def _serve_flags(args: argparse.Namespace, name: str, path: str | None) -> int |
         return None
     total = parse_kv_ram_cache(args.kv_ram_cache)
     if total and CHECKPOINTS[name] not in KV_TIER_FAMILIES:
-        raise CliError("--kv-ram-cache: the KV RAM cache is available for the Flash-Next family, the 27B, Ornith 1.5 and "
-                       f"Inkling 2 Mini only, not {name}. Nothing started.")
+        raise CliError("--kv-ram-cache: the KV RAM cache is available for the Flash-Next family, the 27B, Ornith 1.5, "
+                       f"Inkling 2 Mini and Hy4 Flash only, not {name}. Nothing started.")
     return total
 
 
@@ -1602,10 +1685,26 @@ def _swarm_env(args: argparse.Namespace, name: str) -> dict[str, str]:
     return {L.SWARM_ENV: "1"}
 
 
-def _verification_list(name: str) -> tuple[Path, dict[str, str]]:
+def _list_variant(name: str, ple: str | None = None) -> str:
+    """the PLE variant whose checksum list verifies ``name``: ``--ple bf16`` or PLE_TABLE=bf16
+    names a Qwen 4 pack's BF16 list; every other checkpoint has the one list ("fp8"). An explicit ``--ple fp8`` wins over
+    PLE_TABLE (``ple`` None = the flag was not given, so PLE_TABLE decides)."""
+    if name in L.QWEN4_CHECKPOINTS:
+        return ple if ple in ("fp8", "bf16") else L._qwen4_ple_variant(os.environ)
+    if ple == "bf16":
+        raise CliError(f"--ple bf16 applies to the Qwen 4 checkpoints ({', '.join(sorted(L.QWEN4_CHECKPOINTS))}), not {name}")
+    return "fp8"
+
+
+def _verification_list(name: str, variant: str = "fp8") -> tuple[Path, dict[str, str]]:
     import setup_cli
 
-    lst = setup_cli.checksum_list(name, REPO)
+    if variant == "bf16":
+        lst = setup_cli.qwen4_bf16_list(name, REPO)
+        if not lst.is_file():
+            raise CliError(f"{lst} is missing from this release: the BF16 PLE pack cannot be verified")
+    else:
+        lst = setup_cli.checksum_list(name, REPO)
     sums, _ = setup_cli.parse_checksums(lst)
     if not any(n.endswith(".safetensors") for n in sums):
         raise CliError(f"{lst}: no safetensors shards listed; cannot verify this checkpoint")
@@ -1616,15 +1715,27 @@ def verification_hint(name: str, path: str, ple: str = "fp8") -> str | None:
     """Check only the checksum list and file stats; never read shard bytes during serve."""
     import setup_cli
 
-    errors = (CliError, setup_cli.SetupError, OSError, ValueError, TypeError, AttributeError)
+    errors = (CliError, setup_cli.SetupError, L.LaunchError, OSError, ValueError, TypeError, AttributeError)
+    if name == HY4:  # the hy4-format marker (merlin verify / merlin pull hy4flash / ./setup.sh write it), pinned to the pack's revision
+        try:
+            engram = L.hy4_engram(os.environ, path)
+            repo_, rev = H.hub_source(engram)
+            if H.marker_current(Path(path), repo_, rev, engram):
+                return None
+        except errors:
+            pass
+        return f"checkpoint shards are unverified (no current size/mtime stamp); run {shlex.join(['merlin', 'verify', path, '--checkpoint', name])}"
     if ple != "fp8":
         try:  # the INT6 overlay: its base and pack carry the markers (serve refuses a stale overlay before this)
             why = setup_cli.overlay_reason(name, Path(path), REPO)
         except errors as e:
             why = str(e)
         return None if why is None else f"INT6 overlay unverified: {why}; run merlin verify {shlex.quote(path)} --checkpoint {name} --ple int6"
+    kind = setup_cli.local_qwen4_kind(Path(path), name)
+    if kind:  # no checksum list names an upstream Qwen 4 folder (a Merlin Qwen 4 pack is not one)
+        return f"checkpoint shards are unverified: {setup_cli.local_qwen4_note(Path(path), kind)}"
     try:
-        lst, sums = _verification_list(name)
+        lst, sums = _verification_list(name, _list_variant(name))
     except errors as e:
         # merlin verify reads this same list, so advising it would only fail (a withheld checkpoint ships none)
         reason = setup_cli.SETUP_WITHHELD.get(name) or str(e)
@@ -1635,6 +1746,8 @@ def verification_hint(name: str, path: str, ple: str = "fp8") -> str | None:
     except errors:
         pass  # unreadable/malformed markers are unverified, not a launch refusal
     cmd = ["merlin", "verify", path, "--checkpoint", name]
+    if name in L.QWEN4_CHECKPOINTS and _list_variant(name) == "bf16":
+        cmd += ["--ple", "bf16"]
     return f"checkpoint shards are unverified (no current size/mtime stamp); run {shlex.join(cmd)}"
 
 
@@ -1670,6 +1783,22 @@ def _verify_overlay(name: str, path: Path, out: Any) -> int:
     return 0
 
 
+def _verify_hy4(path: Path, engram: str | None, out: Any) -> int:
+    """``merlin verify <dir> --checkpoint hy4flash``: rehash every file of the pack against its checksum list (the FP8 pack's
+    models/hy4flash/checkpoint.sha256 or the BF16 pack's checkpoint-bf16.sha256, the pack whose config.json the folder
+    holds unless --engram names it) and write the hy4-format marker serve and setup trust."""
+    say = lambda line: print(line, file=out, flush=True)  # noqa: E731
+    conflict = H.folder_conflict(path)
+    if conflict:
+        raise CliError(f"{path} {conflict}, not Hy4 Flash")
+    got, _marker, bad = H.verify_pack(path, engram, say=say)
+    if bad:
+        raise CliError(f"Hy4 Flash {got.upper()} Engram pack verification failed in {path}:\n  " + "\n  ".join(bad)
+                       + f"\n  merlin pull hy4flash --models-dir {shlex.quote(str(path))} --engram {got} fetches the missing or wrong files again", 1)
+    print(f"merlin: Hy4 Flash {got.upper()} Engram pack verified: {len(H.list_sums(got)[0])} files in {path}", file=out)
+    return 0
+
+
 def cmd_verify(args: argparse.Namespace, out: Any) -> int:
     """Always rehash, including when a pull/verify stamp is current, without probing GPUs or installing anything."""
     import setup_cli
@@ -1683,9 +1812,15 @@ def cmd_verify(args: argparse.Namespace, out: Any) -> int:
             name, notes = L.identify_checkpoint(str(path), REPO)
             for note in notes:
                 print(f"merlin: NOTE {note}", file=out)
+        if name == HY4:
+            if args.ple == "int6":
+                raise CliError("--ple int6: Hy4 Flash has no PLE table. Nothing verified")
+            return _verify_hy4(path, args.engram, out)
+        if args.engram:
+            raise CliError(f"--engram applies to hy4flash only, not {name}")
         if args.ple == "int6":
             return _verify_overlay(name, path, out)
-        lst, sums = _verification_list(name)
+        lst, sums = _verification_list(name, _list_variant(name, args.ple))
         ok, bad = setup_cli.verify_checkpoint(
             path, lst, say=lambda line: print(line, file=out, flush=True), model=name, rehash=True,
         )
@@ -1759,14 +1894,15 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
             p.env.update(launch_env)
         if spec_env.get("SPEC") == "dflash2":
             d = Path(spec_env["DFLASH2_MODEL"])
-            where = dflash2_location(ckpt)[1]  # which place was taken, for the note
+            where = dflash2_location(ckpt, model=name)[1]  # which place was taken, for the note
             gone = dflash2_missing(d)
-            fix = (f"the DFlash2 drafter is not in {d} (missing {', '.join(gone)}): ./setup.sh --spec dflash2 downloads "
-                   f"{DFLASH2_REPO} there, or set DFLASH2_MODEL to your copy")
+            fix = (f"the DFlash2 drafter is not in {d} (missing {', '.join(gone)}): ./setup.sh "
+                   f"{'--model ' + name + ' ' if name in L.QWEN4_CHECKPOINTS else ''}--spec dflash2 downloads {dflash2_repo(name)} there "
+                   f"(so does merlin pull {name} --spec dflash2), or set DFLASH2_MODEL to your copy")
             if gone and not args.dry_run:
                 raise CliError(fix + ". Nothing started.")
             plans[0].notes.append(
-                f"--spec dflash2: drafter {d} ({where}); {dflash2_why()}")
+                f"--spec dflash2: drafter {d} ({where}); {dflash2_why(model=name)}")
             if gone:
                 plans[0].warnings.append("dflash2: " + fix)
     except CliError as e:
@@ -2137,7 +2273,8 @@ def doctor_report(rest: list[str], out: Any) -> int:
     parts = [f"# merlin doctor --report ({stamp} UTC)",
              f"python {platform.python_version()} \u00b7 {platform.platform()} \u00b7 engine tree {REPO}"]
     for name in sorted(CHECKPOINTS):
-        v = REPO / L.CHECKPOINTS[name][1] / "VERSION" if len(L.CHECKPOINTS[name]) > 1 else None
+        ck = L.CHECKPOINTS.get(name) or ()  # hy4flash is launch-only: no recipe folder
+        v = REPO / ck[1] / "VERSION" if len(ck) > 1 else None
         if v is not None and v.is_file():
             parts.append(f"{name} recipe version {v.read_text().strip()}")
     buf, err = io.StringIO(), io.StringIO()
@@ -2257,7 +2394,7 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
                    "disk (experimental: read from the checkpoint's own files, on NVMe; frees the table's host RAM, but first reads are much "
                    "slower; see docs/how-to-serve.md). Other storage warns and runs")
     s.add_argument("--spec", choices=SPEC_CHOICES, help="the drafter: mtp (default) or dflash2 (Flash-Next family, rows "
-                   f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR})")
+                   f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}, an opt-in on its two tested rows)")
     s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only), 27B (experimental) and Ornith 1.5: a host-RAM cache for prefix KV blocks the GPU pool evicts "
                    "(restored instead of recomputed; adds no context and does not change the session cap (--swarm does); RAM only, never disk; ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = host RAM per "
                    f"server (24g, 24gib or 24 = GiB; 0 = off), split over its TP x PP ranks into {KV_HOST_TIER_ENV} (rounded down to whole GiB per rank)")
@@ -2280,13 +2417,17 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
     ls.add_argument("--vram", type=int, help="only rows of this VRAM class (GB)")
     sub.add_parser("doctor", help="run tools/merlin/preflight.py (all following args pass through); --report [FILE] writes a "
                    "redacted bug-report file (preflight, the serve plan, the server log's last lines)")
-    sub.add_parser("pull", help="download and verify a checkpoint: merlin pull <checkpoint> [--models-dir DIR] [--ple int6] "
+    sub.add_parser("pull", help="download and verify a checkpoint: merlin pull <checkpoint> [--models-dir DIR] [--ple int6|bf16] "
                    "(int6: also the family's PLE pack and the overlay DIR-int6)")
     v = sub.add_parser("verify", help="stream SHA-256 over every listed checkpoint file, including shards")
     v.add_argument("directory", help="checkpoint directory to verify (always rehashes)")
     v.add_argument("--checkpoint", choices=list(CHECKPOINTS), help="recipe name when directory identification is ambiguous")
-    v.add_argument("--ple", choices=("fp8", "int6"), default="fp8", help="checkpoint PLE table (default: fp8); int6: the "
-                   "directory is an INT6 overlay, and its FP8 base and the pack are verified with it")
+    v.add_argument("--engram", choices=("fp8", "bf16"), default=None, help="hy4flash: hash against this Engram pack's list "
+                   "(default: the pack whose config.json the directory holds)")
+    v.add_argument("--ple", choices=("fp8", "int6", "bf16"), default=None, help="checkpoint PLE table (default: fp8, or PLE_TABLE "
+                   "for a Qwen 4 pack; an explicit --ple wins over PLE_TABLE); int6: the "
+                   "directory is an INT6 overlay, and its FP8 base and the pack are verified with it; bf16: a Qwen 4 pack's "
+                   "BF16 PLE variant (checkpoint-bf16ple.sha256; PLE_TABLE=bf16 does the same)")
     args = ap.parse_args(argv)
     if args.cmd == "verify":
         if extra:

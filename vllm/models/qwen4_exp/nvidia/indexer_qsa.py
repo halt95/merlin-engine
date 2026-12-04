@@ -156,6 +156,15 @@ class QSAIndexer(nn.Module):
             "bf16"
         )
         if self.indexer_kv_dtype == "fp8":
+            # The fp8 indexer logits kernels need
+            # native e4m3 (sm_89+); on Ampere they fail after the weight load
+            from vllm.platforms import current_platform
+
+            if current_platform.is_cuda() and not current_platform.has_device_capability(89):
+                raise ValueError(
+                    "indexer_kv_dtype=fp8 needs an sm_89+ GPU (native FP8); "
+                    "this GPU is older: use indexer_kv_dtype auto or bf16"
+                )
             indexer_dtype = torch.float8_e4m3fn
         elif self.indexer_kv_dtype == "bf16":
             indexer_dtype = torch.bfloat16

@@ -11,7 +11,7 @@ connector-less boot is unchanged.
 
 The engine tells the tier apart from a user-supplied ``--kv-transfer-config``
 by matching the exact config this module generates (``is_kv_host_tier``). Only
-that config gets the four exemptions below; any other connector keeps the
+that config gets the exemptions below; any other connector keeps the
 upstream rules:
 
 - RecoverSSM: ``--use-replayssm`` refuses every KV connector upstream. The tier
@@ -28,6 +28,11 @@ upstream rules:
   it; the worker copies whole pool blocks by the other groups' ids and skips
   slot-packed tensor views; the folded PLE group offloads like any Mamba
   group. Turning the layout off would cost pool capacity.
+- Inkling sconv_tail and ring block tables: kept (``keeps_sconv_tail``). The
+  tier restores only the conv tail block at the restore boundary (filled at the
+  null placeholder by ``place_restore_destinations``), so keeping the tail
+  allocator and ring block tables preserves full pool capacity and avoids
+  per-step conv block churn.
 - Prefix-cache pins: kept (``keeps_prefix_pins``). The tier holds GPU blocks
   only by additive refs (touch), which the pins' yield accounting excludes,
   and its async loads leave the request WAITING_FOR_REMOTE_KVS, never pinned.
@@ -362,12 +367,20 @@ def _nested_cgroup_levels(
     return out
 
 
+def _cma_free_bytes() -> int:
+    """CmaFree in bytes from /proc/meminfo via the shared host_mem helper."""
+    from vllm.merlin.host_mem import cma_free_bytes
+
+    return cma_free_bytes(_read_text)
+
+
 def host_memory() -> tuple[int, int, str]:
     """(total, available, source) host RAM in bytes for this process.
 
-    total = MemTotal, capped by the cgroup limit; available = MemAvailable,
-    capped by the cgroup's headroom (limit - usage + inactive page cache).
-    ``source`` names the binding bound for messages.
+    total = MemTotal, capped by the cgroup limit; available = MemAvailable
+    (less CmaFree only with ``MERLIN_HOST_MEM_SUBTRACT_CMA=1``; unset, this is
+    the shipped reading), capped by the cgroup's headroom (limit - usage +
+    inactive page cache). ``source`` names the binding bound for messages.
     """
     import psutil
 
@@ -378,6 +391,12 @@ def host_memory() -> tuple[int, int, str]:
 
     vm = psutil.virtual_memory()
     total, available, source = int(vm.total), int(vm.available), "MemAvailable"
+    from vllm.merlin.host_mem import subtract_cma_enabled
+
+    if subtract_cma_enabled():
+        from vllm.merlin.host_mem import subtract_cma_free
+
+        available, source = subtract_cma_free(available, _cma_free_bytes(), source)
     limit = get_cgroup_memory_limit()
     if limit is not None and limit < total:
         total = limit
@@ -962,6 +981,18 @@ def recoverssm_allows(vllm_config: "VllmConfig") -> bool:
 
 
 def keeps_side_cache_layout(vllm_config: "VllmConfig") -> bool:
+    return is_active(vllm_config)
+
+
+def keeps_sconv_tail(vllm_config: "VllmConfig") -> bool:
+    """Whether Inkling's sconv_tail allocation and ring block tables stay on
+    with the configured KV connector (only the host-RAM KV tier)."""
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None or not hasattr(kv_transfer_config, "kv_connector"):
+        return False
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if parallel_config is None or not hasattr(parallel_config, "world_size"):
+        return False
     return is_active(vllm_config)
 
 

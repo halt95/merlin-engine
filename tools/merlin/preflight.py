@@ -136,6 +136,9 @@ class Inventory:
     links: list[list[Any]] | None = None  # [a, b, kind] per GPU pair from nvidia-smi topo -m (PIX / PXB / PHB / NODE / SYS / NV#)
     kv_tier_gib: int = 0  # the serve setting the RAM gates count: MERLIN_KV_HOST_TIER_GIB per rank (kv_host_tier_gib), 0 = off
     ple_table_gib: float = FN_PLE_TABLE_GIB  # the checkpoint's PLE table in host RAM (ple_table_gib_of): FP8, or INT6 g32
+    hy4_engram: str = "fp8"  # hy4flash only: the Engram pack the server runs (fp8 or bf16): sizes the host-RAM and memlock gates
+    hy4_store: str = "ram"  # hy4flash only: where the Engram tables live (ram = pinned, disk = --ple-store disk)
+    hy4_dfly_k: int | None = None  # hy4flash only: the DFly2 draft length the launch uses (DFLY / SPEC_K); 0 = off, None = the default
 
     def link(self, a: int, b: int) -> str | None:
         """The PCIe / NVLink relation between two cards as ``nvidia-smi topo -m`` prints it; None when not read."""
@@ -645,10 +648,27 @@ def ple_table_gib_of(ckpt: str | None, default: float = FN_PLE_TABLE_GIB, store:
         return default  # no folder: never the current directory's config.json
     try:
         with open(os.path.join(ckpt, "config.json"), encoding="utf-8") as f:
-            ple = (json.load(f).get("text_config") or {}).get("ple_embedding_dtype")
+            cfg = json.load(f)
+        text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        ple = text.get("ple_embedding_dtype")
     except (OSError, ValueError, AttributeError, TypeError):
         return default
-    return {**FN_PLE_OPT_IN_GIB, **FN_PLE_TEST_GIB}.get(ple, FN_PLE_TABLE_GIB)
+    gib = {**FN_PLE_OPT_IN_GIB, **FN_PLE_TEST_GIB}.get(ple, FN_PLE_TABLE_GIB)
+    # Scaled to the checkpoint's own table shape (launch.ple_table_gib: Qwen4-35B-A3B's FP8
+    # table is 19.07 GiB); a Flash-Next config keeps the measured figures exactly
+    scale = _ple_rows_x_width(text) / _ple_rows_x_width({})
+    return gib if scale == 1 else round(gib * scale, 2)
+
+
+def _ple_rows_x_width(text: dict) -> int:
+    """PLE layers x ngram_vocab_size_base x ple_embed_dim (the table's bytes per byte-wide element); Flash-Next's
+    values (1 layer, 20M, 2560) for missing keys."""
+    ids = text.get("ple_layer_ids")
+    # no PLE layers named: a table only when the config names its dtype (or there is no config), as launch.fn_shapes
+    layers = len(ids) if isinstance(ids, list) else (1 if not text or "ple_embedding_dtype" in text else 0)
+    base = text.get("ngram_vocab_size_base") if type(text.get("ngram_vocab_size_base")) is int else 20000000
+    dim = text.get("ple_embed_dim") if type(text.get("ple_embed_dim")) is int else 2560
+    return layers * base * dim
 
 
 def ram_tier_text(cards: int, tier_gib: int) -> str:
@@ -696,6 +716,44 @@ def _saved_setup(repo: Path) -> dict | None:
         return json.loads((repo / ".merlin" / "setup.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def _hy4_dfly_k() -> int:
+    """The DFly2 draft length Hy4 Flash starts with (SPEC_K overrides it)."""
+    import launch as L
+
+    return L.HY4_DFLY_K
+
+
+def _hy4_dfly_text(k: int | None) -> str:
+    """Doctor's drafter line for hy4flash: the K the launch will use (SPEC_K), or off (DFLY=0)."""
+    if k == 0:
+        return "DFly2 off (DFLY=0)"
+    return f"DFly2 K={_hy4_dfly_k() if k is None else k} (SPEC_K)"
+
+
+def hy4_dfly_env(env: dict[str, str] | None = None) -> int:
+    """The DFly2 draft length the environment asks of hy4flash: 0 for DFLY=0 (off), else SPEC_K when it is a whole number
+    in the engine's range, else the default. A value the launcher would refuse reads as the default here: launch.py names
+    the refusal itself."""
+    import launch as L
+
+    e = os.environ if env is None else env
+    if (e.get("DFLY") or "").strip() == "0":
+        return 0
+    raw = (e.get("SPEC_K") or "").strip()
+    k = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 6 else None
+    lo, hi = L.HY4_DFLY_K_RANGE
+    return k if k is not None and lo <= k <= hi else L.HY4_DFLY_K
+
+
+def hy4_env(env: dict[str, str] | None = None) -> tuple[str, str]:
+    """(Engram pack, table store) the environment asks of hy4flash: ENGRAM fp8|bf16 (unset = fp8) and PLE_STORE ram|disk
+    (unset = ram). A value the launcher would refuse reads as the default here: launch.py names the refusal itself."""
+    e = os.environ if env is None else env
+    engram = (e.get("ENGRAM") or "").strip().lower()
+    store = (e.get(PS.STORE_ENV) or "").strip().lower()
+    return (engram if engram in ("fp8", "bf16") else "fp8"), ("disk" if store == "disk" else "ram")
 
 
 def kv_host_tier_gib(env: dict[str, str] | None = None) -> int:
@@ -1145,9 +1203,9 @@ def effective_p2p(
 STRICT_P2P_MODELS = ("flash-next", "ornith", "inkling2-mini")
 # merlin serve's checkpoint name and the placeholder directory a start line shows, per non-Flash-Next family
 CHECKPOINT_NAMES = {"flash-next": "flash-next", "27b": "27b", "svl": "nemotron-super-vl", "ornith": "ornith1.5",
-                    "inkling2-mini": "inkling2-mini"}
+                    "inkling2-mini": "inkling2-mini", "hy4flash": "hy4flash"}
 CKPT_DIRS = {"27b": "Qwen3.8-27B-checkpoint", "svl": "Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin", "ornith": "Ornith-1.5-122B-A10B-W4A16-Merlin",
-             "inkling2-mini": "Inkling-2-Mini"}
+             "inkling2-mini": "Inkling-2-Mini", "hy4flash": "Hy4-flash-W4A16-Merlin"}
 
 
 def _gib(mib: float) -> float:
@@ -1157,6 +1215,12 @@ def _gib(mib: float) -> float:
 def explain_no_profile(
     model: str, n: int, arch: str | None, vclass: int | None, total_gib: float
 ) -> str:
+    if model == "hy4flash":
+        return (
+            "Hy4 Flash takes 4 or 8 cards: four or eight 24 GB sm_86 cards with peer-to-peer (RTX 3090 class: hy4flash-quad-3090, "
+            "hy4flash-octo-3090) or four or eight 48 GB sm_89 cards (RTX 6000 Ada, L40S; untested), TP x PP2 + EP with the "
+            f"byte-pinned KV pool (merlin list hy4flash). One or two cards cannot hold it. Found {n} card(s), arch {arch}, VRAM class {vclass}."
+        )
     small = explain_small_card(model, n, arch, total_gib / max(n, 1))
     if small:
         return small
@@ -1215,6 +1279,8 @@ def _candidates(
     out = []
     # automatic selection never crosses checkpoints: the requested checkpoint's rows only (the split merlin serve uses)
     for p in R.profiles_for(reg, checkpoint or model):
+        if R.named_only(p):
+            continue  # a named-only row is reached by --profile, never picked here
         m = p["match"]
         if arch not in m["arch"] or m["cards"] != n or m["vram_gib"] != vclass:
             continue
@@ -1241,6 +1307,15 @@ def no_p2p_hint(reg: dict[str, Any], model: str, arch: str, vclass: int | None, 
                 inv: Inventory | None = None) -> str:
     """Why a multi-card 27B / Super VL set without peer-to-peer has no row, and what runs instead: the single-card row
     is named only when it passes preflight on one of these cards (a 22.5 GiB card's reduced pin holds no 262K pool)."""
+    if model == "hy4flash":  # its no-P2P row is named-only: never picked here, named in the refusal
+        named = next((p for p in reg["profiles"] if R.named_only(p) and arch in p["match"]["arch"] and p["match"]["cards"] == len(gpus)
+                      and p["match"]["vram_gib"] == vclass and p["match"].get("p2p") == "off"), None)
+        text = (f"the {len(gpus)}-card Hy4 Flash rows of this class were qualified with peer-to-peer and P2P is {p2p} on GPUs "
+                f"{','.join(map(str, gpus))}")
+        if named is None:
+            return text
+        return (f"{text}; {named['id']} is the same layout on NCCL without P2P (untested, named-only: never picked automatically): "
+                f"GPUS={','.join(map(str, gpus))} merlin serve hy4flash <dir> --profile {named['id']}")
     name = "nemotron-super-vl" if model == "svl" else "27b"
     tp1 = [p for p in reg["profiles"] if arch in p["match"]["arch"] and p["match"]["cards"] == 1 and p["match"]["vram_gib"] == vclass]
     text = (f"the {len(gpus)}-card {'Super VL' if model == 'svl' else '27B'} rows of this class were qualified with peer-to-peer "
@@ -1414,6 +1489,7 @@ def evaluate(
         inv = Inventory(
             gpus=keep, host=inv.host, p2p=inv.p2p_among(gpus), source=inv.source, notes=inv.notes,
             p2p_ok=inv.p2p_ok, links=inv.links, kv_tier_gib=inv.kv_tier_gib, ple_table_gib=inv.ple_table_gib,
+            hy4_engram=inv.hy4_engram, hy4_store=inv.hy4_store, hy4_dfly_k=inv.hy4_dfly_k,
         )
         rep.inventory = inv
     for note in inv.notes:
@@ -1496,6 +1572,15 @@ def evaluate(
             rep.exit_code = 3
             _host_checks(rep, inv, None)
             return rep
+        if model not in STRICT_P2P_MODELS and R.named_only(prof) and m["p2p"] == "off" and p2p in ("on", "ipc") and not mism:
+            # a named-only P2P-off row (hy4flash-quad-3090-nop2p) is the NCCL row: P2P=on / ipc on it is refused, never
+            # run with the IPC words its P2P sibling carries
+            rep.no_profile_reason = (f"{want_profile} is a named-only P2P-off row (NCCL, no CUDA IPC) and P2P={p2p} was requested; "
+                                     "use its P2P sibling, or drop the P2P override")
+            rep.add("FAIL", "p2p", f"refusing: {rep.no_profile_reason}")
+            rep.exit_code = 3
+            _host_checks(rep, inv, None)
+            return rep
         if mism:
             rep.add(
                 "FAIL",
@@ -1511,7 +1596,7 @@ def evaluate(
                 lat = 0 if (prefer_latency and p.get("latency")) else 1
                 tested = 0 if p["status"] == "tested" else 1  # tested rows first
                 # a named alternative (auto_select false) runs by --profile
-                named = 0 if R.auto_selectable(p) else 1
+                named = 0 if R.default_row(reg, p) else 1
                 blocked = 1 if R.blocked_reason(p) else 0  # a blocked row is picked only to say why it refuses
                 return (blocked, named, lat, tested, p.get("rank", 9), exact)
 
@@ -1773,6 +1858,45 @@ def evaluate(
     return rep
 
 
+def _hy4_ranks(prof: dict[str, Any] | None, n: int) -> int:
+    lay = (prof or {}).get("layout") or {}
+    return int(lay.get("tp") or 0) * int(lay.get("pp") or 1) or max(n, 1)
+
+
+def hy4_host_problems(inv: Inventory, prof: dict[str, Any] | None, ram_gib: float | None, what: str = "host RAM") -> list[tuple[str, str, str, str]]:
+    """The Hy4 Flash host checks setup runs (hy4_setup.ram_check / memlock_check), as (level, code, text, fix) tuples for
+    the Engram pack and table store this inventory names: host RAM against the measured need of the 4-card boots (the
+    pack's tables pinned in RAM plus the engine processes, plus the KV RAM cache), and the memlock limit the server
+    inherits. ``ram_gib`` is what to compare (None = unknown)."""
+    import hy4_setup as H  # lazy: hy4_setup imports this module
+
+    ranks = _hy4_ranks(prof, len(inv.gpus))
+    tier_total = max(0, inv.kv_tier_gib) * ranks
+    out: list[tuple[str, str, str, str]] = []
+    for c in (H.ram_check(ram_gib, what, tier_total, len(inv.gpus), inv.hy4_engram, inv.hy4_store),
+              H.memlock_check(*H.memlock_limit(inv), max(0, inv.kv_tier_gib), inv.hy4_engram, inv.hy4_store)):
+        if c:
+            out.append(c)
+    return out
+
+
+def _hy4_host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> None:
+    """hy4flash host RAM and memlock: the pack's pinned Engram tables, not Flash-Next's PLE table. A PASS names the need."""
+    import hy4_setup as H  # lazy: hy4_setup imports this module
+
+    h = inv.host
+    ram = _gib(h.ram_mib) if h.ram_mib is not None else None
+    problems = hy4_host_problems(inv, prof, ram)
+    for level, code, text, fix in problems:
+        rep.add(level, code, text + (f"; fix: {fix}" if fix else ""))
+    if not any(code == "ram" for _, code, _, _ in problems) and ram is not None:
+        tier_total = max(0, inv.kv_tier_gib) * _hy4_ranks(prof, len(inv.gpus))
+        disk = inv.hy4_store == "disk"
+        need = H.ENGINE_PROCS_GIB + tier_total if disk else H.ram_need_gib(tier_total, inv.hy4_engram)
+        what = "Engram tables on disk" if disk else f"{inv.hy4_engram.upper()} Engram tables pinned"
+        rep.add("PASS", "ram", f"host RAM {ram:.0f} GiB (>= ~{need:.0f} GiB the Hy4 Flash server needs: {what})")
+
+
 def _label_finding(rep: Report, prof: dict[str, Any]) -> None:
     if rep.status == "tested":
         rep.add("PASS", "label", f"{prof['id']}: {rep.label}")
@@ -1865,6 +1989,8 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
                     "ram",
                     f"host RAM {ram:.0f} GiB (>= {warn:.0f} GiB {'qualified' if inv.ple_table_gib else 'floor + page cache'}{t})",
                 )
+    elif rep.model == "hy4flash":
+        _hy4_host_checks(rep, inv, prof)
     elif rep.model in ("27b", "ornith", "inkling2-mini") and inv.kv_tier_gib > 0:
         # The 27B and Ornith have no measured resident floor; the KV host tier's arenas (GiB per rank, pinned)
         # come on top of it. Ranks = TP x PP (Ornith: TP2 x PP2 = 4; the 27B is TP only)
@@ -2029,7 +2155,8 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
             out.append(
                 f"  layout    {layout}, max-num-seqs {srv['max_num_seqs']}, KV {srv['kv_cache_dtype']} "
                 f"{srv['kv_cache_memory'] / GIB:.2f} GiB per card, "
-                f"{'DSpark' if rep.model == 'inkling2-mini' else 'MTP'} K={srv['spec_k']}"
+                + (_hy4_dfly_text(rep.inventory.hy4_dfly_k) if rep.model == "hy4flash"
+                   else f"{'DSpark' if rep.model == 'inkling2-mini' else 'MTP'} K={srv['spec_k']}")
             )
         basis = (
             "ESTIMATE, not measured on this hardware"
@@ -2188,7 +2315,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Exit codes: 0 ok; 1 a check failed (or warned with --strict); 2 usage/input error; "
         "3 no profile fits this hardware.",
     )
-    ap.add_argument("--model", choices=("flash-next", "27b", "svl", "ornith", "inkling2-mini"), default="flash-next")
+    ap.add_argument("--model", choices=("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash"), default="flash-next")
     src = ap.add_mutually_exclusive_group()
     src.add_argument(
         "--dry-run",
@@ -2338,6 +2465,9 @@ def inventory_from_args(
         inv = probe(run, read)
     inv.kv_tier_gib = kv_host_tier_gib()
     inv.ple_table_gib = saved_ple_table_gib(args.model, _saved_setup(Path(__file__).resolve().parents[2]))
+    if args.model == "hy4flash":
+        inv.hy4_engram, inv.hy4_store = hy4_env()
+        inv.hy4_dfly_k = hy4_dfly_env()
     return inv
 
 
@@ -2382,6 +2512,17 @@ def evaluate_args(
             rep.add("FAIL", "ram-available", ram_available_text(len(rep.inventory.gpus), avail, tier, ple)
                     + "; merlin serve refuses to start")
             rep.exit_code = rep.exit_code or 1
+    if inv.source == "probe" and rep.profile_id and args.model == "hy4flash" and not any(
+            f.level == "FAIL" and f.code == "ram" for f in rep.findings):
+        # the same live gate merlin serve applies (serve_cli.resolve): what the host has left now, against this row
+        avail = mem_available_mib(read)
+        if avail is not None:
+            for level, code, text, _fix in hy4_host_problems(
+                    rep.inventory, R.get_profile(reg, rep.profile_id), _gib(avail),
+                    "host memory available now (MemAvailable, capped by the cgroup)"):
+                if level == "FAIL" and code == "ram":
+                    rep.add("FAIL", "ram-available", text + "; merlin serve refuses to start")
+                    rep.exit_code = rep.exit_code or 1
     for text in dflash2_tier_conflicts(args.model, dict(os.environ), _saved_setup(Path(__file__).resolve().parents[2])):
         rep.add("FAIL", "kv-tier", text)
         rep.exit_code = rep.exit_code or 1

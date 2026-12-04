@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """A layer that samples the next tokens from the model's outputs."""
 
 import torch
@@ -7,6 +8,7 @@ import torch.nn as nn
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config.model import LogprobsMode
+from vllm.merlin.script_guard import ScriptGuardLogitsProcessor
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
@@ -462,7 +464,15 @@ class Sampler(nn.Module):
 
         # Apply logits processors which can impact greedy sampling.
         for processor in sampling_metadata.logitsprocs.non_argmax_invariant:
-            logits = processor.apply(logits)
+
+            if predict_bonus_token and isinstance(
+                processor, ScriptGuardLogitsProcessor
+            ):
+                logits = processor.apply_for_bonus_tokens(
+                    logits, sampling_metadata.spec_token_ids
+                )
+            else:
+                logits = processor.apply(logits)
 
         # Apply penalties (e.g., freq_penalties).
         logits = self.apply_penalties(logits, sampling_metadata, output_token_ids)

@@ -177,3 +177,30 @@ def install(owner):
             method._gemm_impl = wrap_linear(method._gemm_impl, True)
     if hasattr(owner, "mla_attn"):
         owner.mla_attn._hy4_bf16_gemm = True
+
+
+def bmm_transpose_gate(x, w, gate, *, enabled=False, fuse_gate=False, out=None):
+    """Inert opt-in helper for ``MERLIN_HY4_BF16_GEMM=1`` (``b4``; not wired default-on).
+
+    With defaults (``enabled=False, fuse_gate=False``), runs the verbatim stock
+    ``MLAAttention._v_up_proj`` strided ``torch.bmm(x, w, out=buf.transpose(0, 1))``
+    followed by ``* gate.sigmoid()``. When opted in, runs contiguous
+    ``[H, M, V]`` ``bmm`` followed by ``attention_transpose_gate``; changing
+    cuBLAS output strides is not guaranteed bitwise, so
+    this helper must stay behind ``MERLIN_HY4_BF16_GEMM`` (default 0) unless
+    proven bitwise against strided ``torch.bmm``.
+    """
+    if not enabled and not fuse_gate:
+        h, m, v = x.shape[0], x.shape[1], w.shape[2]
+        buf = x.new_empty((m, h, v))
+        torch.bmm(x, w, out=buf.transpose(0, 1))
+        result = buf.reshape(m, h * v) * gate.sigmoid()
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
+    from vllm.merlin.hy4_transpose_gate import attention_transpose_gate
+
+    hmd = x.new_empty((x.shape[0], x.shape[1], w.shape[2]))
+    bmm(x, w, out=hmd, enabled=enabled)
+    return attention_transpose_gate(hmd, gate, enabled=fuse_gate, out=out)

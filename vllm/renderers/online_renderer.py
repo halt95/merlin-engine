@@ -575,7 +575,8 @@ class OnlineRenderer:
         reasoning_effort = map_reasoning_effort(
             request.reasoning_effort, self.reasoning_effort_map
         )
-        if reasoning_effort == "none":
+        # "off" is refused like "none"
+        if reasoning_effort in ("none", "off"):
             raise VLLMValidationError(
                 f"Harmony does not support {reasoning_effort=}",
                 parameter="reasoning_effort",
@@ -776,6 +777,18 @@ class OnlineRenderer:
         skip_mm_cache: bool = False,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         """Copied from GenerateBaseServing._preprocess_chat."""
+        # The top-level reasoning_effort "off" is Qwen 4's
+        # own spelling of thinking off; every other model keeps refusing it
+        from vllm.parser.template_kwargs import accepts_effort_off
+
+        if getattr(request, "reasoning_effort", None) == "off" and not (
+            accepts_effort_off(parser)
+        ):
+            raise VLLMValidationError(
+                "reasoning_effort 'off' is accepted only by Qwen 4; use 'none'",
+                parameter="reasoning_effort",
+                value="off",
+            )
         renderer = self.renderer
         validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
@@ -806,6 +819,10 @@ class OnlineRenderer:
             default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
             default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
+        # The parser settles its thinking switches first
+        from vllm.parser.template_kwargs import normalize_chat_params
+
+        chat_params = normalize_chat_params(parser, chat_params)
 
         reuse_ids = _reused_prompt_token_ids(request, renderer, messages)
         if reuse_ids:

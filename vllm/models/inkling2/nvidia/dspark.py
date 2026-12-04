@@ -28,7 +28,6 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 from vllm.v1.attention.backends.flash_attn import (
@@ -47,6 +46,8 @@ from .ops.dspark import (
     mix_rmsnorm,
     qk_norm_rope_,
     rope_,
+    rope_inv_freq,
+    rope_rows,
     silu_and_mul,
 )
 from .ops.linear import linear
@@ -416,13 +417,15 @@ class Inkling2DSparkDecoder(nn.Module):
         )
         self.mask_embed = nn.Parameter(torch.zeros(hidden), requires_grad=False)
         self.register_buffer("fuse_alpha", torch.empty_like(self.fuse_weight))
-        # fp32 [cos | sin] table, read directly by the draft's RoPE kernels.
-        self.cos_sin_cache = get_rope(
-            config.head_dim,
-            max_position=max_model_len,
-            rope_parameters={"rope_type": "default", "rope_theta": config.rope_theta},
-            dtype=torch.float32,
-        ).cos_sin_cache
+        # fp32 inverse frequencies of the draft's default RoPE. The [cos | sin]
+        # rows are computed per step for the positions in the batch (rope_rows),
+        # bitwise the rows of a max_model_len table, which took max_model_len x
+        # head_dim x 4 B per card (512 MiB at 1M).
+        self.register_buffer(
+            "rope_inv_freq",
+            rope_inv_freq(config.head_dim, config.rope_theta),
+            persistent=False,
+        )
         # Shared with the target model (see Inkling2DSparkModel.attach_target).
         self.embed_tokens: nn.Module | None = None
         self.embed_norm: nn.Module | None = None
@@ -443,8 +446,9 @@ class Inkling2DSparkDecoder(nn.Module):
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         x = self.embed_block(input_ids)
         residual = None
+        cos_sin, rows = rope_rows(positions, self.rope_inv_freq)
         for layer in self.layers:
-            x, residual = layer(positions, x, residual, self.cos_sin_cache)
+            x, residual = layer(rows, x, residual, cos_sin)
         assert residual is not None
         return all_reduce_add_rmsnorm(x, residual, self.norm)
 
@@ -530,12 +534,13 @@ class Inkling2DSparkModel(nn.Module):
         context_positions: torch.Tensor,
         context_slot_mappings: list[torch.Tensor | None] | None = None,
     ) -> None:
+        cos_sin, rows = rope_rows(context_positions, self.model.rope_inv_freq)
         for i, layer in enumerate(self.model.layers):
             context = self.model.mix(context_states, i, layer.dflare_norm)
             layer.self_attn.store_context_kv(
                 context,
-                context_positions,
-                self.model.cos_sin_cache,
+                rows,
+                cos_sin,
                 None if context_slot_mappings is None else context_slot_mappings[i],
             )
 

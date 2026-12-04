@@ -60,7 +60,7 @@ The older cards below are earlier releases. Sessions held at once, 8 MP images a
 
 ## Previous release: Merlin 3.0.2.1 bench card (2026-11-12)
 
-Merlin 3.0.2.3 re-measured both rows (all but the thinking-off 8-agent row, the 4 × 24 GB GSM8K-200 and the quality panel): [3.0.2.3 bench card](benchmarks/2026-11-27/BENCH-CARD.md). Merlin 3.0.2.2 re-measured the 4 × 20 GB row: [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md). Every cell below is the 3.0.2.1 figure.
+Merlin 3.0.2.4 measured one claim, the restore points on the 4 × 24 GB row (an edited turn at about 125K tokens answers in 2.09 s instead of 18.67 s; see the [CHANGELOG](CHANGELOG.md)); it has no bench card of its own. Merlin 3.0.2.3 re-measured both rows (all but the thinking-off 8-agent row, the 4 × 24 GB GSM8K-200 and the quality panel): [3.0.2.3 bench card](benchmarks/2026-11-27/BENCH-CARD.md). Merlin 3.0.2.2 re-measured the 4 × 20 GB row: [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md). Every cell below is the 3.0.2.1 figure.
 
 Maintainer measurements on 4× RTX 3090 (220 W, PCIe Gen4) with P2P (the aikitoria patched driver) and the Zagitta [gpu-unlock](https://github.com/Zagitta/gpu-unlock) kernel module, on vLLM 0.33.0, fresh `merlin serve` boots. The 4 × 24 GB rows were measured on the published wheel on 2026-11-11, except the thinking-off 8-agent row (its run on the published wheel ended early and was not used); that row (2026-11-11) and the 4 × 20 GB rows (2026-11-10) come from the previous build of that wheel (built on 2026-11-10, before the prefill runs change); method and every cell in the [bench card](benchmarks/2026-11-12/BENCH-CARD.md). Decode is one stream with thinking on at reasoning effort medium, the server default (tok/s after the first streamed token); prefill is one cold request. With thinking on, a 512-token agent follow-up may end inside the reasoning, and reasoning tokens count. Sessions held at once and the 24 GB 8 MP image panels were not re-run; they stay on the earlier cards below.
 
@@ -254,7 +254,7 @@ on 0.32. The [v3.0.0 notes](CHANGELOG.md#v300) and
 
 ## Documentation
 
-- [CHANGELOG.md](CHANGELOG.md): Merlin 3.0.2.1, 3.0.2, 3.0.1, 3.0.0 and historical recipe release notes (the repository [CHANGELOG](../../docs/CHANGELOG.md) has 3.0.2.3 and 3.0.2.2).
+- [CHANGELOG.md](CHANGELOG.md): Merlin 3.0.2.4, 3.0.2.3, 3.0.2.2, 3.0.2.1, 3.0.2, 3.0.1, 3.0.0 and historical recipe release notes (the repository [CHANGELOG](../../docs/CHANGELOG.md) has the engine side).
 - [docs/reference.md](docs/reference.md): launcher controls, capacity, deployment status and known behaviours.
 - [2026-11-27 bench card](benchmarks/2026-11-27/BENCH-CARD.md): the measured Merlin 3.0.2.3 claims; [2026-11-21 bench card](benchmarks/2026-11-21/BENCH-CARD.md): Merlin 3.0.2.2, the 4 x 20 GB row only; [2026-11-12 bench card](benchmarks/2026-11-12/BENCH-CARD.md): the measured Merlin 3.0.2.1 claims; [2026-11-04 bench card](benchmarks/2026-11-04/BENCH-CARD.md): the measured Merlin 3.0.2 claims; [2026-11-02 bench card](benchmarks/2026-11-02/BENCH-CARD.md): the measured Merlin 3.0.1 claims; [2026-10-20 bench card](benchmarks/2026-10-20/BENCH-CARD.md): Merlin 3.0.0; [2026-10-15 0.32 summary](benchmarks/2026-10-15/BENCH-CARD.md): rc-build concurrency, cache-hit and identity runs.
 - [v3.0.0 bench card](benchmarks/2026-10-09/BENCH-CARD.md): **v3.0.0 (0.30) figure** throughout.

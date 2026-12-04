@@ -174,6 +174,13 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     step5="Step5Config",
     step5_vl="Step5VLConfig",
     qwen3_asr="Qwen3ASRConfig",
+    # Qwen 4 (transformers PR 51678) on the Qwen4Exp lineage
+    qwen4="Qwen4Config",
+    qwen4_text="Qwen4TextConfig",
+    qwen4_vision="Qwen4VisionConfig",
+    qwen4_moe="Qwen4MoeConfig",
+    qwen4_moe_text="Qwen4MoeTextConfig",
+    qwen4_moe_vision="Qwen4MoeVisionConfig",
     **{"unlimited-ocr": "UnlimitedOCRConfig"},
     unlimited_ocr="UnlimitedOCRConfig",
     **{"deepseek_v41": "DeepseekV41Config"},

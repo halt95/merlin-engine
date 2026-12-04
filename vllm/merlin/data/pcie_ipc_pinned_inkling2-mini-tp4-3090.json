@@ -1,0 +1,404 @@
+{
+  "schema": 1,
+  "lane": "inkling2-mini-tp4-3090",
+  "source": {
+    "what": "8 fresh PcieIpcAllReduce tunes, 20 graph replays per candidate",
+    "engine": "96dba3998c, chunk 4096, IPC on, LPT 512, GPUs 0-3, 2026-11-29 21:03-21:24Z",
+    "tunes": [
+      "tune-1.json",
+      "tune-3.json",
+      "tune-5.json",
+      "tune-7.json",
+      "tune-9.json",
+      "tune-10.json",
+      "tune-11.json",
+      "tune-12.json"
+    ],
+    "rule": "majority tactic per shape; a tie takes the tactic the most recent tune chose",
+    "shapes": {
+      "1": {
+        "tactic": [
+          1,
+          128,
+          512
+        ],
+        "votes": {
+          "[1, 128, 512]": 4,
+          "[1, 96, 512]": 3,
+          "[1, 64, 512]": 1
+        },
+        "tie": false
+      },
+      "12": {
+        "tactic": [
+          2,
+          1,
+          1024
+        ],
+        "votes": {
+          "[2, 1, 1024]": 8
+        },
+        "tie": false
+      },
+      "16": {
+        "tactic": [
+          2,
+          1,
+          1024
+        ],
+        "votes": {
+          "[2, 1, 1024]": 5,
+          "[2, 2, 512]": 3
+        },
+        "tie": false
+      },
+      "2": {
+        "tactic": [
+          1,
+          1,
+          64
+        ],
+        "votes": {
+          "[1, 1, 64]": 4,
+          "[1, 1, 128]": 3,
+          "[1, 2, 64]": 1
+        },
+        "tie": false
+      },
+      "24": {
+        "tactic": [
+          2,
+          2,
+          512
+        ],
+        "votes": {
+          "[2, 2, 512]": 8
+        },
+        "tie": false
+      },
+      "3": {
+        "tactic": [
+          1,
+          1,
+          128
+        ],
+        "votes": {
+          "[1, 1, 128]": 8
+        },
+        "tie": false
+      },
+      "32": {
+        "tactic": [
+          2,
+          1,
+          1024
+        ],
+        "votes": {
+          "[2, 1, 1024]": 5,
+          "[2, 2, 1024]": 3
+        },
+        "tie": false
+      },
+      "4": {
+        "tactic": [
+          1,
+          1,
+          128
+        ],
+        "votes": {
+          "[1, 1, 128]": 7,
+          "[1, 1, 256]": 1
+        },
+        "tie": false
+      },
+      "40": {
+        "tactic": [
+          2,
+          2,
+          512
+        ],
+        "votes": {
+          "[2, 2, 512]": 8
+        },
+        "tie": false
+      },
+      "48": {
+        "tactic": [
+          2,
+          2,
+          256
+        ],
+        "votes": {
+          "[2, 2, 256]": 6,
+          "[2, 2, 512]": 1,
+          "[2, 1, 1024]": 1
+        },
+        "tie": false
+      },
+      "6": {
+        "tactic": [
+          1,
+          1,
+          128
+        ],
+        "votes": {
+          "[1, 1, 128]": 8
+        },
+        "tie": false
+      },
+      "64": {
+        "tactic": [
+          2,
+          2,
+          1024
+        ],
+        "votes": {
+          "[2, 2, 1024]": 8
+        },
+        "tie": false
+      },
+      "8": {
+        "tactic": [
+          1,
+          1,
+          128
+        ],
+        "votes": {
+          "[1, 1, 128]": 8
+        },
+        "tie": false
+      }
+    }
+  },
+  "fingerprint": {
+    "metadata": {
+      "flashinfer_version": "0.7.2.post1",
+      "cuda_version": "13.0",
+      "cublas_version": "13.1.1",
+      "cudnn_version": "92400",
+      "cudnn_frontend_version": "1.31.0",
+      "cutlass_dsl_version": "nvidia-cutlass-dsl-libs-base==4.8.0;nvidia-cutlass-dsl-libs-core==4.8.0;nvidia-cutlass-dsl-libs-cu12==4.8.0;nvidia-cutlass-dsl-libs-cu13==4.8.0;nvidia-cutlass-dsl==4.8.0",
+      "gpu": "NVIDIA GeForce RTX 3090"
+    },
+    "sm": "8.6",
+    "world_size": 4,
+    "ranks": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "topology": "rootcplx-noswitch",
+    "hidden_dim": 2304,
+    "extra_widths": [],
+    "dtype": "torch.bfloat16",
+    "capture_sizes": [
+      1,
+      2,
+      3,
+      4,
+      6,
+      8,
+      12,
+      16,
+      24,
+      32,
+      40,
+      48,
+      64
+    ]
+  },
+  "tune_file": {
+    "_metadata": {
+      "flashinfer_version": "0.7.2.post1",
+      "cuda_version": "13.0",
+      "cublas_version": "13.1.1",
+      "cudnn_version": "92400",
+      "cudnn_frontend_version": "1.31.0",
+      "cutlass_dsl_version": "nvidia-cutlass-dsl-libs-base==4.8.0;nvidia-cutlass-dsl-libs-core==4.8.0;nvidia-cutlass-dsl-libs-cu12==4.8.0;nvidia-cutlass-dsl-libs-cu13==4.8.0;nvidia-cutlass-dsl==4.8.0",
+      "gpu": "NVIDIA GeForce RTX 3090"
+    },
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((1, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        1,
+        128,
+        512
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((12, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        2,
+        1,
+        1024
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((16, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        2,
+        1,
+        1024
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((2, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        1,
+        1,
+        64
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((24, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        2,
+        2,
+        512
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((3, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        1,
+        1,
+        128
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((32, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        2,
+        1,
+        1024
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((4, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        1,
+        1,
+        128
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((40, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        2,
+        2,
+        512
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((48, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        2,
+        2,
+        256
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((6, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        1,
+        1,
+        128
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((64, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        2,
+        2,
+        1024
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ],
+    "('flashinfer::pcie_ipc_all_reduce', 'PcieIpcAllReduceRunner', ((8, 2304),), (3, 4, 'rootcplx-noswitch', 128, 147456, 'torch.bfloat16'))": [
+      "PcieIpcAllReduceRunner",
+      [
+        1,
+        1,
+        128
+      ],
+      [
+        "cuda_graph_profile_replays",
+        20,
+        "l2_cache_policy",
+        "hot"
+      ]
+    ]
+  }
+}

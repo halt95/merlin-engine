@@ -25,7 +25,8 @@ from math import lcm
 
 import torch
 
-from vllm.config import get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.merlin.envs import read_registered
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
@@ -35,8 +36,12 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheLayout,
     MLAAttentionSpec,
     SparseCacheRole,
+    iter_layer_specs,
 )
 
 POOL_PAGE_SIZE = 64
@@ -168,3 +173,63 @@ class IndexPoolCache(DeepseekV32IndexerCache):
         super().bind_kv_cache(kv_cache)
         if not self.tail and self.kv_cache.shape[1] != POOL_PAGE_SIZE:
             raise ValueError("IndexPool must be bound as 64-state kernel pages")
+
+
+def plan_indexpool_backing(
+    config: VllmConfig,
+    groups: list[KVCacheGroupSpec],
+    main_blocks: int,
+    index_blocks: int,
+    budget_bytes: int,
+) -> tuple[KVCacheConfig, KVCacheConfig] | None:
+    """Place the two rank-local backings for explicit counts, including null rows."""
+    if not read_registered("MERLIN_HY4_INDEXPAGE"):
+        return None
+
+    from vllm.v1.core.kv_cache_planning import (
+        _get_kv_cache_bytes_per_block,
+        get_kv_cache_config_from_groups,
+    )
+
+    layout = config.cache_config.get_resolved_kv_cache_layout()
+    if (
+        layout != KVCacheLayout.BLHNC
+        or config.attention_config.hisparse_config is not None
+        or config.cache_config.num_gpu_blocks_override is not None
+        or min(main_blocks, index_blocks) < 2
+        or any(g.host_resident or g.slots_per_block != 1 for g in groups)
+    ):
+        raise ValueError("IndexPool split needs ordinary BLHNC device placements")
+
+    main_groups, index_groups = [], []
+    for group in groups:
+        specs = tuple(iter_layer_specs(group.kv_cache_spec))
+        index_specs = [
+            spec
+            for spec in specs
+            if isinstance(spec, MLAAttentionSpec)
+            and spec.cache_role == SparseCacheRole.INDEXER
+        ]
+        if not index_specs:
+            main_groups.append(group)
+            continue
+        if len(index_specs) != len(specs) or any(
+            spec.block_size != 256
+            or spec.tokens_per_state != 4
+            or not spec.dcp_sharded
+            or spec.page_size_bytes != POOL_PAGE_SIZE * POOL_HEAD_SIZE
+            for spec in index_specs
+        ):
+            raise ValueError("IndexPool split needs native ratio-four pages")
+        index_groups.append(group)
+
+    if len(index_groups) != 1 or not main_groups:
+        raise ValueError("IndexPool split needs one index-only group and a main pool")
+    main_bytes = main_blocks * _get_kv_cache_bytes_per_block(main_groups, layout)
+    index_bytes = index_blocks * _get_kv_cache_bytes_per_block(index_groups, layout)
+    if main_bytes + index_bytes > budget_bytes:
+        raise ValueError("IndexPool split exceeds the per-rank KV byte budget")
+    return (
+        get_kv_cache_config_from_groups(config, main_groups, main_bytes),
+        get_kv_cache_config_from_groups(config, index_groups, index_bytes),
+    )

@@ -318,6 +318,13 @@ class RejectionSampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
         )
+        # (a guard-forbidden draft is never accepted,
+        # even where the empty-support fallback left its row unmasked)
+        guard_state = getattr(self.sampler, "script_guard_state", None)
+        if guard_state is not None:
+            verify_draft_sampled = guard_state.invalidate_forbidden_drafts(
+                verify_draft_sampled, draft_sampled
+            )
         # Processors and grammar run before coupling.
         if self.ink_coupled:
             from vllm.merlin.inkling2_draft_kernels import coupled_verify

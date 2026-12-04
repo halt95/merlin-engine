@@ -64,6 +64,27 @@ def mix_rmsnorm(
     return out
 
 
+def rope_inv_freq(head_dim: int, theta: float) -> torch.Tensor:
+    """The draft RoPE's fp32 inverse frequencies, the expression of
+    RotaryEmbeddingBase._compute_inv_freq (on the current default device)."""
+    return 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float) / head_dim))
+
+
+def rope_rows(positions: torch.Tensor, inv_freq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The fp32 ``[cos | sin]`` rows of ``positions`` and the row index of each token.
+
+    Computed with the ops of RotaryEmbeddingBase._compute_cos_sin_cache (fp32
+    einsum outer product, then cos and sin), elementwise on the same device, so
+    each row is bitwise the row a ``max_model_len`` table holds at that position;
+    the memory is two rows per scheduled token instead of one per position of
+    the context. The kernels read row ``rows[t]`` for token ``t``.
+    """
+    freqs = torch.einsum("i,j -> ij", positions.to(torch.float), inv_freq)
+    table = torch.cat((freqs.cos(), freqs.sin()), dim=-1)
+    rows = torch.arange(positions.shape[0], dtype=positions.dtype, device=positions.device)
+    return table, rows
+
+
 @triton.jit
 def _qk_norm_rope_kernel(
     X,

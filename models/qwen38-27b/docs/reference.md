@@ -40,7 +40,7 @@ and drafter, FP8 E4M3 KV, MTP with **K=4** draft tokens per step, fp16 SSM state
   95 % Newcombe CI **[−5.89, +1.61] pp**, within CI and not significantly worse.
 - 27B TP2 serves images up to 8 MP. With the vision-peak option on (`VLLM_MERLIN_VISION_PEAK=1`, the TP2 launcher default), the 50-item TP2 stress sweep's worst minimum free was 806 MiB per card (2026-10-15), above the 524 MiB floor. A separate knob OFF/ON identity check matched tokens and logprobs on 6/6 prompts. Flash-Next (902 MiB) meets the target. 27B TP4 left 690 MiB free on the retired RecoverSSM-off pin; at the shipped chunk 4096 with RecoverSSM on, the 2026-10-20 bench card measured 862 MiB lowest free (one 8 MP image, two at once, and four in one prompt; 2 cards: 886 MiB), above the 524 MiB floor.
 
-The release engine is **Merlin 3.0.2.3 on vLLM 0.33.0**; 3.0.2.3 did not re-measure this lane. The
+The release engine is **Merlin 3.0.2.4 on vLLM 0.33.0**; 3.0.2.4 and 3.0.2.3 did not re-measure this lane. The
 [2026-11-21 bench card](../benchmarks/2026-11-21/BENCH-CARD.md) holds the 3.0.2.2 four-card results, the
 [3.0.2.1 bench card](../benchmarks/2026-11-12/BENCH-CARD.md) holds the 3.0.2.1 results, the
 [3.0.2 bench card](../benchmarks/2026-11-04/BENCH-CARD.md) the 3.0.2 results, the

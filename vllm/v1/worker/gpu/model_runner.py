@@ -54,6 +54,11 @@ from vllm.merlin.flashinfer_smallq import (
 from vllm.merlin import four_card_draft_head
 from vllm.merlin.dspark_memory import inkling2_dense_history, is_inkling2
 from vllm.merlin.inkling2_argmax import try_vocab_parallel_sample
+from vllm.merlin.inkling2_kv_groups import (
+    ring_block_table_width as _ring_block_table_width,
+    ring_boot_message as _ring_boot_message,
+    ring_off_reason as _ring_off_reason,
+)
 from vllm.merlin.prompt_logprobs import prompt_logprobs_chunk_size
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
@@ -303,8 +308,18 @@ def _host_embed_tables(runner) -> None:
                     "memory, which vLLM reports unavailable here. "
                     + _HOST_EMBED_PIN_HINT
                 )
+            # Exact cudaHostAllocMapped host-embed copy
+            from vllm.merlin import pinned_uva
+
             try:
-                cpu_data = p.detach().to(device="cpu").pin_memory()
+                if pinned_uva.exact_enabled():
+                    cpu_data = pinned_uva.copy_to_pinned_host(
+                        p.detach(),
+                        layout=pinned_uva.LAYOUT_PIN_MEMORY,
+                        pin_memory=True,
+                    )
+                else:
+                    cpu_data = p.detach().to(device="cpu").pin_memory()
                 uva = get_accelerator_view_from_cpu_tensor(cpu_data)
             except RuntimeError as e:
                 raise RuntimeError(
@@ -324,6 +339,10 @@ def _host_embed_tables(runner) -> None:
             )
     if total:
         torch.cuda.empty_cache()
+        # Return freed host staging arenas
+        from vllm.merlin import pinned_uva
+
+        pinned_uva.trim_host_heap()
         logger.info(
             "HOST-RESIDENT EMBED TABLE: freed %.3f GiB of VRAM on this rank "
             "across %d table(s)", total / (1024**3), n_tables,
@@ -872,6 +891,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         slot_mapping_enabled = []
         dcp_sharded = []
         sliding_window_reach = []
+        ring = []
+        ring_widths: list[int | None] = []
+        full_widths: list[int] = []
+        ring_off = _ring_off_reason(self.vllm_config, getattr(self, "dcp_size", 1))
         for kv_cache_group in kv_cache_config.kv_cache_groups:
             spec = kv_cache_group.kv_cache_spec
             block_sizes.append(spec.block_size)
@@ -897,7 +920,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 spec.block_size,
                 token_alignment=spec.block_table_token_alignment,
             )
+
+            # Inkling sconv_tail conv states read only a short tail of each
+            # request: a ring row (BlockTables(ring=...)) narrower than the
+            # max_model_len row, with the same block ids at every read.
+            ring_width = _ring_block_table_width(spec, self.vllm_config)
+            if ring_width is not None:
+                ring_width = get_block_table_width(
+                    ring_width,
+                    spec.block_size,
+                    token_alignment=spec.block_table_token_alignment,
+                )
+            use_ring = (
+                ring_width is not None
+                and ring_off is None
+                and ring_width < max_num_blocks
+            )
+            ring.append(use_ring)
+            ring_widths.append(ring_width)
+            full_widths.append(max_num_blocks)
+            if use_ring:
+                max_num_blocks = ring_width
             max_num_blocks_per_group.append(max_num_blocks)
+
+        logger.info(_ring_boot_message(ring_off, ring_widths, full_widths, ring))
 
         target_attn_layer_names = None
         if isinstance(self.speculator, DraftModelSpeculator):
@@ -950,6 +996,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping_enabled=slot_mapping_enabled,
             dcp_sharded=dcp_sharded,
             sliding_window_reach=sliding_window_reach,
+            ring=ring,
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
@@ -1054,6 +1101,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
+        # Split pools: one zeroer per backing.
+        if self.kv_cache_config.merlin_pool_num_blocks is not None:
+            from vllm.merlin.hy4_indexpage import SplitKVBlockZeroer
+
+            self.kv_block_zeroer = SplitKVBlockZeroer(
+                self.device,
+                attn_groups_iter=(g for groups in self.attn_groups for g in groups),
+                kernel_block_sizes=self.kernel_block_sizes,
+                static_forward_context=self.compilation_config.static_forward_context,
+                kv_cache_config=self.kv_cache_config,
+                skip_kv_cache_group_ids=self.kv_cache_config.slot_packed_group_ids,
+            )
+            return
         self.kv_block_zeroer = KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in self.attn_groups for g in groups),
@@ -1653,7 +1713,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             self.model_state.add_request(req_index, new_req_data)
             self.block_tables.append_block_ids(
-                req_index, new_req_data.block_ids, overwrite=True
+                req_index,
+                new_req_data.block_ids,
+                overwrite=True,
+                num_computed_tokens=new_req_data.num_computed_tokens,
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
@@ -1682,7 +1745,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_computed_tokens_np[req_index] = num_computed_tokens
             if req_new_block_ids is not None:
                 self.block_tables.append_block_ids(
-                    req_index, req_new_block_ids, overwrite=False
+                    req_index,
+                    req_new_block_ids,
+                    overwrite=False,
+                    num_computed_tokens=num_computed_tokens,
                 )
 
         # Update CPU num_computed_prefill_tokens.
@@ -1710,6 +1776,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
+            # Split pools: copies stay in their pool.
+            if self.kv_cache_config.merlin_pool_num_blocks is not None:
+                from vllm.merlin.hy4_indexpage import copy_split_kv_cache_blocks
+
+                copy_split_kv_cache_blocks(
+                    self.kv_caches,
+                    self.kv_cache_config,
+                    scheduler_output.kv_cache_block_copies,
+                )
+                return
             copy_kv_cache_blocks_inplace(
                 self.kv_caches,
                 self.kv_cache_config.num_blocks,
@@ -2430,7 +2506,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # still uninitialised). One bool check once it has been emitted.
             e2_toggles.maybe_emit()
             from vllm.merlin import cold_experts
-            cold_experts.adaptive_step()  # between steps, outside graphs; off: 1 check
+            cold_experts.adaptive_step(scheduler_output.total_num_scheduled_tokens)  # between steps, outside graphs; off: 1 check
             # Update the request states.
             # The deferred commit and the frees, in
             # the order kv_host_tier.update_finished_and_deferred picks.
@@ -2584,11 +2660,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch, valid_dummy_state_slots
                 )
                 if context_len:
+                    # Per-group block counts.
+                    from vllm.merlin.hy4_indexpage import group_block_counts
+
                     set_dummy_context(
                         input_batch,
                         self.block_tables,
                         context_len,
-                        self.kv_cache_config.num_blocks,
+                        group_block_counts(self.kv_cache_config),
                         self.max_model_len,
                         input_block_tables=block_tables,
                     )

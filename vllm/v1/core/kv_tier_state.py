@@ -153,6 +153,19 @@ class TierBlockCounters:
     backing_foreign: int = 0
     # Older-generation host copies evicted by a newer copy of the same key.
     host_superseded: int = 0
+    # DIRTY reclaims of a shadowed duplicate-key twin
+    # (``shadowed_twin``): no restore point lost, so not ``reclaimed_dirty``.
+    reclaimed_twin: int = 0
+
+
+def _twin_shadow_on() -> bool:
+    """MERLIN_KV_TIER_TWIN_SHADOW (twin shadow), default off."""
+    try:
+        from vllm.merlin.envs import read_registered
+
+        return bool(read_registered("MERLIN_KV_TIER_TWIN_SHADOW"))
+    except Exception:
+        return False
 
 
 class BlockTierState:
@@ -181,12 +194,22 @@ class BlockTierState:
         # each host block was copied from.
         self._next_cid = 1
         self.host_src: dict[int, int] = {}
+        # Content id -> keys its demotion landings published since
+        # the write-back last drained it (``take_published``), superseded or
+        # not: a later same-key landing of the same batch can remove them
+        # before the batch's ``WriteBack.finish`` reads the host directory.
+        self._published: dict[int, set[BlockHashWithGroupId]] = {}
         # Bumped by every GPU prefix-cache reset (lifecycle epoch).
         self.epoch = 0
         self.listener: TierBlockListener | None = None
         # Restore-dependency predicate; None = every eligible page.
         self.retains_fn: Callable[[KVCacheBlock], bool] | None = None
         self.counters = TierBlockCounters()
+        # Twin shadow (``shadowed_twin``): off unless
+        # MERLIN_KV_TIER_TWIN_SHADOW=1. Not yet proven lookup-equivalent and
+        # draw-safe (a review finding), so the default keeps every DIRTY twin
+        # copied and protected.
+        self.twin_shadow = _twin_shadow_on()
         # The running requests' write frontiers, set every
         # scheduler step by the write-back (``WriteBack.note_frontiers``):
         # blocks a running request may still write. Their content is not
@@ -320,6 +343,7 @@ class BlockTierState:
         if not cid:
             return 0
         keyset = set(keys)
+        self._published.setdefault(cid, set()).update(keyset)
         stale: dict[int, KVCacheBlock] = {}
         for key in sorted(keyset):  # total key order
             for other in host_pool.cached_block_hash_to_block.get_blocks(key):
@@ -355,6 +379,12 @@ class BlockTierState:
         self.counters.host_superseded += len(stale)
         return len(stale)
 
+    def take_published(self) -> dict[int, set[BlockHashWithGroupId]]:
+        """The keys each content id's landings published since the last
+        call (``supersede_host_copies``), and forget them."""
+        out, self._published = self._published, {}
+        return out
+
     def backs_key(self, block: KVCacheBlock, key: BlockHashWithGroupId) -> bool:
         """The host holds ``key`` in a block copied from ``block``'s current
         content (generation-qualified)."""
@@ -389,6 +419,59 @@ class BlockTierState:
                 block.block_id, ()
             )
         )
+
+    def shadowed_twin(self, block: KVCacheBlock) -> bool:
+        """Twin shadow: ``block`` is a duplicate-key GPU twin no restore
+        depends on. Always False unless MERLIN_KV_TIER_TWIN_SHADOW=1
+        (``twin_shadow``).
+
+        Two GPU blocks can carry one key with different content ids (no
+        de-duplication on publication). A prefix lookup serves the first
+        content-ready block under the key (``kv_tier_lookup``), the canonical
+        twin. A host copy of a non-canonical twin is never what a GPU hit
+        returns, and its landing supersedes the canonical twin's copy, which
+        turns that DIRTY again: an endless re-copy pair. So ``block`` needs no
+        copy, and its reclaim loses no restore point, when ONE other block is
+        the canonical twin under every key ``block`` carries. That twin keeps
+        the keys' restore point: it is copied, or protected while DIRTY, by
+        the ordinary rules.
+
+        Fails closed (False): unstamped content; ``block`` itself not
+        content-ready (an ack-pending candidate is a recorded dependency);
+        ``block`` canonical under any key; different canonical twins under
+        different keys (conflicting aliases: a copy of either would publish
+        and supersede under both keys).
+
+        Known gaps, why it is off by default: the canonical pick does not
+        apply the unified lookup's same-step publication exclusions or its
+        token-coverage check, and the admission gate judges a multi-block
+        draw before any pop, so a draw that takes the canonical twin first
+        and this twin second reclaims the new canonical twin. Side-effect
+        free (no backing counters)."""
+        if not self.twin_shadow:
+            return False
+        key = block.block_hash
+        if block.is_null or key is None:
+            return False
+        if self.content_id(block) is None or not self.is_content_ready(block):
+            return False
+        gpu = self.pool.cached_block_hash_to_block
+        keys = [key]
+        keys.extend(self.pool.cached_block_hashes_by_block.get(block.block_id, ()))
+        canon_of = None
+        for k in keys:
+            canon = None
+            for twin in gpu.get_blocks(k):
+                if not twin.is_null and self.is_content_ready(twin):
+                    canon = twin
+                    break
+            if canon is None or canon is block:
+                return False
+            if canon_of is None:
+                canon_of = canon
+            elif canon is not canon_of:
+                return False
+        return True
 
     def state(self, block: KVCacheBlock) -> BlockState:
         if block.block_id in self._demoting and not block.is_null:
@@ -613,7 +696,10 @@ class BlockTierState:
             st = self.state(block)
             c = self.counters
             if st is BlockState.DIRTY:
-                c.reclaimed_dirty += 1
+                if self.shadowed_twin(block):
+                    c.reclaimed_twin += 1
+                else:
+                    c.reclaimed_dirty += 1
             elif self.is_eligible(block) and self.host_backs(block):
                 c.reclaimed_backed += 1
             else:

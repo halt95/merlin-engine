@@ -32,6 +32,9 @@ from vllm.merlin import decode_first
 from vllm.merlin import kv_host_tier
 from vllm.merlin import prefill_runs
 from vllm.merlin import strict_stall_guard
+from vllm.merlin.prompt_logprobs import (
+    host_score_budget_from_config,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
@@ -321,6 +324,10 @@ class Scheduler(SchedulerInterface):
         # Requests that can never get the KV blocks they need, to finish as
         # errors in update_from_output (see _kv_dead_end).
         self.kv_dead_end_reqs: set[str] = set()
+
+        # Host bytes of retained prompt scores;
+        # None when VLLM_MERLIN_PROMPT_LOGPROBS_HOST_BUDGET_MIB is 0 (off).
+        self.score_host_budget = host_score_budget_from_config(vllm_config)
 
         # Encoder-related.
         # Calculate encoder cache size if applicable
@@ -827,6 +834,17 @@ class Scheduler(SchedulerInterface):
                 self.block_size,
             )
 
+
+    def _score_request_scheduled(self, request_id: str) -> bool:
+        """Whether an admission pass scheduled the request (it runs, loads KV
+        or holds blocks); finished or unknown requests count as scheduled."""
+        request = self.requests.get(request_id)
+        return (
+            request is None
+            or request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            or self._holds_kv_blocks(request)
+        )
+
     def _pin_waiting_hits(self, max_requests: int | None = None) -> None:
         """Pin the prefix-cache hits of the requests at the front of the
         waiting queue (arrival order, bounded by the manager) so the
@@ -853,6 +871,11 @@ class Scheduler(SchedulerInterface):
                 request.num_computed_tokens != 0
                 or request.status
                 not in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            ):
+                continue
+            if (
+                self.score_host_budget is not None
+                and self.score_host_budget.is_waiting(request.request_id)
             ):
                 continue
             manager.pin_waiting_hit(request)
@@ -1456,6 +1479,10 @@ class Scheduler(SchedulerInterface):
             # request: the request it looks at heads the seat queue.
             at_head = True
             self.thrash.pin_arrivals()
+            # Waiters are rebuilt every pass from
+            # the requests that reach the budget gate.
+            if self.score_host_budget is not None:
+                self.score_host_budget.begin_pass()
 
             def skip_request(from_queue: RequestQueue) -> None:
                 nonlocal at_head
@@ -1483,6 +1510,11 @@ class Scheduler(SchedulerInterface):
                     held_seat = int(plans.hold_seat(request_id, cap_wait=cap_wait))
 
             while token_budget > 0:
+                # Bytes a scoring request took
+                # in the previous iteration go back if a later gate skipped it,
+                # before the next request is judged against the budget.
+                if self.score_host_budget is not None:
+                    self.score_host_budget.settle(self._score_request_scheduled)
                 # Requests holding KV blocks are always drained first, and are
                 # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
                 request_queue = self.kv_holding_waiting
@@ -1555,6 +1587,19 @@ class Scheduler(SchedulerInterface):
                     )
                 ):
                     # Scheduling would exceed max_loras, skip.
+                    skip_request(request_queue)
+                    continue
+
+                # A scoring request whose
+                # retained scores do not fit the host budget waits its turn.
+                # The reservation is tentative: it is returned below, after the
+                # loop, for every request a later gate kept out of this pass.
+                if self.score_host_budget is not None and (
+                    not self.score_host_budget.try_admit(request)
+                ):
+                    # A budget waiter keeps no prefix pin while it waits.
+                    if self.kv_cache_manager.pinned_hit_blocks(request.request_id):
+                        self.kv_cache_manager.release_pinned_hit(request.request_id)
                     skip_request(request_queue)
                     continue
 
@@ -2423,6 +2468,11 @@ class Scheduler(SchedulerInterface):
                         + external_load_encoder_input,
                         duplicate_encoder_inputs,
                     )
+
+            # Bytes taken in this pass by a
+            # request that no later gate scheduled go back.
+            if self.score_host_budget is not None:
+                self.score_host_budget.settle(self._score_request_scheduled)
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
@@ -3410,6 +3460,12 @@ class Scheduler(SchedulerInterface):
             # Get prompt logprobs for this request.
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
+            if self.score_host_budget is not None and (
+                prompt_logprobs_tensors is not None
+                or prompt_token_id_logprobs is not None
+            ):
+                # The scores leave the engine with this output: the bytes return.
+                self.score_host_budget.mark_delivered(req_id)
             if should_emit_output:
                 # Add EngineCoreOutput for this Request.
                 outputs[request.client_index].append(
@@ -3741,6 +3797,11 @@ class Scheduler(SchedulerInterface):
         if not request.resumable:
             return True
 
+        # A parked session holds no bytes; its
+        # next turn (new prompt, new parameters) is admitted and charged afresh.
+        if self.score_host_budget is not None:
+            self.score_host_budget.release(request.request_id)
+
         # Drop the finished turn's in-flight work and resume from the
         # materialized frontier.
         safe_frontier = request.num_computed_tokens - request.num_output_placeholders
@@ -4061,6 +4122,8 @@ class Scheduler(SchedulerInterface):
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
         self._parked_extra.pop(request, None)
+        if self.score_host_budget is not None:
+            self.score_host_budget.release(request.request_id)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
@@ -4116,6 +4179,11 @@ class Scheduler(SchedulerInterface):
         are not part of the request's own shortfall.
         """
         manager = self.kv_cache_manager
+        # Split pools: each pool on its own rows.
+        if getattr(manager.coordinator, "merlin_pool_of_group", None) is not None:
+            from vllm.merlin.hy4_indexpage import kv_dead_end
+
+            return kv_dead_end(self, request, reserved_blocks)
         pool = manager.block_pool
         usable = pool.num_gpu_blocks - 1  # the null block
         shortfall = manager.last_alloc_shortfall - reserved_blocks
@@ -4446,6 +4514,9 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        # Both KV pools' use at shutdown.
+        if (report := getattr(self.kv_cache_manager, "merlin_pool_report", None)):
+            report.close()
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:

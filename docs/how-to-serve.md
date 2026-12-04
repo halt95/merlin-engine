@@ -11,7 +11,17 @@ RAM and disk is in [SETUP.md](SETUP.md), and setup prints it for your choice.
 git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./setup.sh
 ```
 
-`./setup.sh` does the whole job and asks before anything large happens:
+`./setup.sh` does the whole job and asks before anything large happens. For Qwen4-35B-A3B (42.3 GiB checkpoint; 2 or 4 x RTX 3090 tested):
+
+```bash
+./setup.sh --model qwen4-35b-a3b                  # asks the same questions; Qwen4 rows serve with MTP
+./setup.sh --model qwen4-35b-a3b --spec dflash2   # opt-in: RadixArk's drafter (0.8 GB) on the 2 x and 4 x RTX 3090 rows; +26.7 % decode on two RTX 3090 in one run
+./setup.sh --model qwen4-35b-a3b --ple bf16 --models-dir ~/models/qwen4-35b-a3b-bf16   # the BF16 n-gram table pack, in its own folder
+```
+
+All 60 Qwen4-35B-A3B rows, with their DFlash2 and swarm marks, are under [Every profile](#every-profile) (the Qwen4-35B-A3B section is open by default).
+
+The steps:
 
 1. **Checks the host**: glibc (2.34 or newer), GPUs, NVIDIA driver (R580 or later), RAM, disk, compiler (GCC/G++ 11 or
    newer for the release wheel, a warning below 13; 13 or newer to build from source). A problem
@@ -20,12 +30,12 @@ git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./s
 
    | Question | Recommended on 4× RTX 3090 | Flag |
    |---|---|---|
-   | Model | `flash-next` (chosen from your GPUs and RAM, with the reason shown) | `--model` |
+   | Model | `flash-next` (chosen from your GPUs and RAM, with the reason shown; `--model qwen4-35b-a3b` for Qwen4-35B-A3B) | `--model` |
    | Layout | the largest tested layout for your cards | `--tp`, `--instances` |
    | Models folder | `~/models/<model>`; an existing download is reused | `--models-dir` |
    | Access | `local` (this machine only) | `--host`, `--api-key` |
    | Port | 8000 (27B: 8100) | `--port` |
-   | Drafter (Flash-Next family rows with DFlash2) | `mtp` | `--spec` |
+   | Drafter (Flash-Next family and Qwen4-35B-A3B rows with DFlash2) | `mtp` | `--spec` |
    | Swarm mode (rows with a swarm cap) | no | `--swarm` |
 
 3. **Lets you change an answer**: it lists them, a number asks that question again, Enter carries on.
@@ -46,6 +56,7 @@ Nothing is installed system-wide and nothing needs sudo: uv and Python 3.13 live
 | Change your answers | `./setup.sh --reconfigure` |
 | See the plan, change nothing | `./setup.sh --dry-run` |
 | No questions at all | `./setup.sh --yes --model 27b --port 8100` |
+| No questions at all, Qwen4-35B-A3B | `./setup.sh --yes --model qwen4-35b-a3b` (add `--spec dflash2` for the opt-in drafter on a 2 or 4 x RTX 3090 host) |
 | Stop the server | Ctrl+C |
 
 ## 2. Merlin commands
@@ -74,6 +85,7 @@ setting without running setup again. The full setup option list is in [SETUP.md]
 ./setup.sh --kv-ram-cache 24g     # experimental: keep evicted prefixes in host RAM and restore them
 ./setup.sh --spec dflash2         # Flash-Next family on 4× RTX 3090 with P2P: faster decode (downloads the 1.2 GB drafter)
 ./setup.sh --ple int6             # Flash-Next and Swift1.5: about 9 GiB less host RAM
+./setup.sh --model qwen4-35b-a3b --ple bf16 --models-dir ~/models/qwen4-35b-a3b-bf16   # Qwen4-35B-A3B with the BF16 n-gram table pack (about 39 GiB of host RAM instead of 20), in its own folder
 ./setup.sh --ple-store disk       # experimental, Flash-Next family on NVMe: frees the 47.7 GiB table's host RAM for about 2 % slower decode
 venv/bin/merlin serve ~/models/flash-next --swarm   # the same flags without running setup
 ```
@@ -86,16 +98,16 @@ The table below has each flag's limits.
 
 | Option | Effect |
 |---|---|
-| `--tp N` | pick the layout with this tensor-parallel size |
+| `--tp N` | pick the layout with this tensor-parallel size. Qwen4-35B-A3B refuses tensor parallel above 2 in this release (wrong output was found on the reference host): the tested four-card row is TP2 x PP2, and the 3-card and 8-card rows need `--profile` |
 | `--instances N` | run N servers in the foreground on separate cards and consecutive ports; Ctrl+C stops them all |
 | `--wait-ready SECONDS` | with `--instances`: wait until every instance answers `/health` and is still running; if one dies or misses the deadline, all are stopped and the command exits 1; after readiness the command stays in the foreground |
 | `--profile <id>` | force one profile (checked against your hardware) |
 | `--context SIZE` | serve this many tokens per request, in tokens or binary `k`/`m` (`512k` = 524,288). Past 262K it adds YaRN from the checkpoint's `config.json`; a size above the layout's KV pool is refused. See the [Flash-Next reference](../models/flash-next/docs/reference.md#context-size-302) for what has been tested |
-| `--spec mtp\|dflash2` | Flash-Next family: the drafter. `mtp` is the default. `dflash2` decodes 5–18 % faster and holds three 262K sessions instead of six 131K ones |
+| `--spec mtp\|dflash2` | Flash-Next family: the drafter. `mtp` is the default. `dflash2` decodes 5–18 % faster and holds three 262K sessions instead of six 131K ones. Qwen4-35B-A3B: opt-in on `fn-qwen4-35b-quad-3090` and `fn-qwen4-35b-2x3090` (RadixArk's drafter, fetched by `./setup.sh --model qwen4-35b-a3b --spec dflash2` or `merlin pull qwen4-35b-a3b --spec dflash2` into `qwen4-35b-a3b-dflash2` beside the checkpoint; 225.0 against 177.6 tok/s for MTP on two RTX 3090, +26.7 %, one run; opt-in, MTP stays the default; [Qwen4 page](merlin/qwen4.md#dflash2-opt-in)); refused on every other Qwen4 row and with `--swarm` |
 | `--kv-ram-cache SIZE` | **Experimental.** Keeps conversation prefixes the GPU evicts in host RAM (for example `24g`) and restores them instead of recomputing them; output is identical. Flash-Next family with MTP and Qwen3.8-27B; Ornith 1.5 accepts it, untested ⚫. Off by default; adds no context or sessions. Not with `--spec dflash2`. Tuning knobs: [Flash-Next reference](../models/flash-next/docs/reference.md#kv-ram-cache-tuning-knobs) |
-| `--swarm` | **Experimental.** Raises the session cap on 4× RTX 3090, with or without P2P: 8 → 24 on Flash-Next, Swift1.5 and Swift1.5-Huihui, 24 → 32 on Qwen3.8-27B and ThinkingCap (four cards). Tested on Flash-Next and the 27B with P2P; untested ⚫ on Swift1.5 and Swift1.5-Huihui and on every row without P2P (the server prints a warning there). Sets a 48g KV RAM cache; a smaller `--kv-ram-cache` is refused. Refused on profiles without a swarm cap and with `--spec dflash2`. An exported `SEQS` overrides every cap. `./setup.sh --no-swarm` turns off a saved answer |
-| `--ple fp8\|int6` | Flash-Next and Swift1.5: the embedding table. `fp8` is the default; `int6` saves about 9 GiB of host RAM; `merlin verify <dir> --ple int6` checks the pack and `MERLIN_PLE_PACK_DIR` points at a local copy. Swift1.5-Huihui serves `fp8` only |
-| `--ple-store ram\|disk` | **Experimental.** Flash-Next family: where the embedding (PLE, n-gram) table lives. `ram` is the default. `disk` reads its rows from the checkpoint's own files on NVMe, so the server no longer holds the table in its own memory (47.7 GiB with `--ple fp8`, 38.7 GiB with `--ple int6`). Decode is about 2 % slower once the table is cached and 9–11 % slower on text whose rows are not cached yet; output matched `ram` token for token. Measured on 4× RTX 3090 with one NVMe, with the FP8 table and the INT6 pack; everything else is untested ⚫. Figures are from the 0.32 tree; on 3.0.2 (vLLM 0.33) the FP8 table was re-measured against `ram` (output identical, decode and warm first token within run-to-run noise), and the INT6 figures are from the 0.32 tree. See [the costs below](#the-ple-table-on-nvme-experimental) |
+| `--swarm` | **Experimental.** Raises the session cap on 4× RTX 3090, with or without P2P: 8 → 24 on Flash-Next, Swift1.5 and Swift1.5-Huihui, 24 → 32 on Qwen3.8-27B and ThinkingCap (four cards). Tested on Flash-Next and the 27B with P2P; untested ⚫ on Swift1.5 and Swift1.5-Huihui and on every row without P2P (the server prints a warning there). New in 3.0.2.4: Hy4 Flash on four cards (8 → 16, 3 GiB of KV RAM cache per card; 16 seats tested, 24 untested ⚫), Inkling 2 Mini on two or four cards (8 → 24, 12 GiB per card; tested on four cards, untested ⚫ on two) and Qwen4-35B-A3B on its two four-card RTX 3090 rows (`fn-qwen4-35b-quad-3090` and `-nop2p`: 8 → 24, 12 GiB per card; tested (one run on 4 x RTX 3090: 24 seats for 12 rounds plus a concurrent 1M-token session, 1,724 requests, 0 failures, GPU memory floor at least 1.3 GiB) on the P2P row, untested ⚫ (expected to work; the same swarm settings passed on the P2P quad row) on `-nop2p`); every other Hy4 Flash, Inkling and Qwen4 row refuses it. Sets a 48g KV RAM cache; a smaller `--kv-ram-cache` is refused. Refused on profiles without a swarm cap and with `--spec dflash2`. An exported `SEQS` overrides every cap. `./setup.sh --no-swarm` turns off a saved answer |
+| `--ple fp8\|int6\|bf16` | Flash-Next and Swift1.5: the embedding table. `fp8` is the default; `int6` saves about 9 GiB of host RAM; `merlin verify <dir> --ple int6` checks the pack and `MERLIN_PLE_PACK_DIR` points at a local copy. Swift1.5-Huihui serves `fp8` only. Qwen4-35B-A3B: `bf16` on setup, `merlin pull` and `merlin verify` selects the BF16 n-gram table pack (about 39 GiB of host RAM with the embedding, against 20 GiB for FP8; `merlin verify "$HOME/models/qwen4-35b-a3b-bf16" --checkpoint qwen4-35b-a3b --ple bf16`). `merlin serve` has no `--ple bf16` (its `--ple` takes `fp8` or `int6`): serve the BF16 pack with `PLE_TABLE=bf16` |
+| `--ple-store ram\|disk` | **Experimental.** Flash-Next family: where the embedding (PLE, n-gram) table lives. `ram` is the default. `disk` reads its rows from the checkpoint's own files on NVMe, so the server no longer holds the table in its own memory (47.7 GiB with `--ple fp8`, 38.7 GiB with `--ple int6`). Decode is about 2 % slower once the table is cached and 9–11 % slower on text whose rows are not cached yet; output matched `ram` token for token. Measured on 4× RTX 3090 with one NVMe, with the FP8 table and the INT6 pack; everything else is untested ⚫. Figures are from the 0.32 tree; on 3.0.2 (vLLM 0.33) the FP8 table was re-measured against `ram` (output identical, decode and warm first token within run-to-run noise), and the INT6 figures are from the 0.32 tree. Qwen4-35B-A3B (experimental): the FP8 table frees ~19 GiB for 177.5 against 177.9 tok/s (2 x RTX 3090, three runs each); the BF16 table (`PLE_TABLE=bf16`) is about 11 % slower than from RAM (155.1 against 173.9 tok/s) on a busy page cache and needs about 38 GiB of free page cache to stay warm (the launcher warns below that). See [the costs below](#the-ple-table-on-nvme-experimental) |
 | `-- <vLLM args>` | pass anything after `--` straight to vLLM. Merlin notes a recipe value you override; an extra `--speculative-config` (any spelling vLLM accepts: `--speculative_config`, `-sc` or `--speculative-config.KEY`) merges with the recipe's, and changing its method or K is refused |
 
 #### The PLE table on NVMe (experimental)
@@ -151,6 +163,14 @@ on its TP pairs only cannot be verified without that hardware. It is never a def
 Ready line names it. The checks are in `tools/merlin/` of the Merlin-engine checkout, which the `merlin` command runs
 (the wheel carries only that entry point), so they need no new wheel.
 
+New in 3.0.2.4 (every switch below is off unless a row's words turn it on; the full list with defaults is the [CHANGELOG](CHANGELOG.md#merlin-3024) table):
+
+- **Qwen4-35B-A3B:** `PLE_TABLE=bf16 venv/bin/merlin serve qwen4-35b-a3b "$HOME/models/qwen4-35b-a3b-bf16"` serves the BF16 n-gram table (`--ple bf16` is for setup, pull and verify; `merlin serve` does not take it) (about 39 GiB of host RAM instead of 20), and with `PLE_STORE=disk` it reads that table from NVMe at about 11 % slower decode on a busy page cache (the FP8 table on disk has no measurable cost). `IMG_CAP_PX` overrides the 8 MP image cap. Send `"reasoning_effort": "off"` or `"thinking": 0` to turn thinking off. Tensor parallel above 2 is refused, and `--swarm` is refused on every Qwen4 row.
+- **Hy4 Flash:** `MERLIN_HY4_ROPE_ON_THE_FLY` (on for `hy4flash-quad-3090`; export `=0` to turn it off) and `MERLIN_HY4_PREFILL_WORKSPACE` (on for that row; needs `MERLIN_HY4_INDEXER_SELECT=1`); opt-in only: `MERLIN_HY4_PREFILL_ATTN`, `MERLIN_HY4_INDEXER_TILED_SCORER`, `MERLIN_HY4_INDEXER_RADIX_SELECT`, `MERLIN_HY4_SPARSE_SPLIT_32`, `MERLIN_HY4_TARGET_ARGMAX`, and `MERLIN_HY4_INDEXPAGE` (the two-pool geometry of `hy4flash-quad-3090-1m`). The host KV tier's duplicate-key twin copy is `MERLIN_KV_TIER_TWIN_SHADOW=1`.
+- **Inkling 2 Mini:** `KV_SCALES=<file>` (`MERLIN_INKLING2_KV_SCALES`) loads a calibrated per-layer FP8 KV scale sidecar made offline by `tools/inkling2_kv_calibrate.py` (untested); `MERLIN_PCIE_IPC_TUNE=fresh` re-measures the TP4 all-reduce tactics instead of the packaged table (`pinned`, the default). `MAXLEN=262144` is an optional override now; the default is the native 1,048,576 tokens.
+- **Engine, opt-in and not yet run on hardware:** `MERLIN_NVLINK_PAIR_AR=1` (NVLink-pair all-reduce; `python tools/merlin/qualify_nvlink.py` detects pairs and runs the qualification arms, `--dry-run` only prints the plan), `MERLIN_COLD_STAGE=1` (cold-expert batched promotion, with `MERLIN_COLD_STAGE_MB`, `_MIN_HITS`, `_MIN_TOKENS` and `_BURST`), `MERLIN_PINNED_UVA_EXACT=1`, `MERLIN_HOST_MEM_SUBTRACT_CMA=1` and `MERLIN_PLE_WARM_THREADS=N`.
+- **Prompt scores:** `VLLM_MERLIN_PROMPT_LOGPROBS_HOST_BUDGET_MIB=N` caps the host memory the retained prompt scores of all scoring requests may use (0, the default, is off); `vllm_xargs={"merlin_script": "latin"}` masks CJK, Hiragana, Katakana and Hangul tokens for one request (`merlin_script_scope: "content"` only after the reasoning end; the server-wide default `MERLIN_SCRIPT_GUARD` is off).
+
 ### Longer context with YaRN (Flash-Next)
 
 No profile turns YaRN on by default. `--context SIZE`, or a bare `-- --max-model-len N` above 262K, adds the YaRN
@@ -184,6 +204,7 @@ Each checkpoint answers to a model name:
 | Nemotron 3.5 Super VL | `nemotron-super-vl` | `svl` | 8000 |
 | Ornith 1.5 | `ornith1.5` | `ornith` | 8000 |
 | Hy4 Flash | `hy4flash` | `hy4flash` | 8000 |
+| Qwen4-35B-A3B | `qwen4-35b-a3b` | `qwen4-35b-a3b` (alias `qwen4`) | 8000 |
 | Inkling 2 Mini (experimental) | `inkling2-mini` | `inkling2-mini` | 8000 |
 
 ```bash
@@ -205,7 +226,7 @@ print(reply.choices[0].message.content)
 
 **Thinking.** The Qwen3.8 checkpoints think before answering by default. Turn it off for one request with
 `"chat_template_kwargs": {"enable_thinking": false}`; with thinking on, a short `max_tokens` can end inside the
-reasoning with empty `content`. Hy4 Flash serves reasoning effort `high` by default and takes only `high` and `no_think`:
+reasoning with empty `content`. Qwen4-35B-A3B has the effort levels xhigh, high, low and off (no medium) and serves **high** by default; send `"reasoning_effort": "off"` (or `"thinking": 0`, `"thinking": false`, `"enable_thinking": false`) to turn thinking off. Hy4 Flash serves reasoning effort `high` by default and takes only `high` and `no_think`:
 send `"chat_template_kwargs": {"reasoning_effort": "no_think"}` for no thinking. Inkling 2 Mini always reasons (default
 effort medium): every request for thinking off was served with reasoning on, so it has no thinking-off switch. Each
 checkpoint's card lists its recommended sampling settings.
@@ -231,7 +252,8 @@ it in `.merlin/api-key`; clients send it as a bearer token:
 
 ```bash
 export OPENAI_API_KEY="$(cat .merlin/api-key)"
-curl -s http://<this-machine>:8000/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"
+export SERVER_HOST="my-server"   # this machine's name or address
+curl -s "http://$SERVER_HOST:8000/v1/models" -H "Authorization: Bearer $OPENAI_API_KEY"
 ```
 
 Started by hand instead (`merlin serve`, step 2), set `HOST=0.0.0.0` and `VLLM_API_KEY`. Without a key the launcher
@@ -310,18 +332,21 @@ Find your GPUs and card count. Each cell says how the checkpoint runs there and 
 conversations it holds at once; `merlin serve` and `./setup.sh` pick the setup from the GPUs they find. Nemotron,
 native 1M, has its own table below.
 
-| Setup | Flash-Next, Swift1.5, Huihui | Qwen3.8-27B, ThinkingCap | Ornith 1.5 |
-|---|---|---|---|
-| 1× RTX 3090 | needs 4 cards | 🟢 1 session | needs 4 cards |
-| 2× RTX 3090 | needs 4 cards | 🟢 3 sessions | needs 4 cards |
-| 4× RTX 3090 | 🟢 3 sessions | 🟢 7 sessions | 🟢 3 sessions |
-| 8× RTX 3090 | ⚫ 17 sessions (Flash-Next only) | 🟢 2 servers × 7 sessions (4 cards each) | 🟢 2 servers × 3 sessions (4 cards each) |
-| 2× RTX 3090, no P2P | needs 4 cards | ⚫ 3 sessions | needs 4 cards |
-| 4× RTX 3090, no P2P | 🟢 3 sessions (PP4 layout) | ⚫ 7 sessions | 🟢 3 sessions |
-| 8× RTX 3090, no P2P | ⚫ 17 sessions (Flash-Next only) | ⚫ 2 servers × 7 sessions (4 cards each) | 🟢 2 servers × 3 sessions (4 cards each) |
+| Setup | Flash-Next, Swift1.5, Huihui | Qwen3.8-27B, ThinkingCap | Ornith 1.5 | Qwen4-35B-A3B |
+|---|---|---|---|---|
+| 1× RTX 3090 | needs 4 cards | 🟢 1 session | needs 4 cards | no row (does not fit one 24 GB card) |
+| 2× RTX 3090 | needs 4 cards | 🟢 3 sessions | needs 4 cards | 🟢 ~5 sessions (pool 1,564,859 tokens read at boot; the count is a division) |
+| 3× RTX 3090 | needs 4 cards | see [Every profile](#every-profile) | needs 4 cards | ⚫ ~11 sessions (`--profile fn-qwen4-35b-3x24g-pp3-sm86`, TP1 x PP3; auto-pick uses the 2-card row) |
+| 4× RTX 3090 | 🟢 3 sessions | 🟢 7 sessions | 🟢 3 sessions | 🟢 ~16 sessions (8 at once; the 16 is an estimated KV fit at 262K; pool read at boot 4,306,651 tokens at 262K context, 4,602,528 at 1M; `fn-qwen4-35b-quad-3090-seats16` is the untested opt-in 16-at-once row) |
+| 8× RTX 3090 | ⚫ 17 sessions (Flash-Next only) | 🟢 2 servers × 7 sessions (4 cards each) | 🟢 2 servers × 3 sessions (4 cards each) | ⚫ ~37 sessions (`--profile fn-qwen4-35b-octo-3090-tp2pp4`; auto-pick uses the 4-card row) |
+| 2× RTX 3090, no P2P | needs 4 cards | ⚫ 3 sessions | needs 4 cards | no row (the 2-card row needs P2P) |
+| 4× RTX 3090, no P2P | 🟢 3 sessions (PP4 layout) | ⚫ 7 sessions | 🟢 3 sessions | ⚫ ~16 sessions (8 at once; `fn-qwen4-35b-quad-3090-nop2p`) |
+| 8× RTX 3090, no P2P | ⚫ 17 sessions (Flash-Next only) | ⚫ 2 servers × 7 sessions (4 cards each) | 🟢 2 servers × 3 sessions (4 cards each) | ⚫ ~37 sessions (`--profile`) |
 
 <details>
 <summary><b>Other Ampere and Ada GPUs</b>: RTX A6000 / A40, RTX 4090, 20, 32 and 48 GB Ampere and Ada cards, A30, A100, CMP 170HX</summary>
+
+Qwen4-35B-A3B on these GPUs has no column here: all of its rows are ⚫ untested, listed under [Every profile](#every-profile) below.
 
 | Setup | Flash-Next, Swift1.5, Huihui | Qwen3.8-27B, ThinkingCap | Ornith 1.5 |
 |---|---|---|---|
@@ -383,7 +408,7 @@ an identical re-send was served with 1,047,936 tokens from the cache, 3.05 s to 
 On 4× RTX 4090 the Flash-Next column's 🟡 is Flash-Next and Swift1.5; Swift1.5-Huihui has not run there (⚫). The Flash-Next column's CMP 170HX 64 GB cells were run on BF16 KV, and the FP8 KV default is untested (⚫). The single RTX 4090 27B row stays ⚫: its full-model run failed on the cloud-hosted cards (262K prefill out of memory at chunk 1024); at the shipped chunk 512 only the 262K and 131K needles have run. Nemotron ran on the cloud-hosted cards in its 262K mode, so the 1M column stays ⚫ there.
 "2 servers × 7 sessions" means two separate servers on the cards (`merlin serve --instances 2`). On 8× RTX 3090 with P2P, `merlin serve` picks the tested four-card Flash-Next layout (3 sessions); the 17-session eight-card layout is `--profile fn-octo-3090-tp2pp4` (untested). Without P2P it is the default.
 "N sessions (M at once)" means the KV cache holds N full 262K conversations but the server
-admits M requests at a time; the rest queue. Without P2P every model runs the same layouts with P2P off; on four
+admits M requests at a time; the rest queue. Without P2P every model runs the same layouts with P2P off (except Qwen4-35B-A3B on two RTX 3090, which needs P2P and has no no-P2P row; on four RTX 3090 it runs the untested `fn-qwen4-35b-quad-3090-nop2p`); on four
 RTX 3090s Ornith 1.5 and Flash-Next's PP4 layout are tested that way (Flash-Next's default layout and the 27B were
 boot-checked with `--swarm`, 2026-11-01), while Nemotron and the two-card and single-server eight-card setups
 are not yet (⚫). The 🟢 8× cells are two separate 4-card servers of a profile tested on four cards, not an 8-card qualification. The 3090 Ti and
@@ -395,7 +420,7 @@ FP8 KV, 262K needles exact. Source: the engine's profile registry (`tools/merlin
 
 | Setup | Hy4 Flash | Inkling 2 Mini (experimental) |
 |---|---|---|
-| 1× RTX 3090 | needs 4 cards | 🟡 one request, no 262K context (138,982-token pool) |
+| 1× RTX 3090 | needs 4 cards | 🟡 one request, no 262K context (164,666-token pool) |
 | 2× RTX 3090 | needs 4 cards | 🟡 4 sessions in the pool, 3 held at once in the bench |
 | 4× RTX 3090 | 🟡 2 sessions (609,398-token pool) | 🟡 10 sessions in the pool, 3 held at once in the bench |
 | 8× RTX 3090 | ⚫ ~13 sessions | no profile yet |
@@ -404,13 +429,18 @@ FP8 KV, 262K needles exact. Source: the engine's profile registry (`tools/merlin
 | 4× RTX 6000 Ada / L40S / RTX 4090 48 GB | ⚫ ~30 sessions | ⚫ ~12 sessions |
 | 8× RTX 6000 Ada / L40S / RTX 4090 48 GB | ⚫ ~46 sessions | no profile yet |
 
-Hy4 Flash (text only) starts with `./setup.sh --model hy4flash`, which picks its row from the cards it finds; `merlin serve`
-does not list it. Inkling 2 Mini starts with `./setup.sh --model inkling2-mini` or `venv/bin/merlin serve inkling2-mini`, which pick the
+Hy4 Flash (text only) starts with `./setup.sh --model hy4flash` or `venv/bin/merlin serve hy4flash`, which pick its row from the
+cards they find (four or eight RTX 3090 with P2P, four or eight 48 GB Ada cards). `merlin verify`, `merlin pull hy4flash` and
+`merlin doctor --model hy4flash` take it by name too, and `merlin serve hy4flash --instances 2` runs two servers on eight 3090s
+(it needs about 280 GiB of host RAM available, each server pinning its own Engram tables; four cards hold one server and the
+command refuses with the reason). The lane's own page is [models/hy4flash](../models/hy4flash/README.md). Qwen4-35B-A3B starts with `./setup.sh --model qwen4-35b-a3b` or `venv/bin/merlin serve qwen4-35b-a3b "$HOME/models/qwen4-35b-a3b"` (serve needs the checkpoint folder, or `MERLIN_CHECKPOINT_DIR`; the folder-less form is only for `--dry-run`), which pick the tested four- or two-RTX-3090 row from the cards they find (TP2xPP2 or TP2; both tested rows need working P2P, `nvidia-smi topo -p2p r`: two RTX 3090 without P2P have no Qwen4 row, and four without P2P get the untested `fn-qwen4-35b-quad-3090-nop2p`; tensor parallel above 2 is refused for Qwen4; a three-card host with P2P gets the two-card row and an eight-card host with P2P the four-card row); `--profile` names a 3-card (PP3) or 8-card row. The BF16 n-gram table is `--ple bf16` on setup, `merlin pull` and `merlin verify` (use its own folder, for example `--models-dir "$HOME/models/qwen4-35b-a3b-bf16"`) and `PLE_TABLE=bf16` on `merlin serve` (which has no `--ple bf16`). `merlin pull` writes the verification stamp; for a local copy, `merlin verify "$HOME/models/qwen4-35b-a3b" --checkpoint qwen4-35b-a3b` (with `--ple bf16` for the BF16 pack) silences the "checkpoint shards are unverified" note that every serve prints until a stamp exists. Setup checks available host RAM against 69 GiB (FP8 table) or about 88 GiB (BF16 table) for one two- or four-card server with the table in RAM and the KV host tier off. Reasoning effort is high by default (the Qwen4 section of the profile list below has every row; [Qwen4 page](merlin/qwen4.md)). Inkling 2 Mini starts with `./setup.sh --model inkling2-mini` or `venv/bin/merlin serve inkling2-mini`, which pick the
 row by card count (one, two or four RTX 3090: the three testing rows; one, two or four 48 GB Ada cards: the untested rows;
-`--profile` names any other). Inkling 2 Mini
-serves 262,144 tokens by default; its native 1,048,576-token context is an opt-in on two or four RTX 3090 (see the
-[hardware matrix](merlin/hardware-matrix.md)). The Hy4 Flash and Inkling 2 Mini 3090 pools are the 3.0.2.3
-[bench-card](../benchmarks/2026-11-27/) figures; the 48 GB Ada counts, the eight-card Hy4 Flash row and the
+`--profile` names any other). On two or four
+cards Inkling 2 Mini serves its native 1,048,576-token context by default since 3.0.2.4 (one 1M request on two cards, two on four; the
+sessions in the table are at 262K, and `MAXLEN=262144` serves 262,144 tokens as an optional override, which the KV host tier no longer needs;
+see the [hardware matrix](merlin/hardware-matrix.md)). `--swarm` is accepted on Hy4 Flash's four-card 3090 row (16 sessions: tested; 24 untested) and on
+Inkling 2 Mini's two- and four-card 3090 rows (24 sessions; tested on four cards, untested on two), experimental and off by default. The Hy4 Flash 3090 pool is the 3.0.2.3
+[bench-card](../benchmarks/2026-11-27/) figure, and the Inkling 2 Mini 3090 pools are the 3.0.2.4 re-pinned figures (164,666 / 1,146,340 / 2,971,967 tokens on one, two and four cards; the 3.0.2.3 bench cards read 138,982 / 1,052,074 / 2,747,953 at 262K context); the 48 GB Ada counts, the eight-card Hy4 Flash row and the
 Inkling 2 Mini 48 GB figures (marked ~) are estimates, not measured pools.
 
 On four 48 GB Ada cards Flash-Next also has an untested TP4 layout (`--profile fn-4x48g-tp4-sm89`) beside the TP2×PP2
@@ -425,7 +455,7 @@ the registry does not record as measured. 🟡 testing: full-model runs passed o
 qualification is still to run, and on other cards the profile counts as untested.
 
 <details>
-<summary><b>Flash-Next, Swift1.5, Swift1.5-Huihui</b>: 66 profiles, 4 tested, 2 testing</summary>
+<summary><b>Flash-Next, Swift1.5, Swift1.5-Huihui</b>: 69 profiles, 4 tested, 2 testing</summary>
 
 | Profile | Hardware and layout | Status | 262K sessions |
 |---|---|---|---|
@@ -433,6 +463,9 @@ qualification is still to run, and on other cards the profile counts as untested
 | `fn-quad-3090` | 4 x RTX 3090 24 GB, P2P, TP2xPP2+EP (the default profile) | 🟢 tested | 3 |
 | `fn-swift1.5-huihui-quad-3090` | swift1.5-huihui on 4 x RTX 3090 24 GB, TP2xPP2+EP | 🟢 tested | 3 |
 | `fn-swift1.5-quad-3090` | swift1.5 on 4 x RTX 3090 24 GB, TP2xPP2+EP | 🟢 tested | 3 |
+| `fn-quad-3090-seats16` | 4 x RTX 3090 24 GB, P2P, TP2xPP2+EP, 16 seats (opt-in, named only: `--profile fn-quad-3090-seats16`; the 8-seat default stays; `--swarm` refused) | ⚫ untested | ~3 (16 seats; pool unchanged at 924,993 tokens) |
+| `fn-swift1.5-quad-3090-seats16` | swift1.5 on 4 x RTX 3090 24 GB, TP2xPP2+EP, 16 seats (opt-in, named only) | ⚫ untested | ~3 (16 seats) |
+| `fn-swift1.5-huihui-quad-3090-seats16` | swift1.5-huihui on 4 x RTX 3090 24 GB, TP2xPP2+EP, 16 seats (opt-in, named only) | ⚫ untested | ~3 (16 seats) |
 | `fn-quad-24g-sm80` | 4 x 24 GB sm_80 (A30), TP2xPP2+EP, fp8 KV | ⚫ untested | ~3 |
 | `fn-swift1.5-huihui-quad-24g-sm80` | swift1.5-huihui: 4 x 24 GB sm_80 (A30), TP2xPP2+EP, fp8 KV | ⚫ untested | ~3 |
 | `fn-swift1.5-quad-24g-sm80` | swift1.5: 4 x 24 GB sm_80 (A30), TP2xPP2+EP, fp8 KV | ⚫ untested | ~3 |
@@ -573,31 +606,106 @@ qualification is still to run, and on other cards the profile counts as untested
 </details>
 
 <details>
-<summary><b>Hy4 Flash</b>: 5 profiles, 1 testing</summary>
+<summary><b>Hy4 Flash</b>: 8 profiles, 1 testing</summary>
 
 | Profile | Hardware and layout | Status | 262K sessions |
 |---|---|---|---|
 | `hy4flash-quad-3090` | Hy4 Flash on 4 x RTX 3090 24 GB with P2P, TP2 x PP2 + EP, DCP2, fp8_ds_mla KV (609,398-token pool measured) | 🟡 testing | 2 |
 | `hy4flash-quad-3090-tp4` | Diagnostic: 4 x RTX 3090 24 GB, TP4 (no PP) + EP4, DCP4; no pool figure | ⚫ untested | – |
+| `hy4flash-quad-3090-1m` | 1M opt-in, named only: 4 x RTX 3090 24 GB, TP2 x PP2 + EP, DCP2, two-pool IndexPool, cold experts on both stages; one 1M session (pool estimate) | ⚫ untested | ~3 |
+| `hy4flash-quad-3090-nop2p` | Named only: 4 x RTX 3090 24 GB without P2P, the quad row on NCCL without the three CUDA IPC words; the quad row's pin and fit, no P2P-off reading | ⚫ untested | 2 |
+| `hy4flash-quad-3090-seats16` | 16 seats, named only: 4 x RTX 3090 24 GB with P2P, CUDA-graph ladder to 64, KV pin 1.4e9 B (533,211-token pool by the engine replay) | ⚫ untested | 2 |
 | `hy4flash-octo-3090` | Hy4 Flash on 8 x RTX 3090 24 GB with P2P, TP4 x PP2 + EP, DCP2, fp8_ds_mla KV | ⚫ untested | ~13 |
-| `hy4flash-4x48g-tp2pp2-sm89` | Hy4 Flash W4A16 on 4 x 48 GB sm_89 (RTX 6000 Ada, L40S, RTX 4090 48 GB), TP2 x PP2 + EP, DCP2 | ⚫ untested | ~30 |
-| `hy4flash-8x48g-tp4pp2-sm89` | Hy4 Flash W4A16 on 8 x 48 GB sm_89, TP4 x PP2 + EP, DCP2 | ⚫ untested | ~46 |
+| `hy4flash-4x48g-tp2pp2-sm89` | Hy4 Flash W4A16 on 4 x 48 GB sm_89 (RTX 6000 Ada, L40S, RTX 4090 48 GB), TP2 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~25 |
+| `hy4flash-8x48g-tp4pp2-sm89` | Hy4 Flash W4A16 on 8 x 48 GB sm_89, TP4 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~39 |
 
 </details>
 
 <details>
-<summary><b>Inkling 2 Mini (experimental)</b>: 8 profiles, 3 testing</summary>
+<summary><b>Inkling 2 Mini (experimental)</b>: 12 profiles, 3 testing</summary>
 
 | Profile | Hardware and layout | Status | 262K sessions |
 |---|---|---|---|
-| `inkling2-mini-tp1-spec-3090` | 1 x RTX 3090 24 GB, TP1 resident experts, DSpark (138,982-token pool measured; no 262K context) | 🟡 testing | – |
+| `inkling2-mini-tp1-spec-3090` | 1 x RTX 3090 24 GB, TP1 resident experts, DSpark (164,666-token pool measured; no 262K context) | 🟡 testing | – |
 | `inkling2-mini-tp1-3090` | 1 x RTX 3090 24 GB, TP1 comparison, host embedding | ⚫ untested | – |
 | `inkling2-mini-tp1-262k-3090` | 1 x RTX 3090 24 GB, TP1 262K DSpark testing row, host experts | ⚫ untested | – |
-| `inkling2-mini-tp2-3090` | 2 x RTX 3090 24 GB with P2P, TP2 + EP (1,052,074-token pool measured; 3 x 262K held at once) | 🟡 testing | 4 |
-| `inkling2-mini-tp4-3090` | 4 x RTX 3090 24 GB with P2P, TP4 + EP (2,747,953-token pool measured; 3 x 262K held at once) | 🟡 testing | 10 |
+| `inkling2-mini-tp2-3090` | 2 x RTX 3090 24 GB with P2P, TP2 + EP (1M context by default; 1,146,340-token pool measured at 1M; 3 x 262K held at once on the 3.0.2.3 card) | 🟡 testing | 4 |
+| `inkling2-mini-tp4-3090` | 4 x RTX 3090 24 GB with P2P, TP4 + EP (1M context by default; 2,971,967-token pool measured at 1M and the shipped chunk 4,096; 3 x 262K held at once on the 3.0.2.3 card; 9 by the engine replay) | 🟡 testing | 9 |
+| `inkling2-mini-tp2-3090-nop2p`, `inkling2-mini-tp4-3090-nop2p` | Named only: 2 or 4 x RTX 3090 24 GB without P2P, the P2P rows' pin, chunk and 1M context with NCCL carrying the all-reduce | ⚫ untested | 4 / 9 |
+| `inkling2-mini-tp2-3090-seats16`, `inkling2-mini-tp4-3090-seats16` | 16 seats, named only: the 8-seat rows' pin and words, CUDA-graph ladder to 128 | ⚫ untested | 4 / 9 |
 | `inkling2-mini-tp1-spec-48g-sm89` | 1 x 48 GB sm_89 (L40S, RTX 6000 Ada, modified RTX 4090 48 GB), TP1 resident experts, DSpark | ⚫ untested | ~4 |
-| `inkling2-mini-tp2-48g-sm89` | 2 x 48 GB sm_89, TP2 + EP | ⚫ untested | ~7 |
-| `inkling2-mini-tp4-48g-sm89` | 4 x 48 GB sm_89, TP4 + EP | ⚫ untested | ~12 |
+| `inkling2-mini-tp2-48g-sm89` | 2 x 48 GB sm_89, TP2 + EP (1M context by default, PCIe all-reduce, as the 3090 row) | ⚫ untested | ~10 |
+| `inkling2-mini-tp4-48g-sm89` | 4 x 48 GB sm_89, TP4 + EP (1M context by default, PCIe all-reduce, chunk 4,096, as the 3090 row) | ⚫ untested | ~21 |
+
+</details>
+
+<details open>
+<summary><b>Qwen4-35B-A3B</b>: 60 profiles, 2 tested</summary>
+
+Qwen4-35B-A3B has its own 60 profiles at 1, 2, 3, 4 and 8 cards, 1M context where the engine fit allows it, images up to 8 MP on every row. Only the first row (4 x RTX 3090) and `fn-qwen4-35b-2x3090` are tested; the 4 x RTX 3090 pool (4,306,651 tokens at the 262K speed boot, 4,602,528 at the 1M quality boot) and the 2 x RTX 3090 pool (1,564,859 tokens, after the 8 MP re-pin) were read at boot, and every other pool is an estimate. Both tested rows need P2P: there is no two-RTX-3090 row without it. There is no one-card 20 or 24 GB row, and tensor parallel above 2 is refused for Qwen4 (the tested four-card row is TP2xPP2; the untested no-P2P PP4 row is TP1xPP4). Auto-pick prefers the tested rows (a 3 x RTX 3090 host with P2P uses the 2-card row, an 8 x RTX 3090 host with P2P the 4-card row); pass `--profile` for a 3-card (PP3) or 8-card row. DFlash2 (`--spec dflash2`, opt-in, MTP stays the default) is offered only on `fn-qwen4-35b-quad-3090` and `fn-qwen4-35b-2x3090`; `--swarm` is accepted on `fn-qwen4-35b-quad-3090` (tested) and `-nop2p` (untested ⚫, expected to work) and refused on every other Qwen4 row. The sessions column is the estimated KV fit at 262K; the default scheduler cap is 8 requests at once on the quad rows (16 on `-seats16`, 32 on the PP4 row). [Qwen4 page](merlin/qwen4.md).
+
+| Profile | Hardware and layout | Status | 262K sessions |
+|---|---|---|---|
+| `fn-qwen4-35b-quad-3090` | 4 x RTX 3090 24 GB, P2P, TP2xPP2+EP; `--spec dflash2` opt-in (works; its speed gain on four cards is not established); `--swarm` 24 seats, tested (one run on 4 x RTX 3090: 24 seats for 12 rounds plus a concurrent 1M-token session, 1,724 requests, 0 failures, GPU memory floor at least 1.3 GiB) | 🟢 tested | ~16 (8 at once; 24 with `--swarm`) |
+| `fn-qwen4-35b-quad-3090-nop2p` | 4 x RTX 3090 24 GB, no P2P, the same TP2xPP2+EP launcher; `--swarm` 24 seats, untested ⚫ (expected to work; the same swarm settings passed on the P2P quad row); no DFlash2 | ⚫ untested | ~16 (8 at once; 24 with `--swarm`) |
+| `fn-qwen4-35b-quad-3090-nop2p-pp4` | 4 x RTX 3090 24 GB, no P2P, PP4 x TP1 (named prefill alternative; TP2xPP2 stays the default) | ⚫ untested | ~16 |
+| `fn-qwen4-35b-quad-3090-seats16` | 4 x RTX 3090 24 GB, P2P, TP2xPP2+EP, 16 seats at once, 262K context (opt-in; the 8-seat row stays the default) | ⚫ untested | ~16 |
+| `fn-qwen4-35b-octo-3090-tp2pp4` | 8 x RTX 3090 24 GB, TP2xPP4+EP, max-num-seqs 32 (octo default; P2P on or off) | ⚫ untested | ~37 |
+| `fn-qwen4-35b-2x48g-pp2-sm86` | 2 x 48 GB sm_86 (RTX A6000 / A40), PP2 x TP1, fp8 KV | ⚫ untested | ~18 |
+| `fn-qwen4-35b-4x48g-tp2pp2-sm86` | 4 x 48 GB sm_86 (RTX A6000 / A40), TP2xPP2+EP, fp8 KV | ⚫ untested | ~41 |
+| `fn-qwen4-35b-quad-24g-sm89` | 4 x 24 GB sm_89 (RTX 4090), TP2xPP2+EP, fp8 KV | ⚫ untested | ~16 |
+| `fn-qwen4-35b-quad-24g-sm89-pp4` | 4 x 24 GB sm_89 (RTX 4090), no P2P, PP4 x TP1, fp8 KV (named prefill alternative) | ⚫ untested | ~16 |
+| `fn-qwen4-35b-quad-20g-sm86` | 4 x 20 GB sm_86 (RTX 3080 20GB, RTX A4500), TP2xPP2+EP, fp8 KV | ⚫ untested | ~11 |
+| `fn-qwen4-35b-quad-20g-sm89` | 4 x 20 GB sm_89 (RTX 4000 Ada 20GB), TP2xPP2+EP, fp8 KV | ⚫ untested | ~11 |
+| `fn-qwen4-35b-quad-24g-sm80` | 4 x 24 GB sm_80 (A30), TP2xPP2+EP, fp8 KV | ⚫ untested | ~16 |
+| `fn-qwen4-35b-2x48g-pp2-sm89` | 2 x 48 GB sm_89 (L40S, RTX 6000 Ada, modified RTX 4090 48 GB), PP2 x TP1, fp8 KV | ⚫ untested | ~18 |
+| `fn-qwen4-35b-4x48g-tp2pp2-sm89` | 4 x 48 GB sm_89 (L40S, RTX 6000 Ada, modified RTX 4090 48 GB), TP2xPP2+EP, fp8 KV | ⚫ untested | ~41 |
+| `fn-qwen4-35b-quad-32g-sm89` | 4 x 32 GB sm_89 (modified RTX 4080 Super 32 GB), TP2xPP2+EP, fp8 KV | ⚫ untested | ~24 |
+| `fn-qwen4-35b-sm80-80g-x1` | 1 x 80 GB sm_80 (A100), single card, fp8 KV | ⚫ untested | ~17 |
+| `fn-qwen4-35b-sm80-80g-x2-tp2` | 2 x 80 GB sm_80 (A100), TP2+EP, fp8 KV | ⚫ untested | ~38 |
+| `fn-qwen4-35b-sm80-80g-x2-pp2` | 2 x 80 GB sm_80 (A100) without P2P, PP2 x TP1, fp8 KV | ⚫ untested | ~36 |
+| `fn-qwen4-35b-sm80-80g-x4-tp2pp2` | 4 x 80 GB sm_80 (A100), TP2xPP2+EP, fp8 KV | ⚫ untested | ~75 |
+| `fn-qwen4-35b-sm80-64g-x2-pp2` | 2 x 64 GB sm_80 (CMP 170HX dual-rank), PP2 x TP1, fp8 KV | ⚫ untested | ~27 |
+| `fn-qwen4-35b-sm80-32g-x4-pp4` | 4 x 32 GB sm_80 (CMP 170HX single-rank), PP4 x TP1, fp8 KV | ⚫ untested | ~25 |
+| `fn-qwen4-35b-sm80-32g-x3-pp3` | 3 x 32 GB sm_80 (CMP 170HX single-rank), PP3 x TP1, fp8 KV | ⚫ untested | ~17 |
+| `fn-qwen4-35b-sm80-40g-x4-pp4` | 4 x 40 GB sm_80 (CMP 170HX 10 GB SKU / A100 40 GB), PP4 x TP1, fp8 KV | ⚫ untested | ~33 |
+| `fn-qwen4-35b-sm80-64g-x4-pp4` | 4 x 64 GB sm_80 (CMP 170HX dual-rank), PP4 x TP1, fp8 KV, chunk 2048 | ⚫ untested | ~61 |
+| `fn-qwen4-35b-8x48g-tp2pp4-sm89` | 8 x 48 GB sm_89, TP2 x PP4 + EP | ⚫ untested | ~79 |
+| `fn-qwen4-35b-2x3090` | 2 x RTX 3090 24 GB, P2P, TP2+EP; `--spec dflash2` opt-in (225.0 against 177.6 tok/s for MTP, +26.7 %, one run); `--swarm` refused (its cap is provisional) | 🟢 tested | ~5 |
+| `fn-qwen4-35b-2x24g-sm89` | 2 x 24 GB sm_89 (RTX 4090), no P2P, TP2+EP, fp8 KV | ⚫ untested | ~5 |
+| `fn-qwen4-35b-2x32g-sm89` | 2 x 32 GB sm_89, TP2+EP, fp8 KV | ⚫ untested | ~10 |
+| `fn-qwen4-35b-1x32g-sm89` | 1 x 32 GB sm_89, TP1, fp8 KV | ⚫ untested | ~2 |
+| `fn-qwen4-35b-1x48g-sm86` | 1 x 48 GB sm_86 (RTX A6000), TP1, fp8 KV | ⚫ untested | ~7 |
+| `fn-qwen4-35b-1x48g-sm89` | 1 x 48 GB sm_89 (L40S / RTX 6000 Ada), TP1, fp8 KV | ⚫ untested | ~6 |
+| `fn-qwen4-35b-sm80-64g-x1` | 1 x 64 GB sm_80, TP1, fp8 KV | ⚫ untested | ~12 |
+| `fn-qwen4-35b-2x20g-sm86` | 2 x 20 GB sm_86 (RTX 3080 20 GB / RTX A4500), TP2+EP, fp8 KV | ⚫ untested | ~3 |
+| `fn-qwen4-35b-3x20g-pp3-sm86` | 3 x 20 GB sm_86 (RTX 3080 20 GB / RTX A4500), PP3 x TP1, fp8 KV | ⚫ untested | ~8 |
+| `fn-qwen4-35b-8x20g-tp2pp4-sm86` | 8 x 20 GB sm_86 (RTX 3080 20 GB / RTX A4500), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~29 |
+| `fn-qwen4-35b-3x24g-pp3-sm86` | 3 x 24 GB sm_86 (RTX 3090 / 3090 Ti / A10 / A5000), PP3 x TP1, fp8 KV | ⚫ untested | ~11 |
+| `fn-qwen4-35b-3x48g-pp3-sm86` | 3 x 48 GB sm_86 (RTX A6000 / A40), PP3 x TP1, fp8 KV | ⚫ untested | ~31 |
+| `fn-qwen4-35b-8x48g-tp2pp4-sm86` | 8 x 48 GB sm_86 (RTX A6000 / A40), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~89 |
+| `fn-qwen4-35b-2x20g-sm89` | 2 x 20 GB sm_89 (RTX 4000 Ada), TP2+EP, fp8 KV | ⚫ untested | ~3 |
+| `fn-qwen4-35b-3x20g-pp3-sm89` | 3 x 20 GB sm_89 (RTX 4000 Ada), PP3 x TP1, fp8 KV | ⚫ untested | ~8 |
+| `fn-qwen4-35b-8x20g-tp2pp4-sm89` | 8 x 20 GB sm_89 (RTX 4000 Ada), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~29 |
+| `fn-qwen4-35b-3x24g-pp3-sm89` | 3 x 24 GB sm_89 (RTX 4090 / L4), PP3 x TP1, fp8 KV | ⚫ untested | ~11 |
+| `fn-qwen4-35b-8x24g-tp2pp4-sm89` | 8 x 24 GB sm_89 (RTX 4090 / L4), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~38 |
+| `fn-qwen4-35b-3x32g-pp3-sm89` | 3 x 32 GB sm_89 (RTX 4080 32 GB), PP3 x TP1, fp8 KV | ⚫ untested | ~18 |
+| `fn-qwen4-35b-8x32g-tp2pp4-sm89` | 8 x 32 GB sm_89 (RTX 4080 32 GB), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~55 |
+| `fn-qwen4-35b-3x48g-pp3-sm89` | 3 x 48 GB sm_89 (L40S / RTX 6000 Ada / 4090 48 GB), PP3 x TP1, fp8 KV | ⚫ untested | ~31 |
+| `fn-qwen4-35b-sm80-24g-x2-tp2` | 2 x 24 GB sm_80 (A30), TP2+EP, fp8 KV | ⚫ untested | ~5 |
+| `fn-qwen4-35b-sm80-24g-x3-pp3` | 3 x 24 GB sm_80 (A30), PP3 x TP1, fp8 KV | ⚫ untested | ~11 |
+| `fn-qwen4-35b-sm80-24g-x8-tp2pp4` | 8 x 24 GB sm_80 (A30), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~38 |
+| `fn-qwen4-35b-sm80-32g-x1` | 1 x 32 GB sm_80 (CMP 170HX 32 GB), TP1, fp8 KV | ⚫ untested | ~2 |
+| `fn-qwen4-35b-sm80-32g-x2-tp2` | 2 x 32 GB sm_80 (CMP 170HX 32 GB), TP2+EP, fp8 KV | ⚫ untested | ~10 |
+| `fn-qwen4-35b-sm80-32g-x8-tp2pp4` | 8 x 32 GB sm_80 (CMP 170HX 32 GB), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~55 |
+| `fn-qwen4-35b-sm80-40g-x1` | 1 x 40 GB sm_80 (A100 40 GB / CMP 170HX 40 GB), TP1, fp8 KV | ⚫ untested | ~4 |
+| `fn-qwen4-35b-sm80-40g-x2-tp2` | 2 x 40 GB sm_80 (A100 40 GB / CMP 170HX 40 GB), TP2+EP, fp8 KV | ⚫ untested | ~14 |
+| `fn-qwen4-35b-sm80-40g-x3-pp3` | 3 x 40 GB sm_80 (A100 40 GB / CMP 170HX 40 GB), PP3 x TP1, fp8 KV | ⚫ untested | ~24 |
+| `fn-qwen4-35b-sm80-40g-x8-tp2pp4` | 8 x 40 GB sm_80 (A100 40 GB / CMP 170HX 40 GB), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~71 |
+| `fn-qwen4-35b-sm80-64g-x3-pp3` | 3 x 64 GB sm_80 (CMP 170HX 64 GB), PP3 x TP1, fp8 KV | ⚫ untested | ~45 |
+| `fn-qwen4-35b-sm80-64g-x8-tp2pp4` | 8 x 64 GB sm_80 (CMP 170HX 64 GB), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~123 |
+| `fn-qwen4-35b-sm80-80g-x3-pp3` | 3 x 80 GB sm_80 (A100 80 GB), PP3 x TP1, fp8 KV | ⚫ untested | ~58 |
+| `fn-qwen4-35b-sm80-80g-x8-tp2pp4` | 8 x 80 GB sm_80 (A100 80 GB), TP2 x PP4 + EP, fp8 KV | ⚫ untested | ~157 |
 
 </details>
 
@@ -608,6 +716,7 @@ One server runs one model. To add another:
 ```bash
 ./setup.sh --model ornith1.5      # its own questions and folder; only its checkpoint is downloaded
 ./setup.sh --model swift1.5       # back again: saved answers, nothing to download
+./setup.sh --model qwen4-35b-a3b  # Qwen4-35B-A3B: downloads the pinned pack from Hugging Face and verifies it
 ./setup.sh --model hy4flash       # Hy4 Flash: picks its four- or eight-card row from the cards it finds
 venv/bin/merlin pull 27b          # download and verify only, without serving
 ```
@@ -626,6 +735,9 @@ Answers are kept per model, so one model's folder, port and layout never apply t
 | Filing a bug | `venv/bin/merlin doctor --report` writes one file (hardware report, serve plan, server log tail) with the API key, tokens and auth headers redacted; read it, then attach it. |
 | A download broke off | Run `./setup.sh` again. Finished files stay; a file that was only partly downloaded starts over. |
 | Checksum check failed | The message names the files: delete them and run `./setup.sh` again to fetch them anew. |
+| Qwen4 stops with `tensor parallel N: Qwen4-35B-A3B with tensor parallel > 2 produces wrong output in this release; use TP2 with pipeline parallel` | Drop `--tp` or use `--tp 2` (the four-card row is already TP2 x PP2). |
+| Qwen4 stops with `carries the BF16 PLE table` or `serves the BF16 PLE pack, but ... is the FP8 PLE pack` | The pack and `PLE_TABLE` disagree: set `PLE_TABLE=bf16` (`merlin serve` has no `--ple bf16`; `--ple bf16` is for pull, verify and setup) to serve the BF16 pack, or unset it for the FP8 pack. `PLE_TABLE` on any other checkpoint is refused. |
+| Qwen4 prints `checkpoint shards are unverified` | Run `venv/bin/merlin verify "$HOME/models/qwen4-35b-a3b" --checkpoint qwen4-35b-a3b` (your folder; add `--ple bf16` for the BF16 pack). `merlin pull` writes the stamp itself. `--swarm` is refused on every Qwen4 row. |
 | Slow on cards without P2P | See [Choose your GPUs](#5-choose-your-gpus): several smaller servers may serve you better. |
 
 Every option, the download and verification details, and where each file lives: [SETUP.md](SETUP.md).

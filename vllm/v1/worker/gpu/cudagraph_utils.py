@@ -997,11 +997,14 @@ def set_dcp_capture_context(
     # attention is not baked into the graph.
     if block_tables.cp_size == 1:
         return
+    # Each group's dummy ids stay inside its pool.
+    from vllm.merlin.hy4_indexpage import group_block_counts
+
     set_dummy_context(
         input_batch,
         block_tables,
         block_tables.cp_size * block_tables.cp_interleave,
-        kv_cache_config.num_blocks,
+        group_block_counts(kv_cache_config),
         model_state.max_model_len,
         input_block_tables=input_block_tables,
     )
@@ -1169,6 +1172,8 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         original_pools: dict[int, Any] = {}
         speculator = getattr(runner, "speculator", None)
         spec_manager_names: list[str] = []
+
+        unwinding: BaseException | None = None
         try:
 
             if runtime_profile:
@@ -1227,6 +1232,9 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
                 return max(measured, 0)
             full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
             return max(measured - sum(mem_samples) + full_estimate, 0)
+        except BaseException as exc:
+            unwinding = exc
+            raise
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
             compilation_counter.num_gpu_runner_capture_triggers = saved_capture_triggers
@@ -1243,7 +1251,8 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # Drop local references before teardown detaches the runner's
             # manager and flushes the allocator.
             del manager
-            _teardown_profiling_state(runner)
+            _teardown_after_profiling(runner, unwinding)
+            del unwinding
     finally:
         platform_cls._global_graph_pool = saved_global_pool
 
@@ -1319,6 +1328,35 @@ def _profiling_kv_held_threshold(kv_bytes: int) -> int:
     return max(1 << 20, int(kv_bytes * _PROFILING_KV_HELD_FRACTION))
 
 
+class ProfilingKVRetainedError(RuntimeError):
+    """The profiling KV cache teardown freed less than the cache held."""
+
+
+def _teardown_after_profiling(
+    runner: "GPUModelRunner", unwinding: BaseException | None
+) -> None:
+    """Tear down the profiling state; when the profiling capture itself failed,
+    let its error surface instead of the KV retention check.
+
+    The in-flight exception's traceback holds the failed forward's frames, and
+    their locals (attention metadata, the KV cache views passed to the kernel)
+    keep the profiling KV storages alive until the exception is handled, so the
+    check would always report the whole cache as held and mask the real
+    error (a Triton OutOfResources in the QSA indexer read as "589.5 of
+    589.5 MiB still allocated")."""
+    try:
+        _teardown_profiling_state(runner)
+    except ProfilingKVRetainedError as retained:
+        if unwinding is None:
+            raise
+        logger.warning(
+            "%s; not raised because the profiling capture failed first "
+            "(its traceback holds the KV views): %r",
+            retained,
+            unwinding,
+        )
+
+
 def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     """Release the profiling KV cache and captured graphs while keeping model
     weights, so the real ``initialize_kv_cache`` starts from a clean slate."""
@@ -1387,7 +1425,7 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
                 return
             # Fail boot: this memory is absent from the real KV pool and can
             # invalidate capacity planning.
-            raise RuntimeError(
+            raise ProfilingKVRetainedError(
                 message + " (set MERLIN_ALLOW_PROFILING_KV_RETENTION=1 to warn "
                 "instead of aborting)"
             )

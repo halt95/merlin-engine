@@ -78,6 +78,7 @@ def _rel_attention_kernel(
     Gate,
     Sink,
     softmax_scale,
+    v_scale,
     num_tokens,
     num_splits,
     stride_q_t,
@@ -103,6 +104,7 @@ def _rel_attention_kernel(
     MODE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    V_SCALED: tl.constexpr,
 ):
     TOKENS: tl.constexpr = BLOCK_M // G
     E_PAD: tl.constexpr = E + 256
@@ -202,6 +204,10 @@ def _rel_attention_kernel(
 
     empty = l_i == 0.0
     o = acc / tl.where(empty, 1.0, l_i)[:, None]
+    if V_SCALED:
+        # The cache holds V / v_scale. The output (every mode: out, split
+        # partial, gated) is linear in V and the LSE does not involve it. K's scale rides in softmax_scale.
+        o = o * v_scale
     lse2 = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
     if MODE == 0:
         tl.store(
@@ -262,8 +268,14 @@ def rel_attention(
     window: int,
     num_splits: int,
     mode: int,
+    v_scale: float = 1.0,
 ) -> None:
     """Launch `_rel_attention_kernel` over the requests of `cu_seqlens_q`.
+
+    `softmax_scale` carries the layer's calibrated K scale (the caller passes
+    `head_dim ** -0.5 * k_scale`: the relative bias is added after it, so the
+    product is exact) and `v_scale` the V scale. 
+    1.0 / 1.0 is the unit-scale cache and compiles the scaling away.
 
     `rel_logits` (sheared, `(T + 128, H, extent + 256)`) is None for the
     DSpark draft: plain block attention with all queries of a request at
@@ -324,6 +336,7 @@ def rel_attention(
         gate,
         sinks,
         softmax_scale,
+        v_scale,
         num_tokens,
         num_splits,
         q.stride(0),
@@ -346,6 +359,7 @@ def rel_attention(
         MODE=mode,
         BLOCK_M=block_m,
         BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
+        V_SCALED=v_scale != 1.0,
         num_warps=8 if block_m >= 128 else 4,
         num_stages=2,
     )

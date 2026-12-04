@@ -56,6 +56,7 @@ from .indexpool_ops import (
     write_index_pool,
 )
 from .indexpool_prepare import prepare_groups, write_tails
+from .swa import invalidate_topk_buffer
 
 
 # MERLIN_HY4_INDEXER_FAST=1: the FWHT/FP8 chain as
@@ -138,6 +139,23 @@ class FlashCompressedIndexer(nn.Module):
         self.rope_parameters = (
             config.rope_parameters if rope_parameters is None else rope_parameters
         )
+        # Prebuild the immutable FP32 inverse
+        # vector at model init and establish readiness before serving streams or
+        # cold CUDA graph capture read it.
+        self._indexer_inverse: torch.Tensor | None = None
+        self._indexer_inverse_theta: float | None = None
+        if (
+            topk_indices_buffer.is_cuda
+            and self.rope_dim > 0
+            and self.rope_parameters.get("rope_type", "default") == "default"
+        ):
+            from vllm.merlin.hy4_indexer_glue import prepare_indexer_inverse
+
+            theta = float(self.rope_parameters.get("rope_theta", 10000.0))
+            self._indexer_inverse = prepare_indexer_inverse(
+                topk_indices_buffer.device, self.rope_dim, theta
+            )
+            self._indexer_inverse_theta = theta
         self.eps = config.rms_norm_eps
         self.topk_indices_buffer = topk_indices_buffer
         self.max_model_len = vllm_config.model_config.max_model_len
@@ -154,6 +172,11 @@ class FlashCompressedIndexer(nn.Module):
                 raise ValueError("Hy4 prefill workspace requires serial execution")
             # Shares MLA's boot-accounted scratch; no extra 64 MiB on this row.
             self.prefill_workspace = reserve(topk_indices_buffer, self.logits_budget)
+        # Frozen before graph capture; default off.
+        self._tiled_scorer = bool(read_registered("MERLIN_HY4_INDEXER_TILED_SCORER"))
+        self._decode_tokens_per_req = 1 + max(
+            int(getattr(vllm_config, "num_speculative_tokens", 0) or 0), 0
+        )
         for name, input_size, output_size in (
             ("query_projection", config.q_lora_rank, self.num_heads * INDEX_DIM),
             ("head_weight_projection", config.hidden_size, self.num_heads),
@@ -205,6 +228,20 @@ class FlashCompressedIndexer(nn.Module):
         from vllm.merlin.hy4_dcp_ipc import install_indexer
 
         install_indexer(self, vllm_config, topk_indices_buffer.device)
+        # Pre-reserve write-once radix workspace
+        # before KV profiling and CUDA graph capture (zero A2 imports when off).
+        if (
+            topk_indices_buffer.is_cuda
+            and self.layout.sharded
+            and bool(read_registered("MERLIN_HY4_INDEXER_RADIX_SELECT"))
+        ):
+            from vllm.merlin.hy4_indexer_a2 import (
+                maybe_reserve_indexer_radix_workspace,
+            )
+
+            maybe_reserve_indexer_radix_workspace(
+                topk_indices_buffer, self.layout, self.group_budget, vllm_config
+            )
         # Reserve and bound scoring on tier boots only.
         self._tier_active = topk_indices_buffer.is_cuda and host_tier_active(vllm_config)
         self.candidate_rows = None
@@ -224,12 +261,25 @@ class FlashCompressedIndexer(nn.Module):
                 self.layout.local_scoring_width(self.max_model_len),
             )
 
+    def _ready_indexer_inverse(self, device: torch.device) -> torch.Tensor | None:
+        inv = self._indexer_inverse
+        if (
+            inv is not None
+            and inv.device == device
+            and self.rope_parameters.get("rope_type", "default") == "default"
+            and float(self.rope_parameters.get("rope_theta", 10000.0))
+            == self._indexer_inverse_theta
+        ):
+            return inv
+        return None
+
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
-        output.fill_(-1)
-        metadata = get_forward_context().attn_metadata
+        context = get_forward_context()
+        invalidate_topk_buffer(context, output)
+        metadata = context.attn_metadata
         if metadata is None:
-            return output
+            return output.fill_(-1)
         if not isinstance(metadata, dict):
             raise TypeError("IndexPool requires per-layer metadata")
         km = metadata[self.k_cache.prefix]
@@ -238,14 +288,16 @@ class FlashCompressedIndexer(nn.Module):
             tm, IndexPoolMetadata
         ):
             raise TypeError("IndexPool cache metadata has an incompatible type")
-        full_graph = get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+        full_graph = context.cudagraph_runtime_mode == CUDAGraphMode.FULL
         return self.select(hidden_states, q_c, positions, km, tm, output, full_graph)
 
     def select(self, hidden_states, q_c, positions, km, tm, output, full_graph=False):
-        """One IndexPool step on bound caches; ``output`` is pre-filled with -1."""
+        """One IndexPool step on bound caches; unwritten rows are filled with -1."""
         tokens = km.num_actual_tokens
         if tokens == 0 or km.seq_lens.numel() == 0:
-            return output
+            return output.fill_(-1)
+        if tokens < output.shape[0]:
+            output[tokens:].fill_(-1)
         keys = self.token_key_norm(
             self.token_key_projection(hidden_states)[0]
         ).bfloat16()
@@ -284,6 +336,7 @@ class FlashCompressedIndexer(nn.Module):
                 rotate_indexer(
                     pooled, group_positions, self.rope_dim, self.rope_parameters,
                     fast=_INDEXER_FAST,
+                    inverse=self._ready_indexer_inverse(pooled.device),
                 )
             )
             # DCP: every rank pools (inputs are replicated); the owner writes.
@@ -305,6 +358,7 @@ class FlashCompressedIndexer(nn.Module):
         query = rotate_indexer(
             query, positions[..., :tokens], self.rope_dim, self.rope_parameters,
             fast=_INDEXER_FAST,
+            inverse=self._ready_indexer_inverse(query.device),
         )
         quant_q, scales_q = _quantize(
             query.reshape(-1, INDEX_DIM).bfloat16()
@@ -339,6 +393,16 @@ class FlashCompressedIndexer(nn.Module):
                 self.prefill_workspace.view(end - begin, width, full_graph=full_graph)
                 if self.prefill_workspace is not None else None
             )
+            # Multi-row tiled scorer on non-graph prefill.
+            capturing = quant_q.is_cuda and torch.cuda.is_current_stream_capturing()
+            use_tiled = (
+                getattr(self, "_tiled_scorer", False)
+                and not full_graph
+                and not capturing
+                and (end - begin) >= 16
+                and tokens
+                > km.seq_lens.numel() * getattr(self, "_decode_tokens_per_req", 4)
+            )
             logits = paged_mqa_logits(
                 quant_q[begin:end],
                 cache,
@@ -349,6 +413,7 @@ class FlashCompressedIndexer(nn.Module):
                 width,
                 early_exit=_INDEXER_FAST,
                 out=scratch,
+                tiled=use_tiled,
             )
             if _chain_fuse.INDEXER and self.layout.sharded:
                 _chain_fuse.select_expand(

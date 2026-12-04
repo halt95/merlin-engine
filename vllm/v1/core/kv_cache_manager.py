@@ -223,6 +223,14 @@ class KVCacheManager:
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
+        # Per-pool watermark, pool-use report.
+        self.merlin_watermark = watermark
+        self.merlin_pool_shortfalls: tuple[int, ...] | None = None
+        self.merlin_pool_report = None
+        if self.coordinator.merlin_pool_of_group is not None:
+            from vllm.merlin.hy4_indexpage import PoolReport
+
+            self.merlin_pool_report = PoolReport(self.coordinator)
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_spec_kind(group.kv_cache_spec).value,
@@ -304,6 +312,9 @@ class KVCacheManager:
             The KV cache usage (between 0.0 and 1.0).
 
         """
+        # Split pools: the fuller pool.
+        if getattr(self.coordinator, "merlin_pool_of_group", None) is not None:
+            return max(p.get_usage() for p in self.coordinator.merlin_block_pools)
         return self.block_pool.get_usage()
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
@@ -606,6 +617,7 @@ class KVCacheManager:
         )
 
         self.last_alloc_checks = ()
+        self.merlin_pool_shortfalls = None
         full_reserved_blocks = (
             reserved_blocks
             if full_sequence_reserved_blocks is None
@@ -813,6 +825,28 @@ class KVCacheManager:
             )
             if check[0] > 0
         )
+        # The other pools' gates: admit only when
+        # every pool fits, before anything is allocated.
+        if getattr(self.coordinator, "merlin_pool_of_group", None) is not None:
+            from vllm.merlin.hy4_indexpage import admission_gate
+
+            shortfall = admission_gate(
+                self,
+                request,
+                shortfall,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=num_encoder_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_external_computed_tokens=num_external_computed_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_tokens_need_slot=num_tokens_need_slot,
+                num_tokens_main_model=num_tokens_main_model,
+                num_lookahead_tokens=num_lookahead_tokens,
+                full_sequence_must_fit=full_sequence_must_fit,
+                full_sequence_lookahead_tokens=full_sequence_lookahead_tokens,
+                prefill_end=prefill_end,
+                has_scheduled_reqs=has_scheduled_reqs,
+            )
         # Hy4's chunk-grid lane also preserves dependencies during running
         # growth. Other layouts keep the WAITING / PREEMPTED admission policy.
         self.last_alloc_demotion_wait = False
@@ -824,6 +858,11 @@ class KVCacheManager:
             and (
                 request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
                 or self.block_pool.prefill_chunk_size > 0
+                or getattr(
+                    getattr(self.admission_gate, "__self__", None),
+                    "gate_running",
+                    False,
+                )
             )
         ):
             shortfall, self.last_alloc_demotion_wait = self.admission_gate(
@@ -1435,6 +1474,9 @@ class KVCacheManager:
 
         """
         events = self.block_pool.take_events()
+        # And every other pool's.
+        for pool in getattr(self.coordinator, "merlin_block_pools", ())[1:]:
+            events.extend(pool.take_events())
         for event in events:
             if not isinstance(event, BlockStored):
                 continue
@@ -1566,6 +1608,11 @@ class KVCacheManager:
 
     def take_new_block_ids(self) -> list[int]:
         """Drain and return new attention block IDs for zeroing."""
+        # Split pools: ids tagged with their pool.
+        if getattr(self.coordinator, "merlin_pool_of_group", None) is not None:
+            from vllm.merlin.hy4_indexpage import tag_ids
+
+            return tag_ids(self.coordinator, "take_new_block_ids")
         ids: list[int] = []
         for mgr in self.coordinator.single_type_managers:
             ids.extend(mgr.take_new_block_ids())
@@ -1604,6 +1651,11 @@ class KVCacheManager:
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
         """Drain pending copies and return their retained endpoints."""
+        # Split pools: ids tagged with their pool.
+        if getattr(self.coordinator, "merlin_pool_of_group", None) is not None:
+            from vllm.merlin.hy4_indexpage import take_tagged_copies
+
+            return take_tagged_copies(self.coordinator)
         pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
         for mgr in self.coordinator.single_type_managers:
             pending_copies.extend(mgr.take_pending_cow_copies())
@@ -1669,6 +1721,9 @@ class KVCacheManager:
     def new_step_starts(self) -> None:
         """Notify the coordinator that a new step is starting."""
         self.coordinator.new_step_starts()
+        # Both pools' use, at intervals.
+        if (report := getattr(self, "merlin_pool_report", None)) is not None:
+            report.tick()
         # Pin-miss freshness mark.
         if self.block_pool.key_log is not None:
             self._step_key_mark = self.block_pool.key_log.end

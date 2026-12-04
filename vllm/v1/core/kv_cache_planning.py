@@ -1846,6 +1846,15 @@ def get_kv_cache_configs(
             adjusted_memory.append(override * bytes_per_block)
         available_memory = adjusted_memory
 
+    # Two device pools, planned and checked there.
+    from vllm.merlin.hy4_indexpage import plan_kv_cache_configs
+
+    split = plan_kv_cache_configs(
+        builder, vllm_config, projected_groups_per_worker, available_memory
+    )
+    if split is not None:
+        return split
+
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
     # the capacity check both plan against usable blocks. Allocation below
     # still uses the full memory.

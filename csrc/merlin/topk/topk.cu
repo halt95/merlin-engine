@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -127,8 +128,8 @@ void report_tie_policy_once() {
     const char* dir = recent ? "most-recent-wins" : "oldest-wins";
     std::fprintf(
         stderr,
-        "[merlin] persistent_topk tie policy: MERLIN_TIE_DET=%d "
-        "MERLIN_TIE_RECENT=%d MERLIN_TOPK_EXACT_MEDIUM=%d "
+        "[merlin] persistent_topk tie policy: tie_det=%d "
+        "tie_recent=%d MERLIN_TOPK_EXACT_MEDIUM=%d "
         "MERLIN_TOPK_EXACT_DECODE=%d MERLIN_TOPK_DET_LARGE=%d "
         "MERLIN_TOPK_SORTED_EMIT=%d -> "
         "decode-buffered=%s decode-restart=%s medium-buffered=%s "
@@ -378,10 +379,13 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     uint32_t max_chunk_elements =
         static_cast<uint32_t>(available_for_ordered / sizeof(uint32_t));
 
+    // Views like x[:, 1:] keep the stride but shift the base.
+    const auto base =
+        reinterpret_cast<uintptr_t>(logits.const_data_ptr<float>());
     uint32_t vec_size = 1;
-    if (stride % 4 == 0)
+    if (stride % 4 == 0 && base % 16 == 0)
       vec_size = 4;
-    else if (stride % 2 == 0)
+    else if (stride % 2 == 0 && base % 8 == 0)
       vec_size = 2;
 
     max_chunk_elements = (max_chunk_elements / vec_size) * vec_size;

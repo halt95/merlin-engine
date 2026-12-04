@@ -1602,24 +1602,33 @@ class InklingSconvTailManager(SlidingWindowManager):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
     ) -> int:
-        assert total_computed_tokens == num_local_computed_tokens
+        # Accept external computed tokens like SWA.
+        assert total_computed_tokens >= num_local_computed_tokens
         assert not self._has_partial_local_hit(
             new_computed_blocks, num_local_computed_tokens
         )
         blocks = self.req_to_blocks.get(request_id, ())
         start = len(blocks)
         evictable = 0
+        ext_blocks = 0
         if request_id not in self.num_cached_block:
-            skipped = (
-                self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
-            )
+            skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
+            skipped = skipped_tokens // self.block_size
             evictable = self._get_num_evictable_blocks(
                 new_computed_blocks[max(0, skipped - start):]
             )
             start = max(start + len(new_computed_blocks), skipped)
+            external = total_computed_tokens - num_local_computed_tokens
+            if skipped_tokens > 0:
+                external = min(total_computed_tokens - skipped_tokens, external)
+            if external > 0:
+                ext_end = cdiv(total_computed_tokens, self.block_size)
+                if ext_end > start:
+                    ext_blocks = ext_end - start
+                    start = ext_end
         else:
             assert not new_computed_blocks
-        needed = len(self._backed_indices(
+        needed = ext_blocks + len(self._backed_indices(
             request_id, start, num_tokens, num_tokens_main_model
         ))
         if apply_admission_cap:

@@ -49,6 +49,7 @@ CHECKPOINTS: dict[str, tuple[str, str]] = {
     "flash-next": ("flash-next", "models/flash-next"),
     "swift1.5": ("flash-next", "models/swift1.5"),
     "swift1.5-huihui": ("flash-next", "models/swift1.5-huihui"),
+    "qwen4-35b-a3b": ("flash-next", "models/qwen4-35b-a3b"),  # rows fn-qwen4-35b-*
     "27b": ("27b", "models/qwen38-27b"),
     "27b-thinkingcap": ("27b", "models/thinkingcap"),
     "nemotron-super-vl": ("svl", "models/nemotron-super-vl"),
@@ -57,10 +58,11 @@ CHECKPOINTS: dict[str, tuple[str, str]] = {
 }
 FAMILY = {"flash-next": "flash-next", "27b": "27b", "svl": "svl", "ornith": "ornith",
           "hy4flash": "hy4flash", "inkling2-mini": "inkling2-mini"}
-# launch.py-only checkpoints: boot attempts by --profile, not
-# listed by merlin serve / setup (which enumerate CHECKPOINTS) until the lane has a
-# measured fit and a pinned public checkpoint.
-# Only the family is read: the lane has no models/ folder (no recipe or checksum list).
+# launch.py-only checkpoints: no recipe folder of the kind CHECKPOINTS names (no models/<dir>/
+# serve shims, one checksum list per pack instead: models/hy4flash/checkpoint.sha256 for the FP8 Engram pack and
+# checkpoint-bf16.sha256 for the BF16 one). merlin serve / list / verify / pull / doctor take it by name through
+# serve_cli.CHECKPOINTS; setup_cli enumerates CHECKPOINTS only, and offers it as its own choice (hy4_setup).
+# Only the family is read.
 LAUNCH_ONLY_CHECKPOINTS: dict[str, tuple[str, ...]] = {
     "hy4flash": ("hy4flash",)
 }
@@ -70,6 +72,24 @@ FN_GENERATION = '{"temperature":1.0,"top_p":0.95,"top_k":20,"min_p":0.0,"presenc
 CKPT_SCALES = "qsa_kv_scales.json"  # Flash-Next family: a checkpoint's own FP8 KV scales, next to its weights
 VERIFIED_MARKER = ".merlin-verified.json"  # written by ./setup.sh and merlin pull after hashing every file (setup_cli)
 FN_CHAT_TEMPLATE = "models/qwen38-27b/templates/froggeric-qwen-v22.5.jinja"  # shared with 27B / ThinkingCap
+# The recipe's template for an official Qwen 4 checkpoint that ships no Jinja template (a
+# native-only one): the Qwen4Exp checkpoint template with Qwen 4's thinking switches (thinking, reasoning_effort=off)
+QWEN4_CHAT_TEMPLATE = "models/flash-next/templates/qwen4-chat.jinja"
+QWEN4_COMPAT_DIR = "tokenizer-compat"  # an official Qwen 4 checkpoint's Hugging Face tokenizer + Jinja template
+QWEN4_REASONING_EFFORT = "high"  # the Qwen 4 lanes' served default
+QWEN4_CHECKPOINTS = frozenset({"qwen4-35b-a3b"})  # flash-next.json checkpoints that are Qwen 4 (rows fn-qwen4-35b-*)
+QWEN4_MAX_TP = 2  # Qwen4-35B-A3B at tensor parallel 4 produced garbage tokens on the box (MTP on or off); TP2 and TP2 x PP2 are right
+QWEN4_TP_REFUSAL = ("Qwen4-35B-A3B with tensor parallel > 2 produces wrong output in this release; "
+                    "use TP2 with pipeline parallel")
+
+
+def qwen4_tp_refusal(tp: Any) -> str | None:
+    """The refusal text for a Qwen4-35B-A3B launch at tensor parallel above 2 (``tp`` an int or its text), else None."""
+    try:
+        n = int(str(tp).strip())
+    except ValueError:
+        return None  # not a number: the engine's own argument check refuses it
+    return f"tensor parallel {n}: {QWEN4_TP_REFUSAL}" if n > QWEN4_MAX_TP else None
 FN_KERNEL_CONFIG = '{"qsa_warmup_use_serving_bounds":true,"reuse_gdn_prefill_warmup":true,"persist_triton_autotune":true}'
 FN_UNSET = (
     "VLLM_PLE_CPU_OFFLOAD VLLM_PLE_TEST_FAULT VLLM_PLE_TEST_FAULT_GATE VLLM_PLE_TEST_FAULT_LOG "
@@ -100,6 +120,9 @@ KV_TIER_EXPERIMENTAL_27B = ("WARNING: KV RAM cache on the 27B is experimental: a
                             "concurrent prefill may recompute (output identical)")
 FN_MARLIN_MOE_CFG = "MERLIN_MARLIN_MOE_CFG"  # per-shape Marlin MoE kernel choice; the engine parses it (vllm/merlin/marlin_moe_cfg.py)
 FN_PREFILL_JIT_WARMUP = "MERLIN_PREFILL_JIT_WARMUP"  # prefill/serving-shape JIT warm-up registry; the engine reads it
+# Host-placement / PLE-warm opt-ins, all off by default; the engine reads them (vllm/merlin/envs.py).
+FN_HOST_SWITCHES = ("MERLIN_PINNED_UVA_EXACT", "MERLIN_HOST_MEM_SUBTRACT_CMA")  # 0 or 1
+FN_PLE_WARM_THREADS = "MERLIN_PLE_WARM_THREADS"  # whole number: 0 = the base warm, N >= 1 = bounded warm done before READY
 FN_LPT_DEFAULT = "512"  # Flash-Next --long-prefill-token-threshold default; LPT=0 = off
 # Flash-Next prefill runs (vllm/merlin/prefill_runs.py), on by default; PREFILL_RUNS=0 = off. The decode share and the
 # per-step cost constants were measured on fn-quad-3090 (A/B runs, 2026-11-11); the other rows use the same values, except
@@ -112,6 +135,24 @@ FN_PREFILL_RUNS_TUNABLES = ("VLLM_MERLIN_PREFILL_RUNS_DECODE_SHARE", "VLLM_MERLI
                             FN_PREFILL_RUNS_TICK_COSTS)  # an exported value passes through, with a note
 # Static cold-expert offload: profile path + optional layer / hot-fraction overrides; vllm/merlin/cold_experts_plan.py
 FN_COLD_EXPERTS = ("MERLIN_COLD_EXPERTS", "MERLIN_COLD_EXPERTS_LAYERS", "MERLIN_COLD_EXPERTS_HOT_FRAC")
+# Cold-expert batched promotion + bounded GPU prefill staging (vllm/merlin/cold_stage.py), default OFF. On, it is
+# a deliberate MERLIN_ knob like the offload it rides on: the stage knobs, and on Flash-Next (which strips every other
+# MERLIN_ export) the adaptive-hot tunables the promotion reads, pass through.
+FN_COLD_STAGE = (
+    "MERLIN_COLD_STAGE",
+    "MERLIN_COLD_STAGE_MB",
+    "MERLIN_COLD_STAGE_MIN_HITS",
+    "MERLIN_COLD_STAGE_MIN_TOKENS",
+    "MERLIN_COLD_STAGE_BURST",
+)
+FN_COLD_ADAPTIVE = (
+    "MERLIN_COLD_EXPERTS_ADAPTIVE",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_PERIOD",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_SWAPS",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_WINDOW",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_MARGIN",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE_MMAX",
+)
 # Row words that drive the MTP drafter only (four-card draft head)
 FN_MTP_ONLY_ENV = ("VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD", "VLLM_MERLIN_DRAFT_HEAD_KERNEL")
 # MERLIN_COLD_EXPERTS values that mean off: the engine's OFF_VALUES (cold_experts_plan.py), held here so turning the
@@ -258,10 +299,16 @@ def ple_store_of(env: dict[str, str]) -> str:
     return store
 
 
-def ple_table_gib(ple: str | None) -> float:
+def ple_table_gib(ple: str | None, cfg: dict[str, Any] | None = None) -> float:
     """Host RAM of the checkpoint's PLE table (``ple_embedding_dtype``), the figure the RAM floor counts: the opt-in
-    and test tables at their own size, the FP8 default otherwise."""
-    return {**PLE_OPT_IN_TABLES, **PLE_TEST_TABLES}.get(ple or "", FN_PLE_FP8_GIB)
+    and test tables at their own size, the FP8 default otherwise, each scaled to the checkpoint's own table shape
+    (``cfg``, its config.json: Qwen4-35B-A3B's FP8 table is 19.07 GiB, not Flash-Next's 47.68; qwen4-day1)."""
+    scale = ple_fp8_gib_of_config(cfg) / FN_PLE_FP8_GIB
+    gib = {**PLE_OPT_IN_TABLES, **PLE_TEST_TABLES}.get(ple or "", FN_PLE_FP8_GIB)
+    if scale != 1 and ple == "bfloat16":
+        rows, width = ple_table_rows(cfg)  # the BF16 table from its real shape: 2 bytes per element
+        return round(rows * width * 2 / 2**30, 2)
+    return gib if scale == 1 else round(gib * scale, 2)
 # Flash-Next-family checkpoints whose FP8 PLE shards are the INT6 pack's but whose INT6 boot failed a quality gate:
 # refused with the reason by merlin serve / setup / pull (setup_cli.int6_reason) and here, so a recipe shim or a
 # hand-built overlay cannot boot one either.
@@ -416,6 +463,9 @@ def warn_retired(env: dict[str, str]) -> None:
 # Checkpoint-owned chat template, sampling defaults and parsers (Qwen 4 day one, docs/merlin/qwen4-27b-day-one.md)
 # --------------------------------------------------------------------------------------------
 QWEN4_DOC = "docs/merlin/qwen4-27b-day-one.md"
+# Qwen4-35B-A3B (the qwen4-35b-a3b recipe): its own page and the rows that have run (4 x and 2 x RTX 3090)
+QWEN4_35B_DOC = "docs/merlin/qwen4.md"
+QWEN4_35B_TESTED = "tested on 4 x and 2 x RTX 3090"
 QWEN4_ROUTES = ("27b", "flash-next")  # QWEN4_ROUTE values: the recipe an unrecognised Qwen 4 checkpoint is served with
 
 
@@ -437,10 +487,101 @@ def is_flash_next_config(cfg: dict[str, Any]) -> bool:
     return bool(types & FN_MODEL_TYPES) or any(a in FN_ARCHS for a in (cfg.get("architectures") or []))
 
 
+# The official Qwen 4 names (transformers PR 51678; vllm/flashnext_family.py BUILTIN_ALIASES):
+# Qwen4Exp modeling, so the Flash-Next family; dense Qwen 4 swaps the MoE block for a dense MLP and drops PLE.
+QWEN4_MOE_NAMES = frozenset({"qwen4_moe", "qwen4_moe_text", "Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration"})
+QWEN4_DENSE_NAMES = frozenset({"qwen4", "qwen4_text", "Qwen4ForCausalLM", "Qwen4ForConditionalGeneration"})
+
+
+def _cfg_names(cfg: dict[str, Any]) -> set[str]:
+    text = cfg.get("text_config")
+    return {str(cfg.get("model_type", "")), *(cfg.get("architectures") or []),
+            str(text.get("model_type", "")) if isinstance(text, dict) else ""} - {""}
+
+
+def official_qwen4_kind(cfg: dict[str, Any] | None) -> str | None:
+    """"moe" / "dense" for a config.json whose model types and architectures are all official Qwen 4 names (of one
+    kind), else None. A config that also names the Flash-Next canonical (qwen4_exp) lineage is Flash-Next, and one
+    that mixes in any other name (say Qwen4ExperimentalForConditionalGeneration) is not the official model."""
+    if not isinstance(cfg, dict) or is_flash_next_config(cfg):
+        return None
+    names = _cfg_names(cfg)
+    if names and names <= QWEN4_MOE_NAMES:
+        return "moe"
+    if names and names <= QWEN4_DENSE_NAMES:
+        return "dense"
+    return None
+
+
+# Qwen4-35B-A3B's text shapes (config.json): the qwen4-35b-a3b checkpoint and its rows
+QWEN4_35B_A3B_SHAPES = {"num_hidden_layers": 40, "num_experts": 256, "num_experts_per_tok": 8, "hidden_size": 2048}
+
+
+def is_qwen4_35b_a3b(cfg: dict[str, Any] | None) -> bool:
+    """True for an official Qwen 4 MoE config.json with Qwen4-35B-A3B's shapes (40 layers, 256 experts top-8, hidden
+    2048), read from text_config or the top level of a text-only one."""
+    if official_qwen4_kind(cfg) != "moe":
+        return False
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    return all(text.get(k) == v for k, v in QWEN4_35B_A3B_SHAPES.items())
+
+
 def is_unrecognised_qwen4(cfg: dict[str, Any]) -> bool:
-    """A Qwen-4-named config.json (model_type or architectures) outside the Flash-Next (qwen4_exp) lineage: no recipe
-    in this release was qualified on it, so neither its lineage nor its template is known."""
-    return "qwen4" in _config_names(cfg).lower() and not is_flash_next_config(cfg)
+    """A Qwen-4-named config.json (model_type or architectures) outside the Flash-Next (qwen4_exp) lineage and outside
+    the official Qwen 4 names: no recipe in this release was qualified on it, so neither its lineage nor its template
+    is known."""
+    return ("qwen4" in _config_names(cfg).lower() and not is_flash_next_config(cfg)
+            and official_qwen4_kind(cfg) is None)
+
+
+_MTP_WEIGHT = re.compile(r"(^|\.)mtp\.")
+
+
+def _tensor_names(ckpt: str) -> set[str] | None:
+    """The checkpoint's tensor names from model.safetensors.index.json, else from a single model.safetensors header;
+    None when neither is readable (no shard is read beyond its JSON header)."""
+    d = Path(ckpt)
+    try:
+        with open(d / "model.safetensors.index.json", encoding="utf-8") as f:
+            wm = json.load(f).get("weight_map")
+        if isinstance(wm, dict):
+            return set(wm)
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        with open(d / "model.safetensors", "rb") as f:
+            n = int.from_bytes(f.read(8), "little")
+            if not 0 < n <= 100 * 2**20:
+                return None
+            head = json.loads(f.read(n))
+        return {k for k in head if k != "__metadata__"} if isinstance(head, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def checkpoint_mtp_modules(ckpt: str, cfg: dict[str, Any] | None) -> tuple[int, str]:
+    """(MTP modules the checkpoint can serve, why when 0). The count is the one the engine
+    plans and loads with (vllm/flashnext_family.mtp_layer_count: mtp_num_hidden_layers, else num_nextn_predict_layers,
+    in the text config or at the top level); it needs MTP weights too (``mtp.*`` tensors) when the tensor names are
+    readable. transformers' Qwen 4 configs declare no MTP head, so a Qwen 4 checkpoint without one serves SPEC=none."""
+    if not isinstance(cfg, dict):
+        return 0, "no readable config.json"
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    declared = {f"{where}{k}": scope[k] for where, scope in (("", cfg), ("text_config.", text))
+                for k in ("mtp_num_hidden_layers", "num_nextn_predict_layers") if scope.get(k) is not None}
+    for k, v in declared.items():
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise LaunchError(f"{ckpt}: config.json {k}={v!r} is not an MTP module count (a whole number >= 0)", 2)
+    if len(set(declared.values())) > 1:
+        raise LaunchError(f"{ckpt}: config.json declares conflicting MTP module counts ({declared})", 2)
+    count = next(iter(declared.values()), 0)
+    if count == 0:
+        return 0, ("config.json declares no MTP head (no mtp_num_hidden_layers / num_nextn_predict_layers)"
+                   if not declared else f"config.json declares 0 MTP modules ({', '.join(declared)})")
+    names = _tensor_names(ckpt)
+    if names is not None and not any(_MTP_WEIGHT.search(n) for n in names):
+        return 0, f"config.json declares {count} MTP module(s) but the checkpoint has no mtp.* weights"
+    return count, ""
 
 
 def _read_config(ckpt: str) -> dict[str, Any] | None:
@@ -465,8 +606,8 @@ def has_ckpt_template(ckpt: str) -> bool:
     """The checkpoint ships a chat template: chat_template.jinja, a chat_template.json, or a ``chat_template`` entry in
     tokenizer_config.json / processor_config.json."""
     d = Path(ckpt)
-    if (d / "chat_template.jinja").is_file():
-        return True
+    if (d / "chat_template.jinja").is_file() or (d / "tokenizer-compat" / "chat_template.jinja").is_file():
+        return True  # an official Qwen 4 checkpoint keeps its Jinja template in tokenizer-compat/
     return any(_json_has_template(d / f) for f in ("chat_template.json", "tokenizer_config.json", "processor_config.json"))
 
 
@@ -486,6 +627,16 @@ def _use_ckpt_template(env: dict[str, str], ckpt: str, notes: list[str]) -> bool
                          "unless CHAT_TEMPLATE=<path> is set")
         return v == "1"
     cfg = _read_config(ckpt)
+    if cfg is not None and official_qwen4_kind(cfg):
+        # Froggeric v22.5 + the Qwen3.8 sampling are Qwen3.8's; a Qwen 4 checkpoint brings its own
+        if not has_ckpt_template(ckpt):
+            notes.append(f"note: {ckpt} is a Qwen 4 checkpoint ({_config_names(cfg).strip()}) that ships no Jinja chat "
+                         f"template: serving Merlin's Qwen 4 template ({QWEN4_CHAT_TEMPLATE}) and the recipe's sampling "
+                         f"defaults (CHAT_TEMPLATE=<path> serves another; see {QWEN4_DOC})")
+            return False
+        notes.append(f"note: {ckpt} is a Qwen 4 checkpoint ({_config_names(cfg).strip()}): serving its own chat template "
+                     f"and generation_config (USE_CKPT_TEMPLATE=0 keeps the recipe's; see {QWEN4_DOC})")
+        return True
     if cfg is None or not is_unrecognised_qwen4(cfg):
         return False
     if not has_ckpt_template(ckpt):
@@ -675,8 +826,7 @@ def build(
     if model == "hy4flash":
         _hy4_validate_kv_tier(env)
     # --swarm (SWARM=1): checked before any builder runs, on every family; sets the KV RAM cache when unset
-    swarm_note = (_swarm_prepare(p, env)
-                  if model != "inkling2-mini" and swarm_requested(env) else None)
+    swarm_note = _swarm_prepare(p, env) if swarm_requested(env) else None
     # The other families pass the caller's MERLIN_ exports to the engine as they are, the cold-expert knobs included:
     # read them with the Flash-Next rules (off = unset, blank or 0, with leftover overrides ignored and noted; a profile
     # must parse and match this checkpoint's config.json) so a Flash-Next profile fails here, not at weight load.
@@ -690,6 +840,7 @@ def build(
         _cold_experts_env(ce_knobs, env, ce_notes, ckpt, repo)
         if ce_row_note and env.get(FN_COLD_EXPERTS[0]):
             ce_notes.append(ce_row_note)
+        _cold_stage_env(environ, env, ce_notes, include_adaptive=False)
         # A tested or testing hy4flash row's own default set is the measured one
         # (the bench card's figures); a set the caller names, or an untested row's default, is not
         if env.get(FN_COLD_EXPERTS[0]):
@@ -700,7 +851,7 @@ def build(
                 ce_notes.append(f"{FN_COLD_EXPERTS[0]}: {whose} has not been measured (only a tested or testing "
                                 "row's default set has)")
         if model == "hy4flash":
-            _row_hy4_speed_defaults(p, environ, env, ce_notes)
+            _row_hy4_speed_defaults(p, environ, env, ce_notes, extra)
     if model == "flash-next":
         plan = _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo)
     elif model == "27b":
@@ -1008,8 +1159,8 @@ def swarm_provisional(p: dict) -> bool:
 def swarm_rows() -> list[tuple[str, int, int, int]]:
     """(profile id, swarm cap, GiB per rank of KV RAM cache it needs, ranks) of every row with a qualified swarm cap."""
     out = []
-    # Hy4's launch/setup-only candidates have not passed hardware qualification.
-    for model in ("flash-next", "27b", "svl", "ornith", "inkling2-mini"):
+    # Hy4's rows are listed here once one carries a qualified cap; every Hy4 row is provisional, so none shows yet.
+    for model in ("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash"):
         for p in R.load_registry(model)["profiles"]:
             gate = swarm_gate(p)
             if gate:
@@ -1161,6 +1312,19 @@ def _seqs_capture(sizes: list[int], seqs: str, seqs_row: str, k: int) -> list[in
     return list(sizes) if int(seqs) == int(seqs_row) else R.capture_sizes_for(int(seqs), k)
 
 
+def _swarm_capture(p: dict, capture: list[int], notes: list[str]) -> list[int]:
+    """The capture list of a swarm launch: the sizes up to the row's ``kv_tier_seqs.capture_cap`` (the top the swarm row was
+    qualified with); a row without the field keeps its list."""
+    gate = swarm_gate(p) or {}
+    top = gate.get("capture_cap")
+    if not top or max(capture) <= int(top):
+        return capture
+    kept = [s for s in capture if s <= int(top)]
+    notes.append(f"note: --swarm: the CUDA-graph capture list stops at {kept[-1]} (the size the {gate['max_num_seqs']}-session cap was "
+                 f"qualified with); a decode batch above {kept[-1]} tokens runs eager")
+    return kept
+
+
 def _int_knob(env: dict[str, str], name: str, assign: bool, default: str | None, code: int) -> str | None:
     """CHUNK / BLOCK_SIZE / LPT style knobs: unset -> default (None = no flag); a value must be a whole number."""
     v = _knob(env, name, default or "", assign) if default is not None else env.get(name, "")
@@ -1205,6 +1369,42 @@ def _spec_mtp_only(env: dict[str, str], who: str) -> None:
                           "(from the exported SPEC variable: unset it for the default)", 1)
 
 
+def _q4_dflash2_k(env: dict[str, str], geo: dict, draft: str | None, ckpt_cfg: dict | None, notes: list[str]) -> int:
+    """the draft tokens per step for a Qwen4-35B-A3B DFlash2 row: the geometry's K (block 8
+    = anchor + 7) or DFLASH2_K for an A/B arm. A readable drafter config.json is checked against the target: the
+    DFlash2 layout, a block that holds K + 1 positions, and tap layers inside the target's layers."""
+    default = int(geo["num_speculative_tokens"])
+    k = int(_int_knob(env, "DFLASH2_K", False, str(default), 1))
+    dcfg = _read_config(draft) if draft else None
+    if dcfg is not None:
+        dfl = dcfg.get("dflash_config") or {}
+        block = int(dfl.get("block_size") or dcfg.get("block_size") or 0)
+        if "DFlash2DraftModel" not in (dcfg.get("architectures") or []):
+            raise LaunchError(f"DFLASH2_MODEL={draft} is not a DFlash2 drafter (architectures "
+                              f"{dcfg.get('architectures')}); expected {geo['draft']}", 1)
+        if block and k + 1 > block:
+            raise LaunchError(f"DFLASH2_K={k} needs a block of {k + 1}; the drafter's block is {block}", 1)
+        text = (ckpt_cfg or {}).get("text_config") or ckpt_cfg or {}
+        layers = text.get("num_hidden_layers")
+        ids = dfl.get("target_layer_ids") or []
+        if layers and ids and max(ids) + 1 >= layers:
+            raise LaunchError(f"the drafter taps layers {ids}; their attention inputs are layers {[i + 1 for i in ids]}, "
+                              f"past the target's {layers} layers", 1)
+        if text.get("hidden_size") and dcfg.get("hidden_size") != text.get("hidden_size"):
+            raise LaunchError(f"the drafter's hidden_size {dcfg.get('hidden_size')} is not the target's "
+                              f"{text.get('hidden_size')}", 1)
+    if not 1 <= k <= 15:
+        raise LaunchError(f"DFLASH2_K must be 1..15, got {k}", 1)
+    if k != default:
+        notes.append(f"note: DFLASH2_K={k} overrides the row's K={default} (an A/B arm; the drafter was trained on "
+                     f"block {default + 1})")
+    state = ("opt-in; measured once on the box, see docs/merlin/qwen4.md" if geo.get("status") == "tested"
+             else "opt-in and untested on the box")
+    notes.append(f"note: SPEC=dflash2 on Qwen4-35B-A3B is {state}: {geo['draft']} at "
+                 f"{geo['draft_revision'][:12]}; target KV stays {geo.get('target_kv', 'fp8_e4m3')}, the draft KV is BF16")
+    return k
+
+
 def dflash2_rows(reg: dict) -> list[str]:
     """The profile rows with a qualified DFlash2 geometry (serve.dflash2: PP split, chunk, KV pin)."""
     return [q["id"] for q in reg["profiles"] if (q.get("serve") or {}).get("dflash2")]
@@ -1223,16 +1423,95 @@ def dflash2_override_warnings(profile: dict, env: dict[str, str]) -> list[str]:
     ]
 
 
-def _flash_next_min_block(tp: int, fp8: bool, k: int) -> int:
-    """Hybrid page floor for the pinned Flash-Next family, without importing the engine."""
+# The Flash-Next family's checkpoint shapes (Flash-Next's own values are the defaults, so a
+# Flash-Next checkpoint or a plan without a readable config.json gets exactly the shipped figures)
+FN_SHAPES = {
+    "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+    "linear_conv_kernel_dim": 4, "hidden_size": 2560, "hc_count": 4, "ple_conv_kernel_size": 4, "ngram_size": 3,
+    "num_key_value_heads": 2, "head_dim": 256, "heads_per_ngram": 8, "ngram_vocab_size_base": 20000000,
+    "ple_embed_dim": 2560,
+}
+
+
+def fn_shapes(cfg: dict[str, Any] | None) -> dict[str, int]:
+    """The Flash-Next-family shapes the launcher sizes with, read from a checkpoint's config.json (text_config, or the
+    top level of a text-only one); a missing or non-integer key keeps Flash-Next's value."""
+    text = (cfg.get("text_config") if isinstance(cfg, dict) and isinstance(cfg.get("text_config"), dict) else cfg) or {}
+    out = dict(FN_SHAPES)
+    for key in out:
+        v = text.get(key)
+        if type(v) is int and v > 0:
+            out[key] = v
+    ple = text.get("ple_layer_ids")
+    # a config that names no PLE layers and no PLE dtype has no table (check_ple_table's PLE_NONE); one that names the
+    # table's dtype (or no config at all) is the Flash-Next one-layer table
+    out["ple_layers"] = len(ple) if isinstance(ple, list) else (1 if not text or "ple_embedding_dtype" in text else 0)
+    return out
+
+
+def _is_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    if n % 2 == 0:
+        return n == 2
+    i = 3
+    while i * i <= n:
+        if n % i == 0:
+            return False
+        i += 2
+    return True
+
+
+def ple_table_rows(cfg: dict[str, Any] | None) -> tuple[int, int]:
+    """(rows, width) of a checkpoint's PLE n-gram table as the engine lays it out (qwen4_exp ngram_embedding
+    _make_vocab_layout): per PLE layer d, n-gram heads h = heads_per_ngram x (ngram_size - 1), head k's vocabulary is
+    the (d x h + k + 1)-th prime above ngram_vocab_size_base - 1, the layer's rows rounded up to
+    make_ngram_vocab_size_divisible_by; width = ple_embed_dim / h. Qwen4-35B-A3B: 160,003,584 x 128 (its checkpoint's
+    128 BF16 shards of 1,250,028 x 128 sum to exactly this; qwen4-day1)."""
+    s = fn_shapes(cfg)
+    text = (cfg.get("text_config") if isinstance(cfg, dict) and isinstance(cfg.get("text_config"), dict) else cfg) or {}
+    div = text.get("make_ngram_vocab_size_divisible_by")
+    div = div if type(div) is int and div > 0 else 1
+    heads = s["heads_per_ngram"] * (s["ngram_size"] - 1)
+    rows, prime = 0, s["ngram_vocab_size_base"] - 1
+    for _ in range(s["ple_layers"]):
+        layer = 0
+        for _ in range(heads):
+            prime += 1
+            while not _is_prime(prime):
+                prime += 1
+            layer += prime
+        rows += -(-layer // div) * div
+    return rows, s["ple_embed_dim"] // heads
+
+
+def ple_fp8_gib_of_config(cfg: dict[str, Any] | None) -> float:
+    """Host RAM of a checkpoint's FP8 PLE table (1 byte per element of ple_table_rows); a Flash-Next config (or none)
+    keeps Flash-Next's measured 47.68 GiB. Qwen4-35B-A3B: 160,003,584 x 128 B = 19.07 GiB (its BF16 table 38.15)."""
+    s = fn_shapes(cfg)
+    if s["ple_layers"] == 0:
+        return 0.0
+    if s["ple_layers"] == 1 and all(
+            s[k] == FN_SHAPES[k] for k in ("ngram_vocab_size_base", "ple_embed_dim", "heads_per_ngram", "ngram_size")):
+        return FN_PLE_FP8_GIB
+    rows, width = ple_table_rows(cfg)
+    return round(rows * width / 2**30, 2)
+
+
+def _flash_next_min_block(tp: int, fp8: bool, k: int, cfg: dict[str, Any] | None = None) -> int:
+    """Hybrid page floor for the pinned Flash-Next family, without importing the engine, from the checkpoint's shapes
+    (``cfg``, its config.json; Flash-Next's when None)."""
+    s = fn_shapes(cfg)
     # qwen4_exp/nvidia/model.py: BF16 conv + FP32 GDN state / RecoverSSM record, sharded by TP;
-    # the BF16 PLE conv is replicated. All shipped family checkpoints have these dimensions.
-    gdn = (2 * 10240 * (3 + k) + 4 * 48 * 128 * 128) // tp
+    # the BF16 PLE conv is replicated.
+    conv_dim = 2 * s["linear_num_key_heads"] * s["linear_key_head_dim"] + s["linear_num_value_heads"] * s["linear_value_head_dim"]
+    vh, kd, vd = s["linear_num_value_heads"], s["linear_key_head_dim"], s["linear_value_head_dim"]
+    gdn = (2 * conv_dim * (s["linear_conv_kernel_dim"] - 1 + k) + 4 * vh * kd * vd) // tp
     if k:
-        gdn += 4 * 48 * (k + 1) * 257 // tp
-    ple = 2 * 10240 * (9 + k)
-    # FullAttentionSpec: K + V, two KV heads (replicated above TP2), head_dim 256.
-    token_bytes = 2 * max(1, 2 // tp) * 256 * (1 if fp8 else 2)
+        gdn += 4 * vh * (k + 1) * (kd + vd + 1) // tp
+    ple = 2 * s["hidden_size"] * s["hc_count"] * ((s["ple_conv_kernel_size"] - 1) * s["ngram_size"] + k) if s["ple_layers"] else 0
+    # FullAttentionSpec: K + V, the KV heads (replicated above their count), head_dim.
+    token_bytes = 2 * max(1, s["num_key_value_heads"] // tp) * s["head_dim"] * (1 if fp8 else 2)
     # QSA's backend requires a multiple of 16 (platforms/interface.py:_align_hybrid_block_size).
     return 16 * ((max(gdn, ple) + 16 * token_bytes - 1) // (16 * token_bytes))
 
@@ -1564,6 +1843,8 @@ def _fn_prefill_runs_env(env: dict[str, str], environ_in: dict[str, str], extra:
 # Test / emulation only: merlin serve matches every card as this VRAM class (GiB), e.g. 20 on 24 GB cards holding 4 GiB of
 # ballast for the shipped-row gate. Down only; selection only: nothing in the engine argv or env changes (the gate passes
 # its own --gpu-memory-utilization). Unset or blank = off.
+# The Hy4 words that ride CUDA IPC peer buffers: a P2P-off row (hy4flash-quad-3090-nop2p) carries and passes none of them.
+HY4_IPC_WORDS = ("MERLIN_LATENT_IPC", "MERLIN_HY4_DCP_IPC", "MERLIN_HY4_DCP_IPC_INDEXER")
 EMULATE_VRAM_CLASS = "MERLIN_EMULATE_VRAM_CLASS"
 
 
@@ -1588,14 +1869,103 @@ def emulated_vram_class(environ: dict, vram_mibs: list[int]) -> tuple[int, str] 
                  "not a supported configuration")
 
 
-def _row_hy4_speed_defaults(p: dict, environ_in: dict, env: dict, notes: list[str]) -> None:
+class _DboAction(argparse.BooleanOptionalAction):
+    """vLLM's ``EnableDisableAction`` (vllm/utils/argparse_utils.py), copied: ``--enable-x`` also answers to
+    ``--disable-x`` (the inverse) and ``--no-enable-x``; the last one given wins."""
+
+    _inverse_prefixes = {"--enable-": "--disable-", "--disable-": "--enable-"}
+
+    def __init__(self, option_strings, dest, *args, **kwargs):
+        super().__init__(option_strings, dest, *args, **kwargs)
+        inverses = [inverse + opt.removeprefix(prefix) for opt in option_strings
+                    for prefix, inverse in self._inverse_prefixes.items() if opt.startswith(prefix)]
+        negated = {opt for opt in self.option_strings if opt not in option_strings}
+        self.negative_option_strings = negated | set(inverses)
+        self.option_strings = [*self.option_strings, *inverses]
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, option_string not in self.negative_option_strings)
+
+
+class _DboParser(argparse.ArgumentParser):
+    def error(self, message):  # argparse would exit; the launcher reports it
+        raise argparse.ArgumentError(None, message)
+
+
+# One vLLM option that shares a leading stem with each real option below, so that an abbreviation which is
+# ambiguous in vLLM's parser (--u, --e, --en, --enable-, --d, --disable-, --no-enable-, ...) is ambiguous here and an
+# abbreviation vLLM resolves (--ubatch-s, --enable-d, --disable-d, --no-enable-d) resolves to the same flag.
+# tests/merlin_cpu/test_hy4_logits_cap.py checks every prefix against the engine's own parser.
+_DBO_STEM_NEIGHBOURS = ("--uds", "--enable-auto-tool-choice", "--disable-auto-tool-choice",
+                        "--no-enable-auto-tool-choice")
+
+
+def _dbo_fallback_parser() -> argparse.ArgumentParser:
+    """The options vLLM declares for dual-batch overlap (``--enable-dbo``, ``--ubatch-size``), built the way vLLM
+    builds them, with argparse's own abbreviation and ``int`` handling."""
+    parser = _DboParser(add_help=False, allow_abbrev=True, exit_on_error=False)
+    parser.add_argument("--enable-dbo", action=_DboAction, default=False)
+    parser.add_argument("--ubatch-size", type=int, default=1)
+    for name in _DBO_STEM_NEIGHBOURS:
+        parser.add_argument(name, action="store_true")
+    return parser
+
+
+def _flexible_args(extra: list[str]) -> list[str]:
+    """What vLLM's ``FlexibleArgumentParser`` does to the argv before argparse sees it: underscores in the flag name
+    (up to the first ``.``) become dashes."""
+    out = []
+    for arg in extra:
+        if arg.startswith("--"):
+            key, eq, value = arg.partition("=")
+            head, dot, tail = key[2:].partition(".")
+            arg = "--" + head.replace("_", "-") + dot + tail + eq + value
+        out.append(arg)
+    return out
+
+
+def _extra_dbo_by_hand(extra: list[str]) -> bool:
+    """The engine's DBO resolution without the engine: the same argparse options (last of --enable-dbo / --disable-dbo
+    wins, ``--ubatch-size`` read by ``int``, abbreviations as argparse resolves them), then ParallelConfig.use_ubatching
+    = enable_dbo or ubatch_size above 1. A --config file is not read: refused. A flag vLLM's parser refuses is refused."""
+    if any(a == "--config" or a.startswith("--config=") for a in extra):
+        raise LaunchError("extra --config: a config file can set --enable-dbo / --ubatch-size, which the launcher "
+                          "cannot read here (the engine does not import); pass those flags on the command line", 2)
+    try:
+        parsed, _ = _dbo_fallback_parser().parse_known_args(_flexible_args(extra))
+    except (argparse.ArgumentError, ValueError) as err:
+        raise LaunchError(f"extra flags: vLLM's parser refuses them ({err}); fix the dual-batch flags", 2) from err
+    return bool(parsed.enable_dbo) or parsed.ubatch_size > 1
+
+
+def _extra_dbo(extra: list[str]) -> bool:
+    """True when the extra vllm args turn on dual-batch overlap, as vLLM resolves them: ParallelConfig.use_ubatching is
+    enable_dbo or ubatch_size above 1. With the engine importable its own ``vllm serve`` parser decides (last of
+    --enable-dbo / --disable-dbo wins, --config files expand, abbreviations resolve); otherwise, and for spellings that
+    parser refuses, the launcher's own resolution of the exact spellings."""
+    engine = _engine_serve_parser()
+    if engine is not None:
+        parser, _ = engine
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                parsed = vars(parser.parse_args(list(extra)))
+        except (SystemExit, Exception):  # noqa: BLE001 - refused flags or an unreadable --config: resolve by hand
+            parsed = None
+        if parsed is not None and "enable_dbo" in parsed and "ubatch_size" in parsed:
+            return bool(parsed["enable_dbo"]) or int(parsed["ubatch_size"] or 0) > 1
+    return _extra_dbo_by_hand(extra)
+
+
+def _row_hy4_speed_defaults(p: dict, environ_in: dict, env: dict, notes: list[str],
+                            extra: list[str] | None = None) -> None:
     """a hy4flash row's speed-flag defaults
     (registry ROW_HY4_SPEED): each applies unless the caller exports
     the name; a non-blank caller value wins, so NAME=0 opts out of one flag. The
     row's MERLIN_COLD_EXPERTS_ADAPTIVE applies only with the cold-expert offload on
-    (it moves the offload's hot rows; without one it has nothing to do)."""
+    (it moves the offload's hot rows; without one it has nothing to do). The row's capacity words
+    (registry ROW_HY4_CAPACITY, the 1M opt-in row) apply the same way."""
     for k, v in R.row_env(p).items():
-        if k not in R.ROW_HY4_SPEED:
+        if k not in R.ROW_HY4_SPEED + R.ROW_HY4_CAPACITY:
             continue
         if k == "MERLIN_COLD_EXPERTS_ADAPTIVE" and not env.get(FN_COLD_EXPERTS[0]) and k not in environ_in:
             continue
@@ -1603,6 +1973,24 @@ def _row_hy4_speed_defaults(p: dict, environ_in: dict, env: dict, notes: list[st
         if mine and mine != v:
             notes.append(f"note: {k}={mine!r} from your environment overrides the {p['id']} row's {k}={v}")
         env[k] = mine or v
+
+    # The long-prefill workspace needs INDEXER_SELECT=1 and serial
+    # execution (no DBO); the engine refuses to build the indexer otherwise. An inherited row value is dropped when
+    # a prerequisite is off (same parent/child pattern as the DCP IPC below); a caller's own =1 is a LaunchError.
+    ws = "MERLIN_HY4_PREFILL_WORKSPACE"
+    env.pop(HY4_WS_DROPPED, None)
+    if env.get(ws) == "1":
+        missing = None
+        if env.get("MERLIN_HY4_INDEXER_SELECT") != "1":
+            missing = "MERLIN_HY4_INDEXER_SELECT=1"
+        elif _extra_dbo(extra or []):
+            missing = "serial execution (no --enable-dbo / --ubatch-size above 1)"
+        if missing:
+            if (environ_in.get(ws) or "").strip():
+                raise LaunchError(f"{ws}=1 requires {missing}", 2)
+            env[ws] = "0"
+            env[HY4_WS_DROPPED] = "1"  # read and removed by _build_hy4flash (the cap below)
+            notes.append(f"note: {ws}=1 from the {p['id']} row is dropped: it requires {missing}")
 
     # Disabling the parent drops its inherited child.
     ipc = "MERLIN_HY4_DCP_IPC"
@@ -1690,6 +2078,30 @@ def _cold_experts_env(environ_in: dict, env: dict, notes: list, ckpt, repo: Path
                  f"hot_frac {st.hot_frac:g}, profile {path} ({_COLD_EXPERTS_STATUS.get(status, status)})")
 
 
+def _cold_stage_env(environ_in: dict, env: dict, notes: list, *, include_adaptive: bool) -> None:
+    """Cold-expert staging. Off (MERLIN_COLD_STAGE unset, blank or 0) touches nothing: the plan is the one
+    without this knob. On with the cold-expert offload on, the caller's stage knobs (and, on Flash-Next, the
+    adaptive-hot tunables, which that builder otherwise strips) are exported; on with the offload off, they are
+    dropped and noted. A value the engine rejects (not 0 or 1) is exported as it is, so it fails at boot."""
+    if (environ_in.get(FN_COLD_STAGE[0]) or "").strip() in COLD_EXPERTS_OFF:
+        return
+    names = FN_COLD_STAGE + (FN_COLD_ADAPTIVE if include_adaptive else ())
+    if not env.get(FN_COLD_EXPERTS[0]):
+        for k in names:
+            env.pop(k, None)
+        notes.append(f"note: {FN_COLD_STAGE[0]} set but {FN_COLD_EXPERTS[0]} is off: ignored and not exported")
+        return
+    exported = []
+    for k in names:
+        v = (environ_in.get(k) or "").strip()
+        if v:
+            env[k] = v
+            exported.append(f"{k}={v}")
+        else:
+            env.pop(k, None)
+    notes.append(f"{FN_COLD_STAGE[0]}: cold-expert staging on ({' '.join(exported)})")
+
+
 # what the note says for each result of the engine's checkpoint check of the hot-expert profile
 _COLD_EXPERTS_STATUS = {
     "ok": "matches the checkpoint",
@@ -1711,13 +2123,31 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     notes: list[str] = []
     # SPEC=dflash2 on a profile with a qualified DFlash2 geometry (serve.dflash2: PP split, chunk, KV pin) takes it as
     # its defaults; KV_BYTES / CHUNK / PP_PARTITION still override.
-    dfl = (srv.get("dflash2") or None) if (env.get("SPEC") or "mtp") == "dflash2" else None
-    if (env.get("SPEC") or "mtp") == "dflash2" and dfl is None:
+    # A Qwen4-35B-A3B row takes SPEC=dflash2 only from its own serve.qwen4_dflash2
+    # geometry (RadixArk's block-8 drafter, an opt-in box A/B setting); the Flash-Next serve.dflash2 rules never apply.
+    q4dfl = None
+    if (env.get("SPEC") or "mtp") == "dflash2" and p.get("checkpoint") in QWEN4_CHECKPOINTS:
+        q4dfl = srv.get("qwen4_dflash2")
+        if q4dfl is None:
+            rows = [q["id"] for q in reg["profiles"] if (q.get("serve") or {}).get("qwen4_dflash2")]
+            raise LaunchError(f"SPEC=dflash2: {p['id']} has no Qwen4-35B-A3B DFlash2 geometry (serve.qwen4_dflash2); "
+                              f"rows with one: {', '.join(rows)}. Use SPEC=mtp (the default) here", 1)
+    dfl = (srv.get("dflash2") or None) if (env.get("SPEC") or "mtp") == "dflash2" and q4dfl is None else None
+    if (env.get("SPEC") or "mtp") == "dflash2" and dfl is None and q4dfl is None:
         # the MTP pin is too high for the DFlash2 drafter (3.63e9 vs 4.1e9 B on 4 x 3090): no boot on the MTP geometry
         raise LaunchError(f"SPEC=dflash2: {p['id']} ({srv['kv_cache_dtype']} KV) has no "
                           f"qualified DFlash2 geometry (its KV pin is the MTP one); DFlash2 rows: {', '.join(dflash2_rows(reg))}. "
                           "Use SPEC=mtp (the default) here", 1)
-    kv_bytes = _knob(env, "KV_BYTES", str((dfl or srv)["kv_cache_memory"]), assign=False)
+    # A swarm launch (SWARM=1) of a row whose swarm cap carries its own KV pin
+    # (serve.kv_tier_seqs.kv_cache_memory) takes that pin: the 24-seat step's serve-time transients on the last PP stage
+    # (QSA selection logits, sampler and MTP rows) do not fit under the 8-seat pin (Q4SWARM box run 2026-12-04: OOM in
+    # the QSA prefill selection on PP stage 1). KV_BYTES still overrides; a row without the field keeps its pin.
+    swarm_pin = ((swarm_gate(p) or {}).get("kv_cache_memory")
+                 if swarm_requested(environ_in) and dfl is None and q4dfl is None else None)
+    kv_bytes = _knob(env, "KV_BYTES", str(swarm_pin or (dfl or q4dfl or srv)["kv_cache_memory"]), assign=False)
+    if swarm_pin and not (environ_in.get("KV_BYTES") or "").strip():
+        notes.append(f"note: --swarm: KV pin {swarm_pin} B (the row's swarm pin; {srv['kv_cache_memory']} B without "
+                     "--swarm)")
     if not _digits(kv_bytes):
         raise LaunchError(f"KV_BYTES must be integer bytes (got {kv_bytes})", 2)
     tree = env.get("TREE") or root
@@ -1730,7 +2160,9 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         if var in env:
             env[var] = val
     # pure knobs first: refuse bad settings before any host access
-    img_cap_px = _img_cap(env, base["img_cap_px_default"])
+    # A row may carry its own served image cap (serve.img_cap_px: Qwen 4's 1- and 2-card rows
+    # serve 4 MP, as the 27B TP1 row); IMG_CAP_PX still overrides it
+    img_cap_px = _img_cap(env, srv.get("img_cap_px", base["img_cap_px_default"]))
     draft_head = env.get("DRAFT_HEAD") or R.DRAFT_HEAD_DEFAULT
     if draft_head not in ("bf16", "int8", "int4"):
         raise LaunchError(f"DRAFT_HEAD must be bf16, int8 or int4, got '{draft_head}'", 1)
@@ -1745,22 +2177,50 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     if spec_method not in ("mtp", "dflash2", "none"):
         raise LaunchError(f"SPEC must be mtp (default), dflash2 or none, got '{spec_method}' "
                           "(from the exported SPEC variable: unset it for the default)", 1)
+    # A Qwen 4 checkpoint gets MTP only when it has an MTP head (config count + mtp.* weights);
+    # dense Qwen 4 builds no MoE layer, so the row's expert parallelism is dropped (the engine refuses EP on it)
+    ckpt_cfg = _read_config(ckpt)
+    qwen4_kind = official_qwen4_kind(ckpt_cfg)
+    # Qwen4-35B-A3B never runs above TP2 in this release: the row's layout and a --tensor-parallel-size / -tp passed through
+    # to the engine (the last one wins, as in vLLM) are both refused
+    if qwen4_kind == "moe" or p.get("checkpoint") in QWEN4_CHECKPOINTS:
+        for tp_value in (lay["tp"], _flag_values(extra).get("--tensor-parallel-size", lay["tp"])):
+            refusal = qwen4_tp_refusal(tp_value)
+            if refusal:
+                raise LaunchError(f"{p['id']}: {refusal}", 2)
+    no_mtp_head = False
+    if qwen4_kind is not None or (ckpt_cfg is not None and is_unrecognised_qwen4(ckpt_cfg)):
+        mtp_modules, why = checkpoint_mtp_modules(ckpt, ckpt_cfg)
+        if mtp_modules == 0 and spec_method == "mtp":
+            if env.get("SPEC"):
+                raise LaunchError(f"SPEC=mtp: {ckpt} has no MTP head ({why}); unset SPEC (no speculative decoding is "
+                                  "then used for it) or set SPEC=none", 1)
+            spec_method, no_mtp_head = "none", True
+            notes.append(f"note: {ckpt} has no MTP head ({why}): no speculative decoding (the row's MTP config is left "
+                         f"out); see {QWEN4_DOC}")
+    if qwen4_kind == "dense" and lay["ep"]:
+        lay = dict(lay, ep=False)
+        notes.append(f"note: dense Qwen 4 builds no MoE layer: the {p['id']} row's expert parallelism is left out "
+                     f"(TP{lay['tp']} x PP{lay['pp']} without --enable-expert-parallel)")
     dflash2_model = None
     if spec_method == "dflash2":
         if env.get("DRAFT_HEAD"):
             raise LaunchError("DRAFT_HEAD applies to the MTP head only, not SPEC=dflash2", 1)
         dflash2_model = env.get("DFLASH2_MODEL")
         if not dflash2_model:
-            raise LaunchError(
-                "SPEC=dflash2 needs DFLASH2_MODEL=<local dir of incoai/Qwen3.8-Flash-Next-DFlash2>", 1)
+            draft_repo = q4dfl["draft"] if q4dfl else "incoai/Qwen3.8-Flash-Next-DFlash2"
+            raise LaunchError(f"SPEC=dflash2 needs DFLASH2_MODEL=<local dir of {draft_repo}>", 1)
         dflash2_model = _abs(dflash2_model, cwd)
+    spec_k = R.MTP_K
+    if q4dfl is not None and spec_method == "dflash2":
+        spec_k = _q4_dflash2_k(env, q4dfl, dflash2_model, ckpt_cfg, notes)
     warm = env.get("WARM") or str(p["warm"])
     if warm not in ("0", "1"):
         raise LaunchError(f"WARM must be 1 (default) or 0, got '{warm}'", 1)
     chunk = _int_knob(env, "CHUNK", False, str((dfl or srv)["max_num_batched_tokens"]), 1)
     block = _int_knob(env, "BLOCK_SIZE", False, str(base.get("block_size", 4096)), 1)
     if env.get("BLOCK_SIZE"):
-        minimum = _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else R.MTP_K)
+        minimum = _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else spec_k, ckpt_cfg)
         if int(block) < minimum:
             # The floor comes from hand-copied checkpoint dimensions: a note, never a refusal.
             notes.append(f"note: BLOCK_SIZE={block} is below {minimum}, the estimated hybrid-state floor for Flash-Next "
@@ -1772,9 +2232,10 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     if lpt == "0":
         lpt = None
     runs = _fn_prefill_runs(env, environ_in, extra, chunk, block,
-                            _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else R.MTP_K), notes,
+                            _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else spec_k, ckpt_cfg), notes,
                             lpt)
-    seqs, maxlen = _shape_knobs(env, _session_cap(p, environ_in, notes), str(base["max_model_len"]), 1, notes)
+    seqs, maxlen = _shape_knobs(env, _session_cap(p, environ_in, notes),
+                                str(srv.get("max_model_len", base["max_model_len"])), 1, notes)  # (a 1M row)
     # topology mode (the selector itself runs in the host phase)
     auto_topo = env.get("AUTO_TOPO", "0")
     if auto_topo in ("0", ""):
@@ -1821,14 +2282,26 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     comm_note = _comm_note(comm_inherited, env, p2p_mode)
     if comm_note:
         notes.append(comm_note)
-    if lay["pp"] > 1:
+    # The rows' partitions split Flash-Next's 48 layers; a Qwen 4 checkpoint with another
+    # depth gets the engine's even split unless PP_PARTITION names one that sums to its own layer count
+    layers = sum(lay["partition"]) if lay["pp"] > 1 else 0
+    ckpt_layers = (ckpt_cfg.get("text_config") or ckpt_cfg).get("num_hidden_layers") if isinstance(ckpt_cfg, dict) else None
+    even_split = False
+    if lay["pp"] > 1 and qwen4_kind is not None and isinstance(ckpt_layers, int) and ckpt_layers != layers:
+        layers = ckpt_layers
+        even_split = not env.get("PP_PARTITION")
+        if even_split:
+            notes.append(f"note: this Qwen 4 checkpoint has {ckpt_layers} layers, not the {sum(lay['partition'])} the "
+                         f"{p['id']} row's PP partition splits: the engine's even split is used (PP_PARTITION=<counts> "
+                         f"summing to {ckpt_layers} names another)")
+    if lay["pp"] > 1 and not even_split:
         # PP_PARTITION: per-stage layer counts (e.g. 24,24) for a layout A/B; default = the profile's partition.
         partition = env.get("PP_PARTITION") or ",".join(str(x) for x in (dfl or lay)["partition"])
         parts = partition.split(",")
         if len(parts) != lay["pp"] or not all(_digits(x) and int(x) > 0 for x in parts) or (
-                sum(map(int, parts)) != sum(lay["partition"])):
+                sum(map(int, parts)) != layers):
             raise LaunchError(f"PP_PARTITION must be {lay['pp']} positive layer counts summing to "
-                              f"{sum(lay['partition'])} (got '{partition}')", 1)
+                              f"{layers} (got '{partition}')", 1)
         env["VLLM_PP_LAYER_PARTITION"] = partition
     else:
         env.pop("VLLM_PP_LAYER_PARTITION", None)
@@ -1864,6 +2337,18 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         raise LaunchError(f"{FN_PREFILL_JIT_WARMUP}={jit_warm!r}: use 1 (on) or 0 (off, the default)", 2)
     if jit_warm:
         env[FN_PREFILL_JIT_WARMUP] = jit_warm
+    # The host-placement and PLE-warm opt-ins (default off) are deliberate MERLIN_ knobs too: a set value is
+    # checked and passed through, blank is not exported (the engine default, off), anything else fails before the boot.
+    for host_switch in FN_HOST_SWITCHES:
+        raw_switch = (environ_in.get(host_switch) or "").strip()
+        if raw_switch not in ("", "0", "1"):
+            raise LaunchError(f"{host_switch}={raw_switch!r}: use 1 (on) or 0 (off, the default)", 2)
+        if raw_switch:
+            env[host_switch] = raw_switch
+    raw_warm = (environ_in.get(FN_PLE_WARM_THREADS) or "").strip()
+    if raw_warm:
+        env[FN_PLE_WARM_THREADS] = str(_whole_knob(FN_PLE_WARM_THREADS, raw_warm, _digits(raw_warm),
+                                                    "a whole number of warm threads (0 = the base warm)"))
     # The Qwen3 parser literal spans (default on) are a deliberate MERLIN_ knob too: 0 or 1 passes through,
     # blank is not exported (the parser default, on), anything else fails before the boot (stripped silently, a
     # user's 0 would serve on).
@@ -1886,6 +2371,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     _cold_experts_env(ce_knobs, env, notes, ckpt, repo)
     if ce_note and env.get(FN_COLD_EXPERTS[0]):
         notes.append(ce_note)
+    _cold_stage_env(environ_in, env, notes, include_adaptive=True)
     # Debug-only exception: the host-tier fault-injection knobs pass through so a fault-injection test
     # reaches the engine. Same rule as the engine (plain non-negative integer; nonzero needs the tier
     # on), checked here so a typo fails before the boot; blank or 0 = off and not exported; a loud note when active.
@@ -1927,11 +2413,37 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # leading prompt, which breaks the prefix cache). CHAT_TEMPLATE overrides; empty serves the checkpoint's own template.
     # USE_CKPT_TEMPLATE=1 (default for an unrecognised Qwen 4 checkpoint) serves its own template and sampling defaults.
     ckpt_tpl = _use_ckpt_template(environ_in, ckpt, notes)
-    tpl = _knob(env, "CHAT_TEMPLATE", "" if ckpt_tpl else f"{root}/{FN_CHAT_TEMPLATE}", True, keep_empty=True)
+    # A Qwen 4 checkpoint gets the qwen4 parsers (Qwen3 grammar + Qwen 4's thinking switches)
+    # and, when it ships no Jinja template (or USE_CKPT_TEMPLATE=0), Merlin's Qwen 4 template, never Froggeric's Qwen3.8
+    qwen4_ckpt = official_qwen4_kind(_read_config(ckpt)) is not None or p.get("checkpoint") in QWEN4_CHECKPOINTS
+    recipe_tpl = f"{root}/{QWEN4_CHAT_TEMPLATE if qwen4_ckpt else FN_CHAT_TEMPLATE}"
+    # An official Qwen 4 checkpoint's reference tokenizer is remote code (a tiktoken encoder,
+    # never run: no --trust-remote-code); its conventional Hugging Face tokenizer and Jinja template are in
+    # tokenizer-compat/, which is what is served (the tokenizer always, the template unless CHAT_TEMPLATE names one)
+    compat = Path(ckpt) / QWEN4_COMPAT_DIR
+    tokenizer_args: list[str] = []
+    ckpt_default = ""
+    if qwen4_ckpt and (compat / "tokenizer_config.json").is_file():
+        tokenizer_args = ["--tokenizer", str(compat)]
+        if (compat / "chat_template.jinja").is_file():
+            ckpt_default = str(compat / "chat_template.jinja")
+        notes.append(f"note: serving the checkpoint's {QWEN4_COMPAT_DIR}/ tokenizer"
+                     f"{' and chat template' if ckpt_default and ckpt_tpl else ''} (its reference tokenizer is remote "
+                     f"code and is not run); see {QWEN4_DOC}")
+    tpl = _knob(env, "CHAT_TEMPLATE", ckpt_default if ckpt_tpl else recipe_tpl, True, keep_empty=True)
     template_args = ["--chat-template", tpl] if tpl else []
     if tpl:
         files.append((tpl, f"chat template missing: {tpl} (CHAT_TEMPLATE=<path>, or CHAT_TEMPLATE= for the checkpoint's own)"))
-    reasoning_args, tool_args = _parsers(env, "qwen3", "qwen3_coder", notes)
+    # Qwen 4 lanes default to effort high (Qwen 4 has xhigh / high / low / off, no
+    # medium); a checkpoint row names its own (qwen4-35b-a3b: high), Qwen3.8 lanes keep medium
+    effort = base.get("reasoning_effort", R.REASONING_EFFORT_DEFAULT)
+    if qwen4_ckpt and "reasoning_effort" not in ck:
+        effort = QWEN4_REASONING_EFFORT
+    qwen4_parsers = ("qwen4", "qwen4")
+    if qwen4_ckpt:
+        reasoning_args, tool_args = _parsers(env, *qwen4_parsers, notes)
+    else:
+        reasoning_args, tool_args = _parsers(env, "qwen3", "qwen3_coder", notes)
     if fp8:
         # SCALES wins; then the checkpoint's own sidecar (a variant ships its scales with its weights); then the recipe's
         own = Path(ckpt) / CKPT_SCALES
@@ -1953,7 +2465,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     env["DO_NOT_TRACK"] = _knob(env, "DO_NOT_TRACK", "1", True)
     env["HF_HUB_OFFLINE"] = "1"
     env["HF_DATASETS_OFFLINE"] = "1"
-    for k in ("MERLIN_FULL_K", "MERLIN_QSA_SORT", "MERLIN_TIE_DET", "MERLIN_TIE_RECENT", "MERLIN_TOPK_SORTED_EMIT"):
+    for k in ("MERLIN_QSA_SORT", "MERLIN_TOPK_SORTED_EMIT"):
         env[k] = "1"
     _guard_mode(env)
     env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
@@ -1962,6 +2474,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # Only the launcher's knob picks the store: a stale engine export cannot, and a RAM plan is unchanged by this feature.
     store = ple_store_of(environ_in)
     env.pop("VLLM_E2_PLE_STORE", None)
+    # The disk store maps the FP8, INT6 and (Qwen 4's PLE_TABLE=bf16 pack) BF16 tables
     if store == "disk":
         env["VLLM_E2_PLE_STORE"] = store
         env["VLLM_E2_PLE_WARM"] = _knob(env, "PLE_WARM", "1", True)
@@ -1998,23 +2511,25 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     names = (env.get("MODEL_NAME") or base["served_names"]).split()
     if spec_method == "none":
         spec = None
-        notes.append("note: SPEC=none, no speculative decoding (identity reference only)")
+        if not no_mtp_head:
+            notes.append("note: SPEC=none, no speculative decoding (identity reference only)")
     elif dflash2_model is not None:
         files.append((f"{dflash2_model}/config.json", f"DFlash2 draft missing: {dflash2_model} (DFLASH2_MODEL)"))
         spec = json.dumps({
-            "method": "dflash", "model": dflash2_model, "num_speculative_tokens": R.MTP_K,
+            "method": "dflash", "model": dflash2_model, "num_speculative_tokens": spec_k,
             "draft_sample_method": "probabilistic", "kv_cache_dtype": "auto",
         }, separators=(",", ":"))
-        notes.append(f"note: SPEC=dflash2, draft {dflash2_model} (block {R.MTP_K + 1}, BF16 draft KV)")
+        notes.append(f"note: SPEC=dflash2, draft {dflash2_model} (block {spec_k + 1}, BF16 draft KV)")
     else:
         spec = f'{{"method":"mtp","num_speculative_tokens":{R.MTP_K},"draft_sample_method":"probabilistic"{draft_spec}}}'
-    capture = _seqs_capture(srv["capture_sizes"], seqs, str(srv["max_num_seqs"]), 0 if spec is None else R.MTP_K)
+    capture = _seqs_capture(srv["capture_sizes"], seqs, str(srv["max_num_seqs"]), 0 if spec is None else spec_k)
     # SPEC=none keeps the MTP lane's budget (the reference boots the same step size); DFlash2 verifies K tokens too
     try:
-        spec_ticks = R.spec_tick_costs(reg, spec_method)
+        # the profile's DFlash2 tick costs are Flash-Next's drafter: a Qwen 4 DFlash2 row keeps the engine default
+        spec_ticks = None if q4dfl is not None else R.spec_tick_costs(reg, spec_method)
     except R.ProfileError as e:
         raise LaunchError(str(e), 2) from None
-    budget = _fn_prefill_runs_env(env, environ_in, extra, runs, chunk, seqs, R.MTP_K, notes, spec_ticks)
+    budget = _fn_prefill_runs_env(env, environ_in, extra, runs, chunk, seqs, spec_k, notes, spec_ticks)
     args = [
         "--served-model-name", *names,
         "--host", env.get("HOST") or "127.0.0.1", "--port", env.get("PORT") or str(base.get("port", 8000)),
@@ -2044,15 +2559,24 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         *tool_args, *reasoning_args,
         *_generation_override(env, "" if ckpt_tpl else FN_GENERATION, notes),
         *warm_args,
-        *template_args,
+        *template_args, *tokenizer_args,
         "--default-chat-template-kwargs",
-        json.dumps({"enable_thinking": True, "reasoning_effort": base.get("reasoning_effort", R.REASONING_EFFORT_DEFAULT)}),
+        json.dumps({"enable_thinking": True, "reasoning_effort": effort}),
         "--shutdown-timeout", "60",
         "--block-size", block, "--use-replayssm",
         "--prefix-match-unit", "64",
         # FGPC: a sibling session's first turn resumes from the shared-prefix junction behind a shared system prompt.
         "--enable-mamba-shared-prefix-checkpoint",
     ]
+    # Restore points: a row's serve.prefix_cache_retention_interval (fn-quad-3090, FNK45) keeps one Mamba checkpoint per
+    # interval instead of one per block; the engine refuses an interval that is not a multiple of the block size.
+    rp = srv.get("prefix_cache_retention_interval")
+    if rp:
+        if int(block) > 0 and int(rp) % int(block) == 0:
+            args += ["--prefix-cache-retention-interval", str(rp)]
+        else:
+            notes.append(f"note: BLOCK_SIZE={block} does not divide the row's prefix_cache_retention_interval {rp}: "
+                         "--prefix-cache-retention-interval left off")
     # The GDN recurrent state dtype comes from the checkpoint's mamba_ssm_dtype alone; without it vLLM falls back to the
     # model dtype (bf16). Every served Flash-Next checkpoint declares float32: hold a new one to that.
     try:
@@ -2563,6 +3087,9 @@ HY4_DFLY_K = 3
 # The IndexPool logits cap (MiB) on the hy4flash rows
 HY4_LOGITS_CAP_ENV = "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"
 HY4_LOGITS_CAP_MB = "64"
+HY4_QUAD_ROW = "hy4flash-quad-3090"
+HY4_WS_DROPPED = "_MERLIN_HY4_PREFILL_WORKSPACE_DROPPED"  # launcher-internal marker, never reaches the plan env
+HY4_UNALIASED_CAP_MB = "16"  # the quad row's cap before the prefill workspace (ROW_HY4_LOGITS_CAP)
 # The served default effort: the Hy4 chat
 # template accepts only no_think / high, and the hy_v4 reasoning parser defaults to
 # high (vllm/reasoning/hy_v4_reasoning_parser.py DEFAULT_REASONING_EFFORT).
@@ -2826,10 +3353,12 @@ def _hy4_validate_kv_tier(env: dict[str, str]) -> None:
         )
 
 
-def _hy4_cold_experts(environ_in, env, parts, pp, tp, ep, chunk, ckpt, repo, notes) -> None:
+def _hy4_cold_experts(environ_in, env, parts, pp, tp, ep, chunk, ckpt, repo, notes, row_stages=None) -> None:
     """Hold the named cold-expert layers to one PP stage and to MoE layers. The
     generic check (_cold_experts_env, before the builder) has validated and exported
-    the profile and knobs already; off = nothing exported, COLD_STAGE then ignored."""
+    the profile and knobs already; off = nothing exported, COLD_STAGE then ignored.
+    a row's layout.cold_stages (row_stages) lets its layers
+    sit on each of those stages; an exported COLD_STAGE still holds them to one."""
     stage_raw = (environ_in.get(HY4_COLD_STAGE) or "").strip()
     if not (env.get(FN_COLD_EXPERTS[0]) or "").strip():
         if stage_raw:
@@ -2837,25 +3366,34 @@ def _hy4_cold_experts(environ_in, env, parts, pp, tp, ep, chunk, ckpt, repo, not
         return
     if stage_raw and not (stage_raw.isascii() and stage_raw.isdigit() and int(stage_raw) < pp):
         raise LaunchError(f"{HY4_COLD_STAGE} must be a PP stage 0..{pp - 1} (got {stage_raw!r})", 2)
-    stage = int(stage_raw) if stage_raw else pp - 1
+    stages = [int(stage_raw)] if stage_raw else sorted(row_stages or [pp - 1])
     st = _cold_experts_plan_module(repo).settings_from_env(env)
-    lo, hi = hy4_stage_bounds([int(x) for x in parts] if parts else None, pp)[stage]
+    bounds = hy4_stage_bounds([int(x) for x in parts] if parts else None, pp)
     dense = sorted(set(st.layers) & set(_hy4_dense_layers(ckpt)))
     if dense:
         raise LaunchError(f"{FN_COLD_EXPERTS[1]}: layer(s) {','.join(map(str, dense))} are dense "
                           "(no routed experts to offload)", 2)
-    off = [x for x in st.layers if not lo <= x < hi]
+    off = [x for x in st.layers if not any(bounds[s][0] <= x < bounds[s][1] for s in stages)]
     if off:
-        raise LaunchError(f"{FN_COLD_EXPERTS[1]}: layer(s) {','.join(map(str, off))} are not on PP{stage} "
-                          f"(layers {lo}-{hi - 1} at this partition; {HY4_COLD_STAGE} picks the stage)", 2)
+        if len(stages) == 1:
+            lo, hi = bounds[stages[0]]
+            raise LaunchError(f"{FN_COLD_EXPERTS[1]}: layer(s) {','.join(map(str, off))} are not on PP{stages[0]} "
+                              f"(layers {lo}-{hi - 1} at this partition; {HY4_COLD_STAGE} picks the stage)", 2)
+        where = ", ".join(f"PP{s} {bounds[s][0]}-{bounds[s][1] - 1}" for s in stages)
+        raise LaunchError(f"{FN_COLD_EXPERTS[1]}: layer(s) {','.join(map(str, off))} are not on the row's cold "
+                          f"stages ({where} at this partition)", 2)
     local = HY4_EXPERTS // tp if ep else HY4_EXPERTS
-    freed = hy4_cold_freed_bytes(len(st.layers), st.hot_frac, local, int(chunk))
-    if not ep:
-        freed = None  # TP-sharded experts: the per-expert size above does not apply
-    notes.append(f"note: hy4flash cold experts on PP{stage}: layers {','.join(map(str, st.layers))} at hot "
-                 f"{st.hot_frac:g}" + ("" if freed is None else
-                                        f", about {freed / 2**20:.0f} MiB freed per PP{stage} rank "
-                                        "(net of the row buffer)"))
+    for stage in stages:
+        mine = [x for x in st.layers if bounds[stage][0] <= x < bounds[stage][1]]
+        if not mine:
+            continue
+        freed = hy4_cold_freed_bytes(len(mine), st.hot_frac, local, int(chunk))
+        if not ep:
+            freed = None  # TP-sharded experts: the per-expert size above does not apply
+        notes.append(f"note: hy4flash cold experts on PP{stage}: layers {','.join(map(str, mine))} at hot "
+                     f"{st.hot_frac:g}" + ("" if freed is None else
+                                            f", about {freed / 2**20:.0f} MiB freed per PP{stage} rank "
+                                            "(net of the row buffer)"))
 
 # Marlin MoE token slice on the hy4flash lane, an
 # opt-in candidate (not bit-identical, prefill cost unmeasured): with
@@ -2884,6 +3422,7 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     off. The KV RAM cache and --swarm preserve the same DFly2 settings.
     An extra --speculative-config merges into the lane's
     (_merge_speculative_config: no method or K change)."""
+    ws_dropped = env.pop(HY4_WS_DROPPED, None) == "1"  # the launcher dropped the row's prefill workspace
     environ_in = dict(env)
     notes: list[str] = []
     L = reg["launch"]
@@ -3019,6 +3558,10 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # + 1) decode tokens
     if dfly:
         capture = R.capture_sizes_for(int(seqs), dfly_k)
+    # The swarm launch keeps the capture list at the row's qualified top (HY4SWARM24R: 64);
+    # a batch above it runs eager. Off the swarm path (SWARM unset or 0) the list is untouched.
+    if tier_gib and swarm_requested(environ_in):
+        capture = _swarm_capture(p, capture, notes)
     block = _int_knob(env, "BLOCK_SIZE", True, str(srv["block_size"]), 2)
     partition = _knob(
         env, "PP_PARTITION", ",".join(map(str, lay["partition"])), True, keep_empty=True
@@ -3056,7 +3599,8 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     if int(chunk) < int(seqs):
         raise LaunchError(f"CHUNK={chunk} must be at least SEQS={seqs}", 2)
     # Named layers on one stage, MoE layers only
-    _hy4_cold_experts(environ_in, env, parts, pp, tp, bool(lay.get("ep")), chunk, ckpt, repo, notes)
+    _hy4_cold_experts(environ_in, env, parts, pp, tp, bool(lay.get("ep")), chunk, ckpt, repo, notes,
+                      lay.get("cold_stages"))
     # Forced sparse MQA under DCP gathers each sparse layer's chunk queries (transient,
     # one layer at a time): the row's CHUNK keeps it inside the stage-1 margin; the
     # ceiling is the 302 MB-at-8K figure the fit names.
@@ -3082,12 +3626,23 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     p2p_mode = _knob(env, "P2P", "off" if required == "any" else required, True)
     if required == "on" and p2p_mode != "on":
         raise LaunchError(f"P2P={p2p_mode}: {p['id']} is P2P-on only", 2)
+    if required == "off" and p2p_mode != "off":
+        raise LaunchError(f"P2P={p2p_mode}: {p['id']} is P2P-off only (its P2P sibling carries the IPC words)", 2)
     comm_inherited = _clear_comm_env(env)
     if p2p_mode == "on":
         env["VLLM_SKIP_P2P_CHECK"], env["NCCL_P2P_LEVEL"], env["NCCL_PROTO"] = "1", "SYS", "Simple"
         env["VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"] = "1"
     elif p2p_mode == "off":
         env["NCCL_P2P_DISABLE"] = "1"
+        if required == "off":
+            # a P2P-off row is NCCL-only: the three words that ride CUDA IPC peer buffers never reach its engine,
+            # whatever the caller exported (the row itself carries none)
+            for name in HY4_IPC_WORDS:
+                if name in env:
+                    mine = (env.pop(name) or "").strip()
+                    if mine not in ("", "0"):
+                        notes.append(f"note: {name}={mine!r} dropped: {p['id']} is P2P-off, so its collectives run on NCCL "
+                                     "(the IPC words need peer access)")
     else:
         raise LaunchError(f"P2P must be on or off (got {p2p_mode!r})", 2)
     comm_note = _comm_note(comm_inherited, env, p2p_mode)
@@ -3103,11 +3658,21 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # row slices instead (same per-token selection: slice bounds are equal on every
     # DCP rank), so the prefill transient stops growing with context. A non-blank
     # export wins.
+    # A row may carry its own cap (registry ROW_HY4_LOGITS_CAP; the quad row's is 16: the slices are row
+    # blocks of the same per-token selection, only more of them). No row value = the default above.
+    row_cap = (R.row_env(p).get(HY4_LOGITS_CAP_ENV) or "").strip()
     mine = (environ_in.get(HY4_LOGITS_CAP_ENV) or "").strip()
-    if mine and mine != HY4_LOGITS_CAP_MB:
-        notes.append(f"note: {HY4_LOGITS_CAP_ENV}={mine} from your environment replaces the hy4flash "
-                     f"default {HY4_LOGITS_CAP_MB}")
-    env[HY4_LOGITS_CAP_ENV] = mine or HY4_LOGITS_CAP_MB
+    if mine and mine != (row_cap or HY4_LOGITS_CAP_MB):
+        notes.append(f"note: {HY4_LOGITS_CAP_ENV}={mine} from your environment replaces the "
+                     + (f"{p['id']} row's {row_cap}" if row_cap else f"hy4flash default {HY4_LOGITS_CAP_MB}"))
+    # The quad row's 64 MiB cap is sound only with the aliased workspace
+    # (zero extra VRAM). When the launcher dropped the inherited workspace (its prerequisites are off) and the caller
+    # named no cap, the quad row keeps the 16 MiB cap it had before the workspace.
+    if ws_dropped and not mine and not row_cap and p["id"] == HY4_QUAD_ROW:
+        row_cap = HY4_UNALIASED_CAP_MB
+        notes.append(f"note: {HY4_LOGITS_CAP_ENV}={row_cap} on the {p['id']} row: the prefill workspace is off, so the "
+                     f"cap goes back to {row_cap} MiB (the {HY4_LOGITS_CAP_MB} MiB cap needs the workspace's aliasing)")
+    env[HY4_LOGITS_CAP_ENV] = mine or row_cap or HY4_LOGITS_CAP_MB
     # Opt-in: only an exported value is passed on
     # (checked here so a typo fails before the boot); unset = the stock path
     moe_chunk = (env.get("MERLIN_MOE_CHUNK_TOKENS") or "").strip()
@@ -3820,17 +4385,39 @@ def _cgroup_stat_bytes(path: str, key: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _qwen4_bf16_asked(caller_env: dict[str, str]) -> bool:
+    """PLE_TABLE=bf16: the Qwen 4 BF16 PLE pack (check_ple_table refuses the knob on any other checkpoint)."""
+    return (caller_env.get(PLE_TABLE_ENV) or "").strip().lower() == "bf16"
+
+
+# The Qwen4-35B-A3B BF16 table (128 shards of 1,250,028 x 128 BF16), for a page-cache
+# figure when there is no config.json to size it from
+QWEN4_BF16_PLE_GIB = 38.15
+
+
+def ple_cache_warn_gib(caller_env: dict[str, str], cfg: dict[str, Any] | None) -> float:
+    """--ple-store disk: the page cache to warn below (above the resident floor). The Qwen 4 BF16 table (PLE_TABLE=bf16)
+    needs its whole size to stay warm (38.15 GiB on Qwen4-35B-A3B); every other table keeps PS.CACHE_WARN_GIB."""
+    if not _qwen4_bf16_asked(caller_env):
+        return PS.CACHE_WARN_GIB
+    return ple_table_gib("bfloat16", cfg) if cfg else QWEN4_BF16_PLE_GIB
+
+
 def check_ple_store(plan: Plan, ple: str) -> None:
     """``--ple-store disk``: the tables it can read, and a warning (only that) on storage setup would not offer."""
     if plan.env.get("VLLM_E2_PLE_STORE") != "disk":
         return
-    if ple in PLE_TEST_TABLES:
-        raise LaunchError(f"--ple-store disk serves the FP8 and INT6 g32 tables only, not the {ple} test table: use --ple-store ram", 1)
+    # Qwen 4's BF16 pack (PLE_TABLE=bf16, Qwen 4 only: check_ple_table) is served from
+    # disk; a Flash-Next BF16 / INT8-row test table is not
+    if ple in PLE_TEST_TABLES and not (ple == "bfloat16" and _qwen4_bf16_asked(getattr(plan, "caller_env", None) or {})):
+        raise LaunchError(f"--ple-store disk serves the FP8, INT6 g32 and Qwen 4 BF16 tables only, not the {ple} test table: "
+                          "use --ple-store ram", 1)
     for text in PS.storage_warnings(plan.ckpt):
         _say(f"WARNING: {text}")
 
 
-def _host_memory_warnings(workers: int = 4, tier_gib: int = 0, ple_gib: float = FN_PLE_FP8_GIB) -> str | None:
+def _host_memory_warnings(workers: int = 4, tier_gib: int = 0, ple_gib: float = FN_PLE_FP8_GIB,
+                          cache_gib: float = PS.CACHE_WARN_GIB) -> str | None:
     # Warns on the live memory reading; host_phase refuses on the one reading that
     # cannot recover, a host RAM (MemTotal or the cgroup limit) under the resident floor, with the returned text.
     # merlin serve refuses on the same reading (serve_cli.py). ``workers`` = TP x PP of the layout: the resident floor
@@ -3869,9 +4456,11 @@ def _host_memory_warnings(workers: int = 4, tier_gib: int = 0, ple_gib: float = 
                 left_kb = max(0, lim - use) // 1024
                 if avail_kb is None or left_kb < avail_kb:
                     avail_kb = left_kb
-    if ple_gib == 0 and mem_kb is not None and floor_kb <= mem_kb < floor_kb + PS.CACHE_WARN_GIB * 1048576:
+    # ``cache_gib``: the page cache to keep warm under --ple-store disk (ple_cache_warn_gib: the whole BF16 table for
+    # Qwen 4's PLE_TABLE=bf16 pack)
+    if ple_gib == 0 and mem_kb is not None and floor_kb <= mem_kb < floor_kb + cache_gib * 1048576:
         _say(f"WARNING: host RAM (MemTotal or the cgroup limit) is {mem_kb // 1048576} GiB: with --ple-store disk that leaves under "
-             f"{PS.CACHE_WARN_GIB} GiB of page cache for the n-gram table above the ~{floor_gib} GiB floor; decode and prefill slow down")
+             f"{cache_gib:g} GiB of page cache for the n-gram table above the ~{floor_gib} GiB floor; decode and prefill slow down")
     if mem_kb is not None and ple_gib == 0 and mem_kb < floor_kb:
         # computed: the measured RAM-mode floor less the table; a disk boot was measured on a 152 GiB host, none on a capped one
         _say(f"WARNING: host RAM (MemTotal or the cgroup limit) is {mem_kb // 1048576} GiB (computed resident floor with the "
@@ -3948,7 +4537,18 @@ def check_scales_provenance(plan: Plan) -> None:
     rope = prov.get("rope") if prov else "native" if plan.scales_recipe else None
     mml = [plan.extra[i + 1] for i, a in enumerate(plan.extra[:-1]) if a == "--max-model-len"]
     mml += [a.split("=", 1)[1] for a in plan.extra if a.startswith("--max-model-len=")]
-    yarn = any("yarn" in a for a in plan.extra) or any((_small_whole(x) or 0) > 262144 for x in mml)
+    # The checkpoint's own native context (Qwen 4: 1,048,576, no YaRN); 262,144 otherwise
+    native = 262144
+    try:
+        ccfg = json.loads(cfg.read_text(encoding="utf-8")) if cfg.is_file() else {}
+        text = ccfg.get("text_config") if isinstance(ccfg.get("text_config"), dict) else ccfg
+        rs = text.get("rope_scaling") or {}
+        mpe = text.get("max_position_embeddings")
+        if isinstance(mpe, int) and mpe > native and not (isinstance(rs, dict) and rs.get("rope_type") == "yarn"):
+            native = mpe
+    except (OSError, ValueError, AttributeError):
+        pass
+    yarn = any("yarn" in a for a in plan.extra) or any((_small_whole(x) or 0) > native for x in mml)
     if yarn and rope != "yarn":
         how = "without YaRN" if rope else "with unrecorded RoPE (no provenance file)"
         print(f"WARN scales: this launch serves YaRN but the FP8 KV scales {scales} were calibrated {how}; YaRN raises "
@@ -3999,17 +4599,63 @@ def _check_recipe_scales(plan: Plan) -> None:
         f"apply to it. {fix[0].upper() + fix[1:]}.", 1)
 
 
+PLE_NONE = "none"  # check_ple_table: a checkpoint without PLE layers has no table
+# A Qwen 4 pack ships its PLE n-gram table as FP8 (the default) or BF16 (the
+# opt-in, the Hy4 Engram pattern): PLE_TABLE=bf16 names the BF16 one, and the checkpoint's table must agree. The knob is
+# a launcher check; the engine serves the dtype the checkpoint stores.
+PLE_TABLE_ENV = "PLE_TABLE"
+PLE_TABLE_VARIANTS = {"fp8": "float8_e4m3fn", "bf16": "bfloat16"}
+
+
+def _qwen4_ple_variant(caller_env: dict[str, str]) -> str:
+    """PLE_TABLE (unset or blank = fp8); any other value refuses (rc 2)."""
+    raw = (caller_env.get(PLE_TABLE_ENV) or "").strip()
+    want = raw.lower() or "fp8"
+    if want not in PLE_TABLE_VARIANTS:
+        shown = raw if len(raw) <= 40 else f"{raw[:20]}...({len(raw)} characters)"
+        raise LaunchError(f"{PLE_TABLE_ENV} must be fp8 (the FP8 PLE pack, the default) or bf16 (the BF16 PLE pack, "
+                          f"Qwen 4 only), got {shown!r}", 2)
+    return want
+
+
 def check_ple_table(ckpt: str, caller_env: dict[str, str], checkpoint: str | None = None) -> str:
     """The checkpoint's PLE table format: the shipped FP8, the INT6 g32 opt-in table (refused for a ``checkpoint`` name
     in PLE_INT6_UNQUALIFIED), or a test table the caller opted into by name."""
     # the key must sit INSIDE text_config (the engine reads its text config; a top-level copy does nothing)
+    cfg = None
     try:
         with open(os.path.join(ckpt, "config.json"), encoding="utf-8") as f:
             cfg = json.load(f)
-        ple = cfg.get("text_config", {}).get("ple_embedding_dtype")
+        text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        # The dtype from the same config object as ple_layer_ids (a text-only config.json
+        # carries both at the top level)
+        ple = text.get("ple_embedding_dtype")
+        if not text.get("ple_layer_ids") and "ple_embedding_dtype" not in text:
+            # No PLE layers and no PLE dtype named (a dense Qwen 4, or a
+            # Qwen 4 MoE without PLE): there is no table to check
+            print("PLE table: none (config.json has no PLE layers)", file=sys.stderr)
+            return PLE_NONE
     except (OSError, ValueError, AttributeError):
         ple = None
+    # Qwen 4's FP8 (default) / BF16 (PLE_TABLE=bf16) PLE packs
+    qwen4_ck = isinstance(cfg, dict) and official_qwen4_kind(cfg) is not None or checkpoint in QWEN4_CHECKPOINTS
+    variant = _qwen4_ple_variant(caller_env) if qwen4_ck else None
+    if variant is None and (caller_env.get(PLE_TABLE_ENV) or "").strip():
+        raise LaunchError(f"{PLE_TABLE_ENV} applies to Qwen 4 checkpoints only (their FP8 / BF16 PLE packs); unset it", 2)
+    if qwen4_ck and ple in (None, "bfloat16") and (ple == "bfloat16" or _ple_table_dtype(ckpt) == "BF16"):
+        gib, fp8_gib = ple_table_gib("bfloat16", cfg), ple_table_gib("float8_e4m3fn", cfg)
+        if variant == "bf16":
+            print(f"PLE table: BF16 ({PLE_TABLE_ENV}=bf16, the opt-in; FP8 is the default), host RAM ~{gib} GiB for the "
+                  "table alone", file=sys.stderr)
+            return "bfloat16"
+        raise LaunchError(f"{ckpt} carries the BF16 PLE table (the BF16 pack): set {PLE_TABLE_ENV}=bf16 to serve it (host "
+                          f"RAM ~{gib} GiB for the table, against ~{fp8_gib} GiB for the FP8 default pack), or point at the "
+                          "FP8 pack", 1)
     if ple == "float8_e4m3fn":
+        if variant == "bf16":
+            raise LaunchError(f"{PLE_TABLE_ENV}=bf16 serves the BF16 PLE pack, but {ckpt} is the FP8 PLE pack "
+                              f"(text_config.ple_embedding_dtype): unset {PLE_TABLE_ENV} (fp8 is the default), or point at "
+                              "the BF16 pack", 2)
         return ple
     if ple in PLE_OPT_IN_TABLES:
         why = int6_unqualified_reason(checkpoint)
@@ -4023,8 +4669,47 @@ def check_ple_table(ckpt: str, caller_env: dict[str, str], checkpoint: str | Non
               f"host RAM ~{PLE_TEST_TABLES[ple]} GiB for the table alone", file=sys.stderr)
         return ple
     hint = f" (a {ple} test table boots only with MERLIN_PLE_TEST_TABLE={ple})" if ple in PLE_TEST_TABLES else ""
-    raise LaunchError(
-        f"config.json lacks text_config.ple_embedding_dtype = float8_e4m3fn{hint}: run models/flash-next/make-e1-config.py {ckpt}", 1)
+    where = "ple_embedding_dtype (text-only config.json)" if isinstance(cfg, dict) and "text_config" not in cfg \
+        else "text_config.ple_embedding_dtype"
+    # make-e1-config.py only names the dtype of a table that is already FP8; it converts nothing
+    stored = _ple_table_dtype(ckpt)
+    if stored == "F8_E4M3":
+        fix = (f"the table's tensors are FP8 already: run models/flash-next/make-e1-config.py {ckpt} to declare it "
+               "(it edits config.json only)")
+    else:
+        what = f"a {stored} PLE table" if stored else "a PLE table that is not declared FP8"
+        qwen4 = isinstance(cfg, dict) and (official_qwen4_kind(cfg) is not None or is_unrecognised_qwen4(cfg))
+        fix = (f"this checkpoint has {what}; the Flash-Next rows serve the FP8 PLE table only, and setup does not convert "
+               "one (models/flash-next/make-e1-config.py edits config.json and does not convert a table)"
+               + (f". A Qwen 4 BF16 PLE pack is served with {PLE_TABLE_ENV}=bf16 (see {QWEN4_DOC})" if qwen4 else
+                  f". Serving a BF16 PLE table is a known limit of this release (see {QWEN4_DOC})"))
+    raise LaunchError(f"config.json lacks {where} = float8_e4m3fn{hint}: {fix}", 1)
+
+
+def _ple_table_dtype(ckpt: str) -> str | None:
+    """The stored dtype (safetensors spelling, e.g. BF16 / F8_E4M3) of the checkpoint's PLE n-gram table, read from
+    the JSON header of the shard that holds it; None when no header names one."""
+    d = Path(ckpt)
+    shards: list[str] = []
+    try:
+        with open(d / "model.safetensors.index.json", encoding="utf-8") as f:
+            wm = json.load(f).get("weight_map") or {}
+        shards = sorted({v for k, v in wm.items() if "ple_embedding.ngram_embedding" in k})
+    except (OSError, ValueError, AttributeError):
+        shards = ["model.safetensors"]
+    for shard in shards[:1]:
+        try:
+            with open(d / shard, "rb") as f:
+                n = int.from_bytes(f.read(8), "little")
+                if not 0 < n <= 100 * 2**20:
+                    return None
+                head = json.loads(f.read(n))
+        except (OSError, ValueError):
+            return None
+        for k, v in head.items() if isinstance(head, dict) else ():
+            if "ple_embedding.ngram_embedding" in k and isinstance(v, dict):
+                return v.get("dtype")
+    return None
 
 
 def check_remote_code(ckpt: str, pinned: Path) -> None:
@@ -4066,6 +4751,22 @@ def wsl_pin_memory(env: dict[str, str], family: str, uname: str | None = None) -
           "this engine)", file=sys.stderr)
 
 
+def ple_dtype_ok(cfg: dict) -> bool:
+    """The FP8 PLE table check, applied only to a checkpoint that has PLE layers.
+
+    The engine reads its text config (``text_config``, or the top level for a text-only config.json) and builds
+    PLE only on ``ple_layer_ids`` (transformers turns a missing or null value into ``[]``). A config with
+    PLE layers, or one that names a ``ple_embedding_dtype`` at all, must carry ``float8_e4m3fn``; a config with
+    neither (a dense Qwen4Exp-style model without PLE) has no table to check.
+    """
+    text = cfg.get("text_config")
+    if not isinstance(text, dict):
+        text = cfg
+    if not text.get("ple_layer_ids") and "ple_embedding_dtype" not in text:
+        return True
+    return text.get("ple_embedding_dtype") == "float8_e4m3fn"
+
+
 def host_phase(plan: Plan) -> None:
     """Every check that touches the host; raises LaunchError instead of starting."""
     for n in plan.notes:
@@ -4104,12 +4805,17 @@ def host_phase(plan: Plan) -> None:
     for path, msg in plan.files:
         if not os.path.isfile(path):
             raise LaunchError(msg, 1)
+    if fam == "inkling2-mini":
+        import inkling2_lane
+
+        inkling2_lane.check_kv_scales(sys.modules[__name__], plan)
     if fam == "flash-next":
         lay = plan.profile.get("layout") or {}
         # the KV host tier as the Flash-Next env builder passed it (set only when on, already checked)
         refusal = _host_memory_warnings(int(lay.get("tp", 1)) * int(lay.get("pp", 1)) if lay else 4,
                                         int(env.get(FN_KV_HOST_TIER) or 0),
-                                        0.0 if env.get("VLLM_E2_PLE_STORE") == "disk" else ple_table_gib(ple))
+                                        0.0 if env.get("VLLM_E2_PLE_STORE") == "disk" else ple_table_gib(ple, _read_config(plan.ckpt)),
+                                        ple_cache_warn_gib(plan.caller_env, _read_config(plan.ckpt)))
         if refusal and os.environ.get("MERLIN_SKIP_RAM_CHECK") != "1":  # =1 keeps the warning only
             raise LaunchError(refusal, 1)
     if fam == "hy4flash":  # sized for the variant served
@@ -4270,6 +4976,8 @@ def ready_banner(plan: Plan, host: str, port: int) -> list[str]:
     shown = f"[{shown}]" if ":" in shown and not shown.startswith("[") else shown  # an IPv6 literal, as a URL needs it
     served = _last_flag(seq, "--served-model-name") or plan.ckpt
     ctx = _last_flag(seq, "--max-model-len") or "the model's default"
+    if ctx.strip().startswith("-"):  # -1: the engine fits the length at boot; the watcher reads it from /v1/models
+        ctx = FITTED_CONTEXT
     key_file = plan.repo / ".merlin" / "api-key"
     given = _last_flag(seq, "--api-key") or plan.env.get("VLLM_API_KEY") or os.environ.get("VLLM_API_KEY")
     try:
@@ -4290,6 +4998,7 @@ def ready_banner(plan: Plan, host: str, port: int) -> list[str]:
     return lines
 
 
+FITTED_CONTEXT = "the engine's fitted length"  # the Ready line's context under --max-model-len -1 until /v1/models answers
 READY_POLL_S = 2.0  # how often the watcher asks /health
 READY_NOTE_S = 60.0  # a "still starting" line this often until Ready
 READY_GIVE_UP_S = 4 * 3600.0  # the watcher stops quietly after this (a first boot with cold caches takes well under it)
@@ -4326,11 +5035,33 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
+def served_context(url: str, key: str | None = None) -> int | None:
+    """The max_model_len the server reports on /v1/models (``url`` is its /health URL), or None when it cannot be read.
+    The frontend holds the engine's fitted value, so this is the real length under --max-model-len -1."""
+    import json
+    import ssl
+    import urllib.request
+
+    handlers: list[Any] = [urllib.request.ProxyHandler({})]
+    if url.startswith("https:"):
+        handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+    req = urllib.request.Request(url.rsplit("/health", 1)[0] + "/v1/models")
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    try:
+        with urllib.request.build_opener(*handlers).open(req, timeout=5) as r:  # noqa: S310 - the local server's own API
+            n = json.load(r)["data"][0]["max_model_len"]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+    return n if type(n) is int and n > 0 else None
+
+
 def watch_ready(url: str, lines: list[str], server_pid: int, *, clock=None, sleep=None, ok=_health_ok,
-                alive=_pid_alive, say=_say) -> bool:
+                alive=_pid_alive, say=_say, context=None) -> bool:
     """Poll ``url`` until the server answers, then print ``lines``. vllm only listens once engine init (weight load,
     kernel warmup, CUDA-graph capture) has returned, so the first 200 means ready. Stops quietly when the server
-    exits or after READY_GIVE_UP_S. True when Ready was printed."""
+    exits or after READY_GIVE_UP_S. True when Ready was printed. ``context(url)`` gives the served length that replaces
+    FITTED_CONTEXT in the first line (an auto-fitted --max-model-len -1); when it returns None the placeholder stays."""
     import time
 
     clock, sleep = clock or time.monotonic, sleep or time.sleep
@@ -4340,6 +5071,10 @@ def watch_ready(url: str, lines: list[str], server_pid: int, *, clock=None, slee
             return False
         if ok(url):
             secs = int(clock() - start)
+            if context is not None and f"context {FITTED_CONTEXT}" in lines[0]:
+                served = context(url)
+                if served:
+                    lines = [lines[0].replace(f"context {FITTED_CONTEXT}", f"context {served}"), *lines[1:]]
             say(f"merlin: {lines[0]} (started in {secs // 60}m{secs % 60:02d}s)")
             for extra in lines[1:]:
                 say(f"merlin: {extra}")
@@ -4475,7 +5210,8 @@ def start_ready_watcher(plan: Plan, host: str, port: int) -> int | None:
         import signal
 
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C stops vllm; the watcher then sees it gone and exits
-        watch_ready(url, lines, server_pid)
+        key = _last_flag(seq, "--api-key") or plan.env.get("VLLM_API_KEY") or os.environ.get("VLLM_API_KEY")
+        watch_ready(url, lines, server_pid, context=lambda u: served_context(u, key))
         hold_as_pid1_orphan(server_pid)
     finally:
         os._exit(0)
@@ -4578,11 +5314,41 @@ def identify_checkpoint(
     if not family_py.is_file():  # a recipe-only tree (no engine sources): use this checkout's parser
         family_py = REPO / "vllm" / "flashnext_family.py"
     try:
+        # The env aliases only: the official Qwen 4 names are handled by official_qwen4_kind below, and a renamed
+        # Qwen 4 class (say Qwen4ExperimentalFor...) next to an official model_type must stay unrecognised.
         aliases = runpy.run_path(str(family_py))["aliases"]()
     except ValueError as e:
         raise LaunchError(str(e), 2) from e
+    qwen4_kind = official_qwen4_kind(cfg)
+    if qwen4_kind is not None:
+        # An official Qwen 4 folder is named from its config.json, not from a checksum list: the
+        # Flash-Next recipe serves it, untested (QWEN4_DOC)
+        route = environ.get("QWEN4_ROUTE", "").strip()
+        if route and route != "flash-next":
+            raise LaunchError(
+                f"{ckpt}: QWEN4_ROUTE={route}, but this is an official Qwen 4 {qwen4_kind} checkpoint "
+                f"({_config_names(cfg).strip()}): Qwen 4 is the Qwen4Exp lineage (transformers PR 51678: hyper-connections, "
+                "QSA indexed attention), served by the flash-next recipe, not the Qwen3.5-lineage 27b one. Unset "
+                f"QWEN4_ROUTE (or set it to flash-next); see {QWEN4_DOC}", 2)
+        if qwen4_kind == "moe" and is_qwen4_35b_a3b(cfg):
+            # Qwen4-35B-A3B has its own rows (fn-qwen4-35b-*), sized on its shapes
+            notes.append(f"note: {ckpt} is Qwen4-35B-A3B ({_config_names(cfg).strip()}): the qwen4-35b-a3b recipe (the "
+                         "Flash-Next recipe on its own rows, fn-qwen4-35b-*, sized on Qwen 4's shapes; the rows are "
+                         f"{QWEN4_35B_TESTED}, every other row untested: the row's own status is on its profile line). FP8 KV "
+                         f"scales: the checkpoint's own qsa_kv_scales.json (Flash-Next's are refused); see {QWEN4_35B_DOC}")
+            return "qwen4-35b-a3b", notes
+        notes.append(f"note: {ckpt} is an official Qwen 4 {qwen4_kind} checkpoint ({_config_names(cfg).strip()}): serving it "
+                     "with the flash-next recipe (Qwen4Exp lineage; untested on Qwen 4 weights). The recipe's FP8 KV "
+                     "scales and capacity pins are Flash-Next's: calibrate (SCALES=<file>, or qsa_kv_scales.json next "
+                     f"to the weights) and size with KV_BYTES=auto; see {QWEN4_DOC}")
+        if qwen4_kind == "dense":
+            notes.append("note: dense Qwen 4 (dense MLP, no PLE): no Flash-Next row was sized for it; its rows' host-RAM "
+                         "and VRAM figures do not carry over")
+        return "flash-next", notes
     names = {aliases.get(n, n).lower() for n in names}
     mt = " ".join(names)
+    if "hy_v4_flash" in names or any(n.startswith("hyv4flash") for n in names):  # Hy4 Flash (hy_v4_flash, HYV4Flash*)
+        return "hy4flash", notes
     if "nemotron" in mt.lower():
         return "nemotron-super-vl", notes
     if "qwen3_5_moe" in mt.lower():
@@ -4613,7 +5379,8 @@ def identify_checkpoint(
         raise LaunchError(f"{ckpt}: unknown model family (model_type {cfg.get('model_type')!r}, "
                           f"architectures {cfg.get('architectures')!r}); new model family: no Merlin recipe yet, "
                           "pass --profile/--model explicitly (merlin list)", 2)
-    cands = [n for n, (model, _) in CHECKPOINTS.items() if model == family]
+    # The Qwen 4 pack is named from its config.json above; its checksum list never competes
+    cands = [n for n, (model, _) in CHECKPOINTS.items() if model == family and n not in QWEN4_CHECKPOINTS]
     if (d / "EDITED_TENSORS.txt").is_file() and "swift1.5-huihui" in cands:
         return "swift1.5-huihui", notes
     cands = [c for c in cands if c != "swift1.5-huihui"]
@@ -4753,7 +5520,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kv", choices=("fp8", "bf16"), help="KV variant of the profile")
     ap.add_argument("--ple-store", choices=PS.STORES,
                     help="PLE / Hy4 Engram table storage (default: ram)")
-    ap.add_argument("--checkpoint", choices=list(CHECKPOINTS), help="checkpoint name (default: the profile's)")
+    ap.add_argument("--checkpoint", choices=[*CHECKPOINTS, *LAUNCH_ONLY_CHECKPOINTS], help="checkpoint name (default: the profile's)")
     ap.add_argument("--status",
                     choices=(R.LABEL_TESTED, R.LABEL_TESTING, R.LABEL_UNTESTED),
                     help="the label merlin serve evaluated on these cards (default: the registry row's)")

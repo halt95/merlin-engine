@@ -3,7 +3,7 @@
 """The logic behind ``./setup.sh``: host checks, a few questions, the download plan, install, checkpoint, start.
 
     setup.sh [--yes] [--model M] [--models-dir D] [--host H] [--api-key K] [--port P] [--tp N] [--instances N]
-             [--ple fp8|int6] [--kv-ram-cache SIZE] [--swarm | --no-swarm] [--spec mtp|dflash2] [--engram fp8|bf16]
+             [--ple fp8|int6|bf16] [--kv-ram-cache SIZE] [--swarm | --no-swarm] [--spec mtp|dflash2] [--engram fp8|bf16]
              [--from-source] [--no-start] [--dry-run] [--reconfigure] [--rehash] [--simulate SPEC]
     merlin pull <model> [--models-dir D] [--rehash]        (download + verify only; no GPU needed)
 
@@ -53,12 +53,18 @@ RELEASE_LOCK = "requirements-0.33.lock"
 # Checkpoints the launcher serves that setup cannot install or verify yet: no checkpoint.sha256 in the engine (it is written
 # when the checkpoint is staged for publication). `merlin serve <name> <dir>` still serves a local copy. None in this release.
 SETUP_WITHHELD: dict[str, str] = {}
-# flash-next, swift1.5, swift1.5-huihui, 27b, 27b-thinkingcap, nemotron-super-vl, ornith1.5, inkling2-mini
+# The Qwen4-35B-A3B pack is installable like every other checkpoint: its two checksum lists ship (checkpoint.sha256 for the
+# FP8 PLE default, checkpoint-bf16ple.sha256 for the BF16 opt-in), and release/download-sizes.json carries one entry per
+# pack. Until the publish step records a pack's pinned revision (and drops its pending_publication marker) setup takes a
+# local copy only (--models-dir) and never downloads from a moving main; the copy is verified against its list.
+# flash-next, swift1.5, swift1.5-huihui, 27b, 27b-thinkingcap, nemotron-super-vl, ornith1.5, inkling2-mini, qwen4-35b-a3b
 MODELS = [m for m in L.CHECKPOINTS if m not in SETUP_WITHHELD]
 # The models setup offers: MODELS, then Hy4 Flash, which launch.py serves by its row
 # (hy4_setup.py: its own row choice, host checks and verified pack download; merlin
-# serve does not list it)
-CHOICES = MODELS + [H.MODEL]
+# serve, doctor, verify and pull take it by name through serve_cli.CHECKPOINTS)
+# The Qwen 4 pack is listed last (after Hy4 Flash) so the menu numbers of the shipped lanes stay as they were.
+MENU_LAST = ("qwen4-35b-a3b",)
+CHOICES = [m for m in MODELS if m not in MENU_LAST] + [H.MODEL] + [m for m in MODELS if m in MENU_LAST]
 FAMILY = {k: v[0] for k, v in L.CHECKPOINTS.items()}
 RECIPE = {k: v[1] for k, v in L.CHECKPOINTS.items()}
 FAMILY_DIR = {k: Path(v[1]).name for k, v in L.CHECKPOINTS.items()}
@@ -71,6 +77,7 @@ TITLE = {
     "nemotron-super-vl": "Nemotron 3.5 Super VL 120B-A12B W4A16 (4 cards)",
     "ornith1.5": "Ornith 1.5 122B-A10B W4A16 (4 x 24 GB; with or without P2P)",
     "inkling2-mini": "Inkling 2 Mini (official NVFP4/MXFP8; 1, 2 or 4 x 3090 testing, 48 GB Ada untested)",
+    "qwen4-35b-a3b": "Qwen4-35B-A3B Merlin pack (official Qwen 4 MoE; FP8 PLE default, --ple bf16 for the BF16 PLE pack; tested on 4 x and 2 x RTX 3090; other rows untested)",
 }
 WHEEL_RELEASE_URL = "https://github.com/halt95/merlin-engine/releases/download/merlin-v{version}/{wheel}"
 SETUP_JSON = "setup.json"
@@ -100,7 +107,7 @@ INK_NOP2P_WHY = ("P2P is off among these {n} cards and Inkling 2 Mini's two- and
 @dataclass(frozen=True)
 class PleTable:
     """One of Flash-Next's PLE ("n-gram") embedding tables, held in host RAM (one copy per server)."""
-    key: str  # the saved answer (setup.json ple_table); --ple fp8|int6 picks it
+    key: str  # the saved answer (setup.json ple_table); --ple fp8|int6|bf16 picks it
     dtype: str  # text_config.ple_embedding_dtype of a checkpoint carrying it
     gib: float  # the table alone in host RAM
     title: str
@@ -115,8 +122,11 @@ class PleTable:
 PLE_TABLES = {
     "fp8": PleTable("fp8", "float8_e4m3fn", pf.FN_PLE_TABLE_GIB, "FP8 (the shipped table)"),
     "int6": PleTable("int6", "int6_g32", 38.74, "INT6 g32 (same quality and speed as FP8 in a side-by-side comparison)"),
+    # Qwen 4 only (--ple bf16, served with PLE_TABLE=bf16): Qwen4-35B-A3B's BF16 table is twice its 19.07 GiB FP8 one
+    "bf16": PleTable("bf16", "bfloat16", 38.14, "BF16 (the Qwen 4 BF16 PLE pack)"),
 }
 PLE_DEFAULT = "fp8"
+QWEN4_BF16_EXTRA_GIB = 19.07  # host RAM the BF16 table adds over the FP8 one on a Qwen4-35B-A3B server
 # The members whose checksum lists carry the ten model-plefp8-* shards the pack replaces, byte for byte (the same sha256
 # in each list; int6_reason re-checks it).
 PLE_INT6_MODELS = ("flash-next", "swift1.5")
@@ -132,6 +142,9 @@ KV_TIER_ENV = L.FN_KV_HOST_TIER
 SPEC_DEFAULT = "mtp"
 DFLASH2_TITLES = {"mtp": "MTP (recommended): bigger pool: 6x131K or 3x262K",
                   "dflash2": "DFlash2: +5-18 % decode, 3x262K only; downloads the drafter"}
+# Qwen4-35B-A3B: an opt-in on its two tested 3090 rows, measured once on the box.
+DFLASH2_TITLES_QWEN4 = {"mtp": "MTP (recommended): the tested default (K=3)",
+                        "dflash2": "DFlash2: RadixArk's block-8 drafter (K=7), opt-in, measured once on the box (+26.7 % decode on two RTX 3090; the four-card gain is not established); downloads the 0.79 GB drafter"}
 
 
 class SetupError(Exception):
@@ -202,10 +215,22 @@ def sha256_file(path: Path) -> str:
 
 
 def release_version(repo: Path = REPO) -> str:
-    """The release line of docs/CHANGELOG.md (``## Merlin <version>``) names the GitHub release tag ``merlin-v<version>``."""
+    """The release the banner and the wheel download name (GitHub release tag ``merlin-v<version>``).
+
+    ``MERLIN_RELEASE_VERSION`` overrides. Otherwise the release carried by the wheel this checkout accepts
+    (``vllm-0.33.0+merlin<release>.<commit>``, release/merlin-wheel.sha256): the tag must be the one the wheel was
+    uploaded to, and a changelog heading ("## Unreleased (3.0.2.4)" until the cut renames it) can lag behind it.
+    A wheel name without a release (the old ``merlin.<commit>`` form) or no record falls back to the release line
+    of docs/CHANGELOG.md (``## Merlin <version>``)."""
     env = os.environ.get("MERLIN_RELEASE_VERSION")
     if env:
         return env
+    try:
+        m = re.search(r"\+merlin(\d+(?:\.\d+){2,3})\.[0-9a-f]{10}-", wheel_record(repo)[1])
+    except (OSError, SetupError):
+        m = None
+    if m:
+        return m[1]
     for line in (repo / "docs" / "CHANGELOG.md").read_text(encoding="utf-8").splitlines():
         # Three or four parts (3.0.2, 3.0.2.1); a longer or dotted tail is no release line.
         m = re.match(r"^## Merlin (\d+(?:\.\d+){2,3})(?![\d.])", line)
@@ -254,14 +279,22 @@ def tier_family(model: str | None) -> bool:
     return bool(model) and FAMILY.get(model) in S.KV_TIER_FAMILIES
 
 
+def yarn_family(model: str | None) -> bool:
+    """The models the setup context menu (native 262K, YaRN x1.5 / x2 / x4 sizes) describes: the swarm families except Inkling 2
+    Mini, which serves 1M natively on its TP2 / TP4 rows and takes --context rather than a YaRN menu."""
+    return swarm_family(model) and FAMILY.get(model) != "inkling2-mini"
+
+
 def swarm_family(model: str | None) -> bool:
-    """The models --swarm applies to: the families with rows that have a qualified swarm cap: Flash-Next and the 27B."""
+    """The models --swarm applies to: the families that carry a swarm cap: Flash-Next, the 27B, Hy4 Flash and Inkling 2 Mini (whose
+    TP2 / TP4 3090 caps are untested, accepted and experimental; every other Inkling row refuses --swarm while its cap is provisional)."""
     return model == H.MODEL or (bool(model) and FAMILY.get(model) in S.SWARM_FAMILIES)
 
 
 def is_variant(ple: str | None) -> bool:
-    """A PLE table other than the one the model's own checkpoint carries (FP8)."""
-    return ple not in (None, PLE_DEFAULT)
+    """The INT6 table, the one PLE choice that is an overlay built over the FP8 checkpoint. (The Qwen 4 BF16 table is a
+    separate pack with its own checksum list, not an overlay.)"""
+    return ple == "int6"
 
 
 def ck_entry(model: str, table: dict[str, Any]) -> dict[str, Any]:
@@ -270,12 +303,48 @@ def ck_entry(model: str, table: dict[str, Any]) -> dict[str, Any]:
     return table["checkpoints"][model]
 
 
-def hf_repo(model: str, repo: Path = REPO) -> str:
-    return ck_entry(model, sizes_table(repo))["repo"]
+def qwen4_model(model: str | None) -> bool:
+    """A Qwen 4 Merlin pack (two packs, one per PLE table: FP8 default, BF16 opt-in)."""
+    return model in L.QWEN4_CHECKPOINTS
+
+
+def pack_variant(model: str | None, ple: str | None) -> str | None:
+    """The pack variant ``--ple`` names for ``model``: "bf16" for a Qwen 4 pack's BF16 PLE pack, else None (the one pack)."""
+    return "bf16" if qwen4_model(model) and ple == "bf16" else None
+
+
+def variant_entry(model: str, table: dict[str, Any], ple: str | None = None) -> dict[str, Any]:
+    """The release/download-sizes.json entry of the pack ``ple`` selects: the checkpoint's own, or for a Qwen 4 BF16 PLE pack its
+    ``ple_variants.bf16`` entry (its own repository, revision and sizes)."""
+    ck = ck_entry(model, table)
+    if pack_variant(model, ple):
+        v = (ck.get("ple_variants") or {}).get("bf16")
+        if not isinstance(v, dict):
+            raise SetupError(f"release/download-sizes.json has no ple_variants.bf16 entry for {model}", 2)
+        return v
+    return ck
+
+
+def hf_repo(model: str, repo: Path = REPO, ple: str | None = None) -> str:
+    return variant_entry(model, sizes_table(repo), ple)["repo"]
 
 
 def checksum_list(model: str, repo: Path = REPO) -> Path:
     return repo / RECIPE[model] / "checkpoint.sha256"
+
+
+def pack_checksum_list(model: str, repo: Path = REPO, ple: str | None = None) -> Path:
+    """The checksum list of the pack ``ple`` selects: checkpoint.sha256, or a Qwen 4 BF16 PLE pack's own list."""
+    return qwen4_bf16_list(model, repo) if pack_variant(model, ple) else checksum_list(model, repo)
+
+
+QWEN4_BF16_LIST = "checkpoint-bf16ple.sha256"
+
+
+def qwen4_bf16_list(model: str, repo: Path = REPO) -> Path:
+    """the checksum list of a Qwen 4 pack's BF16 PLE variant (PLE_TABLE=bf16), next to the FP8
+    default's checkpoint.sha256 (the Hy4 Engram pattern: one list per pack)."""
+    return repo / RECIPE[model] / QWEN4_BF16_LIST
 
 
 def pack_entry(table: dict[str, Any]) -> dict[str, Any] | None:
@@ -372,32 +441,34 @@ def checksum_list_problem(path: Path) -> str | None:
     return None
 
 
-def pending_publication(model: str, repo: Path = REPO, table: dict[str, Any] | None = None) -> bool:
+def pending_publication(model: str, repo: Path = REPO, table: dict[str, Any] | None = None, ple: str | None = None) -> bool:
     """True for a checkpoint whose Hugging Face repository is not public yet (release/download-sizes.json
-    ``pending_publication``). The marker is only valid with no recorded revision: a pinned revision means it is published."""
-    ck = ck_entry(model, table or sizes_table(repo))
+    ``pending_publication``). The marker is only valid with no recorded revision: a pinned revision means it is published.
+    ``ple`` selects a Qwen 4 pack (each has its own entry)."""
+    ck = variant_entry(model, table or sizes_table(repo), ple)
     if not ck.get("pending_publication"):
         return False
-    if ck.get("revision") or pinned_revision(model, repo, table):
+    if ck.get("revision") or pinned_revision(model, repo, table, ple):
         raise SetupError(f"{model}: release/download-sizes.json marks it pending_publication but a revision is recorded")
     return True
 
 
-def not_published_msg(model: str) -> str:
-    return (f"{model} is not on Hugging Face yet; pass --models-dir with a folder that holds a local copy of the checkpoint "
-            f"(the files models/{FAMILY_DIR.get(model, model)}/checkpoint.sha256 lists)")
+def not_published_msg(model: str, ple: str | None = None) -> str:
+    lst = QWEN4_BF16_LIST if pack_variant(model, ple) else "checkpoint.sha256"
+    return (f"{model}{' (BF16 PLE pack)' if pack_variant(model, ple) else ''} is not on Hugging Face yet; pass --models-dir with a "
+            f"folder that holds a local copy of the checkpoint (the files models/{FAMILY_DIR.get(model, model)}/{lst} lists)")
 
 
-def pinned_revision(model: str, repo: Path = REPO, table: dict[str, Any] | None = None) -> str | None:
+def pinned_revision(model: str, repo: Path = REPO, table: dict[str, Any] | None = None, ple: str | None = None) -> str | None:
     """The one revision a model is downloaded at: the checksum list's header, else release/download-sizes.json; both
     present and different is an inconsistency in the repository. None for a repository whose revision is not recorded
     yet (pending_publication): the plan then resolves it through the Hugging Face API or refuses."""
-    path = checksum_list(model, repo)
+    path = pack_checksum_list(model, repo, ple)
     # A withheld lane can record its Hub pin before its release checksum manifest.
     _, rev = (None, None) if model in SETUP_WITHHELD and not path.is_file() else parse_checksums(path)
-    table_rev = ck_entry(model, table or sizes_table(repo)).get("revision")
+    table_rev = variant_entry(model, table or sizes_table(repo), ple).get("revision")
     if rev and table_rev and rev != table_rev:
-        raise SetupError(f"{model}: checkpoint.sha256 names revision {rev} but release/download-sizes.json {table_rev}")
+        raise SetupError(f"{model}: {path.name} names revision {rev} but release/download-sizes.json {table_rev}")
     return rev or table_rev
 
 
@@ -516,7 +587,7 @@ class Answers:
     from_source: bool = False
     cc: str | None = None
     cxx: str | None = None
-    ple_table: str | None = None  # Flash-Next family: fp8, or int6 with --ple int6 (None elsewhere)
+    ple_table: str | None = None  # Flash-Next family: fp8, int6 with --ple int6, bf16 with --ple bf16 (Qwen 4 only; None elsewhere)
     ple_store: str | None = None  # Flash-Next family: ram, or disk with --ple-store disk (None elsewhere)
     kv_ram_cache_gib: int | None = None  # Flash-Next, 27B, Ornith: --kv-ram-cache, GiB per server, 0 = off (else None)
     spec: str | None = None  # Flash-Next family: the drafter, mtp / dflash2 (None elsewhere: their MTP head)
@@ -596,7 +667,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--swarm=24", dest="swarm", action="store_const", const=24,
                     default=argparse.SUPPRESS, help="Inkling: untested 24-session swarm cap")
     ap.add_argument("--spec", choices=S.SPEC_CHOICES, help="Flash-Next: the drafter, mtp (default; bigger pool: 6 x 131K or "
-                    f"3 x 262K) or dflash2 ({S.dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; downloads {S.DFLASH2_REPO})")
+                    f"3 x 262K) or dflash2 ({S.dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; downloads {S.DFLASH2_REPO}; Qwen4-35B-A3B on its two "
+                    f"tested RTX 3090 rows: {S.QWEN4_DFLASH2_REPO}, opt-in, untested on the box)")
     ap.add_argument("--engram", choices=list(H.ENGRAMS), default=None,
                     help=f"hy4flash: the Engram tables, fp8 (~{H.ENGRAM_FP8_GIB:.0f} GiB pinned in host RAM, the default) or "
                     f"bf16 (~{H.ENGRAM_BF16_GIB:.0f} GiB, ~{H.ram_need_gib(0, 'bf16'):.0f} GiB host RAM available): one pack each")
@@ -654,6 +726,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                          f"{args.model} uses its MTP head", 2)
     if args.model and not fn_family(args.model) and is_variant(args.ple):
         raise SetupError(f"--ple int6 applies to the Flash-Next family only, not {args.model}", 2)
+    if args.model and args.ple == "bf16" and not qwen4_model(args.model):
+        raise SetupError(f"--ple bf16 applies to the Qwen 4 pack ({', '.join(sorted(L.QWEN4_CHECKPOINTS))}) only, not {args.model}", 2)
     if args.model and not fn_family(args.model) and args.model != H.MODEL and args.ple_store == "disk":
         raise SetupError(f"--ple-store disk applies to the Flash-Next family and {H.MODEL} only, not {args.model}", 2)
     no_tier = args.model and args.model != H.MODEL and not tier_family(args.model)
@@ -662,7 +736,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                          f"Hy4 Flash only, not {args.model}", 2)
     if args.swarm:
         if args.model and not swarm_family(args.model):
-            raise SetupError(f"--swarm applies to the Flash-Next family and the 27B only, not {args.model}", 2)
+            raise SetupError(f"--swarm applies to the Flash-Next family, the 27B and Inkling 2 Mini only, not {args.model}", 2)
         if args.kv_ram_cache_gib == 0:
             raise SetupError("--swarm needs the KV RAM cache (it is sized for the swarm cap when --kv-ram-cache is not given); "
                              "--kv-ram-cache 0 turns it off", 2)
@@ -953,6 +1027,8 @@ def fn_ram_need_gib(ple: str | None, tier_gib: int | None, sizes: list[int], sto
     credit), plus the KV tier's arena of ``tier_gib`` per rank. The floor is preflight's (69 GiB at four
     workers, +2 GiB per worker above four)."""
     delta = (0.0 if store == "disk" else PLE_TABLES[ple or PLE_DEFAULT].gib) - PLE_TABLES[PLE_DEFAULT].gib
+    if ple == "bf16":  # Qwen 4 only: the BF16 table over the FP8 one it replaces (the floor's FP8 term is Flash-Next's, larger)
+        delta = 0.0 if store == "disk" else QWEN4_BF16_EXTRA_GIB
     return sum(pf.ram_floor_gib(n, tier_gib or 0) + delta for n in sizes)  # the floor serve's gates use, tier included
 
 
@@ -1041,44 +1117,48 @@ def _choose(model: str, inv: pf.Inventory, tp: int | None = None) -> S.Choice | 
         return None
 
 
-# Inkling 2 Mini's native 1M context: a launcher opt-in at a lower KV pin on the two multi-card 3090 rows
-# (models/inkling2-mini/README.md), never a setup answer; setup's final notes name it.
-INK_1M_KV_BYTES = {"inkling2-mini-tp2-3090": 11350000000, "inkling2-mini-tp4-3090": 14950000000}
-# the pool the engine reported at that pin on the release box (tokens): one 1M request fits on two cards, two on four
-INK_1M_POOL = {"inkling2-mini-tp2-3090": 1075286, "inkling2-mini-tp4-3090": 2823073}
+# Inkling 2 Mini serves its native 1,048,576-token context by default on the two- and four-card rows (3090 and 48 GB Ada;
+# 1M superseded the earlier 262K default: the rows' own pins now hold 1M with the image floor).
+# MAXLEN=262144 in front of the serve command is the optional override (the KV host tier no longer needs it: the ring
+# block tables stay on with the tier); setup's final notes name both.
+INK_1M_ROWS = ("inkling2-mini-tp2-3090", "inkling2-mini-tp4-3090", "inkling2-mini-tp2-48g-sm89", "inkling2-mini-tp4-48g-sm89")
 
 
 def ink_1m_note(profile_id: str) -> str | None:
-    kv = INK_1M_KV_BYTES.get(profile_id)
-    if kv is None:
+    if profile_id not in INK_1M_ROWS:
         return None
-    return (f"{profile_id} serves 262,144 tokens; the native 1M context is an opt-in at a lower KV pin: put "
-            f"MAXLEN=1048576 KV_BYTES={kv} in front of the serve command (models/inkling2-mini/README.md)")
+    return (f"{profile_id} serves 1,048,576 tokens by default; to serve 262,144 instead (optional) put "
+            f"MAXLEN=262144 in front of the serve command (models/inkling2-mini/README.md)")
 
 
 # The hardware Inkling 2 Mini has rows for (a host with none of these, a 24 GB Ada card say, is refused).
 INK_HARDWARE = ("Inkling 2 Mini runs on 1, 2 or 4 x RTX 3090 (testing) or 1, 2 or 4 x 48 GB Ada cards (sm_89, untested); "
                 "models/inkling2-mini/README.md lists the rows")
-INK_SERVED_CONTEXT = 262144  # every Inkling 2 Mini row's served context; past it only the INK_1M_KV_BYTES rows go
+INK_OVERRIDE_CONTEXT = 262144  # the most a row off INK_1M_ROWS serves, and the 1M rows' optional MAXLEN override
 
 
-def ink_context_pin(a: Answers, profile_id: str, env: dict[str, str]) -> str | None:
-    """--context over 262,144 on Inkling 2 Mini: the row's 1M KV pin when KV_BYTES is unset (the served pin leaves no
-    room for the image floor at that length), None when nothing changes; refused on a row with no 1M pin, or when an
-    exported KV_BYTES is above that pin."""
-    if a.model != "inkling2-mini" or a.context is None or a.context <= INK_SERVED_CONTEXT:
-        return None
-    kv = INK_1M_KV_BYTES.get(profile_id)
-    if kv is None:
-        rows = " and ".join(INK_1M_KV_BYTES)
-        raise SetupError(f"--context {a.context:,} on {profile_id}: this row serves at most {INK_SERVED_CONTEXT:,} tokens; "
-                         f"the native 1M context is an opt-in on {rows} only (models/inkling2-mini/README.md)", 2)
-    have = (env.get("KV_BYTES") or "").strip()
-    if not have:
-        return str(kv)
-    if not have.isdigit() or int(have) > kv:
-        raise SetupError(f"--context {a.context:,} with KV_BYTES={have} exported: {ink_1m_note(profile_id)}", 2)
-    return None  # an exported pin at or under the 1M one stands
+def ink_context_check(a: Answers, profile_id: str) -> None:
+    """--context over 262,144 on Inkling 2 Mini: only the INK_1M_ROWS serve it (at their own pins, no KV_BYTES change);
+    every other row is refused with the rows named."""
+    if a.model != "inkling2-mini" or a.context is None or a.context <= INK_OVERRIDE_CONTEXT or profile_id in INK_1M_ROWS:
+        return
+    rows = " and ".join(INK_1M_ROWS)
+    raise SetupError(f"--context {a.context:,} on {profile_id}: this row serves at most {INK_OVERRIDE_CONTEXT:,} tokens; "
+                     f"the native 1M context is served by default on {rows} only (models/inkling2-mini/README.md)", 2)
+
+
+# Qwen4-35B-A3B is 1M native (config.json max_position_embeddings 1,048,576): there is no YaRN step to offer, and no YaRN
+# recipe has run above it. A row serves 1,048,576 where its pool fits it and 262,144 on the others.
+QWEN4_NATIVE_CONTEXT = 1048576
+QWEN4_CONTEXT_SIZES = (262144, 524288, QWEN4_NATIVE_CONTEXT)
+
+
+def qwen4_context_check(a: Answers) -> None:
+    """--context above Qwen4-35B-A3B's native 1,048,576: refused before anything downloads (no YaRN recipe exists for it)."""
+    if not qwen4_model(a.model) or a.context is None or a.context <= QWEN4_NATIVE_CONTEXT:
+        return
+    raise SetupError(f"--context {a.context:,}: Qwen4-35B-A3B's native context is {QWEN4_NATIVE_CONTEXT:,} tokens and no YaRN "
+                     f"recipe has run above it, so setup serves up to {QWEN4_NATIVE_CONTEXT:,} only", 2)
 
 
 THINKINGCAP_LICENCE = ("ThinkingCap's weights are BottleCap AI's, under the PolyForm Small Business 1.0.0 licence plus their personal-use "
@@ -1201,24 +1281,19 @@ def serve_plan(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[S.Plan]
         return [S.resolve(a.model, str(a.checkpoint_dir()), None, inv, [], repo, env, tp=a.tp)]
 
     plans = resolve()
-    pin = ink_context_pin(a, plans[0].profile_id, env)
-    if pin is not None:  # the plan (and the server) at the row's 1M pin, never the served one
-        env["KV_BYTES"] = a.kv_bytes = pin
-        plans = resolve()
+    ink_context_check(a, plans[0].profile_id)
+    qwen4_context_check(a)
     # Setup may not have downloaded config.json.
     if a.context is not None:
         for plan in plans:
-            if plan.vllm is not None and pin is not None and plan.profile_id in INK_1M_POOL:
-                plan.notes.append(f"context: {a.context:,} tokens at the row's 1M pin (KV_BYTES={pin}); the engine reported a "
-                                  f"pool of {INK_1M_POOL[plan.profile_id]:,} tokens there on the release box")
-                continue
             if plan.vllm is not None:
                 try:
                     flags = L._flag_values(plan.vllm.args + plan.vllm.extra)
                     plan.notes.append(L.C.pool_note(plan.vllm, a.context, flags))
                 except ValueError as e:
                     raise SetupError(str(e), 2) from None
-                plan.notes.append("context: YaRN recipe resolves from config.json at serve time")
+                plan.notes.append(f"context: native {QWEN4_NATIVE_CONTEXT:,}, no YaRN" if qwen4_model(a.model)
+                                  else "context: YaRN recipe resolves from config.json at serve time")
     return plans
 
 
@@ -1237,11 +1312,25 @@ def serve_env(a: Answers) -> dict[str, str]:
     if fn_family(a.model):
         env["PLE_STORE"] = a.ple_store or "ram"  # the answer, never a stale export
         env["SPEC"] = a.spec or SPEC_DEFAULT  # the resolved choice wins over an ambient SPEC (serve_plan resolves from this env)
+        if qwen4_model(a.model):  # the PLE pack the answers name, never a stale export
+            env.pop(L.PLE_TABLE_ENV, None)
+            if a.ple_table == "bf16":
+                env[L.PLE_TABLE_ENV] = "bf16"
         if a.spec == "dflash2":
             # the copy setup downloaded and verified
             env["DFLASH2_MODEL"] = str(drafter_dir(a))
     env["MERLIN_HOME"] = str(REPO)
     return env
+
+
+def doctor_argv(a: Answers, plans: list[S.Plan]) -> list[str]:
+    """The doctor run setup prints before it starts the server. Under a --tp / --instances layout it names the row that
+    layout launches (serve's own default pick may be another row); the default layout leaves the pick to doctor, which
+    makes the same one."""
+    argv = ["doctor", "--model", FAMILY[a.model]]
+    if (a.tp or a.instances) and plans:
+        argv += ["--profile", plans[0].profile_id]
+    return argv
 
 
 def serve_argv(a: Answers, repo: Path = REPO) -> list[str]:
@@ -1272,6 +1361,8 @@ def serve_words(a: Answers, repo: Path = REPO) -> list[str]:
         pre.append(f"KV_BYTES={a.kv_bytes}")
     if fn_family(a.model) and a.spec == "dflash2":
         pre.append(f"DFLASH2_MODEL={shlex.quote(str(drafter_dir(a)))}")
+    if qwen4_model(a.model) and a.ple_table == "bf16":
+        pre.append(f"{L.PLE_TABLE_ENV}=bf16")
     return pre + [shlex.quote(x) for x in serve_argv(a, repo)]
 
 
@@ -1402,7 +1493,52 @@ def checkpoint_missing(ckpt_dir: Path, list_path: Path) -> list[str]:
     return [n for n in sums if not (ckpt_dir / n).is_file()]
 
 
-def folder_conflict(ckpt_dir: Path, model: str, repo: Path = REPO) -> str | None:
+# Files only the Merlin Qwen 4 pack carries (an upstream Qwen 4 folder has none): a folder holding any of them is a pack, to be
+# verified against its list, whatever its config.json says.
+QWEN4_PACK_ONLY = ("QUANT-NOTE.json", "qsa_kv_scales.json", "tokenizer-compat")
+
+
+def qwen4_pack_variant(ckpt_dir: Path, model: str | None, repo: Path = REPO) -> str | None:
+    """"fp8" or "bf16" when ``ckpt_dir``'s config.json is the one a shipped Qwen 4 pack list names (checkpoint.sha256 or
+    checkpoint-bf16ple.sha256), else None."""
+    cfg = Path(ckpt_dir) / "config.json"
+    if not qwen4_model(model) or not cfg.is_file():
+        return None
+    digest = sha256_file(cfg)
+    for variant, ple in (("fp8", None), ("bf16", "bf16")):
+        lst = pack_checksum_list(model, repo, ple)
+        if lst.is_file() and parse_checksums(lst)[0].get("config.json") == digest:
+            return variant
+    return None
+
+
+def is_qwen4_pack(ckpt_dir: Path, model: str | None, repo: Path = REPO) -> bool:
+    """A Merlin Qwen 4 pack folder (either PLE variant, complete or partial): its config.json is a shipped list's, or it holds a
+    file only the pack carries. Everything else (an upstream Qwen 4 folder) has no list to verify against."""
+    if not qwen4_model(model):
+        return False
+    return qwen4_pack_variant(ckpt_dir, model, repo) is not None or any((Path(ckpt_dir) / n).exists() for n in QWEN4_PACK_ONLY)
+
+
+def local_qwen4_kind(ckpt_dir: Path, model: str | None, repo: Path = REPO) -> str | None:
+    """"moe" / "dense" when ``ckpt_dir`` holds an official (upstream) Qwen 4 checkpoint (transformers
+    PR 51678 names, launch.official_qwen4_kind) and ``model`` is flash-next, the recipe that serves it, or qwen4-35b-a3b.
+    No release checksum list can name such a folder: setup takes it as a local copy, as is (nothing downloaded or hashed).
+    A Merlin Qwen4-35B-A3B pack (either PLE variant) is not one: it is verified against its shipped list."""
+    if model not in ("flash-next", "qwen4-35b-a3b"):
+        return None
+    cfg = read_json(Path(ckpt_dir) / "config.json")
+    if cfg is None or is_qwen4_pack(ckpt_dir, model, repo):
+        return None
+    return L.official_qwen4_kind(cfg)
+
+
+def local_qwen4_note(ckpt_dir: Path, kind: str) -> str:
+    return (f"local official Qwen 4 {kind} checkpoint: no release checksum list names it, so setup neither downloads "
+            f"nor verifies it (served as it is; see {L.QWEN4_DOC})")
+
+
+def folder_conflict(ckpt_dir: Path, model: str, repo: Path = REPO, ple: str | None = None) -> str | None:
     """Why ``ckpt_dir`` must not receive the FP8 checkpoint of ``model``: it holds another checkpoint (its config.json
     or verified marker belongs to another model, or to no known revision) or an INT6 overlay. None when the folder is
     empty, missing, or this checkpoint's."""
@@ -1415,9 +1551,16 @@ def folder_conflict(ckpt_dir: Path, model: str, repo: Path = REPO) -> str | None
     if m and m.get("model") and m["model"] != key:
         return f"holds a verified {m['model']} checkpoint"
     cfg = ckpt_dir / "config.json"
+    if cfg.is_file() and local_qwen4_kind(ckpt_dir, model, repo):
+        return None  # a local Qwen 4 copy is this recipe's to serve
+    held = qwen4_pack_variant(ckpt_dir, model, repo)
+    if held and ple in ("fp8", "bf16") and held != ple:
+        return (f"holds the {held.upper()} PLE pack of {model}, not the {ple.upper()} one chosen "
+                f"(--ple {held} serves it; choose another folder for the other pack)")
     if cfg.is_file():
         digest = sha256_file(cfg)
         lists = [(o, checksum_list(o, repo)) for o in MODELS]
+        lists += [(o, qwen4_bf16_list(o, repo)) for o in MODELS if qwen4_model(o)]
         owners = [o for o, lst in lists if lst.is_file() and parse_checksums(lst)[0].get("config.json") == digest]
         if key in owners:
             return None
@@ -1590,22 +1733,26 @@ def hf_info(repo_id: str, revision: str | None, fetch: Callable[[str], bytes] | 
 
 
 def checkpoint_item(model: str, ckpt_dir: Path, repo: Path, table: dict[str, Any], fetch: Callable[[str], bytes] | None,
-                    online: bool) -> tuple[Download, bool, str | None, int | None]:
-    """The checkpoint's plan line: (item, needs download, pinned revision, remaining bytes or None when unknown)."""
-    if model in SETUP_WITHHELD:
+                    online: bool, ple: str | None = None) -> tuple[Download, bool, str | None, int | None]:
+    """The checkpoint's plan line: (item, needs download, pinned revision, remaining bytes or None when unknown). ``ple`` picks
+    the Qwen 4 pack (fp8 default, bf16): each has its own checksum list and Hub entry."""
+    what = f"checkpoint {model}" + (" (BF16 PLE pack)" if pack_variant(model, ple) else "")
+    kind = local_qwen4_kind(ckpt_dir, model, repo)
+    if model in SETUP_WITHHELD and not kind:
         raise SetupError(SETUP_WITHHELD[model], 2)
-    what = f"checkpoint {model}"
-    list_path = checksum_list(model, repo)
-    ck = ck_entry(model, table)
+    if kind:  # an upstream Qwen 4 folder, which no list names
+        return Download(what, str(ckpt_dir), 0, "models", local_qwen4_note(ckpt_dir, kind)), False, None, 0
+    list_path = pack_checksum_list(model, repo, ple)
+    ck = variant_entry(model, table, ple)
     sums, _ = parse_checksums(list_path)
     missing = [n for n in sums if not (ckpt_dir / n).is_file()] if ckpt_dir.is_dir() else list(sums)
-    rev = pinned_revision(model, repo, table)
+    rev = pinned_revision(model, repo, table, ple)
     if not missing:
         return Download(what, str(ckpt_dir), 0, "models", "present; verified before serving"), False, rev, 0
-    if pending_publication(model, repo, table):
-        return (Download(what, f"local copy only -> {ckpt_dir}", None, "models", not_published_msg(model)),
+    if pending_publication(model, repo, table, ple):
+        return (Download(what, f"local copy only -> {ckpt_dir}", None, "models", not_published_msg(model, ple)),
                 True, None, None)
-    info = hf_info(ck["repo"], rev, fetch) if online else None
+    info = hf_info(ck["repo"], rev or ck.get("branch"), fetch) if online else None  # a branch pack never reads main
     if rev is None and info is not None and info.sha:
         rev = info.sha  # a repository without a recorded revision: pinned to the commit the API resolves now
     if info is not None:
@@ -1636,7 +1783,7 @@ def download_plan(a: Answers, repo: Path, state: dict[str, Any] | None, commit: 
     plan = DownloadPlan()
     if engine:
         engine_items(plan, a, repo, state, commit, table)
-    item, need, rev, remaining = checkpoint_item(a.model, a.base_dir(), repo, table, fetch, online)
+    item, need, rev, remaining = checkpoint_item(a.model, a.base_dir(), repo, table, fetch, online, a.ple_table)
     plan.items.append(item)
     plan.need_checkpoint, plan.revision = need, rev
     if need and remaining:
@@ -1649,10 +1796,10 @@ def download_plan(a: Answers, repo: Path, state: dict[str, Any] | None, commit: 
         plan.items.append(Download("INT6 overlay", f"links -> {a.checkpoint_dir()}", 0, "models",
                                    "links to the FP8 checkpoint and the pack + a generated config.json and index; the FP8 files are not changed"))
     if fn_family(a.model) and a.spec == "dflash2":
-        d, ck = drafter_dir(a), dflash2_entry(table)
-        if not dflash2_present(d, repo):
+        d, ck = drafter_dir(a), dflash2_entry(table, a.model)
+        if not dflash2_present(d, repo, a.model):
             plan.items.append(Download("drafter DFlash2", f"hf download {ck['repo']} --revision {ck['revision']} -> {d}", ck["bytes"],
-                                       "models", f"{ck['files']} files; config.json and model.safetensors checked ({DFLASH2_LIST})"))
+                                       "models", f"{ck['files']} files; config.json and model.safetensors checked ({dflash2_list(a.model)})"))
             plan.disk.append(DiskNeed(d, ck["bytes"], "the DFlash2 drafter"))
         else:
             plan.items.append(Download("drafter DFlash2", str(d), 0, "models", "present; verified before serving"))
@@ -1698,13 +1845,22 @@ def engine_items(
 
 
 DFLASH2_LIST = "models/flash-next/dflash2.sha256"
+# Qwen4-35B-A3B's drafter is RadixArk's own repository, pinned in its own list and sizes entry.
+QWEN4_DFLASH2_LIST = "models/qwen4-35b-a3b/dflash2.sha256"
 
 
-def dflash2_entry(table: dict[str, Any]) -> dict[str, Any]:
-    """release/download-sizes.json's pinned DFlash2 drafter (repo, revision, files, bytes)."""
-    ck = (table.get("drafters") or {}).get("dflash2")
+def dflash2_list(model: str | None = None) -> str:
+    """The checksum list of the model's DFlash2 drafter (repo-relative)."""
+    return QWEN4_DFLASH2_LIST if qwen4_model(model) else DFLASH2_LIST
+
+
+def dflash2_entry(table: dict[str, Any], model: str | None = None) -> dict[str, Any]:
+    """release/download-sizes.json's pinned DFlash2 drafter (repo, revision, files, bytes) for the model:
+    ``drafters.dflash2`` (Flash-Next family) or ``drafters.dflash2_qwen4`` (Qwen4-35B-A3B)."""
+    key = "dflash2_qwen4" if qwen4_model(model) else "dflash2"
+    ck = (table.get("drafters") or {}).get(key)
     if not ck or not ck.get("revision"):
-        raise SetupError("release/download-sizes.json has no pinned drafters.dflash2 entry; --spec dflash2 cannot download it")
+        raise SetupError(f"release/download-sizes.json has no pinned drafters.{key} entry; --spec dflash2 cannot download it")
     return ck
 
 
@@ -1712,20 +1868,21 @@ def drafter_dir(a: Answers) -> Path:
     """The DFlash2 drafter's folder for these answers: beside the checkpoint folder
     (--models-dir), after DFLASH2_MODEL and with an existing copy in the old ~/models
     location still found, as serve_cli.dflash2_location() orders them."""
-    return S.dflash2_dir(base=a.base_dir())
+    return S.dflash2_dir(base=a.base_dir(), model=a.model)
 
 
-def dflash2_present(d: Path, repo: Path = REPO) -> bool:
-    return d.is_dir() and not checkpoint_missing(d, repo / DFLASH2_LIST)
+def dflash2_present(d: Path, repo: Path = REPO, model: str | None = None) -> bool:
+    return d.is_dir() and not checkpoint_missing(d, repo / dflash2_list(model))
 
 
 def pull_drafter(repo: Path, a: Answers, env: dict[str, str], table: dict[str, Any], rehash: bool = False,
                  runner: Callable[..., int] | None = None) -> None:
-    """--spec dflash2: the drafter at its pinned revision, verified against models/flash-next/dflash2.sha256."""
+    """--spec dflash2: the drafter at its pinned revision, verified against its checksum list
+    (models/flash-next/dflash2.sha256; Qwen4-35B-A3B: models/qwen4-35b-a3b/dflash2.sha256)."""
     if not (fn_family(a.model) and a.spec == "dflash2"):
         return
     runner = runner or sh
-    d, ck, lst = drafter_dir(a), dflash2_entry(table), repo / DFLASH2_LIST
+    d, ck, lst = drafter_dir(a), dflash2_entry(table, a.model), repo / dflash2_list(a.model)
     if checkpoint_missing(d, lst):
         hf = hf_tool(repo, env, runner)
         d.mkdir(parents=True, exist_ok=True)
@@ -1739,15 +1896,24 @@ def pull_drafter(repo: Path, a: Answers, env: dict[str, str], table: dict[str, A
     print(f"setup: DFlash2 drafter verified in {d}", flush=True)
 
 
+def dflash2_row_ids(model: str | None) -> list[str]:
+    """The rows the model's DFlash2 is offered on: serve.dflash2 on the Flash-Next family, serve.qwen4_dflash2 on Qwen4-35B-A3B
+    (the two 3090 rows the drafter's geometry is sized for)."""
+    reg = R.load_registry("flash-next")
+    if qwen4_model(model):
+        return [q["id"] for q in reg["profiles"] if (q.get("serve") or {}).get("qwen4_dflash2")]
+    return L.dflash2_rows(reg)
+
+
 def dflash2_qualified(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> bool:
-    """A Flash-Next-family layout whose every server row has a qualified DFlash2 geometry (serve.dflash2)."""
+    """A Flash-Next-family layout whose every server row has a qualified DFlash2 geometry (serve.dflash2; Qwen4: serve.qwen4_dflash2)."""
     if not fn_family(a.model):
         return False
     try:
         plans = serve_plan(a, inv, repo)
     except (S.CliError, R.ProfileError):
         return False
-    rows = set(L.dflash2_rows(R.load_registry("flash-next")))
+    rows = set(dflash2_row_ids(a.model))
     return bool(plans) and all(p.profile_id in rows for p in plans)
 
 
@@ -2245,7 +2411,7 @@ def hf_download(hf: Path, repo_id: str, revision: str, dest: Path, env: dict[str
 def pull_checkpoint(repo: Path, a: Answers, env: dict[str, str], revision: str | None, rehash: bool = False,
                     runner: Callable[..., int] = sh) -> None:
     """The FP8 checkpoint (downloaded or reused, verified); with --ple int6 then the pack and the overlay over both."""
-    if a.model in SETUP_WITHHELD:
+    if a.model in SETUP_WITHHELD and not local_qwen4_kind(a.base_dir(), a.model):
         raise SetupError(SETUP_WITHHELD[a.model], 2)
     ckpt_dir = a.base_dir()
     int6 = fn_family(a.model) and is_variant(a.ple_table)
@@ -2253,20 +2419,27 @@ def pull_checkpoint(repo: Path, a: Answers, env: dict[str, str], revision: str |
         raise SetupError(f"{a.model} with the {a.ple_table} PLE table: {int6_reason(a.model, repo)}; nothing downloaded")
     if int6 and PP.overlay_conflict(a.checkpoint_dir()):
         raise SetupError(f"{PP.overlay_conflict(a.checkpoint_dir())}; nothing downloaded. Choose another folder (--models-dir) or remove it.")
-    list_path = checksum_list(a.model, repo)
-    conflict = folder_conflict(ckpt_dir, a.model, repo)
+    kind = local_qwen4_kind(ckpt_dir, a.model, repo)
+    if kind:  # an upstream Qwen 4 folder, which no list names
+        if int6:
+            raise SetupError(f"--ple int6 is built from the release's Flash-Next checkpoint, not a Qwen 4 one ({ckpt_dir}); "
+                             "use --ple fp8 (the default)")
+        print(f"setup: {ckpt_dir}: {local_qwen4_note(ckpt_dir, kind)}", flush=True)
+        return
+    list_path = pack_checksum_list(a.model, repo, a.ple_table)
+    conflict = folder_conflict(ckpt_dir, a.model, repo, a.ple_table)
     if conflict:
         raise SetupError(f"{ckpt_dir} {conflict}; nothing downloaded there. Choose another folder (--models-dir) or remove it.")
     sums, _ = parse_checksums(list_path)
     if checkpoint_missing(ckpt_dir, list_path):
-        if pending_publication(a.model, repo, None):
-            raise SetupError(not_published_msg(a.model))
+        if pending_publication(a.model, repo, None, a.ple_table):
+            raise SetupError(not_published_msg(a.model, a.ple_table))
         if not revision:
             raise SetupError(f"{a.model} has no pinned revision (record it in release/download-sizes.json when its Hugging Face "
                              "repository is published); nothing downloaded")
         hf = hf_tool(repo, env, runner)
         ckpt_dir.mkdir(parents=True, exist_ok=True)
-        rc = hf_download(hf, hf_repo(a.model, repo), revision, ckpt_dir, env, runner)
+        rc = hf_download(hf, hf_repo(a.model, repo, a.ple_table), revision, ckpt_dir, env, runner)
         if rc != 0:
             raise SetupError(f"hf download failed (rc {rc}); run again: finished files stay, partial ones start over")
     ok, bad = verify_checkpoint(ckpt_dir, list_path, model=a.model, rehash=rehash)
@@ -2410,8 +2583,26 @@ def ask_questions(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Names
 
 def ple_store_reason(a: Answers) -> str | None:
     """Why setup does not offer NVMe for the table these answers read; None when it does. INT6 reads the pack, which
-    MERLIN_PLE_PACK_DIR can put on another disk, whether or not the overlay is built yet."""
+    MERLIN_PLE_PACK_DIR can put on another disk, whether or not the overlay is built yet. The Qwen 4 BF16 table is read
+    from its own pack folder, the checkpoint folder."""
     return PS.offer_reason(a.pack_dir() if is_variant(a.ple_table) else a.checkpoint_dir())
+
+
+def ple_disk_refusal(a: Answers, inv: pf.Inventory, repo: Path) -> str | None:
+    """The launcher's own refusal of this answers' PLE table on the disk store, or None. Setup keeps no text of its own for it
+    (the Qwen 4 BF16 table on NVMe is the launcher's rule): it builds the same plan the launcher builds, RAM store first (a
+    refusal there is not the store's), then the disk store."""
+    if not (qwen4_model(a.model) and a.ple_table == "bf16"):
+        return None
+    try:
+        serve_plan(replace(a, ple_store="ram"), inv, repo)
+    except (S.CliError, R.ProfileError, SetupError):
+        return None  # not the store's refusal
+    try:
+        serve_plan(replace(a, ple_store="disk"), inv, repo)
+    except (S.CliError, R.ProfileError, SetupError) as e:
+        return str(e).removesuffix(" Nothing started.")
+    return None
 
 
 def reconcile_ple_store(a: Answers, args: argparse.Namespace, ui: Asker) -> Answers:
@@ -2446,7 +2637,7 @@ def _ask_ple_store(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Name
     stays while the table still qualifies, else RAM. Enter means RAM."""
     if not fn_family(a.model) or args.ple_store is not None:
         return a
-    why = ple_store_reason(a)
+    why = ple_store_reason(a) or ple_disk_refusal(a, inv, repo)
     if why is not None:
         if a.ple_store == "disk" or not ui.yes:
             ui.say(f"  PLE store: RAM; {why}")
@@ -2467,25 +2658,71 @@ def _ask_ple_store(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Name
 
 
 def _ask_context(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespace, repo: Path) -> Answers:
-    if args.context is not None or ui.yes or not swarm_family(a.model):
+    if args.context is not None or ui.yes or not yarn_family(a.model):
         return a
     ui.section("Context", "(Enter = native; pool fit checked before download)")
+    plans: list[S.Plan] = []
     try:
         plans = serve_plan(replace(a, context=None), inv, repo)
         profile = plans[0].profile_id
     except (S.CliError, SetupError):
         profile = ""  # the normal pre-download report explains a layout refusal
+    if qwen4_model(a.model):
+        _say_qwen4_context(a, plans, ui)
+        return _read_context(a, ui)
     ui.say("  native: 262K (262,144), no YaRN")
     for size, factor in ((393216, 1.5), (524288, 2.0), (1048576, 4.0)):
         label = L.C.qualification(a.model, profile, a.spec or "mtp", factor)
         ui.say(f"  {size}: YaRN {factor:g}, {label}")
     ui.say("  1M needs a pool that fits it; current Flash-Next 4x3090 pins do not.")
+    return _read_context(a, ui)
+
+
+def _read_context(a: Answers, ui: Asker) -> Answers:
     value = ui.ask("Context (native, tokens, or binary k/m)", str(a.context) if a.context else "native")
     try:
         a.context = None if value == "native" else L.C.parse_size(value)
     except ValueError as e:
         raise SetupError(str(e), 2) from None
     return a
+
+
+def qwen4_served_length(plan: S.Plan) -> int:
+    """The context length the selected Qwen 4 row serves with no --context: its --max-model-len (1,048,576 where the row's pool
+    fits it, 262,144 on the others)."""
+    flags = L._flag_values(plan.vllm.args + plan.vllm.extra)
+    return int(L.C.vllm_size(flags["--max-model-len"]))
+
+
+def _say_qwen4_context(a: Answers, plans: list[S.Plan], ui: Asker) -> None:
+    """The Context menu of a Qwen 4 pack: native is the selected row's served length, nothing is YaRN (the model is 1M native;
+    nothing above 1,048,576 is offered), and each size is checked against the row's replay capacity (the registry's KV pool at
+    the resolved pin) the way the pre-download plan check does."""
+    plan = plans[0].vllm if plans and plans[0].vllm is not None else None
+    served = qwen4_served_length(plans[0]) if plan is not None else QWEN4_NATIVE_CONTEXT
+    if served == QWEN4_NATIVE_CONTEXT:
+        ui.say(f"  native: 1M ({served:,}), no YaRN; this row serves it")
+    else:
+        ui.say(f"  native: {served // 1024}K ({served:,}), no YaRN; this row serves it")
+        ui.say(f"  The model is 1M ({QWEN4_NATIVE_CONTEXT:,}) native: a longer size needs a pool that fits it")
+    pool = None
+    if plan is not None:
+        try:
+            pool = L.C.resolved_pool(plan, L._flag_values(plan.args + plan.extra))
+        except ValueError:
+            pool = None
+    for size in QWEN4_CONTEXT_SIZES:
+        if size == served:
+            continue
+        if pool is None:
+            fit = "pool fit checked before download"
+        elif size > pool:
+            fit = f"does not fit this row's pool (~{pool:,} tokens)"
+        else:
+            n = pool // size
+            fit = f"fits this row's pool (~{pool:,} tokens, {n} full-context session{'s' if n != 1 else ''})"
+        ui.say(f"  {size}: no YaRN, {fit}")
+    ui.say(f"  Nothing above {QWEN4_NATIVE_CONTEXT:,} is offered: no YaRN recipe has run on Qwen4-35B-A3B.")
 
 
 def _ask_spec(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespace, repo: Path) -> Answers:
@@ -2500,7 +2737,7 @@ def _ask_spec(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespace
     ui.section("Drafter", "(Enter = recommended)")
     for i, k in enumerate(S.SPEC_CHOICES, 1):
         first = f"  {i}) {k:<8} "
-        ui.para(DFLASH2_TITLES[k], first, " " * len(first))
+        ui.para((DFLASH2_TITLES_QWEN4 if qwen4_model(a.model) else DFLASH2_TITLES)[k], first, " " * len(first))
     a.spec = ui.ask("Drafter", a.spec or SPEC_DEFAULT, list(S.SPEC_CHOICES))
     return a
 
@@ -2568,10 +2805,10 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
     else:
         # The cache is qualified with MTP only: no hint to turn it on beside DFlash2.
         cache, cache_hint = "off", "" if a.spec == "dflash2" else "--kv-ram-cache 24g to keep evicted prefixes in RAM"
-    ple = "INT6 g32" if is_variant(a.ple_table) else "FP8"
+    ple = "INT6 g32" if is_variant(a.ple_table) else "BF16" if a.ple_table == "bf16" else "FP8"
     store = ("NVMe (experimental)", "--ple-store ram") if a.ple_store == "disk" else ("RAM", "--ple-store disk")
     return [("Drafter", spec, spec_hint), ("KV RAM cache", cache, cache_hint), *swarm_rows,
-            ("PLE table", ple, "--ple fp8 for the FP8 table" if is_variant(a.ple_table) else ""),
+            ("PLE table", ple, "--ple fp8 for the FP8 table" if is_variant(a.ple_table) or a.ple_table == "bf16" else ""),
             ("PLE store", *store)]
 
 
@@ -2614,7 +2851,8 @@ def _ask_model(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespac
         ui.para(f"why {rec}: {why}" if rec else f"no recommendation: {why}", " " * (iw + 3), code="2")
     else:
         ui.gap()
-        ui.row("Recommended", f"{rec} - {why}" if rec else f"none - {why}")
+        if args.model is None or args.model == rec:  # --model names another model: no advice for a model not installed
+            ui.row("Recommended", f"{rec} - {why}" if rec else f"none - {why}")
     if args.model is None:
         before = a.model
         a.model = ui.ask("Model", a.model or rec or "27b", CHOICES)
@@ -2810,7 +3048,10 @@ def ple_tier_problems(a: Answers, args: argparse.Namespace, repo: Path, table: d
         if why:
             out.append(Problem("FAIL", "ple", f"--ple int6: the INT6 g32 PLE table cannot be served here: {why}",
                                "--ple fp8 (the default; it also drops a saved int6)"))
-    qualified = L.dflash2_rows(R.load_registry("flash-next"))
+    if a.ple_table == "bf16" and not qwen4_model(a.model):
+        out.append(Problem("FAIL", "ple", f"--ple bf16 applies to the Qwen 4 pack only, not {a.model}",
+                           "--ple fp8 (the default; it also drops a saved bf16)"))
+    qualified = dflash2_row_ids(a.model)
     if a.spec == "dflash2" and not all(r in qualified for r in rows or []):
         out.append(Problem("FAIL", "spec", f"--spec dflash2: {', '.join(rows or [])} has no qualified DFlash2 geometry (its KV pin "
                            f"is the MTP one); DFlash2 rows: {', '.join(qualified)}", "--spec mtp (the default) on this hardware"))
@@ -2930,11 +3171,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     saved = read_json(merlin_dir / SETUP_JSON)
     a = merge_answers(saved, args, args.api_key or read_key(key_path))
     if args.pull_only and a.model == H.MODEL:
-        raise SetupError(
-            f"merlin pull does not fetch {H.MODEL}; ./setup.sh --model {H.MODEL} "
-            "--no-start downloads and verifies it (and installs the engine)",
-            2,
-        )
+        return hy4_pull_main(args, a, repo, ui)
     if args.pull_only:
         return pull_main(args, a, repo, table, ui)
     bad_host = bad_saved_host(saved, args)
@@ -2990,6 +3227,10 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     try:
         plans = serve_plan(a, inv, repo)
     except S.CliError as e:
+        refusal = ple_disk_refusal(a, inv, repo) if a.ple_store == "disk" else None
+        if refusal:  # the launcher's own refusal of the BF16 table on the disk store, said as what it is
+            report_problems([Problem("FAIL", "ple", refusal, "--ple-store ram (the default) with --ple bf16, or --ple fp8 with --ple-store disk")], ui)
+            return 3
         report_problems([Problem("FAIL", "layout", f"{a.model} with {layout_label(a)} does not fit this host: {e}",
                                  "--spec mtp (the default) on this hardware" if fn_family(a.model) and a.spec == "dflash2"
                                  else INK_HARDWARE if a.model == "inkling2-mini"
@@ -3016,7 +3257,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         if ram is not None and w.startswith("ram: "):
             continue
         more.append(Problem("WARN", *w.split(": ", 1)) if ": " in w else Problem("WARN", "serve", w))
-    conflict = folder_conflict(a.base_dir(), a.model, repo)
+    conflict = folder_conflict(a.base_dir(), a.model, repo, a.ple_table)
     if conflict:
         more.append(Problem("FAIL", "folder", f"{a.base_dir()} {conflict}; nothing is downloaded over another checkpoint",
                             "choose another folder (--models-dir, or --reconfigure) or remove that one"))
@@ -3050,9 +3291,9 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     if a.model == "inkling2-mini" and plans and ink_1m_note(plans[0].profile_id):
         notes.append(ink_1m_note(plans[0].profile_id))
     if fn_family(a.model) and a.spec == "dflash2":
-        where = S.dflash2_location(a.base_dir())[1]
-        notes.append(f"--spec dflash2: drafter {S.DFLASH2_REPO} -> {drafter_dir(a)} "
-                     f"({where}); {S.dflash2_why()}")
+        where = S.dflash2_location(a.base_dir(), model=a.model)[1]
+        notes.append(f"--spec dflash2: drafter {S.dflash2_repo(a.model)} -> {drafter_dir(a)} "
+                     f"({where}); {S.dflash2_why(model=a.model)}")
     if notes:
         ui.gap()
     for n in notes:
@@ -3103,8 +3344,9 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
 
     # Doctor, endpoint, start.
     ui.say("")
-    ui.say(ui.style(f"merlin doctor --model {FAMILY[a.model]}"))
-    S.main(["doctor", "--model", FAMILY[a.model]], out)
+    doctor = doctor_argv(a, plans)
+    ui.say(ui.style(f"merlin {' '.join(doctor)}"))
+    S.main(doctor, out)
     print_endpoint(a, ui, key_path)
     sys.stdout.flush()
     os.execvpe(serve_argv(a, repo)[0], serve_argv(a, repo), serve_env(a))
@@ -3134,7 +3376,8 @@ def hy4_flag_problem(args: argparse.Namespace) -> str | None:
         f"{', '.join(given)}: not for {H.MODEL}, whose row follows the card count "
         f"({H.supported_text()}) and is served as the profile has it; --models-dir, "
         "--host, --api-key, --port, --engram, --ple-store and --kv-ram-cache apply "
-        "(--swarm is refused while the Hy4 swarm caps are provisional)"
+        "(--swarm serves 16 sessions on the 4 x 3090 TP2 x PP2 row, untested; the TP4 and "
+        "8 x 3090 rows refuse it while their swarm caps are provisional)"
     )
 
 
@@ -3275,6 +3518,8 @@ def hy4_main(
         verified = H.marker_current(dest, hf_repo, hf_revision, engram)
     else:
         verified = H.marker_current(dest, engram=engram)
+    # a marker an earlier release wrote counts only when it stamped this release's list
+    verified = verified and H.marker_matches_list(dest, engram)
     commit = head_commit(repo, run)
     plan = DownloadPlan()
     engine_items(plan, a, repo, read_json(merlin_dir / STATE_JSON), commit, table)
@@ -3341,7 +3586,7 @@ def hy4_main(
     failed = report_problems(problems, ui)
     ui.gap()
     ui.say(render_plan(plan, args.dry_run, ui.color, ui.width).rstrip("\n"))
-    ui.section("Serve", "(launch.py --profile: merlin serve does not list hy4flash)")
+    ui.section("Serve", "(launch.py --profile; merlin serve hy4flash starts the same row)")
     for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram, store), ui.width):
         ui.say(line)
     notes: list[str] = []
@@ -3439,6 +3684,57 @@ def hy4_main(
     return 0  # pragma: no cover
 
 
+def hy4_pull_main(args: argparse.Namespace, a: Answers, repo: Path, ui: Asker) -> int:
+    """``merlin pull hy4flash [--models-dir D] [--engram fp8|bf16] [--rehash] [--dry-run]``: the verified Hy4 Flash pack
+    only (hy4_setup.pull: every LFS file against the sha256 and size the hub states, the revision pinned in
+    hy4_setup). No GPU, host-RAM or engine check and no serving choice; ./setup.sh --model hy4flash adds those."""
+    bad = hy4_flag_problem(args)
+    if bad:
+        raise SetupError(bad, 2)
+    engram = getattr(args, "engram", None) or H.ENGRAM_DEFAULT
+    hf_repo, hf_revision = H.hub_source(engram)
+    dest = a.base_dir()
+    ui.say(ui.style(f"Merlin {release_version(repo)} pull") + f": {H.MODEL} ({engram.upper()} Engram pack) -> {dest}")
+    conflict = H.folder_conflict(dest)
+    if conflict:
+        report_problems([Problem("FAIL", "folder", f"{dest} {conflict}; nothing is downloaded over another checkpoint",
+                                 "choose another folder (--models-dir)")], ui)
+        return 1
+    if hf_repo is None:
+        report_problems([Problem("FAIL", "checkpoint", f"the Hy4 Flash {engram.upper()} Engram pack is not published yet: "
+                                 "this release names no repository to download it from",
+                                 "a release that names the pack's repository")], ui)
+        return 1
+    verified = H.marker_current(dest, hf_repo, hf_revision, engram) and H.marker_matches_list(dest, engram)
+    remaining = 0 if verified else max(0, H.pack_bytes(engram) - H.present_bytes(dest))
+    plan = DownloadPlan()
+    src = f"hub {hf_repo} --revision {hf_revision} -> {dest}" if hf_revision else f"hub {hf_repo} (no pinned revision) -> {dest}"
+    plan.items.append(Download(f"checkpoint {H.MODEL}", src if not verified else str(dest), remaining, "models",
+                               "present and verified" if verified else
+                               "every LFS file checked against the sha256 and size the hub states; a shard without them is refused"))
+    if remaining:
+        plan.disk.append(DiskNeed(dest, remaining, f"the rest of the {H.MODEL} checkpoint"))
+    failed = report_problems(disk_problems(plan), ui)
+    ui.gap()
+    ui.say(render_plan(plan, args.dry_run, ui.color, ui.width).rstrip("\n"))
+    if failed:
+        return 1
+    if args.dry_run:
+        ui.gap()
+        ui.say("Dry run: nothing downloaded.")
+        return 0
+    if not ui.yes and plan.pending() and ui.ask("Proceed with the download above? (y/n)", "y", ["y", "n", "yes", "no"]) in ("n", "no"):
+        ui.say("pull: stopped; nothing downloaded.")
+        return 1
+    try:
+        H.pull(dest, hf_repo, hf_revision, rehash=args.rehash, say=ui.say, engram=engram)
+    except (H.HubError, OSError) as e:
+        raise SetupError(f"{H.MODEL} download: {e}; finished files stay, merlin pull {H.MODEL} again resumes", 1) from None
+    ui.gap()
+    ui.say("Done.")
+    return 0
+
+
 def pull_main(args: argparse.Namespace, a: Answers, repo: Path, table: dict[str, Any], ui: Asker) -> int:
     """``merlin pull <model> [--models-dir D] [--spec dflash2]``: the checkpoint and requested drafter. No GPU,
     driver or compiler check, no serving choice; the folder is this model's unless --models-dir names another."""
@@ -3446,7 +3742,7 @@ def pull_main(args: argparse.Namespace, a: Answers, repo: Path, table: dict[str,
         raise SetupError("merlin pull needs a model name", 2)
     ckpt_dir = a.checkpoint_dir()
     ui.say(ui.style(f"Merlin {release_version(repo)} pull") + f": {a.model} -> {ckpt_dir}")
-    conflict = folder_conflict(a.base_dir(), a.model, repo)
+    conflict = folder_conflict(a.base_dir(), a.model, repo, a.ple_table)
     if conflict:
         report_problems([Problem("FAIL", "folder", f"{a.base_dir()} {conflict}",
                                  "choose another folder (--models-dir) or remove that one")], ui)

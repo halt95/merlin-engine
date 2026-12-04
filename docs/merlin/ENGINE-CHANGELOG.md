@@ -1,5 +1,27 @@
 # Changelog
 
+## Merlin 3.0.2.4
+
+The engine-side subset; the full 3.0.2.4 list is in the [main changelog](../CHANGELOG.md#merlin-3024).
+The engine stays on vLLM 0.33.0. Two native files changed (`csrc/merlin/topk/topk.cu` and `csrc/cpu/spec_decode_utils.cpp`, plus a `setup.py` package_data line), so the 3.0.2.3 wheel cannot be used with this release.
+
+The wheel is `vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl` (231,564,610 bytes, sha256
+`e33c7366d9725531d4e34c17923281b89eb9642a5d04c76d6413412bf50416b6`); release tag `merlin-v3.0.2.4`.
+
+- **Qwen4-35B-A3B:** the official Qwen 4 names (`qwen4`, `qwen4_moe`) load on the Flash-Next family: config classes, `qwen4_exp` registry
+  entries, qwen4 reasoning and tool parsers, a Qwen 4 chat template for checkpoints that ship none, a dense Qwen4Exp FFN path
+  (`VLLM_QWEN4EXP_DENSE_FFN`), the FP8 or BF16 n-gram (PLE) table (`PLE_TABLE=bf16`), the checkpoint's own FP8 KV scales, and a launcher
+  refusal of tensor parallel above 2. 60 rows `fn-qwen4-35b-*`; the four- and two-RTX-3090 rows are tested. DFlash2 is an opt-in on the two tested Qwen4 rows (`--spec dflash2`, +26.7 % decode on two RTX 3090 in one run), and `--swarm` is accepted on the two four-card 3090 rows (tested (one run on 4 x RTX 3090: 24 seats for 12 rounds plus a concurrent 1M-token session, 1,724 requests, 0 failures, GPU memory floor at least 1.3 GiB) on the P2P row, untested ⚫ (expected to work; the same swarm settings passed on the P2P quad row) on the no-P2P row).
+- **Top-k base alignment (native):** the persistent top-k vector-width choice on views with shifted bases is fixed; the dead
+  `MERLIN_FULL_K`, `MERLIN_TIE_DET` and `MERLIN_TIE_RECENT` exports are gone; a soft host budget applies to prompt scores.
+- **Eagle prepare kernel (native, upstream vLLM PR 60898 ported):** `token_indices_to_sample` is clamped to the request's first query row
+  (CPU path and Triton); defensive, no served-path change on Flash-Next or the 27B.
+- **Hy4 Flash:** RoPE cos/sin computed on the fly on the quad and octo rows (bitwise the same tokens, 72-82 MiB per card freed); sparse MLA
+  decode clamp under DCP, a RoPE cache, fused residual and shared-expert paths and the long-prefill workspace on the quad row; a single-push,
+  double-buffered DCP-IPC combine (A5, no knob; on in every row with `MERLIN_HY4_DCP_IPC=1`); the KV host-tier admission fix (16 seats proven on the quad row, 24 untested).
+- **Inkling 2 Mini:** the host KV tier keeps `sconv_tail` and the ring block tables on (the 262K pool stays 1,052,074 tokens), the draft RoPE
+  rows are computed per step, the two multi-card rows serve the native 1,048,576-token context by default, and the one-card row pins 3,719,036,928 B of KV (164,666 tokens).
+
 ## Merlin 3.0.2.3
 
 The engine-side subset; the full 3.0.2.3 list is in the [main changelog](../CHANGELOG.md#merlin-3023).

@@ -1,4 +1,4 @@
-# Swift1.5-Huihui · Merlin 3.0.2.3
+# Swift1.5-Huihui · Merlin 3.0.2.4
 
 The launcher serves Froggeric's fixed Qwen3.8 template,
 [`froggeric-qwen-v22.5.jinja`](../qwen38-27b/templates/froggeric-qwen-v22.5.jinja), the same template as the
@@ -18,6 +18,8 @@ The canonical [serve.sh](serve.sh) is generated from `tools/merlin/profiles/flas
 Huihui has its own [3.0.2.1 bench card](benchmarks/2026-11-12/BENCH-CARD.md), [3.0.2 bench card](benchmarks/2026-11-05/BENCH-CARD.md) and [3.0.1 bench card](benchmarks/2026-11-02/BENCH-CARD.md) (all below) and its own [3.0.0 bench card](benchmarks/2026-10-20/BENCH-CARD.md) (2026-10-20: decode, prefill, residency, 8 MP image, 2-agent, GSM8K-200 and needles, the needle panel from a 2026-10-17 pre-release build; its 8 agents were re-run on the released install, 2026-10-21); the remaining heavy results are **inherited from Swift**. Swift at 8 MP (8,388,608 pixels per image) on 4× RTX 3090 / 0.32 measured **stage-0 minimum free memory 902 MiB** on 2026-10-15. Huihui's generated launcher independently passed the 2026-10-16 8 MP check with 902 MiB minimum free; broader heavy results remain inherited from Swift. See [Swift's qualification status](../swift1.5/README.md#qualification-status).
 
 The 924,993-token KV pool was measured on this generated launcher (2026-10-16). Earlier quality and speed numbers are recorded in the [2026-10-12 bench card](benchmarks/2026-10-12/Huihui-BENCH-CARD.md); those vLLM 0.30 results do not qualify Merlin 3.0.0.
+
+Merlin 3.0.2.4 did not re-measure this lane: every cell below is the 3.0.2.1 figure or older. The four-card rows take the Flash-Next quad row's draft-head words and restore points in 3.0.2.4 (see the [CHANGELOG](CHANGELOG.md)); they were measured on Flash-Next only and have not been run on this checkpoint.
 
 ## Merlin 3.0.2.1 bench card (2026-11-12), current figures
 

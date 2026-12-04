@@ -159,7 +159,7 @@ class Qwen4ExpNGramEmbeddingPull(PleOffloadLayer, Qwen4ExpNGramEmbedding):
         """The table's files, checked now so that a bad one fails at boot."""
         from vllm.model_executor.models.utils import extract_layer_index
 
-        from .ple_file_table import PleFileTable, fp8_parts, int6_parts
+        from .ple_file_table import PleFileTable, bf16_parts, fp8_parts, int6_parts
 
         vllm_config = get_current_vllm_config()
         if str(vllm_config.load_config.load_format) == "dummy":
@@ -173,10 +173,18 @@ class Qwen4ExpNGramEmbeddingPull(PleOffloadLayer, Qwen4ExpNGramEmbedding):
             parts = fp8_parts(embedding.weight.shape[1])
         elif isinstance(method, Qwen4ExpPLEInt6G32EmbeddingMethod):
             parts = int6_parts()
+        elif (
+            type(method) is Qwen4ExpPLEUnquantizedEmbeddingMethod
+            and embedding.weight.dtype == torch.bfloat16
+        ):
+            # The BF16 table: rows are the
+            # stored bytes (the RAM path's bf16 -> bf16 copy is exact), no scale
+            parts = bf16_parts(embedding.weight.shape[1])
         else:
             raise RuntimeError(
-                "--ple-store disk serves the FP8 and INT6 g32 tables only, not "
-                f"{type(method).__name__}; use --ple-store ram"
+                "--ple-store disk serves the FP8, INT6 g32 and BF16 tables only, "
+                f"not {type(method).__name__} with {embedding.weight.dtype} rows; "
+                "use --ple-store ram"
             )
         table = PleFileTable(
             vllm_config.model_config.model,

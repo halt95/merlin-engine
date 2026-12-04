@@ -79,6 +79,9 @@ def attach(model, raw, *, pin_and_view=None):
         del old
         if pin_and_view is None:
             torch.cuda.empty_cache()
+            from vllm.merlin import pinned_uva
+
+            pinned_uva.trim_host_heap()
         logger.info(
             "Inkling host experts: layers=%s placed=%d GPU_bytes_freed=%d",
             list(layers), placed, freed,

@@ -70,6 +70,10 @@ class UVAOffloader(BaseOffloader):
             for module in modules_generator
         ]
         if self.cpu_offload_bytes > 0:
+            # Return freed host staging arenas
+            from vllm.merlin import pinned_uva
+
+            pinned_uva.trim_host_heap()
             logger.info(
                 "Total CPU offloaded parameters: %s",
                 format_gib(self.cpu_offload_bytes),
@@ -116,9 +120,17 @@ class UVAOffloader(BaseOffloader):
                 if not should_offload:
                     continue
 
-            cpu_data = p.data.to(device="cpu")
-            if self.pin_memory:
-                cpu_data = cpu_data.pin_memory()
+            # Exact cudaHostAllocMapped UVA copy
+            from vllm.merlin import pinned_uva
+
+            if self.pin_memory and self.uva_offloading and pinned_uva.exact_enabled():
+                cpu_data = pinned_uva.copy_to_pinned_host(
+                    p.data, layout=pinned_uva.LAYOUT_PIN_MEMORY, pin_memory=True
+                )
+            else:
+                cpu_data = p.data.to(device="cpu")
+                if self.pin_memory:
+                    cpu_data = cpu_data.pin_memory()
 
             if not self.uva_offloading:
                 p.data = cpu_data

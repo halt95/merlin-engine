@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import launch as L
+import ple_pack as PP
 import ple_store as PS
 import preflight as pf
 import registry as R
@@ -101,7 +102,7 @@ def registry() -> dict[str, Any]:
 
 # The row setup starts for each card count, named
 # explicitly: two rows share 4 cards (the TP4 DIAG row is launch.py --profile only)
-INSTALLER_ROWS = {4: "hy4flash-quad-3090", 8: "hy4flash-octo-3090"}
+INSTALLER_ROWS = R.HY4_INSTALLER_ROWS
 
 
 def rows(reg: dict[str, Any] | None = None) -> dict[int, dict[str, Any]]:
@@ -123,7 +124,7 @@ def rows(reg: dict[str, Any] | None = None) -> dict[int, dict[str, Any]]:
 
 
 def installer_profiles(reg: dict[str, Any]) -> list[dict[str, Any]]:
-    automatic = [p for p in reg["profiles"] if R.auto_selectable(p)]
+    automatic = [p for p in reg["profiles"] if R.auto_selectable(p) and not R.named_only(p)]
     return list(rows(reg).values()) + automatic
 
 
@@ -838,10 +839,25 @@ def marker_current(
 
 def folder_conflict(dest: Path) -> str | None:
     """Why ``dest`` must not receive the pack: it holds another model's verified
-    checkpoint."""
+    checkpoint, an INT6 overlay, or a checkpoint of another family that Merlin never verified (a config.json that is not
+    a Hy4 Flash one). None when the folder is empty, missing, or a Hy4 Flash pack (listed config.json or a Hy4 config)."""
     m = read_marker(dest)
     if m and m.get("model") and m["model"] != MODEL:
         return f"holds a verified {m['model']} checkpoint"
+    if (dest / PP.OVERLAY_MARKER).is_file():
+        return "holds an INT6 overlay (links over another folder), not a checkpoint"
+    cfg = dest / "config.json"
+    if cfg.is_file():
+        if list_engram(dest) is not None:
+            return None
+        try:
+            c = json.loads(cfg.read_text(encoding="utf-8"))
+            names = {str(c.get("model_type", "")), *(c.get("architectures") or [])}
+        except (OSError, ValueError, AttributeError, TypeError):
+            names = set()
+        if any(str(n).lower() == "hy_v4_flash" or str(n).lower().startswith("hyv4flash") for n in names):
+            return None  # a Hy4 Flash config of another revision or edited: pull repairs it against the list
+        return "holds a checkpoint that is not a Hy4 Flash pack (its config.json is neither the FP8 nor the BF16 pack's)"
     return None
 
 
@@ -860,6 +876,112 @@ def present_bytes(dest: Path) -> int:
     return total
 
 
+# The per-pack checksum lists merlin verify / pull check against (no hub, no marker
+# needed): models/hy4flash/checkpoint.sha256 is the FP8 Engram pack at HF_REVISION, checkpoint-bf16.sha256 the BF16 one
+# at HF_REVISION_BF16. Each lists every file but the model card and .gitattributes ('<sha256>  <file>', the header
+# names the revision), so a card edit never fails a verify.
+CHECKSUM_LISTS = {"fp8": "checkpoint.sha256", "bf16": "checkpoint-bf16.sha256"}
+
+
+def checksum_list(engram: str = ENGRAM_DEFAULT, repo: Path | None = None) -> Path:
+    return Path(repo or R.REPO_ROOT) / "models" / MODEL / CHECKSUM_LISTS[engram]
+
+
+def list_sums(engram: str = ENGRAM_DEFAULT, repo: Path | None = None) -> tuple[dict[str, str], str | None]:
+    """({file: sha256}, the revision the list's header names) of the ``engram`` pack's list."""
+    import setup_cli
+
+    lst = checksum_list(engram, repo)
+    problem = setup_cli.checksum_list_problem(lst) if lst.is_file() else f"{lst} is missing from this release"
+    if problem:
+        raise L.LaunchError(f"Hy4 Flash {engram.upper()} pack cannot be verified: {problem}", 1)
+    return setup_cli.parse_checksums(lst)
+
+
+def marker_matches_list(
+    dest: Path, engram: str = ENGRAM_DEFAULT, manifest: dict[str, str] | None = None
+) -> bool:
+    """The folder's marker stamped every file of the selected release's checksum list
+    (``manifest``, default the ``engram`` list) at the listed sha256. marker_current
+    checks size and mtime only, so a marker an earlier release wrote can be current and
+    still name another digest."""
+    if manifest is None:
+        try:
+            manifest = list_sums(engram)[0]
+        except L.LaunchError:
+            return False
+    files = (read_marker(dest) or {}).get("files") or {}
+    return all((files.get(n) or {}).get("sha256") == s for n, s in manifest.items())
+
+
+def list_engram(dest: Path, repo: Path | None = None) -> str | None:
+    """Which pack's list ``dest``'s config.json belongs to (the two packs differ in config.json): None when it matches
+    neither."""
+    try:
+        digest = sha256_of(dest / "config.json")
+    except OSError:
+        return None
+    for engram in ENGRAMS:
+        try:
+            if list_sums(engram, repo)[0].get("config.json") == digest:
+                return engram
+        except L.LaunchError:
+            continue
+    return None
+
+
+def verify_pack(
+    dest: Path,
+    engram: str | None = None,
+    say: Callable[[str], None] = print,
+    repo: Path | None = None,
+) -> tuple[str, dict[str, Any], list[str]]:
+    """Hash every file the pack's list names in ``dest`` (always, never trusting a marker); (engram, marker, problems).
+    ``engram`` None = the pack whose config.json ``dest`` holds. On success the hy4-format verified marker is written
+    (the one ``pull`` writes), pinned to the hub revision the list's header names; on any problem the marker is removed."""
+    if engram is None:
+        engram = list_engram(dest, repo)
+        if engram is None:
+            raise L.LaunchError(
+                f"{dest}: config.json is neither the FP8 nor the BF16 Engram pack's (models/{MODEL}/"
+                f"{' / '.join(CHECKSUM_LISTS.values())}); pass --engram fp8|bf16 to hash it against one anyway", 1)
+    sums, rev = list_sums(engram, repo)
+    hub_repo, hub_rev = hub_source(engram)
+    if rev is not None and hub_rev is not None and rev != hub_rev:
+        raise L.LaunchError(f"models/{MODEL}/{CHECKSUM_LISTS[engram]} is for revision {rev[:10]} but setup pins "
+                            f"{hub_rev[:10]}: the list and the pin disagree", 1)
+    bad: list[str] = []
+    files: dict[str, Any] = {}
+    for i, (name, want) in enumerate(sorted(sums.items()), 1):
+        p = dest / name
+        if not safe_name(name) or not p.is_file():
+            bad.append(f"{name}: missing")
+            continue
+        before = p.stat()
+        say(f"  hashing {i}/{len(sums)} {name} ({before.st_size / (1 << 30):.2f} GiB)")
+        if sha256_of(p) != want:
+            bad.append(f"{name}: sha256 differs")
+            continue
+        after = p.stat()
+        if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            bad.append(f"{name}: changed while it was being verified")
+            continue
+        files[name] = {"sha256": want, "size": before.st_size, "mtime_ns": before.st_mtime_ns, "lfs": is_shard(name)}
+    marker: dict[str, Any] = {}
+    if bad:
+        marker_path(dest).unlink(missing_ok=True)
+        return engram, marker, bad
+    marker = {"model": MODEL, "repo": hub_repo, "revision": rev or hub_rev, "engram": engram,
+              "verified_at": int(time.time()), "files": files}
+    tmp = marker_path(dest).with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(marker, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, marker_path(dest))
+    except OSError as e:
+        say(f"  {dest}: verified, but {L.VERIFIED_MARKER} cannot be written there ({e.strerror}); later checks will rehash")
+    return engram, marker, bad
+
+
 def pull(
     dest: Path,
     repo: str,
@@ -870,41 +992,69 @@ def pull(
     head: Callable[[str], Any] = head_noredirect,
     fetch: Callable[[str, Path, Remote], str] | None = None,
     engram: str = ENGRAM_DEFAULT,
+    manifest: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Download and verify the ``engram`` pack into ``dest``; writes the verified marker
     last. A current marker is trusted (no network) unless ``rehash``, which hashes every
-    file against its recorded sha256 again."""
+    file against its recorded sha256 again. Every file the pack's checksum list
+    (``manifest``, default the ``engram`` list) names is compared with it before a local
+    copy is reused and before it is stamped; files the list does not name (the model card)
+    are neither fetched nor stamped, and a listed file the hub lacks refuses the pull."""
     base = base or hub_base()
+    if manifest is None:
+        manifest = list_sums(engram)[0]
     if marker_current(dest, repo, revision, engram) and not rehash:
-        say(f"  {dest}: verified earlier ({L.VERIFIED_MARKER}); nothing to download")
-        return read_marker(dest) or {}
-    if rehash and marker_current(dest, repo, revision, engram):
         m = read_marker(dest) or {}
+        # an earlier marker is trusted only when it stamped every file of this
+        # release's checksum list at the listed sha256
+        files = m.get("files") or {}
+        if all((files.get(n) or {}).get("sha256") == s for n, s in manifest.items()):
+            say(f"  {dest}: verified earlier ({L.VERIFIED_MARKER}); nothing to download")
+            return m
+        say(f"  {dest}: the earlier marker does not match this release's checksum list; verifying again")
+    if rehash and marker_current(dest, repo, revision, engram):
+        # --rehash judges every listed file against the release's checksum list,
+        # never against the marker's own record
         bad = [
             n
-            for n, rec in m["files"].items()
-            if sha256_of(dest / n) != rec.get("sha256")
+            for n, want in manifest.items()
+            if not (dest / n).is_file() or sha256_of(dest / n) != want
         ]
-        if not bad:
+        m = read_marker(dest) or {}
+        files = m.get("files") or {}
+        if not bad and all((files.get(n) or {}).get("sha256") == s for n, s in manifest.items()):
             say(f"  {dest}: every file hashed again and matches")
             return m
         say(f"  {len(bad)} file(s) no longer match; fetching them again")
     fetch = fetch or (lambda url, dst, want: download_file(url, dst, want, say))
     names = list_files(base, repo, revision)
+    absent = sorted(n for n in manifest if n not in names)
+    if absent:
+        raise HubError(
+            f"{repo}: the hub lacks {len(absent)} file(s) the pack's checksum list names "
+            f"({absent[0]}); nothing downloaded"
+        )
     remotes = [
-        lfs_meta(base, repo, revision, n, head) for n in names
+        lfs_meta(base, repo, revision, n, head) for n in names if n in manifest
     ]  # every refusal before the first byte
+    for r in remotes:
+        if r.sha256 is not None and r.sha256 != manifest[r.name]:
+            raise HubError(
+                f"{r.name}: the hub's sha256 is not the one in models/{MODEL}/"
+                f"{CHECKSUM_LISTS[engram]}; nothing downloaded"
+            )
     files: dict[str, Any] = {}
     marker_path(dest).unlink(missing_ok=True)
     for i, r in enumerate(remotes, 1):
         dst = dest / r.name
+        want = manifest[r.name]
         digest = None
-        if dst.is_file() and r.size is not None and dst.stat().st_size == r.size:
+        if dst.is_file() and (r.size is None or dst.stat().st_size == r.size):
             digest = sha256_of(dst)
-            if r.sha256 is not None and digest != r.sha256:
+            if digest != want or (r.sha256 is not None and digest != r.sha256):
                 say(
-                    f"  {r.name}: present but its sha256 differs from the hub's; "
-                    "fetching it again"
+                    f"  {r.name}: present but its sha256 differs from the pack's "
+                    "checksum list; fetching it again"
                 )
                 dst.unlink()
                 digest = None
@@ -914,6 +1064,12 @@ def pull(
                 + (f" ({r.size} bytes)" if r.size is not None else "")
             )
             digest = fetch(resolve_url(base, repo, revision, r.name), dst, r)
+            if digest != want:
+                dst.unlink(missing_ok=True)
+                raise HubError(
+                    f"{r.name}: sha256 {digest} is not the pack's checksum list's "
+                    f"{want}; not kept"
+                )
         st = dst.stat()
         files[r.name] = {
             "sha256": digest,

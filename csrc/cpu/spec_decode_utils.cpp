@@ -30,6 +30,10 @@ void eagle_prepare_inputs_padded_kernel_impl(
 
     int32_t q_last_tok_idx = query_loc_ptr[req_idx + 1] - 1;
     int32_t index_to_sample = q_last_tok_idx - num_rejected;
+    // Port of vllm#60898: clamp to this request's
+    // first query row so a query without the bonus row (or a discarded request
+    // with drafts) cannot underflow into the previous request's rows.
+    index_to_sample = std::max(index_to_sample, query_loc_ptr[req_idx]);
 
     indices_out_ptr[req_idx] = index_to_sample;
     rejected_out_ptr[req_idx] = num_rejected;

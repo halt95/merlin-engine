@@ -12,10 +12,11 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.merlin.hy4_kernels import (
     DECODE_MAX_ROWS,
-    reserve_sparse_workspace,
     reserve_sparse_output,
+    reserve_sparse_workspace,
     sparse_mla,
     sparse_mla_decode,
+    sparse_split_32_enabled,
 )
 from vllm.merlin.hy4_kvshard import Hy4ReplicatedKVImplMixin
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -72,6 +73,15 @@ class Hy4TritonMetadataBuilder(SparseMLACommonMetadataBuilder):
         self.topk_tokens = layer.topk_buffer_width
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+        # Cache knob once at init so decode/spec
+        # steps under DCP2 avoid per-step imports and env reads.
+        from vllm.merlin.hy4_prefill_attn import (
+            DSA_DENSE_MIN_ROWS,
+            prefill_attn_enabled,
+        )
+
+        self._prefill_attn = prefill_attn_enabled()
+        self._prefill_min_query_len = DSA_DENSE_MIN_ROWS
 
     def update_draft_decode_metadata(self, metadata):
         count = metadata.num_decode_tokens
@@ -79,6 +89,30 @@ class Hy4TritonMetadataBuilder(SparseMLACommonMetadataBuilder):
             compute_token_to_req_indices(
                 metadata.query_start_loc, metadata.req_id_per_token, count, count
             )
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        # Carry host-side prefill spans when the
+        # opt-in prefill attention path is enabled and a request can meet the
+        # fast-path row floor (avoids metadata D2H sync in forward; the DSA
+        # union path still reads per-block counts under gpu_sync_allowed();
+        # off leaves metadata untouched).
+        meta = super().build(
+            common_prefix_len, common_attn_metadata, fast_build=fast_build
+        )
+        if (
+            getattr(self, "_prefill_attn", False)
+            and meta.num_prefills > 0
+            and getattr(meta, "max_query_len", 0)
+            >= getattr(self, "_prefill_min_query_len", 32)
+        ):
+            qsl_cpu = getattr(common_attn_metadata, "query_start_loc_cpu", None)
+            seq_cpu = getattr(
+                common_attn_metadata, "seq_lens_cpu_upper_bound", None
+            )
+            if qsl_cpu is not None and seq_cpu is not None:
+                meta._hy4_prefill_qsl_cpu = qsl_cpu[: meta.num_reqs + 1].clone()
+                meta._hy4_prefill_seq_cpu = seq_cpu[: meta.num_reqs].clone()
+        return meta
 
 
 class Hy4TritonSparseBackend(AttentionBackend):
@@ -213,14 +247,18 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
         self.sinks = sinks
         self.masked_mha_available = False
         # The split partials of the largest call
-        # this layer serves (a full chunk; fewer than 32 rows split 8 ways), reserved
+        # this layer serves (a full chunk; decode rows split 8 ways), reserved
         # here so they are resident before the KV pin is allocated
+        # Resolve once per backend instance so
+        # boot reservation and forward split dispatch always use the same value.
+        self._split_32 = sparse_split_32_enabled()
         self._use_reserved_output = False
         if torch.cuda.is_available():
             chunk = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+            split_rows = (32 if self._split_32 else 31) * 8
             reserve_sparse_workspace(
                 torch.device("cuda", torch.cuda.current_device()),
-                max(int(chunk), 31 * 8), heads * self.dcp_world_size,
+                max(int(chunk), split_rows), heads * self.dcp_world_size,
             )
             # A tier-on run ran out of memory on this 32 MiB output, not the
             # split partials.
@@ -236,6 +274,15 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
                     rows, heads * self.dcp_world_size,
                     get_current_vllm_config().model_config.dtype,
                 )
+        # Opt-in unique-KV SWA & union-block DSA prefill.
+        self.sliding_window = kwargs.get("sliding_window")
+        from vllm.merlin.hy4_prefill_attn import (
+            DSA_DENSE_MIN_ROWS,
+            prefill_attn_enabled,
+        )
+
+        self._prefill_attn = prefill_attn_enabled()
+        self._prefill_min_query_len = DSA_DENSE_MIN_ROWS
 
     def _forward_mqa_kernel(
         self,
@@ -251,7 +298,9 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
         if isinstance(q, tuple):
             q = torch.cat(q, dim=-1)
         rows, _ = flat_kv_row_view(kv_cache, block_size)
-        # SWA can have leading -1 holes. valid_counts is not a prefix length.
+        # Replicated SWA can have leading -1 holes, so lengths stays None there.
+        # Under DCP, triton_filter_and_convert_dcp_index compacts valid slots to
+        # [0, valid_counts) (sparse_utils.py), so valid_counts is a prefix length.
         # Opt-in decode path (same contract)
         if is_decode and _SPARSE_DECODE and q.shape[0] <= DECODE_MAX_ROWS:
             output, lse = sparse_mla_decode(
@@ -260,11 +309,35 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
                 use_reserved_output=self._use_reserved_output,
             )
             return output, lse if self.need_to_return_lse_for_decode else None
-        output, lse = sparse_mla(
-            q, rows, topk_indices, self.scale, sinks=self.sinks,
-            use_reserved_output=self._use_reserved_output,
-        )
+        sparse_kwargs = {
+            "sinks": self.sinks,
+            "use_reserved_output": self._use_reserved_output,
+        }
+        if valid_counts is not None and getattr(self, "dcp_world_size", 1) > 1:
+            sparse_kwargs["lengths"] = valid_counts
+        if hasattr(self, "_split_32"):
+            sparse_kwargs["split_32"] = self._split_32
+        output, lse = sparse_mla(q, rows, topk_indices, self.scale, **sparse_kwargs)
         return output, lse if self.need_to_return_lse_for_decode else None
+
+
+    def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
+        if (
+            getattr(self, "_prefill_attn", False)
+            and attn_metadata.num_prefills > 0
+            and getattr(attn_metadata, "max_query_len", 0)
+            >= getattr(self, "_prefill_min_query_len", 32)
+            and kv_c_and_k_pe_cache.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from vllm.merlin.hy4_prefill_attn import prefill_forward_mqa
+
+            handled = prefill_forward_mqa(
+                self, q, kv_c_and_k_pe_cache, attn_metadata
+            )
+            if handled is not None:
+                return handled
+        return super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
 
 
 class Hy4TritonSWAImpl(Hy4ReplicatedKVImplMixin, Hy4TritonSparseImpl):

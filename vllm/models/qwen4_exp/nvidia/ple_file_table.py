@@ -22,10 +22,14 @@ Why it has this shape:
   and one burst costs one slow serial step.
 * **More tasks than files when cold.** A task per file caps the pool at ten threads.
 * **Thread count is not capped by CPU affinity.** These threads wait on the device.
-* **Warm-up: read through a separate fd, then populate the map.** The map is
-  ``MADV_RANDOM``, which makes populate read one page at a time; once the fd read has
-  filled the cache, populate does no IO and saves the minor fault that every first
-  touch would otherwise take on the serving path.
+* **Warm-up: read through separate fds, then populate the map.** By default (the
+  base warm) one reader runs after READY. With MERLIN_PLE_WARM_THREADS >= 1 a bounded
+  reader (N threads) runs and is joined before READY. The map is ``MADV_RANDOM``, which makes populate read one
+  page at a time; once the ``preadv`` pass has filled the cache, populate does no IO
+  and saves the minor fault that every first touch would otherwise take on the serving
+  path. Warm-up is all or nothing: it reads only when the page cache can
+  hold the whole table (the larger of the logical table and the spans it will read),
+  otherwise it skips; there is no partial warm.
 
 Failure: a file truncated after boot raises SIGBUS and kills this process. The GPU
 worker's watchdog (``gpu_worker._start_ple_offload_watchdog``) notices at once and
@@ -53,7 +57,7 @@ import sys
 import threading
 import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -85,7 +89,17 @@ RESIDENCY_SAMPLES = 1024
 #: Warm only if the cache can hold the table with this much to spare.
 WARM_HEADROOM_BYTES = 4 << 30
 WARM_READ_BYTES = 16 << 20
+#: Span chunk size for bounded parallel preadv work distribution.
+WARM_CHUNK_BYTES = 64 << 20
 WARM_POPULATE_BYTES = 1 << 30
+#: The serial warm reader says how far it is this often (seconds).
+WARM_NOTE_INTERVAL_S = 10.0
+#: MERLIN_PLE_WARM_THREADS unset or 0: the base warm (one reader, started after READY, base skip rule).
+WARM_THREADS_OFF = 0
+#: Worker count when a caller asks for the bounded reader without a count, and the hard upper bound.
+WARM_THREADS_DEFAULT = 4
+WARM_THREADS_MAX = 8
+WARM_THREADS_ENV = "MERLIN_PLE_WARM_THREADS"
 TELEMETRY_INTERVAL_S = 60.0
 _MADV_POPULATE_READ = 22
 #: Not the storage: no such advice on this kernel, or no memory right now. Warm-up stops; serving goes on.
@@ -109,9 +123,114 @@ class TablePart:
     row_bytes: int
 
 
+@dataclass(frozen=True)
+class WarmPlan:
+    """Decision of how much of the table to pre-read into page cache."""
+
+    mode: str  # "full" | "skip"
+    spans: tuple[tuple[int, int, int], ...]
+    target_bytes: int
+    table_bytes: int
+    budget_bytes: int
+
+
+def warm_threads_from_env(environ: Mapping[str, str] | None = None) -> int:
+    """Parse MERLIN_PLE_WARM_THREADS (non-negative integer; unset or 0 = the base warm).
+
+    0: base behaviour (one reader, warm starts after READY). 1: the bounded serial
+    reader; N >= 2: N bounded readers (capped by WARM_THREADS_MAX). Any N >= 1 also
+    finishes the warm before READY.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(WARM_THREADS_ENV)
+    if raw is None:
+        return WARM_THREADS_OFF
+    if not (raw.isascii() and raw.isdigit()):
+        raise ValueError(
+            f"{WARM_THREADS_ENV} must be a non-negative integer (0 = off), got {raw!r}"
+        )
+    return int(raw)
+
+
+def resolve_warm_threads(
+    requested: int | None,
+    *,
+    cpu_count: int | None = None,
+    num_tasks: int = 1,
+) -> int:
+    """Bound warm-up preadv worker count by [1, WARM_THREADS_MAX], CPUs, and tasks."""
+    if num_tasks <= 0:
+        return 0
+    if requested is None:
+        req = WARM_THREADS_DEFAULT
+    else:
+        if requested < 1:
+            raise ValueError(f"PLE warm threads must be >= 1, got {requested}")
+        req = int(requested)
+    cpus = os.cpu_count() if cpu_count is None else cpu_count
+    cpu_cap = max(1, int(cpus)) if cpus is not None else WARM_THREADS_MAX
+    return max(1, min(req, WARM_THREADS_MAX, cpu_cap, int(num_tasks)))
+
+
+def plan_warm_spans(
+    spans: Sequence[tuple[int, int, int]],
+    table_bytes: int,
+    room_bytes: int,
+) -> WarmPlan:
+    """Plan a full or skipped page-cache warm-up (whole table or nothing).
+
+    Full only when the room holds both the logical table and every byte the
+    spans will read: interleaved files make the span total larger than the
+    table, and warming those must not read more than the cache can hold.
+    """
+    span_total = sum(max(0, hi - lo) for _, lo, hi in spans)
+    if room_bytes >= max(table_bytes, span_total):
+        return WarmPlan(
+            mode="full",
+            spans=tuple(spans),
+            target_bytes=span_total,
+            table_bytes=table_bytes,
+            budget_bytes=room_bytes,
+        )
+    return WarmPlan(
+        mode="skip",
+        spans=(),
+        target_bytes=0,
+        table_bytes=table_bytes,
+        budget_bytes=max(0, room_bytes),
+    )
+
+
+def split_warm_chunks(
+    spans: Sequence[tuple[int, int, int]],
+    chunk_bytes: int | None = None,
+) -> list[tuple[int, int, int]]:
+    """Split (file_index, lo, hi) spans into bounded-size chunks for parallel preadv.
+
+    ``None`` reads WARM_CHUNK_BYTES at call time (see plan_warm_spans).
+    """
+    if chunk_bytes is None:
+        chunk_bytes = WARM_CHUNK_BYTES
+    if chunk_bytes < 1:
+        raise ValueError(f"chunk_bytes must be >= 1, got {chunk_bytes}")
+    chunks: list[tuple[int, int, int]] = []
+    for file_index, lo, hi in spans:
+        at = lo
+        while at < hi:
+            end = min(hi, at + chunk_bytes)
+            chunks.append((file_index, at, end))
+            at = end
+    return chunks
+
+
 def fp8_parts(row_width: int) -> tuple[TablePart, ...]:
     """The FP8 table: one tensor."""
     return (TablePart("weight", ("F8_E4M3",), row_width, row_width),)
+
+
+def bf16_parts(row_width: int) -> tuple[TablePart, ...]:
+    """The BF16 table (Qwen 4's BF16 PLE pack): one tensor, two bytes a value, no scale."""
+    return (TablePart("weight", ("BF16",), row_width, 2 * row_width),)
 
 
 def int6_parts() -> tuple[TablePart, ...]:
@@ -194,9 +313,17 @@ class PleFileTable:
         *,
         threads: int = 32,
         warm: bool = True,
+        warm_threads: int | None = None,
     ) -> None:
         if threads < 1:
             raise PleTableFileError(f"PLE disk threads must be at least 1, got {threads}")
+        resolved_warm_threads = (
+            warm_threads_from_env() if warm_threads is None else int(warm_threads)
+        )
+        if resolved_warm_threads < 0:
+            raise PleTableFileError(
+                f"PLE warm threads must be at least 0 (0 = base warm), got {resolved_warm_threads}"
+            )
         if not os.path.isdir(ckpt_dir):
             raise PleTableFileError(
                 f"--ple-store disk reads the table from a local checkpoint folder; {ckpt_dir!r} is not one"
@@ -208,6 +335,11 @@ class PleFileTable:
         self.threads = threads
         self.warm_requested = warm
         self.warm_state = "pending" if warm else "off"
+        self.warm_mode = "pending" if warm else "off"
+        self._warm_threads = resolved_warm_threads
+        self.warm_workers_used = 0
+        self.warm_bytes_planned = 0
+        self.warm_bytes_read = 0
         # Same arithmetic as Qwen4ExpNGramEmbedding.load_weights.
         self.shard_rows = (num_rows + split_parts - 1) // split_parts
         self.num_shards = math.ceil(num_rows / self.shard_rows)
@@ -585,8 +717,10 @@ class PleFileTable:
     def warm_room_bytes(self, tier_gib: int, ranks: int) -> tuple[int, str]:
         """What the page cache could hold now, less the KV arena still to come.
 
-        READY comes before the KV arenas are allocated, so MemAvailable still counts
-        them, all of them: locked memory on the host may be another server's.
+        READY comes before the KV arenas are allocated (and so does the opt-in
+        warm), so MemAvailable (optionally less CmaFree via
+        kv_host_tier.host_memory) still counts them, all of them: locked memory
+        on the host may be another server's.
         """
         from vllm.merlin.kv_host_tier import host_memory
 
@@ -594,18 +728,37 @@ class PleFileTable:
         return available - max(0, tier_gib) * ranks * 2**30 - WARM_HEADROOM_BYTES, source
 
     def start_warm(self, stop: threading.Event, tier_gib: int = 0, ranks: int = 1) -> None:
-        """After READY: warm the table if the page cache can hold all of it."""
+        """Warm the table into page cache.
+
+        MERLIN_PLE_WARM_THREADS unset or 0 is the base warm: the base skip rule (the
+        cache must hold the table), one reader, run in the background after READY.
+        N >= 1 is the opt-in bounded warm, whole table or nothing, which
+        PleOffloadWorker joins before READY.
+        """
         if not self.warm_requested:
             logger.info("PLE store: warm-up off; the table stays cold until requests touch it")
             return
+        self._warm_thread = None
         try:
             room, source = self.warm_room_bytes(tier_gib, ranks)
         except Exception as error:  # noqa: BLE001 - no reading, no warm-up; serving goes on
             self.warm_state = "skipped"
+            self.warm_mode = "skipped"
             logger.warning("PLE store: warm-up skipped: no host memory reading (%s)", error)
             return
-        if room < self.table_bytes():
+        if self._warm_threads == WARM_THREADS_OFF:
+            span_total = sum(max(0, hi - lo) for _, lo, hi in self._spans)
+            if room < self.table_bytes():
+                plan = WarmPlan("skip", (), 0, self.table_bytes(), max(0, room))
+            else:
+                plan = WarmPlan(
+                    "full", tuple(self._spans), span_total, self.table_bytes(), room
+                )
+        else:
+            plan = plan_warm_spans(self._spans, self.table_bytes(), room)
+        if plan.mode == "skip":
             self.warm_state = "skipped"
+            self.warm_mode = "skipped"
             logger.info(
                 "PLE store: warm-up skipped: the page cache could hold %.1f GiB (%s, less the "
                 "KV RAM cache and headroom), the table is %.1f GiB; first reads are slower",
@@ -615,31 +768,71 @@ class PleFileTable:
             )
             return
         self.warm_state = "running"
+        self.warm_mode = plan.mode
+        self.warm_bytes_planned = plan.target_bytes
+        logger.info(
+            "PLE store: warm-up started: %.1f GiB to read, the page cache could hold %.1f GiB "
+            "(%s, less the KV RAM cache and headroom)",
+            plan.target_bytes / 2**30,
+            max(room, 0) / 2**30,
+            source,
+        )
         self._warm_thread = threading.Thread(
-            target=self._warm, args=(stop,), name="ple-store-warm", daemon=True
+            target=self._warm,
+            args=(stop, plan, source),
+            name="ple-store-warm",
+            daemon=True,
         )
         self._warm_thread.start()
 
-    def _warm(self, stop: threading.Event) -> None:
+    def wait_warm(self, timeout: float | None = None) -> bool:
+        """Wait for an in-flight warm-up thread to finish; True when no longer alive."""
+        thread = self._warm_thread
+        if thread is None:
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
+
+    def _warm(
+        self,
+        stop: threading.Event,
+        plan: WarmPlan | None = None,
+        source: str = "",
+    ) -> None:
         """A read error here fails this process like a SIGBUS would; the watchdog takes it from there."""
+        if plan is None:
+            span_total = sum(max(0, hi - lo) for _, lo, hi in self._spans)
+            plan = WarmPlan("full", tuple(self._spans), span_total, self.table_bytes(), span_total)
         try:
             began = time.monotonic()
-            if not self._warm_read(stop):
+            if not self._warm_read(stop, plan.spans):
                 return
             read_done = time.monotonic()
-            populated = self._populate(stop)
+            logger.info("PLE store: warm-up read done in %.1f s; mapping the table", read_done - began)
+            populated = self._populate(stop, plan.spans)
             if stop.is_set():
                 return
             residency = self.residency()
             self._quiet = self._quiet or (residency is not None and residency >= WARM_RESIDENCY)
             self.warm_state = "done"
+            pop_note = "" if populated else "; populate unavailable, first touches take minor faults"
+            res_text = "unknown" if residency is None else f"{100 * residency:.1f} %"
+            if residency is not None and residency < WARM_RESIDENCY:
+                logger.warning(
+                    "PLE store: warm-up read the table but only %.1f %% of it is in the page "
+                    "cache: the kernel (or this cgroup's memory limit) evicted it again; first "
+                    "reads are slower",
+                    100 * residency,
+                )
             logger.info(
-                "PLE store: warm-up done in %.1f s (read %.1f s, map %.1f s%s), residency %s",
+                "PLE store: warm-up done in %.1f s (read %.1f s, map %.1f s, %d thread(s)%s), "
+                "residency %s",
                 time.monotonic() - began,
                 read_done - began,
                 time.monotonic() - read_done,
-                "" if populated else "; populate unavailable, first touches take minor faults",
-                "unknown" if residency is None else f"{100 * residency:.1f} %",
+                self.warm_workers_used,
+                pop_note,
+                res_text,
             )
         except OSError as error:
             if stop.is_set():
@@ -653,34 +846,174 @@ class PleFileTable:
         except Exception as error:  # noqa: BLE001 - not the storage; warm-up is an optimisation
             self.warm_state = "failed"
             logger.warning("PLE store: warm-up stopped: %s", error)
+        finally:
+            if self.warm_state == "running":
+                logger.warning(
+                    "PLE store: warm-up ended without finishing (shutdown %s)", stop.is_set()
+                )
 
-    def _warm_read(self, stop: threading.Event) -> bool:
-        """Fill the page cache through fds of their own; False when stopped. /proc: the same inodes the maps hold."""
+    def _warm_read_serial(
+        self,
+        stop: threading.Event,
+        spans: Sequence[tuple[int, int, int]],
+    ) -> bool:
+        """Single-thread sequential preadv reader (one fd per span, no chunking).
+
+        Every read asks for at most what is left of its span, so the last read of a
+        span never goes past it into bytes the plan did not admit.
+        """
+        if stop.is_set():
+            self.warm_workers_used = 0
+            self.warm_bytes_read = 0
+            return False
+        has_work = any(hi > lo for _, lo, hi in spans)
+        if not has_work:
+            self.warm_workers_used = 0
+            self.warm_bytes_read = 0
+            return True
+        self.warm_workers_used = 1
         buffer = bytearray(WARM_READ_BYTES)
-        for file_index, lo, hi in self._spans:
+        view = memoryview(buffer)
+        bytes_read = 0
+        total = sum(max(0, hi - lo) for _, lo, hi in spans)
+        started = time.monotonic()
+        next_note = started + WARM_NOTE_INTERVAL_S
+        for file_index, lo, hi in spans:
+            if hi <= lo:
+                continue
             fd = os.open(f"/proc/self/fd/{self._fds[file_index]}", os.O_RDONLY)
             try:
                 os.posix_fadvise(fd, lo, hi - lo, os.POSIX_FADV_SEQUENTIAL)
                 at = lo
                 while at < hi:
                     if stop.is_set():
+                        self.warm_bytes_read = bytes_read
                         return False
-                    got = os.preadv(fd, [buffer], at)  # releases the GIL
+                    want = min(WARM_READ_BYTES, hi - at)
+                    got = os.preadv(fd, [view[:want]], at)  # releases the GIL
                     if got <= 0:
-                        raise OSError(errno.EIO, f"{self._paths[file_index]}: short read at {at}")
+                        raise OSError(
+                            errno.EIO,
+                            f"{self._paths[file_index]}: short read at {at}",
+                        )
                     at += got
+                    bytes_read += got
+                    now = time.monotonic()
+                    if now >= next_note:
+                        next_note = now + WARM_NOTE_INTERVAL_S
+                        self.warm_bytes_read = bytes_read
+                        logger.info(
+                            "PLE store: warm-up reading: %.1f of %.1f GiB (%.2f GiB/s)",
+                            bytes_read / 2**30,
+                            total / 2**30,
+                            bytes_read / 2**30 / max(now - started, 1e-9),
+                        )
             finally:
                 os.close(fd)
+        self.warm_bytes_read = bytes_read
         return True
 
-    def _populate(self, stop: threading.Event) -> bool:
+    def _warm_read(
+        self,
+        stop: threading.Event,
+        spans: Sequence[tuple[int, int, int]] | None = None,
+    ) -> bool:
+        """Fill the page cache through fds of their own using bounded parallel preadv."""
+        active_spans = self._spans if spans is None else spans
+        if self._warm_threads <= 1:
+            return self._warm_read_serial(stop, active_spans)
+        chunks = split_warm_chunks(active_spans)
+        if not chunks:
+            self.warm_workers_used = 0
+            self.warm_bytes_read = 0
+            return not stop.is_set()
+        if stop.is_set():
+            return False
+
+        workers = resolve_warm_threads(self._warm_threads, num_tasks=len(chunks))
+        self.warm_workers_used = workers
+
+        read_fds: dict[int, int] = {}
+        try:
+            for file_index, lo, hi in active_spans:
+                if file_index not in read_fds:
+                    read_fds[file_index] = os.open(
+                        f"/proc/self/fd/{self._fds[file_index]}", os.O_RDONLY
+                    )
+                if hi > lo:
+                    os.posix_fadvise(read_fds[file_index], lo, hi - lo, os.POSIX_FADV_SEQUENTIAL)
+
+            cursor = 0
+            cursor_lock = threading.Lock()
+            abort = threading.Event()
+            bytes_read = 0
+
+            def _worker() -> int:
+                nonlocal cursor
+                buf = bytearray(WARM_READ_BYTES)
+                mv = memoryview(buf)
+                local_read = 0
+                try:
+                    while not stop.is_set() and not abort.is_set():
+                        with cursor_lock:
+                            if cursor >= len(chunks):
+                                break
+                            file_index, lo, hi = chunks[cursor]
+                            cursor += 1
+                        fd = read_fds[file_index]
+                        at = lo
+                        while at < hi:
+                            if stop.is_set() or abort.is_set():
+                                return local_read
+                            want = min(WARM_READ_BYTES, hi - at)
+                            got = os.preadv(fd, [mv[:want]], at)  # releases the GIL
+                            if got <= 0:
+                                raise OSError(
+                                    errno.EIO,
+                                    f"{self._paths[file_index]}: short read at {at}",
+                                )
+                            at += got
+                            local_read += got
+                except BaseException:
+                    abort.set()
+                    raise
+                return local_read
+
+            if workers == 1:
+                bytes_read = _worker()
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="ple-warm"
+                ) as pool:
+                    futures = [pool.submit(_worker) for _ in range(workers)]
+                    first_err: BaseException | None = None
+                    for future in futures:
+                        try:
+                            bytes_read += future.result()
+                        except BaseException as err:
+                            if first_err is None:
+                                first_err = err
+                    if first_err is not None:
+                        raise first_err
+            self.warm_bytes_read = bytes_read
+            return not stop.is_set()
+        finally:
+            for fd in read_fds.values():
+                os.close(fd)
+
+    def _populate(
+        self,
+        stop: threading.Event,
+        spans: Sequence[tuple[int, int, int]] | None = None,
+    ) -> bool:
         """Map the now-cached table: no IO, and no minor fault per first touch afterwards.
 
         False when this kernel has no such advice or memory ran out: an optimisation lost.
         Anything else is the storage failing, and raises.
         """
+        active_spans = self._spans if spans is None else spans
         libc = _libc()  # ctypes releases the GIL; mmap.madvise would not
-        for file_index, lo, hi in self._spans:
+        for file_index, lo, hi in active_spans:
             base = self._map_bases[file_index]
             start = base + lo // _PAGE * _PAGE
             end = base + hi
@@ -736,6 +1069,16 @@ __all__ = [
     "PleFileTable",
     "PleTableFileError",
     "TablePart",
+    "WARM_CHUNK_BYTES",
+    "WARM_HEADROOM_BYTES",
+    "WARM_THREADS_DEFAULT",
+    "WARM_THREADS_ENV",
+    "WARM_THREADS_MAX",
+    "WarmPlan",
     "fp8_parts",
     "int6_parts",
+    "plan_warm_spans",
+    "resolve_warm_threads",
+    "split_warm_chunks",
+    "warm_threads_from_env",
 ]

@@ -140,6 +140,11 @@ def run_mixed_prefill_decode_warmup(
         next_block_id += num_blocks
         return block_ids
 
+    # Split pools: each group's ids in its pool.
+    from vllm.merlin.hy4_indexpage import split_warmup_allocator
+
+    _alloc_blocks = split_warmup_allocator(model_runner.kv_cache_config, _alloc_blocks)
+
     sampling_params = SamplingParams(
         max_tokens=2,
         temperature=0.0,
@@ -344,6 +349,11 @@ def _warmup_kernels(
     def _alloc_blocks(num_blocks: int) -> list[int]:
         nonlocal next_block_id
         return list(range(next_block_id, next_block_id := next_block_id + num_blocks))
+
+    # Split pools: each group's ids in its pool.
+    from vllm.merlin.hy4_indexpage import split_warmup_allocator
+
+    _alloc_blocks = split_warmup_allocator(model_runner.kv_cache_config, _alloc_blocks)
 
     # The KV-block zeroing kernel is driven by the scheduler's
     # new_block_ids_to_zero, so none of the steps below reach it.

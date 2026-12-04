@@ -53,6 +53,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm.merlin import cold_experts_plan as P
+from vllm.merlin import cold_stage as _cold_stage
 from vllm.merlin import hy4_chain_fuse as _chain_fuse
 from vllm.merlin import hy4_gather_copy as _gather_copy
 
@@ -77,10 +78,10 @@ class _Split:
     """moe_align_block_size results of the hot and cold halves, carried through
     the three alignment variables of fused_marlin_moe."""
 
-    __slots__ = ("hot", "cold")
+    __slots__ = ("hot", "cold", "staged")
 
-    def __init__(self, hot, cold):
-        self.hot, self.cold = hot, cold
+    def __init__(self, hot, cold, staged=None):
+        self.hot, self.cold, self.staged = hot, cold, staged
 
 
 @dataclass
@@ -107,6 +108,13 @@ class ColdSplit:
     row_local: torch.Tensor | None = None  # int64 [hot rows]
     # Swaps applied so far (device int64 [1])
     moved: torch.Tensor | None = None
+    # Pinned CPU master views backing master_w1/master_w2 for contiguous H2D DMA,
+    # prefill hit counters for the one-shot warm burst, and CPU cold_map mirror.
+    host_w1: torch.Tensor | None = None
+    host_w2: torch.Tensor | None = None
+    prefill_counts: torch.Tensor | None = None  # fp32 [global]
+    prefill_tokens: int = 0
+    cold_map_host: list[int] | None = None
 
     def _check(self, kw) -> None:
         if kw["w2"].data_ptr() != self.master_w2.data_ptr():
@@ -124,6 +132,21 @@ class ColdSplit:
             got = None if expert_map is None else expert_map.data_ptr()
             if got != self.expert_map_ptr:
                 raise RuntimeError(f"cold experts {self.name}: the expert map is not the layer's")
+            capturing = _capturing()
+            if _cold_stage.stage_active(topk_ids.shape[0], capturing):
+                hot = (align(topk_ids, block_size, num_experts, self.hot_map, *args, **kwargs)
+                       if self.hot_w1 is not None else None)
+                staged = _cold_stage.plan_prefill(
+                    self, topk_ids, block_size, num_experts, align, args, kwargs
+                )
+                if staged is not None:
+                    return _Split(hot, None, staged), None, None
+                cold = align(topk_ids, block_size, num_experts, self.cold_map, *args, **kwargs)
+                return _Split(hot, cold), None, None
+            if self.prefill_counts is not None and not capturing:
+                ad = adaptive_settings()
+                if ad is not None and topk_ids.shape[0] > ad.mmax:
+                    _cold_stage.record_prefill_hits(self, topk_ids, self.prefill_counts.numel())
             if (_chain_fuse.MOE and num_experts == 512 and not args
                     and kwargs == {"ignore_invalid_experts": True}):
                 return _chain_fuse.split_align(self, topk_ids, block_size)
@@ -147,6 +170,9 @@ class ColdSplit:
             rows = _rows(n_rows, K, hs.dtype, hs.device, kw["num_topk"])
             common = dict(kw)
             common["output"] = rows
+            if split.staged is not None:
+                _cold_stage.run_staged(self, split, common, gemms)
+                return rows
             if split.hot is not None:
                 gemms(**{**common, "w1": self.hot_w1, "w2": self.hot_w2, "w1_scale": self.hot_s1,
                          "w2_scale": self.hot_s2, "expert_map": self.hot_map,
@@ -230,7 +256,9 @@ class AdaptiveSettings:
 
 def adaptive_settings(environ=None) -> AdaptiveSettings | None:
     """None when off. The ``MERLIN_COLD_EXPERTS_ADAPTIVE_PERIOD``, ``_SWAPS``,
-    ``_WINDOW``, ``_MARGIN`` and ``_MMAX`` knobs tune it (WINDOW 0 = never decay)."""
+    ``_WINDOW``, ``_MARGIN`` and ``_MMAX`` knobs tune it (WINDOW 0 = never decay).
+    When ``MERLIN_COLD_STAGE=1`` and ``MERLIN_COLD_EXPERTS_ADAPTIVE`` is unset,
+    batched promotion is active unless explicitly disabled with ``=0``."""
     import os
 
     cache = environ is None
@@ -240,8 +268,10 @@ def adaptive_settings(environ=None) -> AdaptiveSettings | None:
     raw = (env.get(ADAPTIVE_ENV, "") or "").strip()
     if raw not in ("", "0", "1"):
         raise ValueError(f"{ADAPTIVE_ENV} must be 0 or 1 (got {raw!r})")
+    stage_on = _cold_stage.stage_settings(environ) is not None
+    active = (raw == "1") or (raw == "" and stage_on)
     out = None
-    if raw == "1":
+    if active:
         vals = {}
         for key, default in ADAPTIVE_DEFAULTS.items():
             text = (env.get(f"{ADAPTIVE_ENV}_{key}", "") or "").strip()
@@ -261,17 +291,27 @@ def adaptive_settings(environ=None) -> AdaptiveSettings | None:
     return out
 
 
+def _count_decode_torch(counts: torch.Tensor, topk_ids: torch.Tensor) -> None:
+    """Reference PyTorch distinct-expert counter (CPU and non-CUDA fallback)."""
+    ids = topk_ids.reshape(-1).long()
+    live = (ids >= 0) & (ids < counts.numel())
+    mark = torch.zeros_like(counts)
+    mark.index_put_((torch.where(live, ids, 0),), live.float(), accumulate=True)
+    counts.add_(mark.clamp_(max=1.0))
+
+
 def count_decode(s: ColdSplit, topk_ids: torch.Tensor) -> None:
     """Add a decode call's distinct routed experts to ``s.counts`` (device ops only;
     the row-count branch is taken on the Python shape, i.e. at capture)."""
     st = adaptive_settings()
     if st is None or topk_ids.shape[0] > st.mmax:
         return
-    ids = topk_ids.reshape(-1).long()
-    live = (ids >= 0) & (ids < s.counts.numel())
-    mark = torch.zeros_like(s.counts)
-    mark.index_put_((torch.where(live, ids, 0),), live.float(), accumulate=True)
-    s.counts.add_(mark.clamp_(max=1.0))
+    if s.counts.is_cuda and topk_ids.is_cuda and torch.version.hip is None:
+        from vllm.merlin.cold_experts_kernels import try_count_decode_triton
+
+        if try_count_decode_triton(s.counts, topk_ids):
+            return
+    _count_decode_torch(s.counts, topk_ids)
 
 
 def swap_round(s: ColdSplit, swaps: int, margin: float) -> torch.Tensor | None:
@@ -308,14 +348,22 @@ def swap_round(s: ColdSplit, swaps: int, margin: float) -> torch.Tensor | None:
     s.cold_map[vic_g] = torch.where(swap, vic_l.to(s.cold_map.dtype), s.cold_map[vic_g])
     s.row_global[vic_r] = torch.where(swap, cand_g, vic_g)
     s.row_local[vic_r] = torch.where(swap, cand_l, vic_l)
+    s.cold_map_host = None  # invalidate CPU mirror after device-only swap
     return swap.sum()
 
 
-def adaptive_step() -> None:
+def adaptive_step(num_tokens: int | None = None) -> None:
     """Once per engine step on every rank (the runner's execute_model, outside
-    graphs): every PERIOD steps a swap pass, every WINDOW steps a decay."""
+    graphs): every PERIOD steps a swap pass, every WINDOW steps a decay.
+    When ``MERLIN_COLD_STAGE=1``, uses batched 1-sync promotion and a one-shot
+    prefill-to-decode warm burst (skipping mid-prefill swaps when ``num_tokens > mmax``)."""
     st = adaptive_settings()
     if st is None or not _REG:
+        return
+    if _cold_stage.stage_settings() is not None:
+        _cold_stage.adaptive_step_batched(
+            list(_REG.values()), st, _ADAPTIVE, num_tokens, _log_moved, _post_moved
+        )
         return
     _ADAPTIVE["steps"] += 1
     step = _ADAPTIVE["steps"]
@@ -416,6 +464,22 @@ def registered() -> list[ColdSplit]:
     return list(_REG.values())
 
 
+def reset_runtime_state() -> None:
+    """Clear boot-warmup routing counters and staging stats before READY.
+
+    Preserves registered splits, fixed tensor addresses (captured CUDA graphs),
+    preallocated staging pools, and settings.
+    """
+    for s in _REG.values():
+        if s.counts is not None:
+            s.counts.zero_()
+        if s.prefill_counts is not None:
+            s.prefill_counts.zero_()
+        s.prefill_tokens = 0
+    _ADAPTIVE["steps"] = 0
+    _cold_stage.reset_runtime_state()
+
+
 def clear() -> None:
     _REG.clear()
     _ROWS.clear()
@@ -423,16 +487,32 @@ def clear() -> None:
     _ADAPTIVE.update(steps=0, settings="unset", epoch=0)
 
     _MOVED.update(host=None, event=None, logged=None, step=0, reported=False)
+    _cold_stage.clear()
 
 
 # ---------------------------------------------------------------------------- attach
-def _pin_and_view(t: torch.Tensor) -> torch.Tensor:
-    """A pinned host copy of ``t`` and its UVA view (the UVA offloader's path)."""
+def _pin_and_view_with_host(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A pinned host copy of ``t`` and its UVA view (returns ``(uva_view, host)``).
+
+    With ``MERLIN_PINNED_UVA_EXACT`` on, the copy is an exact-size pinned block
+    with the same contiguous layout (``torch.empty(t.shape)``) as below; the host
+    tensor is returned for the cold stage, as below."""
+    from vllm.merlin import pinned_uva
+
+    if pinned_uva.exact_enabled():
+        return pinned_uva.copy_to_uva(
+            t, layout=pinned_uva.LAYOUT_CONTIGUOUS, pin_memory=True
+        )
     from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
     host = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
     host.copy_(t)
-    return get_accelerator_view_from_cpu_tensor(host)
+    return get_accelerator_view_from_cpu_tensor(host), host
+
+
+def _pin_and_view(t: torch.Tensor) -> torch.Tensor:
+    """A pinned host copy of ``t`` and its UVA view (the UVA offloader's path)."""
+    return _pin_and_view_with_host(t)[0]
 
 
 def _layer_index(name: str) -> int | None:
@@ -485,15 +565,23 @@ def split_layer(name: str, layer: int, params: dict, expert_map, global_experts:
         hot = [t.data.index_select(0, idx).contiguous() for t in (w13, w2, s13, s2)]
     else:
         hot = [None] * 4
+    hosts: list[torch.Tensor | None] = []
     for p in (w13, w2):
         old = p.data
-        p.data = pin_and_view(old)
+        if pin_and_view is _pin_and_view:
+            uva_view, host_copy = _pin_and_view_with_host(old)
+            p.data = uva_view
+            hosts.append(host_copy)
+        else:
+            p.data = pin_and_view(old)
+            hosts.append(None)
         p._merlin_cold_split = True
         del old
     hot_map = torch.tensor(plan.hot_map, dtype=torch.int32, device=dev)
     cold_map = torch.tensor(plan.cold_map, dtype=torch.int32, device=dev)
     s = ColdSplit(name, layer, plan, w13.data, w2.data, s13.data, s2.data, *hot, hot_map, cold_map,
-                  None if expert_map is None else expert_map.data_ptr())
+                  None if expert_map is None else expert_map.data_ptr(),
+                  host_w1=hosts[0], host_w2=hosts[1], cold_map_host=list(plan.cold_map))
     # The window counters and the hot rows' inverse maps
     if adaptive_settings() is not None and plan.n_hot:
         global_of = {loc: g for g, loc in enumerate(local_of) if loc >= 0}
@@ -501,6 +589,8 @@ def split_layer(name: str, layer: int, params: dict, expert_map, global_experts:
         s.row_local = torch.tensor(plan.hot_local, dtype=torch.long, device=dev)
         s.row_global = torch.tensor([global_of[r] for r in plan.hot_local], dtype=torch.long,
                                     device=dev)
+        if _cold_stage.stage_settings() is not None:
+            s.prefill_counts = torch.zeros(global_experts, dtype=torch.float32, device=dev)
         if not _ADAPTIVE["atexit"]:
             import atexit
 
@@ -577,7 +667,11 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
         done.append(s)
     if done:
         _STATE["hint_tokens"] = max(_STATE["hint_tokens"], _hint_tokens())
+        _cold_stage.preallocate_for_splits(done, environ)
         torch.cuda.empty_cache()
+        from vllm.merlin import pinned_uva
+
+        pinned_uva.trim_host_heap()
         per = sum(s.master_w1[0].numel() * s.master_w1.element_size()
                   + s.master_w2[0].numel() * s.master_w2.element_size() for s in done[:1])
         freed = sum(s.plan.n_cold for s in done) * per

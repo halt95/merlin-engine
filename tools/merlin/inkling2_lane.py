@@ -4,6 +4,7 @@
 
 import json
 import os
+import sys
 
 
 MODEL = "inkling2-mini"
@@ -13,14 +14,29 @@ RESIDENT_TP1_ROWS = (TP1_SPEC,)
 # The two multi-card 3090 rows with release bench cards (2026-11-27); the one-card row above is the third.
 TP_TESTING_ROWS = ("inkling2-mini-tp2-3090", "inkling2-mini-tp4-3090")
 TESTING_ROWS = (TP1_SPEC,) + TP_TESTING_ROWS
+# The only rows whose swarm cap may be untested (open to --swarm so INKSWARM24 can run); every other row stays provisional.
+SWARM_UNTESTED_ROWS = TP_TESTING_ROWS
+SWARM_TESTED_ROWS = ("inkling2-mini-tp4-3090",)  # INKSWARM24 passed at 24 seats on four cards; the two-card row stalled
 LONG_TP1_ROW = "inkling2-mini-tp1-262k-3090"
-# The rows ./setup.sh and merlin serve pick without --profile (one per card count and class).
+# The no-P2P siblings of the two multi-card 3090 rows: the same layout and pin with the interconnect off (NCCL), untested.
+NOP2P_ROWS = tuple(f"{r}-nop2p" for r in TP_TESTING_ROWS)
+# The named-only 16-seat variants of the same two rows: the same pin and words with max_num_seqs 16, untested.
+SEATS16_ROWS = tuple(f"{r}-seats16" for r in TP_TESTING_ROWS)
+SEATS16 = 16
+# The rows ./setup.sh and merlin serve pick without --profile (one per card count and class; a P2P-off host gets the -nop2p row).
 AUTO_ROWS = TESTING_ROWS + (ADA_TP1_SPEC, "inkling2-mini-tp2-48g-sm89", "inkling2-mini-tp4-48g-sm89")
 PCIE_IPC_AR_ENV = "MERLIN_INKLING2_PCIE_IPC_AR"
-# The checkpoint's native context: 1M is opt-in on the TP2/TP4 rows (MAXLEN=1048576, KV_BYTES lowered).
+# Calibrated FP8 KV scales: the launcher word and the engine knob it sets. Unset = unit scale, nothing changes.
+KV_SCALES_WORD = "KV_SCALES"
+KV_SCALES_ENV = "MERLIN_INKLING2_KV_SCALES"
+KV_SCALES_MODULE = "vllm/merlin/inkling2_kv_scales.py"
+# The checkpoint's native context, the served default of every TP2 / TP4 row (it superseded the earlier 262K
+# default: the served pins now hold 1M with the image floor).
 NATIVE_CONTEXT = 1048576
-# The served default of every TP2 / TP4 row: 1M is an opt-in (MAXLEN=1048576, KV_BYTES lowered).
-SERVED_CONTEXT = 262144
+SERVED_CONTEXT = NATIVE_CONTEXT
+# The documented override: MAXLEN=262144 on any TP2 / TP4 row. A host-tier boot no longer needs it: the ring block tables
+# stay on with the tier (keeps_sconv_tail), so the 1M default serves with the tier on.
+OVERRIDE_CONTEXT = 262144
 IMG_CAP_PX_FLOOR = 8388608
 UNTESTED = (
     "Inkling 2 Mini: untested on hardware; KV bytes are boot proposals, "
@@ -31,6 +47,9 @@ TESTING = (
     "qualification pending); the KV pin is the measured guard budget. Other cards and "
     "layouts, host-tier restore and swarm qualification pending."
 )
+# The provisional note of a row with a bench card: its KV pin is measured, only the host KV tier minimum is still provisional.
+MEASURED_PIN_BASIS = ("The KV pin is measured (bench card); the host KV tier minimum per rank is still a provisional "
+                      "starting allocation.")
 TESTING_TP = (
     "Inkling 2 Mini: testing on RTX 3090 cards (full-model runs passed; kernel parity "
     "qualification pending); the KV pin is the per-card pin the bench card measured. Other "
@@ -63,7 +82,7 @@ def validate_registry(reg):
             expected_len = SERVED_CONTEXT
         else:
             expected_len = 262144 if long_tp1 or p["id"] == ADA_TP1_SPEC else 131072
-        expected_seqs = 1 if resident_tp1 or long_tp1 else 8
+        expected_seqs = 1 if resident_tp1 or long_tp1 else SEATS16 if p["id"] in SEATS16_ROWS else 8
         guard = s.get("dspark_guard")
         if resident_tp1 and (guard is None or s.get("max_num_batched_tokens") != 512):
             errors.append(f"{p['id']}: expected a DSpark guard budget and chunk 512")
@@ -89,9 +108,13 @@ def validate_registry(reg):
         if type(max_images) is not int or max_images < 1:
             errors.append(f"{p['id']}: max_images_per_prompt must be a positive integer")
         gate = s.get("kv_tier_seqs", {})
-        if (gate.get("max_num_seqs") != 24 or gate.get("status") != "provisional"
+        if (gate.get("max_num_seqs") != 24
+                or gate.get("status") not in (("provisional", "untested") + (("tested",) if p["id"] in SWARM_TESTED_ROWS else ())
+                                         if p["id"] in SWARM_UNTESTED_ROWS else ("provisional",))
                 or gate.get("min_gib_per_rank") != s.get("kv_ram_cache_min_gib_per_rank")):
             errors.append(f"{p['id']}: invalid provisional swarm contract")
+        if p["id"] in TESTING_ROWS:
+            errors += measured_pin_errors(p)
         if p["id"] in TP_TESTING_ROWS:
             errors += tp_measured_errors(p)
         elif cap.get("estimate") is not True:
@@ -111,12 +134,68 @@ def validate_registry(reg):
         if "estimated" in cap:
             errors += estimated_pool_errors(p)
         errors += native_context_errors(p)
+    errors += ada_sibling_errors(reg)
+    errors += row_flip_errors(reg)
+    return errors
+
+
+# The 48 GB Ada TP2 / TP4 rows are untested estimates that take their 3090 siblings' launch words.
+ADA_SIBLINGS = {"inkling2-mini-tp2-48g-sm89": "inkling2-mini-tp2-3090", "inkling2-mini-tp4-48g-sm89": "inkling2-mini-tp4-3090"}
+SIBLING_WORDS = ("long_prefill_token_threshold", "max_num_batched_tokens", "max_model_len", "max_num_seqs", "max_images_per_prompt")
+
+
+def ada_sibling_errors(reg):
+    by_id = {p["id"]: p for p in reg["profiles"]}
+    errors = []
+    for ada, sib in ADA_SIBLINGS.items():
+        if ada not in by_id or sib not in by_id:
+            continue
+        a, b = by_id[ada], by_id[sib]
+        if a.get("env") != b.get("env"):
+            errors.append(f"{ada}: env must equal its 3090 sibling {sib}'s ({b.get('env')})")
+        for key in SIBLING_WORDS:
+            if a["serve"].get(key) != b["serve"].get(key):
+                errors.append(f"{ada}: serve.{key} must equal its 3090 sibling {sib}'s ({b['serve'].get(key)})")
+    return errors
+
+
+def row_flip_errors(reg):
+    """The no-P2P and 16-seat rows: a -nop2p row is its 3090 sibling with the interconnect off (match.p2p off, no env: the PCIe all-reduce word
+    needs peer access) and a -seats16 row is its sibling with max_num_seqs 16 (match.p2p on, the sibling's env); every other launch
+    word equals the sibling's."""
+    by_id = {p["id"]: p for p in reg["profiles"]}
+    errors = []
+    for rows, flip in ((NOP2P_ROWS, "nop2p"), (SEATS16_ROWS, "seats16")):
+        for pid in rows:
+            sib_id = pid[:-len(flip) - 1]
+            if pid not in by_id or sib_id not in by_id:
+                errors.append(f"{pid}: the row and its sibling {sib_id} must both be in the registry")
+                continue
+            a, b = by_id[pid], by_id[sib_id]
+            want_p2p = "off" if flip == "nop2p" else "on"
+            if a["match"].get("p2p") != want_p2p:
+                errors.append(f"{pid}: match.p2p must be {want_p2p}")
+            if flip == "nop2p" and a.get("env"):
+                errors.append(f"{pid}: a no-P2P row carries no env (MERLIN_INKLING2_PCIE_IPC_AR needs peer access)")
+            if flip == "seats16" and a.get("env") != b.get("env"):
+                errors.append(f"{pid}: env must equal its sibling {sib_id}'s ({b.get('env')})")
+            for key in SIBLING_WORDS + ("kv_cache_memory", "kv_cache_dtype", "spec_k", "block_size"):
+                if key == "max_num_seqs" and flip == "seats16":
+                    continue
+                if a["serve"].get(key) != b["serve"].get(key):
+                    errors.append(f"{pid}: serve.{key} must equal its sibling {sib_id}'s ({b['serve'].get(key)})")
+            if a["layout"] != b["layout"] or a.get("cuda_visible_devices") != b.get("cuda_visible_devices"):
+                errors.append(f"{pid}: layout and cuda_visible_devices must equal its sibling {sib_id}'s")
+            if a.get("auto_select") is not False or a.get("named_only") is not True:
+                errors.append(f"{pid}: a {flip} row is named-only (auto_select false, named_only true: no automatic path picks it)")
     return errors
 
 
 def tp_measured_errors(p):
     """A 3090 TP2 or TP4 row with a bench card: the pool the engine read back at the row's pin, not an
-    estimate. Fits are the pool in whole requests of each length; no guard budget (that is the TP1 DSpark guard)."""
+    estimate. A fit may not exceed the pool in whole requests of its length (the fixed sliding-window and conv
+    part of a request takes more than that at 131,072 tokens; the exact figure is the engine replay in
+    tests/merlin_cpu/test_registry_fit_engine_replay.py); no guard budget (that is the TP1 DSpark guard)."""
     pid, cap, s = p["id"], p["capacity"], p["serve"]
     errors = []
     if cap.get("estimate") is not False or cap.get("engine_truth_pending") is not False:
@@ -126,24 +205,33 @@ def tp_measured_errors(p):
         errors.append(f"{pid}: pool_tokens must be the engine's positive pool")
     else:
         for key, length in (("fit_131k", 131072), ("fit_262k", 262144)):
-            if cap.get(key) != pool // length:
-                errors.append(f"{pid}: {key} must be the pool in whole {length}-token requests ({pool // length})")
+            if type(cap.get(key)) is not int or cap[key] > pool // length:
+                errors.append(f"{pid}: {key} must be an integer not above the pool in whole {length}-token requests ({pool // length})")
     if "estimated" in cap or "dspark_guard" in s:
         errors.append(f"{pid}: a measured row carries neither estimated figures nor a TP1 guard budget")
+    return errors
+
+
+def measured_pin_errors(p):
+    """A row with a bench card (TP1 spec, TP2, TP4 on the 3090): the pin is the measured one, so neither the provisional
+    list nor its note may present it as provisional (doctor and serve print that note as a WARN at every start)."""
+    s, errors = p["serve"], []
     if "kv_cache_memory" in (s.get("provisional") or []):
-        errors.append(f"{pid}: the measured KV pin is no longer provisional")
+        errors.append(f"{p['id']}: the measured KV pin is no longer provisional")
+    if s.get("provisional") and s.get("provisional_basis") != MEASURED_PIN_BASIS:
+        errors.append(f"{p['id']}: a bench-card row's provisional note says the KV pin is measured ({MEASURED_PIN_BASIS!r})")
     return errors
 
 
 def native_context_errors(p):
-    """A TP2 / TP4 row serves 262,144 tokens and states how many native 1,048,576-token requests its pool
-    holds (the 1M opt-in note): capacity.fit_1m (an engine reading, with its basis) or capacity.estimated.fit_1m
+    """A TP2 / TP4 row serves the native 1,048,576 tokens and states how many such requests its pool holds
+    (the 1M default's note): capacity.fit_1m (an engine reading, with its basis) or capacity.estimated.fit_1m
     (an estimate), in whole requests of the pool. Rows on one card carry neither."""
     pid, cap, s = p["id"], p["capacity"], p["serve"]
     est = cap.get("estimated") or {}
     if p["layout"].get("tp") not in (2, 4):
         if "fit_1m" in cap or "fit_1m" in est:
-            return [f"{pid}: fit_1m belongs to TP2 / TP4 rows (the 1M opt-in)"]
+            return [f"{pid}: fit_1m belongs to TP2 / TP4 rows (the 1M default)"]
         return []
     if "estimated" in cap:
         fit, pool = est.get("fit_1m"), est.get("pool_tokens")
@@ -156,7 +244,7 @@ def native_context_errors(p):
         return []
     fit, pool = cap.get("fit_1m"), cap.get("pool_tokens")
     if type(fit) is not int or fit < 1 or not cap.get("fit_1m_basis"):
-        return [f"{pid}: a TP2 / TP4 row needs a positive capacity.fit_1m and its fit_1m_basis (the 1M opt-in note)"]
+        return [f"{pid}: a TP2 / TP4 row needs a positive capacity.fit_1m and its fit_1m_basis (the 1M default's note)"]
     if type(pool) is int and pool > 0 and fit != pool // NATIVE_CONTEXT:
         return [f"{pid}: fit_1m must be the pool in whole {NATIVE_CONTEXT}-token requests "
                 f"({pool // NATIVE_CONTEXT})"]
@@ -213,7 +301,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     swarm = L.swarm_requested(env)
     gate = s["kv_tier_seqs"]
     if swarm and not L.swarm_gate(p):
-        # The Inkling cap is provisional (unmeasured on this family): --swarm is refused until a row qualifies it.
+        # A provisional Inkling cap is unmeasured on this family: --swarm is refused until the row's cap is untested (INKSWARM24) or qualified.
         raise L.LaunchError(L.swarm_not_qualified(p["id"]), 2)
     raw_tier = (env.get(L.FN_KV_HOST_TIER) or "").strip()
     if swarm and not raw_tier:
@@ -238,8 +326,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         notes.append(census)
     L._spec_residual_diag(original, env)
     img_cap_px = L._img_cap(env, lane["img_cap_px_default"])
-    cap = gate["max_num_seqs"] if swarm else (
-        s["max_num_seqs"] if resident_tp1 else 8)
+    row_cap = max(8, int(s["max_num_seqs"]))  # the scheduler cap: 8, or 16 on the -seats16 rows
+    cap = gate["max_num_seqs"] if swarm else (s["max_num_seqs"] if resident_tp1 else row_cap)
     default_seqs = cap if swarm else s["max_num_seqs"]
     seqs = L._int_knob(env, "SEQS", True, str(default_seqs), 2)
     maxlen = L._knob(env, "MAXLEN", str(s["max_model_len"]), True)
@@ -288,6 +376,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         raise L.LaunchError(f"P2P must be on or off (got {mode!r})", 2)
     if tp > 1 and required_p2p == "on" and mode != "on":
         raise L.LaunchError(f"P2P={mode}: {p['id']} requires P2P=on", 2)
+    if tp > 1 and required_p2p == "off" and mode != "off":
+        raise L.LaunchError(f"P2P={mode}: {p['id']} requires P2P=off (the P2P rows are inkling2-mini-tp{tp}-3090 and -seats16)", 2)
     if tp > 1 and mode == "off":
         env["NCCL_P2P_DISABLE"] = "1"
         env.pop("VLLM_SKIP_P2P_CHECK", None)
@@ -331,6 +421,16 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     comm = L._comm_note(inherited, env, mode)
     if comm:
         notes.append(comm)
+    # KV_SCALES=<sidecar> (or the engine knob itself) turns on the calibrated FP8 KV scales; host_phase checks the
+    # sidecar's provenance against the checkpoint (check_kv_scales). Unset keeps the plan byte-identical.
+    raw_scales = (original.get(KV_SCALES_WORD) or original.get(KV_SCALES_ENV) or "").strip()
+    env.pop(KV_SCALES_ENV, None)
+    env.pop(KV_SCALES_WORD, None)  # a launcher word, not the engine's
+    scales_file = None
+    if raw_scales:
+        scales_file = L._abs(raw_scales, os.getcwd())
+        env[KV_SCALES_ENV] = scales_file
+        notes.append(f"KV scales: calibrated FP8 KV scales from {scales_file}; untested until its box A/B against unit scale passes")
     env.pop("VLLM_PP_LAYER_PARTITION", None)
     env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     # Off only for byte-pinned rows: an unpinned (POOL_ONLY=1) boot sizes KV
@@ -389,7 +489,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     args += ["--compilation-config", json.dumps({
         "cudagraph_capture_sizes": L.R.capture_sizes_for(int(seqs), 7 if draft else 0),
     })]
-    notes.append(f"Concurrency {seqs}; default {s['max_num_seqs']}; cap 8; swarm cap 24 is untested")
+    notes.append(f"Concurrency {seqs}; default {s['max_num_seqs']}; cap {row_cap}; swarm cap 24 is {'tested' if gate.get('status') == 'tested' else 'untested'}")
     plan = L.Plan(
         MODEL, checkpoint, p, ckpt, env, args, extra, repo, venv, tree, cache,
         L.R.label_text(reg, p), mode, notes=notes, caller_env=original,
@@ -399,6 +499,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     L._vision_prefill_guard(plan)
     for filename in ("config.json", "hf_quant_config.json", "model.safetensors.index.json"):
         plan.files.append((os.path.join(ckpt, filename), f"Inkling checkpoint missing {filename}"))
+    if scales_file:
+        plan.files.append((scales_file, f"{KV_SCALES_WORD}={scales_file}: no such KV scales file (tools/inkling2_kv_calibrate.py writes it)"))
     if draft:
         plan.files.append((os.path.join(ckpt, "mtp.safetensors"), "Inkling DSpark needs mtp.safetensors"))
     return plan
@@ -416,7 +518,7 @@ def validate_plan(L, plan):
     auto = (plan.profile["id"] in RESIDENT_TP1_ROWS
             and flags["--max-model-len"] == "-1")
     length = 1 if auto else L.C.vllm_size(flags["--max-model-len"])
-    cap = 24 if L.swarm_requested(plan.caller_env) else 8
+    cap = 24 if L.swarm_requested(plan.caller_env) else max(8, int(plan.profile["serve"]["max_num_seqs"]))
     if not 1 <= length <= limit:
         raise L.LaunchError(f"Inkling row context must be in 1..{limit}; no auto-YaRN", 2)
     if not 1 <= int(flags["--max-num-seqs"]) <= cap:
@@ -435,3 +537,31 @@ def validate_plan(L, plan):
     for key in ("DRAFT_VOCAB", "REDUCED_DRAFT_VOCAB"):
         if plan.caller_env.get(key):
             raise L.LaunchError("Inkling DSpark uses the full vocabulary", 2)
+
+
+def _scales_module(L, plan):
+    """``vllm/merlin/inkling2_kv_scales.py`` loaded by path: stdlib only, so the launcher needs no engine import."""
+    import importlib.util
+
+    path = os.path.join(str(plan.repo), KV_SCALES_MODULE)
+    spec = importlib.util.spec_from_file_location("inkling2_kv_scales", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_kv_scales(L, plan):
+    """Refuse a KV scale sidecar that does not belong to this checkpoint (a host check: it reads the weight files'
+    sizes). The engine repeats the check at load; this one fails before the weights are read. A TP difference
+    only warns."""
+    path = plan.env.get(KV_SCALES_ENV)
+    if not path:
+        return
+    mod = _scales_module(L, plan)
+    try:
+        sc = mod.load_sidecar(path)
+        warnings = mod.check_provenance(sc, plan.ckpt, "fp8_e4m3", plan.profile["layout"]["tp"])
+    except mod.KVScalesError as e:
+        raise L.LaunchError(f"{KV_SCALES_WORD}: {e}", 1) from None
+    for w in warnings:
+        print(f"WARN {KV_SCALES_WORD}: {w}", file=sys.stderr)

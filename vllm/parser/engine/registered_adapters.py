@@ -24,6 +24,7 @@ from vllm.parser.mistral import MistralParser
 from vllm.parser.nemotron_v3 import NemotronV3Parser
 from vllm.parser.plamo3 import Plamo3Parser
 from vllm.parser.qwen3 import Qwen3Parser
+from vllm.parser.qwen4 import Qwen4Parser
 from vllm.parser.seed_oss import SeedOssParser
 from vllm.parser.step3p5 import Step3p5Parser
 
@@ -76,6 +77,21 @@ from vllm.parser.step3p5 import Step3p5Parser
     Qwen3ParserReasoningAdapter,
     Qwen3ParserToolAdapter,
 ) = make_adapters(Qwen3Parser)
+
+# Upstream vLLM PR 71659
+(
+    Qwen4ParserReasoningAdapter,
+    Qwen4ParserToolAdapter,
+) = make_adapters(Qwen4Parser)
+# Rendering reads the same thinking switches (vllm/parser/template_kwargs.py).
+Qwen4ParserReasoningAdapter.normalize_chat_template_kwargs = staticmethod(  # type: ignore[attr-defined]
+    Qwen4Parser.normalize_chat_template_kwargs
+)
+Qwen4ParserToolAdapter.normalize_chat_template_kwargs = staticmethod(  # type: ignore[attr-defined]
+    Qwen4Parser.normalize_chat_template_kwargs
+)
+Qwen4ParserReasoningAdapter.accepts_effort_off = True  # type: ignore[attr-defined]
+Qwen4ParserToolAdapter.accepts_effort_off = True  # type: ignore[attr-defined]
 
 (
     MiMoParserReasoningAdapter,

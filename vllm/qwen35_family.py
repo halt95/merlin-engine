@@ -12,13 +12,13 @@ MTP rewrite (``config/speculative.py``).
 The table has three layers:
 
 * the canonical Qwen3.5 names (today's checkpoints);
-* ``CANDIDATE_*``: plausible Qwen 4 names on the same lineage (``Qwen4For*``,
-  ``qwen4``...). They join the gates only. They are NOT added to the model
+* ``CANDIDATE_*``: plausible future names on the same lineage (none today:
+  the official Qwen 4 names are Flash-Next ones). They join the gates only. They are NOT added to the model
   registry or the HF config map, so a checkpoint with one of these names still
   needs the engine (or an alias below) to know its class;
 * ``MERLIN_QWEN35_ARCH_ALIASES``, a comma-separated env list read at import::
 
-      MERLIN_QWEN35_ARCH_ALIASES="Qwen4ForConditionalGeneration=Qwen3_5ForConditionalGeneration,qwen4=qwen3_5,qwen4_text=qwen3_5_text"
+      MERLIN_QWEN35_ARCH_ALIASES="Qwen4_5ForConditionalGeneration=Qwen3_5ForConditionalGeneration,qwen4_5=qwen3_5,qwen4_5_text=qwen3_5_text"
 
   ``alias=canonical`` makes ``alias`` behave exactly like ``canonical``: it joins
   the canonical name's gates, an architecture alias is also served by the
@@ -83,19 +83,28 @@ MODEL_TYPE_CONFIG_CLASS: Mapping[str, str] = {
     "qwen3_5_moe_text": "Qwen3_5MoeTextConfig",
 }
 
-#: Plausible Qwen 4 names on the Qwen3.5 lineage (gates only, see above).
-CANDIDATE_ARCHS: Mapping[str, str] = {
-    "Qwen4ForCausalLM": DENSE,
-    "Qwen4ForConditionalGeneration": DENSE,
-    "Qwen4MoeForCausalLM": MOE,
-    "Qwen4MoeForConditionalGeneration": MOE,
-}
-CANDIDATE_MODEL_TYPES: Mapping[str, str] = {
-    "qwen4": DENSE,
-    "qwen4_text": DENSE,
-    "qwen4_moe": MOE,
-    "qwen4_moe_text": MOE,
-}
+#: Plausible future names on the Qwen3.5 lineage (gates only, see above).
+#: empty: the Qwen 4 names that stood here
+#: (``Qwen4For*``, ``Qwen4MoeFor*``, ``qwen4*``) are the Qwen4Exp lineage
+#: (transformers PR 51678) and built-in Flash-Next names
+#: (``flashnext_family.BUILTIN_ALIASES``), which a candidate could never be.
+CANDIDATE_ARCHS: Mapping[str, str] = {}
+CANDIDATE_MODEL_TYPES: Mapping[str, str] = {}
+#: The candidates of earlier releases. A deployment that dropped one
+#: (``-qwen4``, valid then) keeps booting: the entry is a no-op now, since
+#: the name is no longer a Qwen3.5 candidate.
+RETIRED_CANDIDATES = frozenset(
+    {
+        "Qwen4ForCausalLM",
+        "Qwen4ForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "qwen4",
+        "qwen4_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+    }
+)
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _V = TypeVar("_V")
@@ -148,6 +157,8 @@ class _Table:
                     f"got {item!r}"
                 )
             if drop:
+                if not sep and name in RETIRED_CANDIDATES and name not in candidates:
+                    continue  # already out of the table
                 if sep or name not in candidates:
                     raise ValueError(
                         f"{ENV_ALIASES}: -{name}: only a default candidate can be "
@@ -318,10 +329,10 @@ def canonicalize_config(config: Any) -> Any:
 
     The parent and its text config are handled independently: each one with an
     alias of its own is renamed to its target (so a canonical ``qwen3_5`` parent
-    with a ``qwen4_text`` text config and ``qwen4_text=qwen3_5_text`` ends as
+    with a ``qwen4_5_text`` text config and ``qwen4_5_text=qwen3_5_text`` ends as
     ``qwen3_5`` / ``qwen3_5_text``). When the parent was renamed and its text
-    config has no alias, the text config follows the parent (``qwen4=qwen3_5``
-    alone also renames a ``qwen4_text`` text config to ``qwen3_5_text``). A
+    config has no alias, the text config follows the parent (``qwen4_5=qwen3_5``
+    alone also renames a ``qwen4_5_text`` text config to ``qwen3_5_text``). A
     no-op without ``alias=canonical`` model_type entries, so today's configs are
     never touched. Idempotent: it runs after loading and again after every
     hf_overrides layer, and never undoes the speculative MTP rewrite

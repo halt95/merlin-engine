@@ -23,6 +23,7 @@ from vllm.distributed.device_communicators.custom_all_reduce import _all_ranks_t
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.merlin import pcie_ipc_tune_cache
+from vllm.merlin.envs import read_registered
 from vllm.merlin.inkling2_pcie_ipc import (
     bar1_sufficient,
     estimate_ipc_bar1_bytes,
@@ -147,6 +148,7 @@ class FlashInferPcieIpcAllReduce:
         capture_sizes: Sequence[int],
         tune_cache: Path,
         extra_widths: Sequence[int] = (),
+        tune_fields: dict[str, Any] | None = None,
     ) -> None:
         """Allocate, tune, and prepare the exact graph-capture shapes."""
         if self.disabled or self.workspace is not None:
@@ -205,6 +207,14 @@ class FlashInferPcieIpcAllReduce:
             pcie_ipc_tune_cache.device_identity(self._device_index()),
             self._gather_tune_group,
             self._barrier_tune_group,
+            # The pinned tactic table
+            pin=None
+            if tune_fields is None
+            else pcie_ipc_tune_cache.PinRequest(
+                fields=tune_fields,
+                mode=read_registered(pcie_ipc_tune_cache.PINNED_ENV),
+                topology=self._topology_profile,
+            ),
         )
         # Fallback only on the Inkling opt-in.
         workspace = None
@@ -286,6 +296,13 @@ class FlashInferPcieIpcAllReduce:
     def _barrier_tune_group(self) -> None:
         dist.barrier(group=self.tune_group)
 
+    # The profile the workspace will
+    # resolve (same call, same group), known before the tune file is loaded.
+    def _topology_profile(self) -> str:
+        from flashinfer.comm.pcie_ipc_topology import resolve_pcie_ipc_profile
+
+        return resolve_pcie_ipc_profile(self.group).profile
+
     def should_use(self, inp: torch.Tensor) -> bool:
         workspace = self.workspace
         return bool(
@@ -337,7 +354,7 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
     )
     from vllm.distributed.parallel_state import get_tp_group
     from vllm.model_executor.warmup.flashinfer_autotune_cache import (
-        resolve_flashinfer_autotune_file,
+        flashinfer_autotune_root,
     )
 
     tp_group = get_tp_group()
@@ -359,14 +376,30 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
     if not capture_sizes:
         return
 
-    base_cache = resolve_flashinfer_autotune_file(worker.model_runner)
-    ranks = "-".join(str(rank) for rank in tp_group.ranks)
-    tune_cache = base_cache.with_name(f"pcie_ipc_allreduce_tp_{ranks}.json")
-    pcie_comm.setup(
-        hidden_dim=worker.model_config.get_hidden_size(),
-        dtype=worker.model_config.dtype,
-        capture_sizes=capture_sizes,
-        tune_cache=tune_cache,
-
-        extra_widths=Latent.extra(worker.model_config.hf_text_config),
+    # Keyed on the IPC fields only,
+    # and tuned with a longer timed window per tactic.
+    hidden_dim = worker.model_config.get_hidden_size()
+    model_dtype = worker.model_config.dtype
+    extra_widths, capture_sizes = Latent.extra_sizes(worker.model_config, capture_sizes)
+    key_fields = dict(
+        world_size=tp_group.world_size,
+        ranks=tp_group.ranks,
+        hidden_dim=hidden_dim,
+        extra_widths=extra_widths,
+        dtype=model_dtype,
+        capture_sizes=tuple(capture_sizes),
     )
+    tune_cache = pcie_ipc_tune_cache.tune_cache_path(
+        flashinfer_autotune_root(), **key_fields
+    )
+    # setup() tunes in the window.
+    with pcie_ipc_tune_cache.robust_tune_context():
+        pcie_comm.setup(
+            hidden_dim=hidden_dim,
+            dtype=model_dtype,
+            capture_sizes=capture_sizes,
+            tune_cache=tune_cache,
+
+            extra_widths=extra_widths,
+            tune_fields=pcie_ipc_tune_cache.tune_key_fields(**key_fields),
+        )

@@ -1,6 +1,6 @@
 # Reference
 
-The detail behind the [README](../README.md) for Merlin 3.0.2.3, Merlin engine **built on vLLM 0.33.0**.
+The detail behind the [README](../README.md) for Merlin 3.0.2.4, Merlin engine **built on vLLM 0.33.0**. Merlin 3.0.2.4 measured one Flash-Next claim, the restore points on `fn-quad-3090` (see the [CHANGELOG](../CHANGELOG.md)); every other figure is from the cards below.
 The 4× 24 GB figures are the [3.0.2.1 bench card](../benchmarks/2026-11-12/BENCH-CARD.md)'s, carried after a 3.0.2.2 spot check inside their run-to-run band; the 4× 20 GB row was re-measured on the [3.0.2.2 bench card](../benchmarks/2026-11-21/BENCH-CARD.md) (the [3.0.2 card](../benchmarks/2026-11-04/BENCH-CARD.md) is its comparator, and the [3.0.1 card](../benchmarks/2026-11-02/BENCH-CARD.md) has the release before); see also [Benchmarks](#benchmarks). Historical measurements are explicitly marked
 **v3.0.0 (0.30) figure**; their original release labels are retained, and they are not re-measured 0.32 or 0.33 results.
 
@@ -132,8 +132,9 @@ The drafter is `incoai/Qwen3.8-Flash-Next-DFlash2`, about 1.2 GB, checked agains
 to start if the drafter is missing.
 For a direct recipe launch, set `SPEC=dflash2 DFLASH2_MODEL=/path/to/drafter`.
 
-Only the three 4 x 3090 P2P rows have qualified DFlash2 geometry: `fn-quad-3090`,
-`fn-swift1.5-quad-3090` and `fn-swift1.5-huihui-quad-3090`. Select the corresponding checkpoint name for a
+Only the three 4 x 3090 P2P rows and the Swift1.5 / Swift1.5-Huihui `-nop2p` rows have qualified DFlash2 geometry:
+`fn-quad-3090`, `fn-swift1.5-quad-3090`, `fn-swift1.5-huihui-quad-3090`, `fn-swift1.5-quad-3090-nop2p` and
+`fn-swift1.5-huihui-quad-3090-nop2p`. Select the corresponding checkpoint name for a
 variant.
 Other rows and the 27B, Super VL and Ornith families refuse DFlash2. The qualified geometry uses a
 3,630,000,000-byte KV pin per rank instead of the MTP pin (3,468,165,120 before 3.0.2.1: the prefill runs' larger
@@ -233,6 +234,7 @@ configuration; change them only to diagnose a problem.
 | `VLLM_MERLIN_VISION_CHUNK_ROWS` | `8192` | Runs the vision encoder's per-row operations in chunks of this many rows on large images, to lower the memory peak; `0` turns chunking off. |
 | `VLLM_MERLIN_VISION_CHUNK_MIN_PIXELS` | `8388608` | Smallest image (in pixels) that is chunked; values below 8 MP are raised to 8 MP. |
 | `VLLM_MERLIN_PROMPT_LOGPROBS_CHUNK_SIZE` | `256` | Prompt tokens scored per chunk for `prompt_logprobs` requests. |
+| `VLLM_MERLIN_PROMPT_LOGPROBS_HOST_BUDGET_MIB` | `0` (off) | Host MiB the retained prompt scores of all scoring requests may occupy at once (the engine-side result of every tensor-parallel rank; the bytes return when the scores are handed to the output; the frontend's copy is not counted). A request over what is left waits its turn; one over the whole budget runs alone; none is refused. `0` leaves scoring unchanged. |
 | `VLLM_SPEC_PROFILE_SHAPES` | on | Runs the drafter's MoE shapes during startup memory profiling; `0` skips them. |
 | `VLLM_GDN_BA_SPLITK` | on | Split-K GEMM for the GDN `in_proj_ba`; `0` off. |
 | `VLLM_DRAFT_SEQ_LENS_NOSYNC` | on | No device sync for the second MTP draft step; `0` off. |
@@ -405,6 +407,10 @@ GPU order and the P2P and NCCL variables from it, falling back to the fixed sett
 - **NVLink pairs**: the selector reorders the four GPUs so that each NVLink-bridged pair is a tensor-parallel pair,
   even when the bridged cards are not next to each other in bus order. This rule is derived from the topology NVML
   reports and covered by unit tests on a synthetic bridged topology; it has not been run on NVLink-bridged hardware.
+  New in 3.0.2.4: `python tools/merlin/qualify_nvlink.py` (not yet a `merlin` subcommand) detects the NVLink pairs, runs its
+  comparison arms on the same ordered devices (host transport, stock NCCL, NCCL over the pair, and the opt-in pair all-reduce
+  `MERLIN_NVLINK_PAIR_AR=1`), checks the tokens, the 524 MiB floor and decode, and writes an allowlisted JSON report; `--dry-run`
+  prints the arm plan without launching servers. It has not been run on hardware.
 - **More than four GPUs**: pick four by UUID (`nvidia-smi -L`), ideally on one NUMA node,
   `CUDA_VISIBLE_DEVICES=GPU-aaaa...,GPU-bbbb...,GPU-cccc...,GPU-dddd...` (format placeholders; substitute actual UUIDs).
   UUIDs do not depend on enumeration order.

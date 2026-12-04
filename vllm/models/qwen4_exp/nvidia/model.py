@@ -60,6 +60,8 @@ from vllm.model_executor.models.qwen3_5 import (
 )
 from vllm.model_executor.models.qwen3_next import (
     Qwen3NextAttention,
+
+    Qwen3NextMLP,
     Qwen3NextSparseMoeBlock,
 )
 from vllm.model_executor.models.qwen3_vl import (
@@ -98,6 +100,7 @@ from vllm.v1.e2_guards import (
 )
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from ..common.dense_ffn import dense_intermediate_size, is_moe_layer
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
@@ -111,6 +114,29 @@ logger = init_logger(__name__)
 # The qwen_sparse_attention alias can go once Transformers 5.18.0 is the minimum.
 # Also accept the raw config spelling.
 _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention", "full_attention")
+# Which target tensor a DFlash drafter was trained on. A drafter may name it in
+# dflash_config.target_hidden_tap; otherwise it follows the target's lineage:
+# the official Qwen 4 checkpoints' drafters read each tapped layer's attention
+# input (the hyper-connection mix after the per-stream norm, [T, hidden]), and
+# the Flash-Next drafters read the mean of the completed layer's streams.
+DFLASH_TAP_KEY = "target_hidden_tap"
+DFLASH_TAP_MODES = ("streams_mean", "block_input")
+_OFFICIAL_QWEN4_TEXT_TYPES = frozenset({"qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text"})
+
+
+def resolve_dflash_tap(vllm_config: VllmConfig) -> str:
+    spec = vllm_config.speculative_config
+    draft = getattr(spec, "draft_model_config", None) if spec is not None else None
+    dflash_config = getattr(getattr(draft, "hf_config", None), "dflash_config", None)
+    mode = dflash_config.get(DFLASH_TAP_KEY) if isinstance(dflash_config, dict) else None
+    if mode is None:
+        text_type = getattr(vllm_config.model_config.hf_text_config, "model_type", "")
+        mode = "block_input" if text_type in _OFFICIAL_QWEN4_TEXT_TYPES else "streams_mean"
+    if mode not in DFLASH_TAP_MODES:
+        raise ValueError(
+            f"dflash_config.{DFLASH_TAP_KEY} must be one of {DFLASH_TAP_MODES}, got {mode!r}"
+        )
+    return mode
 
 
 def without_modelopt_fp4(
@@ -400,19 +426,26 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
 
-        # Reuse the Qwen3.5 dense MLP with shared HC/GDN/attention.
-        from vllm.merlin.qwen4_contract import dense_mlp_kwargs
-        from vllm.model_executor.models.qwen3_next import Qwen3NextMLP
 
-        dense = dense_mlp_kwargs(config, vllm_config.parallel_config, self.use_hc_sequence_parallel)
-        if dense is None:
+        # Dense gated MLP (gate_up/down, as upstream before vllm PR 57387) where the
+        # config selects it; MoE (Flash-Next) otherwise, built as before.
+        self.is_moe_layer = is_moe_layer(config, self.layer_idx)
+        self.mlp: Qwen4ExpSparseMoeBlock | Qwen3NextMLP
+        if not self.is_moe_layer:
+            self.mlp = Qwen3NextMLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=dense_intermediate_size(config),
+                hidden_act=config.hidden_act,
+                quant_config=quant_config,
+                reduce_results=not self.use_hc_sequence_parallel,
+                prefix=f"{prefix}.mlp",
+            )
+        else:
             self.mlp = Qwen4ExpSparseMoeBlock(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp",
                 reduce_results=not self.use_hc_sequence_parallel,
             )
-        else:
-            self.mlp = Qwen3NextMLP(**dense, quant_config=quant_config, prefix=f"{prefix}.mlp")
 
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
@@ -441,6 +474,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
+
+        tap_out: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if prev_block_output is None:
             assert prev_injection is None
@@ -474,6 +509,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.use_hc_sequence_parallel:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+
+        if tap_out is not None:
+            # A copy: the mix output can sit in a workspace the next kernels reuse.
+            tap_out.append(block_input.clone())
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type in _QSA_LAYER_TYPES:
@@ -490,14 +529,19 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
-        if self.use_sequence_parallel:
+
+        if self.use_sequence_parallel and self.is_moe_layer:
             # MoE consumes local tokens and returns complete local outputs.
             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
         else:
             if self.use_hc_sequence_parallel:
                 block_input = sp_all_gather(block_input)[: positions.shape[-1]]
             mlp_out = self.mlp(block_input)
-            if self.use_hc_sequence_parallel:
+
+            if self.use_hc_sequence_parallel and not self.is_moe_layer:
+                # Dense down_proj skips its all-reduce under HC SP: partial sums.
+                mlp_out = sp_reduce_scatter(mlp_out)
+            elif self.use_hc_sequence_parallel:
                 assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
                 reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
                 # Only sum partial outputs. Reduced outputs already include all ranks.
@@ -596,6 +640,8 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         # The host table below is resolved for
         # this family's target architecture (vllm/merlin/envs.py).
         validate_qsa_block_topk(config)
+
+        self.dflash_tap = resolve_dflash_tap(vllm_config)
         self.uses_host_embed_table = (
             get_pp_group().is_first_rank
             and should_use_host_embed_table("Qwen4ExpForCausalLM")
@@ -738,6 +784,8 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         # Taps from earlier PP stages, then this stage's (DFlash2 only).
         remote_aux = self.collect_remote_aux_hidden_states(intermediate_tensors)
         aux_hidden_states: list[torch.Tensor] = []
+
+        tap_block_input = self.dflash_tap == "block_input"
         block_output = None
         injection = None
         last_layer = None
@@ -767,6 +815,12 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                # Aux layer L is layer L's input
+                tap_out=(
+                    aux_hidden_states
+                    if tap_block_input and layer_idx in self.aux_hidden_state_layers
+                    else None
+                ),
             )
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
@@ -793,7 +847,8 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 block_output = None
                 injection = None
                 hidden_states = hidden_states + deepstack_embed
-            if (layer_idx + 1) in self.aux_hidden_state_layers:
+            # The stream-mean tap reads layer L - 1's output
+            if not tap_block_input and (layer_idx + 1) in self.aux_hidden_state_layers:
                 aux_hidden_states.append(
                     self._aux_hidden_state(
                         layer, hidden_states, block_output, injection
@@ -846,7 +901,12 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
         if self.aux_hidden_state_layers:
-            if self.use_hc_sequence_parallel and aux_hidden_states:
+            # Attention inputs are already full rows
+            if (
+                self.use_hc_sequence_parallel
+                and aux_hidden_states
+                and not tap_block_input
+            ):
                 hidden_size = self.config.hidden_size
                 packed_aux = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))[
                     :full_num_tokens
@@ -862,6 +922,15 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             raise NotImplementedError(
                 "Qwen4Exp aux hidden-state capture does not support HC sequence "
                 "parallel together with pipeline parallel"
+            )
+
+        # An attention-input tap reads layer L itself, so L must be a layer.
+        if self.dflash_tap == "block_input" and any(
+            not 0 <= layer < self.config.num_hidden_layers for layer in layers
+        ):
+            raise ValueError(
+                f"DFlash attention-input taps {tuple(layers)} need layers in "
+                f"[0, {self.config.num_hidden_layers - 1}]"
             )
         super()._set_aux_hidden_state_layers(layers)
 
@@ -1225,6 +1294,17 @@ class Qwen4ExpForCausalLM(
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
+
+    # The checkpoint's processor needs remote code; build the stock one from its JSON
+    def get_hf_processor(self, **kwargs: object):
+        from vllm.models.qwen4_exp.common import processing as q4p
+
+        model = self.ctx.model_config.model
+        if not q4p.needs_local_processor(model):
+            return super().get_hf_processor(**kwargs)
+        tokenizer = self.ctx.tokenizer
+        tokenizer = getattr(tokenizer, "transformers_tokenizer", tokenizer)
+        return q4p.build_qwen4_processor(model, tokenizer)
 
 
 @MULTIMODAL_REGISTRY.register_processor(

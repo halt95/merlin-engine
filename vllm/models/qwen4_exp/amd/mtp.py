@@ -194,7 +194,17 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.vocab_size = config.vocab_size
 
         self.mtp_start_layer_idx = config.num_hidden_layers
-        self.num_mtp_layers = getattr(config, "mtp_num_hidden_layers", 1)
+        # The MTP layer count is the one the speculative rewrite planned with at conversion time
+        from vllm import flashnext_family
+
+        declared = flashnext_family.mtp_layer_count(config)
+        self.num_mtp_layers = 1 if declared is None else declared
+        if self.num_mtp_layers == 0:
+            raise ValueError(
+                "MTP speculative decoding needs an MTP head, but the checkpoint "
+                "declares 0 MTP modules (mtp_num_hidden_layers / "
+                "num_nextn_predict_layers); serve it without --speculative-config"
+            )
 
         self.hidden_size = config.hidden_size
         self.hc_count = config.hc_count

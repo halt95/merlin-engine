@@ -135,6 +135,20 @@ class KVCacheCoordinator(ABC):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
+        # One BlockPool per device pool (each its
+        # own null block, free queue and hash map); (block_pool,) with one.
+        from vllm.merlin.hy4_indexpage import make_block_pools
+
+        self.merlin_pool_of_group = kv_cache_config.merlin_pool_of_group
+        self.merlin_block_pools = make_block_pools(
+            self.block_pool,
+            kv_cache_config,
+            enable_caching=enable_caching,
+            hash_block_size=hash_block_size,
+            enable_kv_cache_events=enable_kv_cache_events,
+            metrics_collector=metrics_collector,
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        )
 
         # KV cache group indices that get the EAGLE last-block drop.
         self.eagle_group_ids: set[int] = {
@@ -174,7 +188,10 @@ class KVCacheCoordinator(ABC):
                 kv_cache_spec=kv_cache_group.kv_cache_spec,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                # The group's own pool.
+                block_pool=self.block_pool
+                if self.merlin_pool_of_group is None
+                else self.merlin_block_pools[self.merlin_pool_of_group[i]],
                 role=kv_cache_group.role,
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
@@ -260,6 +277,7 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        pool: int = 0,  # the device pool counted
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -295,6 +313,10 @@ class KVCacheCoordinator(ABC):
         if self.retention_interval != 0:
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
+            # Split pools: only ``pool``'s groups.
+            split = getattr(self, "merlin_pool_of_group", None)
+            if split is not None and split[i] != pool:
+                continue
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.

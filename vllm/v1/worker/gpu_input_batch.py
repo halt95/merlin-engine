@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 # Datastructures defining a GPU input batch
 
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ import torch
 
 from vllm.config.reasoning import ReasoningConfig
 from vllm.lora.request import LoRARequest
+from vllm.merlin.script_guard import ScriptGuardLogitsProcessor
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, SamplingType
@@ -900,11 +902,17 @@ class InputBatch:
         thinking_budget_tracks_reqs = (
             holder is not None and holder.has_tracked_requests()
         )
+
+        script_guard_tracks_reqs = any(
+            isinstance(p, ScriptGuardLogitsProcessor) and p.has_tracked_requests()
+            for p in self.logitsprocs.non_argmax_invariant
+        )
         needs_output_token_ids = (
             not self.no_penalties
             or bool(self.bad_words_token_ids)
             or self.logitsprocs_need_output_token_ids
             or thinking_budget_tracks_reqs
+            or script_guard_tracks_reqs
         )
         output_token_ids = (
             cast(list[list[int]], self.req_output_token_ids)

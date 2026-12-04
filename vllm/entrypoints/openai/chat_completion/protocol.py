@@ -265,7 +265,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
         | ChatCompletionNamedToolChoiceParam
         | None
     ) = "none"
-    reasoning_effort: ReasoningEffort | None = Field(
+    # "off" is Qwen 4 only; the renderer refuses
+    # it for every other model
+    reasoning_effort: ReasoningEffort | Literal["off"] | None = Field(
         default=None,
         description=(
             "Constrains effort on reasoning for reasoning models. "
@@ -665,7 +667,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
         # variable, resolve_chat_template_kwargs filters it out harmlessly.
         user_kwargs = self.chat_template_kwargs or {}
         if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
+            # "off" is thinking off, like "none"
+            extra_kwargs["enable_thinking"] = reasoning_effort not in ("none", "off")
 
         return ChatParams(
             chat_template=self.chat_template or default_template,

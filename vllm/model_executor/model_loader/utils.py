@@ -228,6 +228,11 @@ def process_weights_after_loading(
     cold_experts.attach(model, model_config.model)
     expert_hot_counts.attach(model)  # (opt-in, off)
 
+    # Return freed host staging arenas after load
+    from vllm.merlin import pinned_uva
+
+    pinned_uva.trim_host_heap()
+
     # Needed for torchao model reloading via model.reload_weights
     # @kylesayrs @jerryzh168 this can be removed if callers move to `reload_weights`
     if model_config.quantization == "torchao":
@@ -278,9 +283,17 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
                 not getattr(p, "_vllm_is_uva_offloaded", False)
                 or p.untyped_storage().data_ptr() != uva_offloaded_parameters[name]
             ):
-                cpu_data = torch.empty_like(
-                    p.data, device="cpu", pin_memory=use_pin_memory
-                ).copy_(p.data)
+                # Exact cudaHostAllocMapped re-offload
+                from vllm.merlin import pinned_uva
+
+                if pinned_uva.exact_enabled():
+                    cpu_data = pinned_uva.copy_to_pinned_host(
+                        p.data, pin_memory=use_pin_memory
+                    )
+                else:
+                    cpu_data = torch.empty_like(
+                        p.data, device="cpu", pin_memory=use_pin_memory
+                    ).copy_(p.data)
                 p.data = get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
 

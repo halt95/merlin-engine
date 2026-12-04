@@ -236,6 +236,8 @@ def warm_num_accepted_kernels(runner: Any) -> bool:
     # Flash-Next PP0 compiled _post_update_kernel after READY in serving.
     warm_post_update_kernel(runner)
     warm_inkling2_combine_kernel()
+    warm_hy4_prefill_attn_kernels(runner)
+    warm_cold_experts_count_kernel()
     state = getattr(runner, "model_state", None)
     accepted = getattr(state, "num_accepted_tokens_gpu", None)
     if accepted is None:
@@ -357,6 +359,51 @@ def warm_inkling2_combine_kernel() -> int:
     if count:
         logger.info("Warmed %d Inkling 2 combine padding variant(s) at boot.", count)
     return count
+
+
+def warm_cold_experts_count_kernel() -> int:
+    """Adaptive cold-experts 1-CTA Triton counter: warm every production
+    (device, E, BINS, dtype, alignment) specialization before READY. Fail-soft;
+    no-op unless ``vllm.merlin.cold_experts`` is loaded with adaptive layers."""
+    import sys
+
+    ce = sys.modules.get("vllm.merlin.cold_experts")
+    if ce is None:
+        return 0
+    seen: set[tuple[Any, int]] = set()
+    try:
+        if ce.adaptive_settings() is None:
+            return 0
+        layers = [
+            s for s in ce.registered()
+            if s.counts is not None and s.counts.is_cuda
+        ]
+        if not layers:
+            return 0
+        import torch
+
+        from vllm.merlin.cold_experts_kernels import warm_count_decode_triton
+
+        for s in layers:
+            key = (s.counts.device, int(s.counts.numel()))
+            if key in seen:
+                continue
+            seen.add(key)
+            warm_count_decode_triton(*key)
+        for device, _ in seen:
+            torch.cuda.synchronize(device)
+    except Exception as exc:
+        logger.warning(
+            "Cold-experts count_decode warm-up failed (%s: %s); its variants "
+            "compile on first use.", type(exc).__name__, exc,
+        )
+        return 0
+    if seen:
+        logger.info(
+            "Warmed cold-experts count_decode Triton kernel at boot: %d "
+            "(device, E) signature(s).", len(seen),
+        )
+    return len(seen)
 
 
 def warm_gdn_ba_splitk_kernels(runner: Any) -> int:
@@ -565,7 +612,22 @@ def warm_hy4_indexer_kernels(runner: Any) -> int:
 
     # Do not import a model (or evaluate its environment flags) on other lanes.
     module = sys.modules.get("vllm.models.hy_v4_flash.nvidia.compressed_indexer")
-    if module is None or not module._INDEXER_FAST:
+    if module is None:
+        return 0
+    fast = bool(module._INDEXER_FAST)
+    # Still warm enabled A2 kernels when FAST=0.
+    A2 = None
+    a2_enabled = False
+    try:
+        from vllm.merlin import hy4_indexer_a2 as A2
+
+        a2_enabled = A2.tiled_scorer_enabled() or A2.radix_select_enabled()
+    except Exception as exc:
+        logger.warning(
+            "Hy4 indexer warm-up of a2 indexer failed (%s: %s); it compiles "
+            "on first use.", type(exc).__name__, exc,
+        )
+    if not fast and not a2_enabled:
         return 0
     get_model = getattr(runner, "get_model", None)
     model = get_model() if callable(get_model) else getattr(runner, "model", None)
@@ -592,44 +654,56 @@ def warm_hy4_indexer_kernels(runner: Any) -> int:
         if key in seen:
             continue
         seen.add(key)
+        layout = indexer.layout
         # Fail soft: a warm-up error never aborts boot. One WARNING names the
         # kernel; the serving-time JIT monitor still reports its first compile.
         with torch.inference_mode():
-            for expand, scratch, score in _hy4_indexer_warmup_cases(*key):
-                if scratch.shape[1] <= 8192 and "_expand" not in failed:
-                    try:  # same fast-path limit as indexpool_ops
-                        expand_groups_fused(*expand, out=scratch)
-                    except Exception as exc:
-                        failed["_expand"] = exc
-                if "_paged_mqa_skip" not in failed:
+            if fast:
+                for expand, scratch, score in _hy4_indexer_warmup_cases(*key):
+                    if scratch.shape[1] <= 8192 and "_expand" not in failed:
+                        try:  # same fast-path limit as indexpool_ops
+                            expand_groups_fused(*expand, out=scratch)
+                        except Exception as exc:
+                            failed["_expand"] = exc
+                    if "_paged_mqa_skip" not in failed:
+                        try:
+                            paged_mqa_logits(*score, early_exit=True)
+                        except Exception as exc:
+                            failed["_paged_mqa_skip"] = exc
+                # Group selection exactly as the indexer calls it (fused or not,
+                # per MERLIN_HY4_INDEXER_SELECT); the DCP all-gather is replaced
+                # by a local stack of this rank's candidates (same shape/strides).
+                if layout.sharded:
+                    size = int(layout.dcp_size)
+
+                    def gather(packed, size=size):
+                        return torch.stack([packed] * size)
+
+                for logits, upper in _hy4_select_warmup_cases(
+                    output.device, indexer.group_budget
+                ):
+                    if "group select" in failed:
+                        break
                     try:
-                        paged_mqa_logits(*score, early_exit=True)
+                        if layout.sharded:
+                            sharded_select_groups(
+                                logits, upper, layout, indexer.group_budget, gather
+                            )
+                        else:
+                            module.select_groups(logits, upper, indexer.group_budget)
                     except Exception as exc:
-                        failed["_paged_mqa_skip"] = exc
-            # Group selection exactly as the indexer calls it (fused or not,
-            # per MERLIN_HY4_INDEXER_SELECT); the DCP all-gather is replaced
-            # by a local stack of this rank's candidates (same shape/strides).
-            layout = indexer.layout
-            if layout.sharded:
-                size = int(layout.dcp_size)
-
-                def gather(packed, size=size):
-                    return torch.stack([packed] * size)
-
-            for logits, upper in _hy4_select_warmup_cases(
-                output.device, indexer.group_budget
-            ):
-                if "group select" in failed:
-                    break
+                        failed["group select"] = exc
+            # Warm opt-in A2 kernels only when enabled.
+            if a2_enabled and A2 is not None and "a2 indexer" not in failed:
                 try:
-                    if layout.sharded:
-                        sharded_select_groups(
-                            logits, upper, layout, indexer.group_budget, gather
-                        )
-                    else:
-                        module.select_groups(logits, upper, indexer.group_budget)
+                    A2.warm_a2_kernels(
+                        output.device,
+                        indexer.num_heads,
+                        indexer.group_budget,
+                        layout,
+                    )
                 except Exception as exc:
-                    failed["group select"] = exc
+                    failed["a2 indexer"] = exc
         try:
             torch.cuda.synchronize(output.device)
         except Exception as exc:
@@ -641,6 +715,152 @@ def warm_hy4_indexer_kernels(runner: Any) -> int:
         )
     if seen:
         logger.info("Warmed Hy4 indexer kernels at boot: %d signature(s).", len(seen))
+    return len(seen)
+
+
+# compile/load prefill attention kernels at boot.
+def warm_hy4_prefill_attn_kernels(runner: Any) -> int:
+    """Compile every Hy4 prefill-attention Triton kernel at boot (fail-soft).
+
+    No-op unless ``vllm.merlin.hy4_backend`` is loaded and
+    ``MERLIN_HY4_PREFILL_ATTN=1``. Launches SWA, DSA dense-prefix, and DSA
+    union on tiny scratch CUDA tensors for each distinct local
+    ``Hy4TritonSparseImpl`` / ``Hy4TritonSWAImpl`` signature (on both the main
+    model and any draft model) so serving-shaped prefills compile nothing after
+    READY.
+    """
+    import sys
+
+    hy4_backend = sys.modules.get("vllm.merlin.hy4_backend")
+    if hy4_backend is None:
+        return 0
+    from vllm.merlin.hy4_prefill_attn import (
+        prefill_attn_enabled,
+        warm_prefill_attn_signature,
+    )
+
+    if not prefill_attn_enabled():
+        return 0
+
+    import torch
+
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
+    vllm_config = getattr(runner, "vllm_config", None)
+    model_config = getattr(runner, "model_config", None) or getattr(
+        vllm_config, "model_config", None
+    )
+    main_dtype = getattr(model_config, "dtype", None) or torch.get_default_dtype()
+    if main_dtype not in (torch.bfloat16, torch.float16):
+        main_dtype = torch.bfloat16
+
+    model_entries: list[tuple[Any, torch.dtype]] = []
+    get_model = getattr(runner, "get_model", None)
+    main_model = None
+    with contextlib.suppress(Exception):
+        main_model = (
+            get_model() if callable(get_model) else getattr(runner, "model", None)
+        )
+    if main_model is not None and hasattr(main_model, "modules"):
+        model_entries.append((main_model, main_dtype))
+    speculator = getattr(runner, "speculator", None)
+    draft_model = getattr(speculator, "model", None)
+    if (
+        draft_model is not None
+        and draft_model is not main_model
+        and hasattr(draft_model, "modules")
+    ):
+        draft_cfg = getattr(speculator, "draft_model_config", None)
+        draft_dtype = getattr(draft_cfg, "dtype", None) or main_dtype
+        if draft_dtype not in (torch.bfloat16, torch.float16):
+            draft_dtype = main_dtype
+        model_entries.append((draft_model, draft_dtype))
+    if not model_entries:
+        return 0
+
+    impl_cls = hy4_backend.Hy4TritonSparseImpl
+    runner_device = getattr(runner, "device", None)
+
+    seen: set[tuple] = set()
+    devices: set[Any] = set()
+    failed = False
+    for model, dtype in model_entries:
+        for module in model.modules():
+            impl = (
+                module
+                if isinstance(module, impl_cls)
+                else getattr(module, "impl", None)
+            )
+            if not isinstance(impl, impl_cls):
+                continue
+            if not getattr(impl, "_prefill_attn", False):
+                continue
+            if isinstance(getattr(impl, "index_group", None), HiSparseMLAIndexGroup):
+                continue
+            sinks = getattr(impl, "sinks", None)
+            topk_buf = getattr(impl, "topk_indices_buffer", None)
+            device = (
+                sinks.device
+                if sinks is not None and hasattr(sinks, "device")
+                else topk_buf.device
+                if topk_buf is not None and hasattr(topk_buf, "device")
+                else runner_device
+            )
+            if device is None or getattr(device, "type", None) != "cuda":
+                continue
+            sliding_window = getattr(impl, "sliding_window", None)
+            is_swa = isinstance(sliding_window, int) and sliding_window > 0
+            dcp_world_size = int(getattr(impl, "dcp_world_size", 1))
+            if is_swa and dcp_world_size > 1:
+                continue
+            packed = getattr(impl, "kv_cache_dtype", "") == "fp8_ds_mla"
+            use_dcp = (not is_swa) and dcp_world_size > 1
+            has_sink = sinks is not None
+            write_lse = bool(getattr(impl, "need_to_return_lse_for_decode", False))
+            scale = float(impl.scale)
+            key = (
+                device,
+                dtype,
+                packed,
+                is_swa,
+                use_dcp,
+                has_sink,
+                write_lse,
+                scale,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            devices.add(device)
+            try:
+                with torch.inference_mode():
+                    warm_prefill_attn_signature(
+                        device=device,
+                        dtype=dtype,
+                        packed=packed,
+                        is_swa=is_swa,
+                        use_dcp=use_dcp,
+                        has_sink=has_sink,
+                        write_lse=write_lse,
+                        scale=scale,
+                    )
+            except Exception as exc:
+                if not failed:
+                    failed = True
+                    logger.warning(
+                        "Hy4 prefill-attention warm-up failed (%s: %s); "
+                        "its kernels compile on first use.",
+                        type(exc).__name__,
+                        exc,
+                    )
+    for dev in devices:
+        with contextlib.suppress(Exception):
+            torch.cuda.synchronize(dev)
+    if seen:
+        logger.info(
+            "Warmed Hy4 prefill-attention kernels at boot: %d signature(s).",
+            len(seen),
+        )
     return len(seen)
 
 
@@ -791,6 +1011,17 @@ def preload_boot_kernels() -> int:
         logger.info(
             "Triton boot load: loaded=%d new of %d resident, device "
             "memory %s (%s)", *args,
+        )
+    # Clear cold-expert boot-warmup routing counters and staging stats before READY
+    # so profile_run / serving_jit dummy forwards leave no prefill_pending state.
+    try:
+        from vllm.merlin import cold_experts
+
+        cold_experts.reset_runtime_state()
+    except Exception:
+        logger.debug(
+            "cold_experts.reset_runtime_state skipped during boot preload",
+            exc_info=True,
         )
     return len(new_names)
 

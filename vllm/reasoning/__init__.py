@@ -169,6 +169,11 @@ _REASONING_PARSERS_TO_REGISTER = {
         "qwen3_engine_reasoning_parser",
         "Qwen3ParserReasoningAdapter",
     ),
+    # Upstream vLLM PR 71659
+    "qwen4": (
+        "qwen4_engine_reasoning_parser",
+        "Qwen4ParserReasoningAdapter",
+    ),
     "seed_oss": (
         "seed_oss_engine_reasoning_parser",
         "SeedOssParserReasoningAdapter",

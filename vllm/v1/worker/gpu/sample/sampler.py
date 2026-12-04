@@ -10,6 +10,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
+from vllm.merlin.script_guard import ScriptGuardState
 from vllm.merlin.spec_verify_fast_paths import sampling_may_mask_logits
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import (
@@ -68,12 +69,16 @@ class Sampler:
         logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
         bad_words_state = BadWordsState(vllm_config, lp_req_state)
 
+        self.script_guard_state = ScriptGuardState(vllm_config, lp_req_state)
+
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
         self.logits_processors: list[LogitsProcessor] = [
             logit_bias_state,
             self.penalties_state,
             bad_words_state,
+
+            self.script_guard_state,
             *custom_logits_processors,
         ]
 
@@ -246,8 +251,15 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
     ) -> torch.Tensor:
+
+        guard_capture_only = False
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
-            return logits
+            # A captured sampler must still record the guard's device-predicated
+            # path (a cold capture has no guarded row on the host yet). Never
+            # true unless prepare_for_capture ran, so default-off returns here.
+            if not self.script_guard_state.capture_pass(logits):
+                return logits
+            guard_capture_only = True
 
         # Copy logits to a new FP32 tensor.
         logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
@@ -261,6 +273,10 @@ class Sampler:
             pos=pos,
             seq_lens_upper_bound_np=seq_lens_upper_bound_np,
         )
+
+
+        if guard_capture_only:
+            return self.script_guard_state.apply(logits, ctx)
 
         # Apply logits processors (native + any custom).
         for processor in self.logits_processors:

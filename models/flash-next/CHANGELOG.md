@@ -3,6 +3,26 @@
 Release notes of the Flash-Next recipe, newest first. See the [README](README.md) for current serving status
 and [reference](docs/reference.md) for configuration and evidence boundaries.
 
+## Merlin 3.0.2.4
+
+The recipe runs on **vLLM 0.33.0**, as in 3.0.2.3; the recipe version stays 3.0.0. See the
+[engine changelog](../../docs/CHANGELOG.md#merlin-3024) for the full release. This release re-measured one Flash-Next
+claim, the restore points on `fn-quad-3090` below; every other figure here stays that of the
+[2026-11-27 bench card](benchmarks/2026-11-27/BENCH-CARD.md).
+
+- **`fn-quad-3090` keeps a restore point every 16,384 tokens** (`--prefix-cache-retention-interval 16384`, set by the row; a
+  `BLOCK_SIZE` that does not divide 16,384 drops it with a note). Measured on 4 x RTX 3090: an edited turn at about 125K tokens
+  answers in 2.09 s instead of 18.67 s, append turns are unchanged, no pool is lost (0.00 %) and the tokens are identical.
+  Other Flash-Next rows were not measured and do not set it, except the two octo rows below.
+- **Octo rows (8 x RTX 3090, untested on hardware):** `fn-octo-3090-tp2pp4` and `fn-octo-3090-tp4pp2` take the same restore
+  points and the deterministic draft-head kernel (`VLLM_MERLIN_DRAFT_HEAD_KERNEL=1`; `=0` turns it off).
+- **New opt-in row `fn-quad-3090-seats16`:** 16 seats, named only (`merlin serve flash-next <folder> --profile fn-quad-3090-seats16`),
+  untested. The 8-seat `fn-quad-3090` stays the default and the tested row, and `--swarm` is refused on the new one.
+- **Capacity claims corrected:** the 131K session counts of the sm_80 rows and the 20 GB rows were overstated by one to three
+  sessions and now follow the engine's own KV sizing (for example `fn-sm80-80g-x4-tp2pp2` 102 to 99 and `fn-quad-20g-sm86` 2 to 1
+  at 131K). No pin or pool changed.
+- **Qwen4-35B-A3B** runs on the same recipe with its own rows (`fn-qwen4-35b-*`); see its [README](../qwen4-35b-a3b/README.md).
+
 ## Merlin 3.0.2.3
 
 The recipe runs on **vLLM 0.33.0**, as in 3.0.2.2; the recipe version stays 3.0.0. See the

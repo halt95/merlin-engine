@@ -1,4 +1,4 @@
-# Swift 1.5 · Merlin 3.0.2.3
+# Swift 1.5 · Merlin 3.0.2.4
 
 The launcher serves Froggeric's fixed Qwen3.8 template,
 [`froggeric-qwen-v22.5.jinja`](../qwen38-27b/templates/froggeric-qwen-v22.5.jinja), the same template as the
@@ -27,6 +27,8 @@ The canonical [serve.sh](serve.sh) is generated from the checkpoint profile in `
 | Decode, prefill, follow-up latency and quality | 2026-11-12 Merlin 3.0.2.1 bench card (below): decode 180 / 185 / 182 tok/s at 4K / 131K / 262K, cold prefill 6,604 / 6,964 tok/s at 10K / 100K; agents (8 × 16K) 688 tok/s thinking on, 661 thinking off; GSM8K-200 199/200 at medium, 198/200 thinking off. The 2026-11-05 3.0.2 card: decode 181 / 187 / 186 tok/s at 4K / 131K / 262K, cold prefill 6,569 / 6,932 tok/s at 10K / 100K; agents (8 × 16K) 659 tok/s thinking on; GSM8K-200 199/200 at medium. The 2026-11-02 3.0.1 card: decode 176 / 186 / 186 tok/s, cold prefill 6,623 / 7,043 tok/s; agents (8 × 16K) 673 tok/s thinking on, 650 thinking off; GSM8K-200 199/200 at medium. The 2026-10-20 3.0.0 card (BF16 draft head): decode 177 / 180 / 177 tok/s, cold prefill 5,676 / 6,055 tok/s, agents 643 tok/s, GSM8K-200 197/200 thinking off. Historical, the 2026-10-17 pre-release bench run (INT8 draft head): agents aggregate 256 / 409 / 657 tok/s at n=2 / 4 / 8, GSM8K 198/200. The launcher qualification measured GSM8K-20 19/20 and ITL 18.78 / 18.84 ms at 4K / 32K; other earlier results are historical |
 
 [Swift1.5-Huihui](../swift1.5-huihui/README.md) inherits Swift's heavy results. Its generated launcher independently passed the 2026-10-16 8 MP check with 902 MiB minimum free.
+
+Merlin 3.0.2.4 did not re-measure this lane: every cell below is the 3.0.2.1 figure or older. The four-card rows take the Flash-Next quad row's draft-head words and restore points in 3.0.2.4 (see the [CHANGELOG](CHANGELOG.md)); they were measured on Flash-Next only and have not been run on this checkpoint.
 
 ## Merlin 3.0.2.1 bench card (2026-11-12), current figures
 

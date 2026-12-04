@@ -216,10 +216,15 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         if self.tail_only and envs.VLLM_INKLING2_SCONV_TAIL:
             cache = vllm_config.cache_config
             parallel = vllm_config.parallel_config
+            from vllm.merlin import kv_host_tier
+
             # Dense/periodic checkpoints, sub-block hits and external restores
             # retain the ordinary allocator. Their read sets are larger.
             if (
-                vllm_config.kv_transfer_config is None
+                (
+                    vllm_config.kv_transfer_config is None
+                    or kv_host_tier.keeps_sconv_tail(vllm_config)
+                )
                 and parallel.decode_context_parallel_size == 1
                 and parallel.prefill_context_parallel_size == 1
                 and cache.prefix_match_unit is None

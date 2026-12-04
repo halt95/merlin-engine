@@ -214,6 +214,15 @@ class InputProcessor:
                     "not configured. Please set --reasoning-parser "
                     "and/or --reasoning-config to use thinking_token_budget."
                 )
+
+            from vllm.merlin.script_guard import validate_script_guard_params
+
+            validate_script_guard_params(
+                params,
+                reasoning_config=self.vllm_config.reasoning_config,
+                tokenizer=self.tokenizer,
+                check_tokenizer=True,
+            )
             if (
                 params.trace_decode_token_ids
                 and not self.model_config.enable_trace_replay

@@ -50,7 +50,12 @@ def _cached_taps(
     cached,
 ):
     safe_src = tl.maximum(src, 0)
-    lblk = tl.minimum(safe_src // N, max_blocks - 1)
+
+    # Column modulo the row width: a ring table (sconv_tail groups, see
+    # BlockTables) keeps logical column l at l % width. On a full-width row
+    # every read lane has src < max_model_len <= width * N, so this is the
+    # column itself, as the clamp gave; masked lanes only need an in-row index.
+    lblk = (safe_src // N) % max_blocks
     blk = tl.load(block_table_ptr + req * stride_bt + lblk, mask=cached, other=0)
     return tl.load(
         cache_ptr
@@ -535,6 +540,8 @@ def _attn_prologue_kernel(
     clip_threshold,
     clip_eps,
     norm_eps,
+    k_inv_scale,  # 1 / the layer's K and V scales
+    v_inv_scale,
     q_ptr,  # [T, HQ, D] query projection (row-strided)
     r_ptr,  # [T, HQ, D_REL] relative-query projection (row-strided)
     q_scale_ptr,
@@ -561,6 +568,7 @@ def _attn_prologue_kernel(
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
     FUSE_QR: tl.constexpr,
+    KV_SCALED: tl.constexpr,
 ):
     pdl_wait()
     # The decode attention kernel prefetches cached keys meanwhile.
@@ -638,10 +646,13 @@ def _attn_prologue_kernel(
             clip_threshold,
             clip_eps,
             norm_eps,
+            k_inv_scale,
+            v_inv_scale,
             W,
             D,
             DYNAMIC,
             BT,
+            KV_SCALED,
         )
 
 
@@ -749,10 +760,13 @@ def _kv_conv_tile(
     clip_threshold,
     clip_eps,
     norm_eps,
+    k_inv_scale,
+    v_inv_scale,
     W: tl.constexpr,
     D: tl.constexpr,
     DYNAMIC: tl.constexpr,
     BT: tl.constexpr,
+    KV_SCALED: tl.constexpr,
 ):
     toff = tl.program_id(0) * BT + tl.arange(0, BT)
     head = tl.program_id(1)
@@ -809,6 +823,9 @@ def _kv_conv_tile(
         norm = tl.where(sum_sq > 0, sum_sq * rsqrt(sum_sq), 0.0)
         y = y * tl.minimum(tl.div_rn(clip_threshold, norm + clip_eps), 1.0)[:, None]
         cache = key_cache_ptr
+    if KV_SCALED:
+        # The store writes x / scale; the unscaled launch compiles this away.
+        y = y * tl.where(is_v, v_inv_scale, k_inv_scale)
     kv_slot = tl.load(kv_slot_ptr + toff, mask=t_mask, other=-1)
     safe = tl.maximum(kv_slot, 0)
     dst = (
@@ -869,6 +886,8 @@ def attention_prologue(
     rel_threshold: float,
     norm_eps: float,
     clip_eps: float = 1e-6,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
 ) -> None:
     """Attention input processing in one launch.
 
@@ -886,8 +905,14 @@ def attention_prologue(
     `[D, 2 * D)` of each conv-state head. Conv weights are static
     `(H * D, W)` taps, or with `(T, H * W)` per-token deltas
     `k/v_dynamic` the `(W, H * D)` static part.
+
+    `k_scale` / `v_scale` are the layer's
+    calibrated FP8 KV scales: the cache stores `x / scale`. The default pair
+    (1.0, 1.0) launches the unscaled kernel, byte for byte.
     """
     num_tokens = kv_slot_mapping.shape[0]
+    scaled = k_scale != 1.0 or v_scale != 1.0
+    assert k_scale > 0.0 and v_scale > 0.0
     num_heads, head_dim = key_cache.shape[2:]
     num_q_heads, d_rel = r.shape[1:]
     extent = rel_proj.shape[2] - _SHIFT_PAD
@@ -961,6 +986,8 @@ def attention_prologue(
         clip_threshold,
         clip_eps,
         norm_eps,
+        1.0 / k_scale,
+        1.0 / v_scale,
         q,
         r,
         q_scale,
@@ -987,6 +1014,7 @@ def attention_prologue(
         BLOCK_E=block_e,
         QR_TOKENS=triton.cdiv(block_t, num_heads),
         FUSE_QR=not qr_tokens,
+        KV_SCALED=scaled,
         num_warps=4,
         enable_fp_fusion=False,
         launch_pdl=pdl_supported(),

@@ -574,6 +574,71 @@ def _selection_logits(
     return torch.empty(shape, dtype=torch.float32, device=device)
 
 
+# Prefill logits configs, (TILE_R, STAGES, num_warps, BLOCK_N), largest first.
+# The first entry per dtype is the GB300 tuning and is what every GPU with the
+# shared memory for it runs (unchanged there). With indexer_head_dim 256 it
+# needs ~168 KiB of shared memory, over the ~99 KiB of sm_86/sm_89 (RTX
+# 3090/3060/4090), where Triton refuses it with OutOfResources before
+# launching; the launcher then steps down this ladder and remembers the first
+# config that fits per kernel specialization (_prefill_config_key).
+_PREFILL_K_TILES = 16
+_PREFILL_CONFIGS_FP8 = (
+    (32, 2, 8, 64),
+    (16, 2, 4, 64),
+    (16, 1, 4, 64),
+    (16, 1, 4, 32),
+    (8, 1, 4, 32),
+    (4, 1, 4, 32),
+)
+_PREFILL_CONFIGS_BF16 = (
+    (64, 2, 4, 64),
+    (32, 2, 4, 64),
+    (16, 2, 4, 64),
+    (16, 1, 4, 32),
+    (8, 1, 4, 32),
+    (4, 1, 4, 32),
+)
+_prefill_config_index: dict[tuple, int] = {}
+
+try:
+    from triton.runtime.errors import OutOfResources as _TritonOutOfResources
+except ImportError:  # placeholder triton (CPU-only installs)
+
+    class _TritonOutOfResources(Exception):  # type: ignore[no-redef]
+        pass
+
+
+def _prefill_configs(
+    kv_dtype: torch.dtype, num_heads: int
+) -> tuple[tuple[int, int, int, int], ...]:
+    configs = (
+        _PREFILL_CONFIGS_FP8
+        if kv_dtype == torch.float8_e4m3fn
+        else _PREFILL_CONFIGS_BF16
+    )
+    # tl.dot needs N = TILE_R * next_pow2(NUM_HEADS) >= 16; the first config
+    # is always kept.
+    heads_padded = 1 << max(num_heads - 1, 0).bit_length()
+    return configs[:1] + tuple(c for c in configs[1:] if c[0] * heads_padded >= 16)
+
+
+def _prefill_config_key(q: torch.Tensor, k_cache: torch.Tensor) -> tuple:
+    """The remembered ladder rung's scope: the device, the tensor dtypes and
+    every Triton constexpr of the kernel that is not a ladder knob (PAGE_SIZE,
+    NUM_HEADS, HEAD_DIM, K_TILES). A rung found for one specialization never
+    skips the GB300 tuning for another one, where that tuning may fit."""
+    return (
+        q.device.type,
+        q.device.index,
+        q.dtype,
+        k_cache.dtype,
+        k_cache.shape[1],  # PAGE_SIZE
+        q.shape[1],  # NUM_HEADS
+        q.shape[2],  # HEAD_DIM
+        _PREFILL_K_TILES,  # K_TILES
+    )
+
+
 def _prefill_logits(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -600,44 +665,66 @@ def _prefill_logits(
         assert backing.dtype == torch.float32 and backing.dim() == 1
         assert backing.numel() >= need
         logits = backing[:need].view(num_queries, logits_width)
-    # tuned on GB300
-    if k_cache.dtype == torch.float8_e4m3fn:
-        TILE_R, STAGES, num_warps = 32, 2, 8
-    else:
-        TILE_R, STAGES, num_warps = 64, 2, 4
-    BLOCK_N = 64
-    K_TILES = 16
-    grid = (
-        page_table.shape[0],
-        triton.cdiv(min(num_queries, max_query_len), TILE_R),
-        triton.cdiv(logits_width, BLOCK_N * K_TILES),
-    )
-    _qsa_mqa_paged_prefill_kernel[grid](
-        q,
-        k_cache,
-        page_table,
-        query_start_loc,
-        visible_blocks,
-        logits,
-        *q.stride()[:-1],
-        *k_cache.stride()[:2],
-        *page_table.stride()[:-1],
-        *logits.stride()[:-1],
-        num_queries,
-        query_offset,
-        page_table.shape[1],
-        k_cache.shape[0],
-        guard_telemetry.counter(guard_telemetry.SITE_QSA_PREFILL, q.device),
-        PAGE_SIZE=k_cache.shape[1],
-        NUM_HEADS=q.shape[1],
-        HEAD_DIM=q.shape[2],
-        TILE_R=TILE_R,
-        BLOCK_N=BLOCK_N,
-        K_TILES=K_TILES,
-        STAGES=STAGES,
-        num_warps=num_warps,
-    )
-    return logits
+
+    key = _prefill_config_key(q, k_cache)
+    candidates = _prefill_configs(k_cache.dtype, q.shape[1])
+    start = _prefill_config_index.get(key, 0)
+    for index in range(start, len(candidates)):
+        tile_r, stages, num_warps, block_n = candidates[index]
+        grid = (
+            page_table.shape[0],
+            triton.cdiv(min(num_queries, max_query_len), tile_r),
+            triton.cdiv(logits_width, block_n * _PREFILL_K_TILES),
+        )
+        try:
+            _qsa_mqa_paged_prefill_kernel[grid](
+                q,
+                k_cache,
+                page_table,
+                query_start_loc,
+                visible_blocks,
+                logits,
+                *q.stride()[:-1],
+                *k_cache.stride()[:2],
+                *page_table.stride()[:-1],
+                *logits.stride()[:-1],
+                num_queries,
+                query_offset,
+                page_table.shape[1],
+                k_cache.shape[0],
+                guard_telemetry.counter(guard_telemetry.SITE_QSA_PREFILL, q.device),
+                PAGE_SIZE=k_cache.shape[1],
+                NUM_HEADS=q.shape[1],
+                HEAD_DIM=q.shape[2],
+                TILE_R=tile_r,
+                BLOCK_N=block_n,
+                K_TILES=_PREFILL_K_TILES,
+                STAGES=stages,
+                num_warps=num_warps,
+            )
+        except _TritonOutOfResources as exc:
+            # Raised by the launcher before any launch, so nothing ran.
+            if index + 1 == len(candidates):
+                raise
+            # Log the text only: the exception's traceback holds this call's
+            # frames and with them the KV cache views (a logged or cached
+            # exception object would keep the profiling KV cache allocated).
+            reason = str(exc)
+            del exc
+            logger.info(
+                "QSA prefill logits: config TILE_R=%d STAGES=%d num_warps=%d "
+                "BLOCK_N=%d does not fit this GPU (%s); trying the next one",
+                tile_r,
+                stages,
+                num_warps,
+                block_n,
+                reason,
+            )
+            continue
+        if index != start:
+            _prefill_config_index[key] = index
+        return logits
+    raise AssertionError("unreachable")
 
 
 def expand_qsa_block_indices(

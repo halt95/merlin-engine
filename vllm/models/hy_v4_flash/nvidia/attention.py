@@ -46,10 +46,14 @@ class HYV4FlashAttention(nn.Module):
         # Preserve the breakable output address.
         self.mla_output_buffer = bool(read_registered("MERLIN_HY4_MLA_OUTPUT_BUFFER"))
         self._residual_fusion = None
+        self._attn_gate_cap = None
         if self.fuse_attn_gate:
             from vllm.merlin import hy4_residual_fusion
+            from vllm.merlin.hy4_decode_cap import attention_gate_token_cap
 
             self._residual_fusion = hy4_residual_fusion
+            # The model build runs under the engine config; the forward does not.
+            self._attn_gate_cap = attention_gate_token_cap()
         self.config = config
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.q_lora_rank = config.q_lora_rank
@@ -148,12 +152,25 @@ class HYV4FlashAttention(nn.Module):
         # Text positions are identical along all MRoPE axes.
         rope.pop("mrope_section", None)
         rope.pop("mrope_interleaved", None)
-        self.rotary_emb = get_rope(
-            self.qk_rope_head_dim,
-            max_position=vllm_config.model_config.max_model_len,
-            rope_parameters=rope,
-            is_neox_style=False,
-        )
+        # MERLIN_HY4_ROPE_ON_THE_FLY=1
+        # computes per-step cos/sin from inv_freq instead of a max_model_len
+        # table (vllm/merlin/hy4_rope.py); off calls stock get_rope.
+        from vllm.merlin.hy4_rope import get_hy4_rope, rope_on_the_fly_enabled
+
+        if rope_on_the_fly_enabled():
+            self.rotary_emb = get_hy4_rope(
+                self.qk_rope_head_dim,
+                max_position=vllm_config.model_config.max_model_len,
+                rope_parameters=rope,
+                is_neox_style=False,
+            )
+        else:
+            self.rotary_emb = get_rope(
+                self.qk_rope_head_dim,
+                max_position=vllm_config.model_config.max_model_len,
+                rope_parameters=rope,
+                is_neox_style=False,
+            )
         self.learnable_sink_param = make_layer_sink(
             self.num_local_heads, dcp_sharded_kv=not self.is_window_layer
         )
@@ -219,7 +236,10 @@ class HYV4FlashAttention(nn.Module):
             out = out * self.linear_gate(hidden_states)[0].sigmoid()
         else:  # sigmoid is rounded before multiply.
             out = self._residual_fusion.attention_gate(
-                out, self.linear_gate(hidden_states)[0], enabled=True
+                out,
+                self.linear_gate(hidden_states)[0],
+                enabled=True,
+                max_tokens=self._attn_gate_cap,
             )
         out = self.o_proj(out)[0]
         if skip_post_norm:

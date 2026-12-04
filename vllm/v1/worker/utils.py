@@ -610,6 +610,13 @@ def allocate_kv_cache(
     """
     if not kv_cache_config.kv_cache_tensors:
         return {}
+    # Split device pools: one backing per pool.
+    if getattr(kv_cache_config, "merlin_pool_num_blocks", None) is not None:
+        from vllm.merlin.hy4_indexpage import allocate_split_kv_cache
+
+        return allocate_split_kv_cache(
+            kv_cache_config, device, layout, kernel_block_sizes
+        )
 
     sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
     assert len(sizes) == 1, "KV cache tensors must share one backing allocation."

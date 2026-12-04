@@ -249,6 +249,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
 
+        # The dense MLP is CUDA-only (nvidia/model.py)
+        from ..common.dense_ffn import is_moe_layer, refuse_dense_on_rocm
+
+        if not is_moe_layer(config, self.layer_idx):
+            refuse_dense_on_rocm(config, True)
         self.mlp = Qwen4ExpSparseMoeBlock(
             vllm_config=vllm_config,
             prefix=f"{prefix}.mlp",
@@ -873,6 +878,17 @@ class Qwen4ExpForCausalLM(
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
+
+    # The checkpoint's processor needs remote code; build the stock one from its JSON
+    def get_hf_processor(self, **kwargs: object):
+        from vllm.models.qwen4_exp.common import processing as q4p
+
+        model = self.ctx.model_config.model
+        if not q4p.needs_local_processor(model):
+            return super().get_hf_processor(**kwargs)
+        tokenizer = self.ctx.tokenizer
+        tokenizer = getattr(tokenizer, "transformers_tokenizer", tokenizer)
+        return q4p.build_qwen4_processor(model, tokenizer)
 
 
 @MULTIMODAL_REGISTRY.register_processor(

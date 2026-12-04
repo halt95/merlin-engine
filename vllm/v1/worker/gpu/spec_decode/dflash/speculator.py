@@ -63,6 +63,16 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         # Each request emits exactly (bonus + N mask) query tokens per step.
         self.num_query_per_req = 1 + self.num_speculative_steps
+        # The widest query pass
+        # (eager or replayed graph) reads this many tokens, so the per-step pad
+        # of the query buffers stops here instead of at max_num_batched_tokens.
+        self._query_pad_tokens = min(
+            self.max_num_tokens,
+            max(
+                self.max_num_reqs * self.num_query_per_req,
+                int(vllm_config.compilation_config.max_cudagraph_capture_size or 0),
+            ),
+        )
 
         self.parallel_drafting_token_id = get_parallel_drafting_token_id(
             self.draft_model_config.hf_config
@@ -372,6 +382,15 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_reqs, self.num_speculative_steps
         )
 
+    def _query_pad_end(self) -> int:
+        """Where the query-buffer pad ends this step: the widest query pass,
+        or further when the shared slot-mapping rows still hold a wider step's
+        tail (BlockTables.slot_pad_end_partial keeps their PAD invariant)."""
+        bound = getattr(self.block_tables, "slot_pad_end_partial", None)
+        if bound is None:
+            return self.max_num_tokens
+        return min(self.max_num_tokens, bound(self._query_pad_tokens))
+
     def _num_graph_context_tokens(self, num_reqs: int) -> int:
         # Context rows a captured draft step stores: one full verify per request.
         return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
@@ -509,6 +528,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         # The query slot mapping is written into the shared BlockTables slot_mappings.
         # That buffer's address is what the captured CUDA graph reads from at replay.
         assert self.draft_kv_cache_group_id >= 0
+        query_pad_end = self._query_pad_end()
         # Support multiple draft KV cache groups by preparing inputs once for each
         for i, gid in enumerate(self.draft_kv_cache_group_ids):
             prepare_dflash_inputs(
@@ -537,7 +557,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.num_query_per_req,
                 self.num_speculative_steps,
                 self.max_num_reqs,
-                self.max_num_tokens,
+                query_pad_end,
                 self.max_model_len,
                 self.sample_from_anchor,
                 num_reqs,

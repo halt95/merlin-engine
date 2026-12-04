@@ -224,6 +224,13 @@ def eagle_prepare_inputs_padded_kernel(
     q_last_tok_idx = tl.load(query_start_loc_gpu_ptr + req_idx + 1) - 1
 
     index_to_sample = q_last_tok_idx - num_rejected_tokens
+    # Port of vllm#60898: clamp to this request's first
+    # query row. A query without the bonus row, or a discarded request that still has
+    # drafts (valid_count 0), would otherwise underflow into the previous request's rows
+    # (or to -1). No-op whenever the bonus row is present and valid_count >= 1.
+    index_to_sample = tl.maximum(
+        index_to_sample, tl.load(query_start_loc_gpu_ptr + req_idx)
+    )
     tl.store(token_indices_to_sample_ptr + req_idx, index_to_sample)
     tl.store(num_rejected_tokens_gpu_ptr + req_idx, num_rejected_tokens)
 

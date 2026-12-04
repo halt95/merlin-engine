@@ -1,0 +1,5 @@
+# SHA-256 of the 2 serving files of RadixArk/Qwen4-35B-A3B-Dflash2 (Hugging Face revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7, 2026-12-03), the DFlash2 drafter of `--spec dflash2` for Qwen4-35B-A3B (opt-in);
+# run 'sha256sum -c' inside the drafter directory. Only what serving reads is listed: README.md and .gitattributes (the card) are downloaded but not checked.
+# Generated from the Hugging Face file metadata read anonymously (model.safetensors: the LFS sha256, 790,326,352 B; config.json: downloaded at the revision and hashed, 2,072 B).
+62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f  config.json
+50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d  model.safetensors

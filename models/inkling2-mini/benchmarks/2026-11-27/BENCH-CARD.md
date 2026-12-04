@@ -97,7 +97,7 @@ on two sends; both reasoned for the full cap (1,022 reasoning tokens) and were c
 
 Lowest free memory on the card across the ladder run (nvidia-smi / NVML `free`, boot phases included): 1,169 MiB, in the
 ladder window; 1,362 MiB after warm-up at boot. Row verdict: fits. The 8 MP image floor (total minus used) is in
-section 5.
+section 6.
 
 ## 8. Coverage of this card
 

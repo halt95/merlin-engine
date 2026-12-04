@@ -21,6 +21,10 @@ from vllm.forward_context import get_forward_context
 
 from vllm.merlin import hy4_chain_fuse as _chain_fuse
 from vllm.merlin.hy4_kvshard import validate_hy4_dcp
+from vllm.merlin.hy4_rope import (
+    rope_forward_scope,
+    share_hy4_rope_inv_freq,
+)
 from vllm.merlin.hy4flash_pp import (
     check_dfly_stage,
     local_engram_hash_rows,
@@ -62,6 +66,7 @@ from vllm.sequence import IntermediateTensors
 from .attention import HYV4FlashAttention
 from .engram import FlashEngram, dummy_table_dtype
 from .moe import HYV4FlashFeedForward, HYV4FlashMoE
+from .swa import topk_writer_scope
 
 
 def validate_runtime(vllm_config):
@@ -256,6 +261,9 @@ class HYV4FlashModel(HYV4Model):
         # #68296 hy_v4/nvidia/model.py:268-271
         speculative = vllm_config.speculative_config
         self.dfly_enabled = speculative is not None and speculative.method == "dfly"
+        # Alias byte-identical inv_freq
+        # buffers across layers so per-invocation reuse keys on buffer identity.
+        share_hy4_rope_inv_freq(self)
 
     def embed_input_ids(self, input_ids):
         # #68296 hy_v4/nvidia/model.py:389-392. A draft
@@ -293,6 +301,25 @@ class HYV4FlashModel(HYV4Model):
         )
 
     def forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        lookback_token_ids=None,
+    ):
+        # Scope RoPE cos/sin reuse and SWA
+        # last-writer copy skipping to this model invocation.
+        with rope_forward_scope(positions), topk_writer_scope():
+            return self._forward_impl(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids,
+            )
+
+    def _forward_impl(
         self,
         input_ids,
         positions,
@@ -555,6 +582,7 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
     supports_lora = False
     supports_pp = True
     requires_raw_input_tokens = True
+    vocab_parallel_argmax_env = "MERLIN_HY4_TARGET_ARGMAX"
     packed_modules_mapping = PACKED_MODULES_MAPPING
     hf_to_vllm_mapper = HF_TO_VLLM_MAPPER
 
@@ -595,6 +623,27 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
             inputs_embeds,
             lookback_token_ids,
         )
+
+    # TP-sharded greedy argmax on the
+    # target lm_head (opt-in behind MERLIN_HY4_TARGET_ARGMAX=1 when TP > 1).
+    def compute_greedy_tokens(
+        self, hidden_states: torch.Tensor, nan_mode: str = "legacy"
+    ) -> torch.Tensor:
+        """Greedy token IDs from local vocab shards (without full AllGather).
+
+        ``nan_mode`` orders all-NaN logit blocks like the sampler the caller
+        replaces: "sampler" (no drafts) or "rejection" (draft verification).
+        """
+        logits = self.logits_processor(
+            self.lm_head, hidden_states, skip_gather=True
+        )
+        assert logits is not None
+        if getattr(self.config, "soft_logits_capping", False):
+            soft_cap = self.config.soft_logits_capping_logits
+            logits = soft_cap * torch.nn.functional.tanh(logits / soft_cap)
+        from vllm.merlin.vocab_parallel_argmax import vocab_parallel_argmax
+
+        return vocab_parallel_argmax(logits, self.config.vocab_size, nan_mode)
 
     def _target_weights(self, weights):
         seen = set()

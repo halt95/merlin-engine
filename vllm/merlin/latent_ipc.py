@@ -24,6 +24,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 ENV = "MERLIN_LATENT_IPC"
+PAIR_REDUCE_ENV = "MERLIN_HY4_PAIR_REDUCE"
 
 
 def latent_ipc_requested(environ=None) -> bool:
@@ -64,11 +65,71 @@ def latent_ipc_widths(hidden_dim: int, extra: Sequence[int]) -> tuple[int, ...]:
     return tuple(out)
 
 
+def pair_reduce_capture_sizes(
+    capture_sizes: Sequence[int],
+    extra_widths: Sequence[int],
+    environ=None,
+) -> tuple[int, ...]:
+    """Expand PCIe IPC capture sizes to cover ``hy4_pair_reduce`` packed shapes.
+
+    When both ``MERLIN_LATENT_IPC`` (``extra_widths`` non-empty) and
+    ``MERLIN_HY4_PAIR_REDUCE`` are enabled, ``pack_pair`` packs ``(M, 1536)``
+    and ``(M, 3072)`` into ``(3*M//2, 3072)`` (even ``M``) or ``(3*M, 1536)``
+    (odd ``M``). Expanding ``capture_sizes`` up to ``(3*max_M + 1)//2`` keeps
+    every packed decode batch (including ``M=24 -> 36`` and ``M=32 -> 48``)
+    inside ``max_numel`` and prepared on the PCIe IPC workspace instead of
+    falling back to NCCL. Any packed shape not present in the prepared
+    ``Latent.shapes(batches, widths)`` set is refused by ``hy4_pair_reduce``
+    and retains the two incumbent reductions. When ``MERLIN_HY4_PAIR_REDUCE``
+    is off or ``extra_widths`` is empty, returns ``tuple(capture_sizes)``
+    unchanged.
+    """
+    base = tuple(capture_sizes)
+    if not extra_widths:
+        return base
+    if environ is None:
+        from vllm.merlin.envs import read_registered
+
+        enabled = bool(read_registered(PAIR_REDUCE_ENV))
+    else:
+        raw = (environ.get(PAIR_REDUCE_ENV, "") or "").strip()
+        if raw in ("", "0"):
+            enabled = False
+        elif raw == "1":
+            enabled = True
+        else:
+            raise ValueError(f"{PAIR_REDUCE_ENV} must be 0 or 1 (got {raw!r})")
+    if not enabled:
+        return base
+    pos = sorted({int(size) for size in base if int(size) > 0})
+    if not pos:
+        return base
+    max_hidden_batch = (3 * pos[-1] + 1) // 2
+    expanded = set(pos)
+    for m in pos:
+        if m % 2 == 0:
+            expanded.add((3 * m) // 2)
+        elif 3 * m <= max_hidden_batch:
+            expanded.add(3 * m)
+    return tuple(sorted(expanded))
+
+
 class Latent:
     """The hooks the PCIe IPC all-reduce wrapper calls."""
 
     extra = staticmethod(latent_extra_widths)
     widths = staticmethod(latent_ipc_widths)
+    capture_sizes = staticmethod(pair_reduce_capture_sizes)
+
+    @staticmethod
+    def extra_sizes(model_config, capture_sizes: Sequence[int]):
+        """``(extra_widths, capture_sizes)`` for the warmup: the extra IPC widths
+        of the model, and the capture sizes expanded to cover the packed pair
+        shapes up to 3*M//2 (``pair_reduce_capture_sizes``; unchanged when
+        ``MERLIN_HY4_PAIR_REDUCE`` is off or there are no extra widths).
+        One call so the upstream warmup carries no extra hook lines."""
+        extra = latent_extra_widths(model_config.hf_text_config)
+        return extra, pair_reduce_capture_sizes(capture_sizes, extra)
 
     @staticmethod
     def shapes(batches: Sequence[int], widths: Sequence[int]) -> list[tuple[int, int]]:
@@ -83,8 +144,12 @@ class Latent:
 
     @staticmethod
     def log(comm, batches: Sequence[int]) -> None:
-        """One line per rank when extra widths are on (the wrapper's own init
+        """Record the prepared IPC shapes for pair-reduce admission, and log
+        one line per rank when extra widths are on (the wrapper's own init
         line is info_once, first rank only, and the latent layers sit on PP1 too)."""
+        from vllm.merlin.hy4_pair_reduce import record_prepared_ipc_shapes
+
+        record_prepared_ipc_shapes(batches, comm.widths, comm.hidden_dim)
         if len(comm.widths) > 1:
             import torch.distributed as dist
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 import importlib
 import inspect
 import itertools
@@ -204,6 +205,9 @@ def build_logitsprocs(
         )
         return LogitsProcessors()
 
+
+    from vllm.merlin.script_guard import ScriptGuardLogitsProcessor
+
     # Check if speculative decoding is enabled.
     if vllm_config.speculative_config:
         if custom_logitsprocs:
@@ -212,14 +216,19 @@ def build_logitsprocs(
             "min_p and logit_bias parameters won't work with speculative decoding."
         )
         return LogitsProcessors(
-            [MinTokensLogitsProcessor(vllm_config, device, is_pin_memory)]
+            [
+                MinTokensLogitsProcessor(vllm_config, device, is_pin_memory),
+                ScriptGuardLogitsProcessor(vllm_config, device, is_pin_memory),
+            ]
         )
 
     custom_logitsprocs_classes = _load_custom_logitsprocs(custom_logitsprocs)
     return LogitsProcessors(
         ctor(vllm_config, device, is_pin_memory)
         for ctor in itertools.chain(
-            BUILTIN_LOGITS_PROCESSORS, custom_logitsprocs_classes
+            BUILTIN_LOGITS_PROCESSORS,
+            (ScriptGuardLogitsProcessor,),
+            custom_logitsprocs_classes,
         )
     )
 

@@ -52,6 +52,10 @@ class HYV4FlashMoE(HYV4MoEFused):
             )
 
             up.merlin_pair_reduce = envs.MERLIN_HY4_PAIR_REDUCE
+            if up.merlin_pair_reduce:  # the decode cap, read under the build config
+                from vllm.merlin.hy4_decode_cap import decode_token_cap
+
+                up.merlin_pair_reduce_cap = decode_token_cap()
         super().__init__(
             config,
             quant_config=quant_config,

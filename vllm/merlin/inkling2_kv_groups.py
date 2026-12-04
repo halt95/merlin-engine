@@ -208,20 +208,38 @@ def validate_layer_specs(
         raise ValueError(f"Inkling cache geometry mismatch: {wrong}")
 
 
-def loop_cache_alignment(cache_config: KVCacheConfig) -> int | None:
-    """Recognize the target-only loop layout without affecting other lanes."""
+def loop_cache_alignment(
+    cache_config: KVCacheConfig, *, allow_eagle: bool = False
+) -> int | None:
+    """Recognize the Inkling loop layout without affecting other lanes.
+
+    When ``allow_eagle`` is True, ordinary paged EAGLE/DSpark draft groups are
+    admitted alongside the paired target attention/conv passes and their block
+    sizes are folded into the returned alignment.
+    """
     entries = []
+    eagle_block_sizes: list[int] = []
     for group in cache_config.kv_cache_groups:
         # Non-Inkling mount callers may supply only a group's KV spec.
         # No names means no positive loop-layout identification.
         if not getattr(group, "layer_names", ()):
             return None
-        if (
-            group.is_eagle_group
-            or group.host_resident
-            or group.slots_per_block != 1
-        ):
+        if group.host_resident or group.slots_per_block != 1:
             return None
+        if group.is_eagle_group:
+            if not allow_eagle:
+                return None
+            for name in group.layer_names:
+                spec = group.kv_cache_spec
+                if isinstance(spec, UniformTypeKVCacheSpecs):
+                    spec = spec.kv_cache_specs[name]
+                if (
+                    type(spec) not in (FullAttentionSpec, SlidingWindowSpec)
+                    or not spec.prefix_cacheable
+                ):
+                    return None
+                eagle_block_sizes.append(spec.block_size)
+            continue
         for name in group.layer_names:
             match = _CACHE_NAME.fullmatch(name)
             if match is None:
@@ -259,4 +277,80 @@ def loop_cache_alignment(cache_config: KVCacheConfig) -> int | None:
         by_layer.setdefault(layer, set()).add(pass_id)
     if any(ids != set(range(max(ids) + 1)) for ids in by_layer.values()):
         raise ValueError("Inkling pass numbering must start at zero without gaps")
+    for size in eagle_block_sizes:
+        alignment = lcm(alignment, size)
     return alignment
+
+
+def ring_block_table_width(spec: KVCacheSpec, vllm_config) -> int | None:
+    """Ring block-table width of one KV cache group, or None.
+
+    Only a group whose every layer is an sconv_tail ``SlidingWindowSpec`` with
+    one common ``ring_block_table_width`` gets a ring row in the V2 worker's
+    ``BlockTables``; every other group keeps its position-indexed row.
+    """
+    specs = (
+        list(spec.kv_cache_specs.values())
+        if isinstance(spec, UniformTypeKVCacheSpecs)
+        else [spec]
+    )
+    if not specs or not all(
+        isinstance(s, SlidingWindowSpec) and s.sconv_tail is not None for s in specs
+    ):
+        return None
+    widths = {s.ring_block_table_width(vllm_config) for s in specs}
+    return widths.pop() if len(widths) == 1 else None
+
+
+def ring_off_reason(vllm_config, dcp_size: int) -> str | None:
+    """Why no KV group may get a ring block table whatever its spec says, or
+    None. The sconv_tail spec allows no KV connector except the host-RAM KV
+    tier (kv_host_tier.keeps_sconv_tail); any other kv_transfer_config keeps
+    the position-indexed rows."""
+    from vllm.merlin import kv_host_tier
+
+    if (
+        getattr(vllm_config, "kv_transfer_config", None) is not None
+        and not kv_host_tier.keeps_sconv_tail(vllm_config)
+    ):
+        return "kv_transfer_config set (--kv-transfer-config)"
+    if dcp_size != 1:
+        return f"decode context parallel size {dcp_size} > 1"
+    return None
+
+
+def ring_boot_message(
+    off_reason: str | None,
+    ring_widths: list[int | None],
+    full_widths: list[int],
+    use_ring: list[bool],
+) -> str:
+    """The one boot line the model runner logs where it chooses the rings.
+
+    "Ring block tables ON: <n> of <m> groups, group id: ring width/full width,
+    ..." or "Ring block tables OFF: <reason>". The box kit greps
+    "Ring block tables".
+    """
+    on = [i for i, flag in enumerate(use_ring) if flag]
+    if on:
+        listing = ", ".join(f"{i}: {ring_widths[i]}/{full_widths[i]}" for i in on)
+        return (
+            f"Ring block tables ON: {len(on)} of {len(use_ring)} groups, "
+            f"group id: ring width/full width, {listing}"
+        )
+    if off_reason is not None:
+        reason = off_reason
+    elif not any(w is not None for w in ring_widths):
+        reason = (
+            "sconv_tail off (no KV cache group is an sconv_tail conv state: "
+            "VLLM_INKLING2_SCONV_TAIL=0, not an sm8x Inkling 2 conv layer at "
+            "TP 1/2/4, or PCP, prefix_match_unit or prefix retention is set)"
+        )
+    else:
+        wide = ", ".join(
+            f"group {i}: ring width {w} >= full width {full_widths[i]}"
+            for i, w in enumerate(ring_widths)
+            if w is not None
+        )
+        reason = f"not narrower ({wide})"
+    return f"Ring block tables OFF: {reason}"

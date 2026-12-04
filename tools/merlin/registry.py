@@ -104,17 +104,38 @@ HY4_SWA_GROUPS = 9
 HY4_SWA_WINDOW = 512
 # A KV pin is a round whole number of bytes (the style of 4,100,000,000), never a GiB-derived figure
 HY4_PIN_ROUND = 100_000_000
+HY4_TWO_POOL_PIN_ROUND = 10_000_000
+
+
+# The engine's own per-request demand on that geometry (capacity audit 2026-11-30; replayed through
+# kv_cache_planning in tests/merlin_cpu/test_registry_fit_engine_replay.py, which reproduces the measured quad boot
+# exactly): the main MLA group (block 64, DCP2-sharded) holds cdiv(length, 128) blocks, the indexer group (block 256)
+# cdiv(length, 512), the ring group one, and each of the three sliding-window groups (five layers each) the window plus
+# every token in flight, cdiv(window - 1 + max_in_flight_tokens, 64) + 1, with max_in_flight_tokens = (pp + 1) x chunk
+# under async scheduling. It agrees with the older two-boot fit (2,516 + 9 x cdiv(511 + chunk, 64)) at 262,144 tokens
+# and differs elsewhere (1,048,576 tokens: 10,844 blocks at chunk 4096, not 10,712). HY4_LINEAR_BLOCKS_262K and
+# HY4_SWA_GROUPS stay for the two-pool desk model below.
+HY4_ENGINE_SWA_GROUPS = 3
+HY4_PP_BATCHES = 3  # pp2 + 1
 
 
 def hy4_blocks_per_request(length: int, chunk: int) -> int:
-    """KV blocks one ``length``-token request holds per rank on the hy4flash PP2 x DCP2 geometry."""
-    swa = -(-(HY4_SWA_WINDOW - 1 + chunk) // 64)
-    return -(-HY4_LINEAR_BLOCKS_262K * length // 262144) + HY4_SWA_GROUPS * swa
+    """KV blocks one ``length``-token request holds per rank on the hy4flash PP2 x DCP2 geometry (engine demand)."""
+    swa = -(-min(HY4_SWA_WINDOW - 1 + HY4_PP_BATCHES * chunk, length) // 64) + 1
+    return -(-length // 128) + -(-length // 512) + 1 + HY4_ENGINE_SWA_GROUPS * swa
 
 
-def hy4_fit(kv_blocks: int, length: int, chunk: int) -> int:
-    """Whole ``length``-token sessions the engine fits: (num_blocks - 1) // (blocks_per_request + 1)."""
-    return (kv_blocks - 1) // (hy4_blocks_per_request(length, chunk) + 1)
+HY4_LOOKAHEAD_TOKENS = 4  # DFly K=3 plus one: VllmConfig.num_lookahead_tokens for dfly / dflash
+
+
+def hy4_fit(kv_blocks: int, length: int, chunk: int, max_model_len: int | None = None) -> int:
+    """Whole ``length``-token sessions the engine fits: (num_blocks - 1) // blocks_per_request. The scheduler's gate
+    (kv_cache_manager.allocate_slots) counts min(length + lookahead, max_model_len) tokens, so the lookahead block
+    shows for a length below max_model_len and not at it; without max_model_len it is counted (the safe side)."""
+    tokens = length + HY4_LOOKAHEAD_TOKENS
+    if max_model_len is not None:
+        tokens = min(tokens, max(max_model_len, length))
+    return (kv_blocks - 1) // hy4_blocks_per_request(tokens, chunk)
 
 
 def hy4_pool(kv_blocks: int, max_model_len: int, chunk: int) -> int:
@@ -122,14 +143,122 @@ def hy4_pool(kv_blocks: int, max_model_len: int, chunk: int) -> int:
     return int(kv_blocks / hy4_blocks_per_request(max_model_len, chunk) * max_model_len)
 
 
+# The two-pool geometry (MERLIN_HY4_INDEXPAGE=1, vllm/merlin/hy4_indexpage.py): the IndexPool
+# group leaves the 251,904 B row for its own 50,688 B row. The engine's per-request demand per pool is
+# hy4_indexpage.pool_demand_blocks: cdiv(group max memory, page) per group, summed by pool, on this geometry (block 64,
+# DCP 2):
+#   main  = the sparse latent group cdiv(cdiv(L, 2), 64) (2,048 at 262,144 tokens)
+#         + 3 sliding-window groups of cdiv(min(511 + in_flight, L), 64) + 1 blocks each (57 at chunk 1024), with
+#           in_flight = (PP 2 + 1 async batch) x max_num_batched_tokens (VllmConfig.max_in_flight_tokens)
+#         + 1 ring block;
+#   index = the IndexPool group cdiv(cdiv(L, 2), 256) (block 256 = 4 x 64; 512 at 262,144 tokens).
+# That is (2,220, 512) at 262,144 tokens and chunk 1024 (indexpage-sol.md) and (8,364, 2,048) at 1,048,576. The pin is
+# split in the demand ratio of one max_model_len request (split_budget); 1.6e9 B gives (6,069, 1,401). The one-pool
+# decomposition above (2,516 + 9 x cdiv(511 + chunk, 64)) was fitted at 262,144 tokens only: its constant part is 216
+# where the engine's is 172, so scaled to a longer request it undercounts by 44 blocks per 262,144 tokens.
+HY4_INDEX_BLOCK_BYTES = 50688
+HY4_TWO_POOL_WORD = "MERLIN_HY4_INDEXPAGE"
+HY4_DCP = 2
+HY4_MAIN_BLOCK_TOKENS = 64
+HY4_INDEX_BLOCK_TOKENS = 256
+HY4_TWO_POOL_SWA_GROUPS = 3
+HY4_TWO_POOL_RING_BLOCKS = 1
+HY4_IN_FLIGHT_BATCHES = 3  # PP 2 + 1 (V2 async scheduling): VllmConfig.max_concurrent_batches
+
+
+def hy4_two_pool_demand(length: int, chunk: int) -> tuple[int, int]:
+    """(main, index) blocks one ``length``-token request holds per rank with the two-pool IndexPool backing."""
+    local = -(-length // HY4_DCP)
+    swa = -(-min(HY4_SWA_WINDOW - 1 + HY4_IN_FLIGHT_BATCHES * chunk, length) // HY4_MAIN_BLOCK_TOKENS) + 1
+    return (-(-local // HY4_MAIN_BLOCK_TOKENS) + HY4_TWO_POOL_SWA_GROUPS * swa + HY4_TWO_POOL_RING_BLOCKS,
+            -(-local // HY4_INDEX_BLOCK_TOKENS))
+
+
+def hy4_two_pool_blocks(pin: int, max_model_len: int, chunk: int) -> tuple[int, int]:
+    """The engine's (main, index) block counts for one rank's pin (hy4_indexpage.split_budget, null rows included):
+    the usable rows split in the demand ratio of a max_model_len request, then whole rows one at a time to the binding
+    pool while one still fits."""
+    wm, wi = HY4_KV_BLOCK_BYTES, HY4_INDEX_BLOCK_BYTES
+    dm, di = hy4_two_pool_demand(max_model_len, chunk)
+    usable = pin - wm - wi
+    if usable <= 0:
+        raise ValueError(f"{pin} B cannot hold the two null rows")
+    denom = dm * wm + di * wi
+    counts = [usable * dm // denom + 1, usable * di // denom + 1]
+    while True:
+        binding = 0 if (counts[0] - 1) * di <= (counts[1] - 1) * dm else 1
+        if counts[0] * wm + counts[1] * wi + (wm, wi)[binding] > pin:
+            return counts[0], counts[1]
+        counts[binding] += 1
+
+
+def hy4_two_pool_fit(blocks: tuple[int, int], length: int, chunk: int) -> int:
+    """Whole ``length``-token sessions both pools fit, each pool by the one-pool rule (blocks - 1) // (demand + 1)."""
+    return min((n - 1) // (d + 1) for n, d in zip(blocks, hy4_two_pool_demand(length, chunk)))
+
+
+def hy4_two_pool_pool(blocks: tuple[int, int], max_model_len: int, chunk: int) -> int:
+    """The engine's reported pool (tokens): the smaller pool's usable rows / rows per request, x max_model_len
+    (hy4_indexpage.two_pool_concurrency; 716,526 at 1.6e9 B and 262,144)."""
+    demand = hy4_two_pool_demand(max_model_len, chunk)
+    return int(min((n - 1) / d for n, d in zip(blocks, demand)) * max_model_len)
+
+
+def _check_hy4_two_pool_capacity(p: dict[str, Any], pin: int) -> list[str]:
+    """a row whose env turns the two-pool backing on states both pools' counts, the pool and
+    the fits for that geometry; a row without the word records no index_blocks."""
+    pid, srv, cap = p.get("id"), p.get("serve") or {}, p.get("capacity") or {}
+    if row_env(p).get(HY4_TWO_POOL_WORD) != "1":
+        return [f"{pid}: capacity index_blocks is for a row whose env sets {HY4_TWO_POOL_WORD}=1"]
+    if "kv_blocks" not in cap or "index_blocks" not in cap:
+        return [f"{pid}: a two-pool row ({HY4_TWO_POOL_WORD}=1) states capacity kv_blocks and index_blocks"]
+    chunk, mml = srv.get("max_num_batched_tokens"), srv.get("max_model_len")
+    blocks = hy4_two_pool_blocks(pin, mml, chunk)
+    if (cap["kv_blocks"], cap["index_blocks"]) != blocks:
+        return [f"{pid}: capacity kv_blocks / index_blocks {cap['kv_blocks']} / {cap['index_blocks']} are not the "
+                f"two-pool split of {pin:,} B at max_model_len {mml} and chunk {chunk}: {blocks[0]} / {blocks[1]}"]
+    errs = []
+    # the engine's own refusal (hy4_indexpage.plan_kv_cache_configs): each pool must hold one max_model_len request
+    for name, n, d in zip(("main", "index"), blocks, hy4_two_pool_demand(mml, chunk)):
+        if n - 1 < d:
+            errs.append(f"{pid}: the {name} pool has {n - 1} usable rows but one {mml}-token request needs {d}; the "
+                        f"engine refuses the row at init")
+    if cap.get("pool_tokens") != hy4_two_pool_pool(blocks, mml, chunk):
+        errs.append(f"{pid}: capacity pool_tokens {cap.get('pool_tokens')} is not the engine's two-pool pool "
+                    f"{hy4_two_pool_pool(blocks, mml, chunk):,}")
+    for key, length in (("fit_131k", 131072), ("fit_262k", 262144), ("fit_1m", 1048576)):
+        if key in cap and length <= mml and cap[key] != hy4_two_pool_fit(blocks, length, chunk):
+            errs.append(f"{pid}: capacity {key} {cap[key]} is not the two-pool fit "
+                        f"{hy4_two_pool_fit(blocks, length, chunk)}")
+    return errs
+
+
+def _check_hy4_cold_stages(p: dict[str, Any]) -> list[str]:
+    """layout.cold_stages (optional) names the PP stages a row's cold-expert layers may sit
+    on: distinct stage numbers below layout.pp. Without it the cold layers are held to the last stage (COLD_STAGE)."""
+    lay = p.get("layout") or {}
+    if "cold_stages" not in lay:
+        return []
+    stages, pp = lay["cold_stages"], lay.get("pp")
+    if (not isinstance(stages, list) or not stages or type(pp) is not int
+            or any(type(x) is not int or not 0 <= x < pp for x in stages) or len(set(stages)) != len(stages)):
+        return [f"{p.get('id')}: layout.cold_stages must be a non-empty list of distinct PP stages 0..{pp - 1 if type(pp) is int else '?'}"
+                f", got {stages!r}"]
+    return []
+
+
 def _check_hy4_capacity(p: dict[str, Any]) -> list[str]:
     """every hy4flash pin is round; a row that records kv_blocks (the PP2 x DCP2 rows)
     must state the engine fit for that pin, not pool / depth."""
     pid, srv, cap = p.get("id"), p.get("serve") or {}, p.get("capacity") or {}
     pin = srv.get("kv_cache_memory")
-    if type(pin) is not int or pin <= 0 or pin % HY4_PIN_ROUND:
+    # A two-pool row sizes its pin to the engine's demand, to a multiple of 10 MB
+    rnd = HY4_TWO_POOL_PIN_ROUND if row_env(p).get(HY4_TWO_POOL_WORD) == "1" else HY4_PIN_ROUND
+    if type(pin) is not int or pin <= 0 or pin % rnd:
         return [f"{pid}: kv_cache_memory {pin!r} must be a round whole number of bytes "
-                f"(a multiple of {HY4_PIN_ROUND:,}), never a GiB-derived figure"]
+                f"(a multiple of {rnd:,}), never a GiB-derived figure"]
+    if "index_blocks" in cap or row_env(p).get(HY4_TWO_POOL_WORD) == "1":
+        return _check_hy4_two_pool_capacity(p, pin)
     if "kv_blocks" not in cap:
         return []
     errs = []
@@ -142,9 +271,9 @@ def _check_hy4_capacity(p: dict[str, Any]) -> list[str]:
         errs.append(f"{pid}: capacity pool_tokens {cap.get('pool_tokens')} is not the engine's pool "
                     f"{hy4_pool(blocks, mml, chunk):,} for {blocks} blocks at max_model_len {mml} and chunk {chunk}")
     for key, length in (("fit_131k", 131072), ("fit_262k", 262144), ("fit_1m", 1048576)):
-        if key in cap and length <= mml and cap[key] != hy4_fit(blocks, length, chunk):
-            errs.append(f"{pid}: capacity {key} {cap[key]} is not the engine fit {hy4_fit(blocks, length, chunk)} "
-                        f"((blocks - 1) // (per request + 1))")
+        if key in cap and length <= mml and cap[key] > hy4_fit(blocks, length, chunk, mml):
+            errs.append(f"{pid}: capacity {key} {cap[key]} exceeds the engine fit {hy4_fit(blocks, length, chunk, mml)} "
+                        f"((blocks - 1) // per request)")
     return errs
 
 
@@ -271,10 +400,21 @@ ROW_HY4_SPEED = (
     "MERLIN_HY4_SELECT_TOPK_UNSORTED", "MERLIN_HY4_INDEXER_CAST_REUSE",
     "MERLIN_HY4_ENGRAM_QUERY_PACK", "MERLIN_HY4_ROUTER_DOWN_OVERLAP",
     "MERLIN_HY4_MLA_OUTPUT_BUFFER", "MERLIN_HY4_PAIR_REDUCE",
+) + (
+    # 3.0.2.4 (HY4PAR): RoPE cos/sin computed per step instead of read from the cached table; bitwise
+    # identical. hy4flash-quad-3090 and hy4flash-octo-3090 only; a caller's NAME=0 turns it off.
+    "MERLIN_HY4_ROPE_ON_THE_FLY",
 )
+# The Hy4 capacity words a hy4flash row may default on (each a 0/1 engine knob, lossless;
+# a caller's export wins, NAME=0 = off): the two-pool IndexPool backing and the boot-reserved long-prefill workspace.
+# Only the 1M opt-in row (hy4flash-quad-3090-1m) carries them.
+ROW_HY4_CAPACITY = ("MERLIN_HY4_INDEXPAGE", "MERLIN_HY4_PREFILL_WORKSPACE")
 # The Inkling speed word an inkling2-mini row may default on (3.0.2.3): a 0/1 engine knob, a caller's export
 # wins (NAME=0 = off). inkling2_lane applies it only where it acts (P2P on, TP2/TP4).
 ROW_INK_SPEED = ("MERLIN_INKLING2_PCIE_IPC_AR",)
+# The IndexPool scoring-logits cap (MiB) a hy4flash row may carry: a whole number
+# 1..512 (the engine's own default is 512). The launcher default is 64; a caller's export wins over both.
+ROW_HY4_LOGITS_CAP = "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"
 # Variables a row's env may not set: the layout / interconnect / GPU set decide them, and the memstats knobs are
 # instrumentation, never a serving setting.
 ROW_ENV_RESERVED = frozenset({
@@ -301,13 +441,16 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
     # (Hy4 Flash 3.0.2.2 defaults) the Hy4 speed flags, each "0" or "1"
     hy4 = reg.get("model") == "hy4flash"
     if hy4:
-        allowed = ROW_COLD_EXPERTS + ROW_HY4_SPEED
+        allowed = ROW_COLD_EXPERTS + ROW_HY4_SPEED + (ROW_HY4_LOGITS_CAP,) + ROW_HY4_CAPACITY
         extra = sorted(k for k in env if k not in allowed)
         if extra:
             return [f"{pid}: a hy4flash row's env may set only {', '.join(allowed)}, not {', '.join(extra)}"]
-        bad = sorted(k for k in env if k in ROW_HY4_SPEED and env[k] not in ("0", "1"))
+        bad = sorted(k for k in env if k in ROW_HY4_SPEED + ROW_HY4_CAPACITY and env[k] not in ("0", "1"))
         if bad:
             return [f"{pid}: a hy4flash row's speed flags must be \"0\" or \"1\": {', '.join(bad)}"]
+        cap = env.get(ROW_HY4_LOGITS_CAP)
+        if cap is not None and not (isinstance(cap, str) and cap.isascii() and cap.isdigit() and 1 <= int(cap) <= 512):
+            return [f"{pid}: a hy4flash row's {ROW_HY4_LOGITS_CAP} must be a whole number of MiB, 1 to 512"]
     elif reg.get("model") == "inkling2-mini":
         extra = sorted(k for k in env if k not in ROW_INK_SPEED)
         if extra:
@@ -325,7 +468,8 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
             errs.append(f"{pid}: env {k!r} must be an upper-case name with a non-empty string value")
         elif k in ROW_ENV_RESERVED:
             errs.append(f"{pid}: env may not set {k} (the layout / interconnect / launcher decides it, or it is instrumentation)")
-        elif k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS and not (hy4 and k in ROW_HY4_SPEED) and k not in ROW_INK_SPEED:
+        elif (k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS
+              and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY) and k not in ROW_INK_SPEED):
             errs.append(f"{pid}: env may set only {', '.join(ROW_COLD_EXPERTS)} among the MERLIN_ knobs, not {k}")
     prof = env.get(ROW_COLD_EXPERTS[0])
     if any(k in env for k in ROW_COLD_EXPERTS[1:]) and not prof:
@@ -394,6 +538,43 @@ def spec_tick_costs(reg: dict[str, Any], spec: str) -> tuple[int, tuple[float, f
     return entry["chunk"], (float(c[0]), float(c[1]), float(c[2]))
 
 
+QWEN4_DFLASH2_KEYS = ("draft", "draft_revision", "num_speculative_tokens", "kv_cache_memory", "kv_blocks",
+                      "pool_tokens", "fit_262k", "status", "basis")
+
+
+def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
+    """``serve.qwen4_dflash2``, a Qwen4-35B-A3B row's opt-in SPEC=dflash2 geometry: the
+    drafter repo at a pinned revision, its K, and a KV pin below the MTP pin (the drafter's weights and BF16 KV come
+    out of it). Blocks, pool and fits are the engine replay's (tests/merlin_cpu/test_registry_fit_engine_replay.py)."""
+    pid, srv = p["id"], p.get("serve") or {}
+    geo = srv.get("qwen4_dflash2")
+    if geo is None:
+        return []
+    if not isinstance(geo, dict) or any(k not in geo for k in QWEN4_DFLASH2_KEYS):
+        return [f"{pid}: serve.qwen4_dflash2 needs {', '.join(QWEN4_DFLASH2_KEYS)}"]
+    errs = []
+    if p.get("checkpoint") != "qwen4-35b-a3b":
+        errs.append(f"{pid}: serve.qwen4_dflash2 is for qwen4-35b-a3b rows only")
+    rev = str(geo["draft_revision"])
+    if len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
+        errs.append(f"{pid}: serve.qwen4_dflash2 draft_revision must be a full 40-hex commit")
+    sizes = ("num_speculative_tokens", "kv_cache_memory", "kv_blocks", "pool_tokens", "fit_262k")
+    if not all(isinstance(geo[k], int) and not isinstance(geo[k], bool) and geo[k] >= 0 for k in sizes):
+        errs.append(f"{pid}: serve.qwen4_dflash2 sizes must be non-negative integers")
+    elif geo["kv_cache_memory"] >= srv["kv_cache_memory"]:
+        errs.append(f"{pid}: serve.qwen4_dflash2 kv_cache_memory must be below the MTP pin {srv['kv_cache_memory']:,} B "
+                    "(the drafter's weights and KV come out of it)")
+    elif not 1 <= geo["num_speculative_tokens"] <= 15:
+        errs.append(f"{pid}: serve.qwen4_dflash2 num_speculative_tokens must be 1..15")
+    if srv["kv_cache_dtype"] != "fp8_e4m3":
+        errs.append(f"{pid}: serve.qwen4_dflash2 sizes the FP8 target KV only")
+    if geo["status"] not in ("untested", "tested"):
+        errs.append(f"{pid}: serve.qwen4_dflash2 status must be untested or tested")
+    if not str(geo["basis"]).strip():
+        errs.append(f"{pid}: serve.qwen4_dflash2 needs a basis")
+    return errs
+
+
 def _check_swarm_gate(p: dict[str, Any]) -> list[str]:
     """``serve.kv_tier_seqs`` (the swarm cap, merlin serve --swarm) on any family: the cap above the row's default,
     the KV RAM cache GiB per rank it needs, ``status`` tested (a qualification run covered this row at the cap), untested (qualified
@@ -411,6 +592,14 @@ def _check_swarm_gate(p: dict[str, Any]) -> list[str]:
                 f"{LABEL_TESTED}, {LABEL_UNTESTED} or {SWARM_PROVISIONAL}, and a basis"]
     if gate["max_num_seqs"] <= srv.get("max_num_seqs", 0):
         return [f"{pid}: serve.kv_tier_seqs.max_num_seqs must be above the default max_num_seqs"]
+    cap = gate.get("capture_cap")  # optional: the largest CUDA-graph capture size a swarm launch of this row keeps
+    if cap is not None and not (isinstance(cap, int) and not isinstance(cap, bool) and cap > 0):
+        return [f"{pid}: serve.kv_tier_seqs.capture_cap must be a positive integer when present"]
+    # Optional: the KV pin of a swarm launch, below the row's default pin (the swarm step's
+    # serve-time transients need the headroom); the default (non-swarm) launch keeps serve.kv_cache_memory.
+    pin = gate.get("kv_cache_memory")
+    if pin is not None and not (isinstance(pin, int) and not isinstance(pin, bool) and 0 < pin < srv.get("kv_cache_memory", 0)):
+        return [f"{pid}: serve.kv_tier_seqs.kv_cache_memory must be a positive integer below serve.kv_cache_memory when present"]
     return []
 
 
@@ -571,6 +760,7 @@ def _check_flash_next_profile(
                 errs.append(f"{pid}: serve.dflash2 is qualified with FP8 KV only")
             if not str(dfl["basis"]).strip():
                 errs.append(f"{pid}: serve.dflash2 needs a basis")
+    errs.extend(_check_qwen4_dflash2(p))
     if srv["capture_sizes"] != capture_sizes_for(srv["max_num_seqs"]):
         errs.append(
             f"{pid}: capture_sizes do not match the ladder for max_num_seqs={srv['max_num_seqs']}"
@@ -609,6 +799,31 @@ def _check_flash_next_profile(
     measured_ok = (LABEL_TESTED, LABEL_TESTING)
     if cap.get("estimate") is not True and p["status"] not in measured_ok:
         errs.append(f"{pid}: capacity of an untested row must be marked estimate")
+    return errs
+
+
+POOL_FIT_LENGTHS = (("fit_131k", 131072), ("fit_262k", 262144), ("fit_1m", 1048576))
+
+
+def _check_pool_bound(p: dict[str, Any]) -> list[str]:
+    """Every family: a stated fit cannot exceed the stated pool in whole requests of that length. A desk-side upper
+    bound only (the engine fits fewer: the null block, the lookahead block and the fixed sliding-window and
+    conv part); the exact figure is the engine replay in tests/merlin_cpu/test_registry_fit_engine_replay.py."""
+    pid, srv = p.get("id"), p.get("serve") or {}
+    caps = [("capacity", p.get("capacity") or {})]
+    caps.append(("capacity.estimated", (p.get("capacity") or {}).get("estimated") or {}))
+    caps += [(f"kv_alt {dt} capacity", alt.get("capacity") or {}) for dt, alt in (srv.get("kv_alt") or {}).items()]
+    caps += [(f"alternative pin {alt.get('pin_gib')}", alt) for alt in (p.get("capacity") or {}).get("alternative_pins") or []]
+    caps.append(("capacity_fp8_opt_in", p.get("capacity_fp8_opt_in") or {}))
+    errs = []
+    for where, cap in caps:
+        pool = cap.get("pool_tokens")
+        if type(pool) is not int or pool <= 0:
+            continue
+        for key, length in POOL_FIT_LENGTHS:
+            fit = cap.get(key)
+            if type(fit) is int and fit * length > pool:
+                errs.append(f"{pid}: {where} {key} {fit} x {length} tokens exceeds its pool_tokens {pool:,}")
     return errs
 
 
@@ -695,8 +910,14 @@ def validate_registry(reg: dict[str, Any]) -> list[str]:
         if pid in seen:
             errs.append(f"duplicate id {pid}")
         seen.add(pid)
+        if "named_only" in p:  # a row reached only by --profile (registry.named_only)
+            if not isinstance(p["named_only"], bool):
+                errs.append(f"{pid}: named_only must be true or false")
+            elif p["named_only"] and p.get("auto_select", True) is not False:
+                errs.append(f"{pid}: a named_only row is also auto_select false")
         errs.extend(_check_blocked(reg, p))
         errs.extend(_check_row_env(reg, p))
+        errs.extend(_check_pool_bound(p))
         if (p.get("match") or {}).get("vram_gib") not in VRAM_CLASSES:
             errs.append(f"{pid}: match.vram_gib must be one of the VRAM classes {VRAM_CLASSES}")
         if reg["model"] == "flash-next":
@@ -734,6 +955,7 @@ def validate_registry(reg: dict[str, Any]) -> list[str]:
                 errs.extend(_check_qwen27b_capacity(p))
             if reg["model"] == "hy4flash":
                 errs.extend(_check_hy4_capacity(p))
+                errs.extend(_check_hy4_cold_stages(p))
     if reg["model"] == "inkling2-mini":
         from inkling2_lane import validate_registry as validate_inkling
 
@@ -887,6 +1109,14 @@ def restore_unit_min_gib_per_rank(model: str | None, p: dict[str, Any] | None, r
     # Never apply the GDN restore-row formula to Inkling.
     if model == "inkling2-mini" and p:
         return p["serve"]["kv_ram_cache_min_gib_per_rank"]
+    # Hy4 Flash states its restore unit as the engine counts it (the six-group DFly2 manifest
+    # with the EAGLE proof pages, replayed by tests/merlin_cpu/test_registry_fit_engine_replay.py): never the Flash-Next
+    # page formula, and the swarm cap's min_gib_per_rank is a working-set figure, not this floor.
+    if model == "hy4flash" and p:
+        gate = p["serve"].get("kv_tier_seqs") or {}
+        hy4_rows, hy4_row_bytes = gate.get("restore_unit_rows"), gate.get("host_row_bytes")
+        if isinstance(hy4_rows, int) and isinstance(hy4_row_bytes, int) and hy4_rows > 0 and hy4_row_bytes > 0:
+            return max(1, -(-(hy4_rows + 1) * hy4_row_bytes // (1 << 30)))
     rows = restore_unit_rows(model, p) if model in RESTORE_UNIT_PAGE_TOKENS else None
     row = host_row_bytes(p)
     if rows and row:
@@ -925,6 +1155,31 @@ def auto_selectable(profile: dict[str, Any]) -> bool:
     the class fits).
     """
     return profile.get("auto_select", True) is not False
+
+
+def named_only(profile: dict[str, Any]) -> bool:
+    """True for a row reached only by ``--profile <id>`` (``"named_only": true``).
+
+    Unlike a named alternative (``auto_select`` false, which still runs when nothing else of its class fits), no automatic
+    path considers it: not ``merlin serve``'s pick (free or on fixed GPUs), not ``merlin doctor``, not setup's layout menu
+    (``--tp``). Selection, preflight and setup drop the row unless the caller names it.
+    """
+    return profile.get("named_only") is True
+
+
+# The rows ./setup.sh --model hy4flash starts per card count (hy4_setup.INSTALLER_ROWS): two rows share four 3090s, so the
+# hy4flash file marks the 3090 rows ``auto_select`` false and the installer names these two instead.
+HY4_MODEL = "hy4flash"
+HY4_INSTALLER_ROWS = {4: "hy4flash-quad-3090", 8: "hy4flash-octo-3090"}
+
+
+def default_row(reg: dict[str, Any], profile: dict[str, Any]) -> bool:
+    """Whether automatic selection (``merlin serve``, ``merlin doctor``) takes the row without ``--profile``: every
+    ``auto_selectable`` row, and on hy4flash also the installer's own row for a card count (the same rows setup picks).
+    A ``named_only`` row is never a default row, whatever else it says."""
+    if named_only(profile):
+        return False
+    return auto_selectable(profile) or (reg.get("model") == HY4_MODEL and profile["id"] in HY4_INSTALLER_ROWS.values())
 
 
 def label_text(reg: dict[str, Any], profile: dict[str, Any], status: str | None = None) -> str:
@@ -1057,6 +1312,31 @@ def render_shim(profile_id: str, kv: str | None = None, checkpoint: str | None =
     return "\n".join(lines) + "\n"
 
 
+# Recipe launchers (models/<dir>/serve.sh) that pick the row for the host instead of pinning one: the checkpoint's rows span
+# every card count, so a shim pinned to the quad row would refuse a two-card host. They exec ``merlin serve <checkpoint>``,
+# the launcher's own hardware auto-pick, and render the same text for every row of the checkpoint.
+AUTOPICK_RECIPE_CHECKPOINTS = ("qwen4-35b-a3b",)
+
+
+def render_autopick_shim(checkpoint: str, recipe: str, ck_dir: str) -> str:
+    """A <= SHIM_MAX_LINES bash shim that execs ``merlin serve <checkpoint>`` (tools/merlin/serve_cli.py): ``bash <recipe>
+    /path/to/checkpoint [merlin serve options] [-- extra vllm args]``; the row and cards come from the hardware."""
+    lines = [
+        "#!/usr/bin/env bash", *SHIM_SPDX,
+        f"# GENERATED by `python tools/merlin/preflight.py --emit launcher --profile <any {checkpoint} row> > {recipe}`: shim for "
+        f"`merlin serve {checkpoint}` (tools/merlin/serve_cli.py), which picks the row from the hardware; do not edit by hand.",
+        f"#   bash {recipe} /path/to/{ck_dir} [merlin serve options, e.g. --tp 2 or --dry-run] [-- extra vllm args]",
+        "set -euo pipefail",
+        'REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+        'until [ -f "$REPO/tools/merlin/serve_cli.py" ] || [ "$REPO" = / ]; do REPO="$(dirname "$REPO")"; done',
+        'REPO="${MERLIN_HOME:-$REPO}"',
+        '[ -f "$REPO/tools/merlin/serve_cli.py" ] || { echo "no tools/merlin/serve_cli.py above ${BASH_SOURCE[0]}; set MERLIN_HOME" >&2; exit 2; }',
+        f'exec "${{MERLIN_PYTHON:-python3}}" "$REPO/tools/merlin/serve_cli.py" serve {checkpoint} "$@"',
+    ]
+    assert len(lines) <= SHIM_MAX_LINES
+    return "\n".join(lines) + "\n"
+
+
 def render_launcher(reg: dict[str, Any], p: dict[str, Any]) -> str:
     """Render ``p``'s launcher file: a shim (LF endings, ends with a newline)."""
     if reg["model"] != "flash-next":
@@ -1071,6 +1351,8 @@ def render_launcher(reg: dict[str, Any], p: dict[str, Any]) -> str:
     kv = KV_TAG[p["serve"]["kv_cache_dtype"]] if variant else None
     recipe = p.get("recipe_launcher")
     gen = f"python tools/merlin/preflight.py --emit launcher --profile {pid}" + (f" --kv {kv}" if kv else "")
+    if recipe and p.get("checkpoint") in AUTOPICK_RECIPE_CHECKPOINTS:
+        return render_autopick_shim(p["checkpoint"], recipe, reg["checkpoints"][p["checkpoint"]]["hf_repo"].split("/")[-1])
     if recipe:
         ck = reg["checkpoints"][p["checkpoint"]]["hf_repo"].split("/")[-1]
         return render_shim(pid, kv, p["checkpoint"], gen + f" > {recipe}",

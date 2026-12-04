@@ -11,6 +11,7 @@ import vllm.envs as envs
 from vllm.config.model import LogprobsMode
 from vllm.merlin.prompt_logprobs import (
     PendingPromptLogprobs,
+    PromptScoreBuffer,
     prompt_logprobs_to_host,
 )
 from vllm.sampling_params import SamplingParams
@@ -40,6 +41,7 @@ class PromptLogprobsWorker:
         device: torch.device,
         logprobs_mode: LogprobsMode = "raw_logprobs",
         chunk_size: int | None = None,
+        score_buffer: bool | None = None,
     ):
         self.max_num_reqs = max_num_reqs
         self.device = device
@@ -56,6 +58,16 @@ class PromptLogprobsWorker:
         self.num_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=np.int32)
         # req_idx -> list of in-progress LogprobsTensors
         self.in_progress_prompt_logprobs: dict[str, list[LogprobsTensors]] = {}
+        # req_id -> the one host buffer a
+        # chunked prompt's partials are written into. Only with the host
+        # budget on (it sizes the reservation); at 0 the partials are copied
+        # and concatenated exactly as before.
+        self.use_score_buffer = (
+            envs.VLLM_MERLIN_PROMPT_LOGPROBS_HOST_BUDGET_MIB > 0
+            if score_buffer is None
+            else score_buffer
+        )
+        self.score_buffers: dict[str, PromptScoreBuffer] = {}
         # req_id -> fixed-ID scoring state
         self.token_id_scores: dict[str, _TokenIdScores] = {}
 
@@ -81,6 +93,7 @@ class PromptLogprobsWorker:
 
     def remove_request(self, req_id: str) -> None:
         self.in_progress_prompt_logprobs.pop(req_id, None)
+        self.score_buffers.pop(req_id, None)
         self.token_id_scores.pop(req_id, None)
 
     def compute_prompt_token_id_logprobs(
@@ -235,7 +248,26 @@ class PromptLogprobsWorker:
 
             prompt_logprobs_list = self.in_progress_prompt_logprobs[req_id]
             if logprobs is not None:
-                logprobs = prompt_logprobs_to_host(logprobs, pin_memory=self.pin_memory)
+                # A chunked prompt's partials go straight into one preallocated
+                # host result sized for the whole prompt (rows left from this
+                # chunk, less the last position), so finishing never holds a
+                # second full copy.
+                buffer = self.score_buffers.get(req_id)
+                if (
+                    buffer is None
+                    and req_is_prompt_chunked
+                    and self.use_score_buffer
+                ):
+                    buffer = PromptScoreBuffer(
+                        int(prompt_lens[i]) - int(computed_prefill[i]) - 1
+                    )
+                    self.score_buffers[req_id] = buffer
+                if buffer is not None:
+                    logprobs = buffer.append(logprobs, pin_memory=self.pin_memory)
+                else:
+                    logprobs = prompt_logprobs_to_host(
+                        logprobs, pin_memory=self.pin_memory
+                    )
             if logprobs is not None and (req_is_prompt_chunked or prompt_logprobs_list):
                 prompt_logprobs_list.append(logprobs)
             if req_is_prompt_chunked:
@@ -244,8 +276,12 @@ class PromptLogprobsWorker:
 
             if prompt_logprobs_list:
                 # Merge the in-progress logprobs.
-                # Copies may be in flight: AsyncOutput concatenates after sync.
-                pending = PendingPromptLogprobs(prompt_logprobs_list)
+                # Copies may be in flight: AsyncOutput resolves after sync.
+
+                buffer = self.score_buffers.pop(req_id, None)
+                pending = PendingPromptLogprobs(
+                    prompt_logprobs_list, buffer.result() if buffer is not None else None
+                )
                 logprobs = pending  # type: ignore[assignment]
                 prompt_logprobs_list.clear()
 

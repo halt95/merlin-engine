@@ -148,8 +148,14 @@ def rel_attention_ref(
     window: int,
     num_splits: int = 1,
     chunk: int = 256,
+    v_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """`_rel_attention_kernel`'s maths over paged caches, in fp32 on the CPU.
+
+    `softmax_scale` is what the kernel receives: with calibrated FP8 KV scales
+    it already holds the K scale (`fold_k_scale`), and `v_scale` multiplies every
+    output after the softmax normalisation, as the kernel does (the LSE does
+    not involve V).
 
     `key_cache` / `value_cache` are `(blocks, page, H_kv, D)` (16-bit, or
     E4M3 bytes); `rel_sheared` the `(T + 128, H, extent + 256)` sheared
@@ -226,9 +232,10 @@ def rel_attention_ref(
                 for split in range(num_splits):
                     masked = scores.masked_fill(~(split_of == split), float("-inf"))
                     o_s, l_s = _softmax_rows(masked, v)
-                    out_part[split, rows_t] = o_s
+                    out_part[split, rows_t] = o_s * v_scale
                     lse2_part[split, rows_t] = l_s / LN2
             o_all, l_all = _softmax_rows(scores, v)
+            o_all = o_all * v_scale
             if num_splits == 1:
                 out_part[0, rows_t] = o_all
                 lse2_part[0, rows_t] = l_all / LN2
@@ -293,9 +300,24 @@ def kv_store_ref(
     return k, v
 
 
-def store_kv_bytes_ref(values: torch.Tensor) -> torch.Tensor:
-    """E4M3 bytes of fp32 values, as the sm_86 prologue writes them."""
+def store_kv_bytes_ref(values: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    """E4M3 bytes of fp32 values, as the sm_86 prologue writes them: with a
+    calibrated scale the kernel multiplies by the fp32 `1 / scale` first."""
+    if scale != 1.0:
+        values = values.float() * torch.tensor(1.0 / scale, dtype=torch.float32)
     return encode_e4m3_ref(values)
+
+
+def fold_k_scale(softmax_scale: float, k_scale: float) -> float:
+    """The softmax scale the kernels get for a cache stored at `k_scale`: the
+    scores are `(q . k_decoded) * softmax_scale * k_scale` and the relative
+    bias is added after the product, so the fold is exact."""
+    return softmax_scale * k_scale
+
+
+def dequant_kv_ref(codes: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    """fp32 values a scaled cache holds: the decoded E4M3 byte times its scale."""
+    return decode_e4m3_ref(codes.view(torch.uint8)) * scale
 
 
 def e4m3_encode_cases(seed: int = 7, n_random: int = 200_000) -> torch.Tensor:

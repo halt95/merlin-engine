@@ -35,6 +35,12 @@ of that top-k (one per sparse layer per step). The first ``topk`` stays sorted:
 its order feeds the second selection, where ties at the cut could depend on it.
 Default off. That the CUDA ``topk`` selects the same set either way is a GPU
 test (``torch.equal`` of ``merge_candidates`` with the word off and on).
+
+``MERLIN_HY4_INDEXER_RADIX_SELECT=1`` (default off, ``hy4_indexer_a2.py``)
+replaces ``mask + topk + pack`` with a 2-pass 11-bit coarse-radix / split-CTA
+Triton top-k (read-only over ``logits_local``, deterministic smallest-ID
+tie-breaking) and replaces the 5-kernel ``merge_candidates`` chain with a
+single-kernel exact bitonic top-k + ascending group-ID sort.
 """
 
 from __future__ import annotations
@@ -62,6 +68,24 @@ def merge_topk_sorted() -> bool:
     if _TOPK_UNSORTED is None:
         _TOPK_UNSORTED = topk_unsorted_requested()
     return not _TOPK_UNSORTED
+
+
+# Read once before graph capture; default off.
+_RADIX_SELECT: bool | None = None
+
+
+def radix_select_requested() -> bool:
+    """MERLIN_HY4_INDEXER_RADIX_SELECT, read through vllm.merlin.envs (strict 0/1)."""
+    from vllm.merlin.hy4_indexer_a2 import radix_select_enabled
+
+    return radix_select_enabled()
+
+
+def radix_select_active() -> bool:
+    global _RADIX_SELECT
+    if _RADIX_SELECT is None:
+        _RADIX_SELECT = radix_select_requested()
+    return _RADIX_SELECT
 
 
 def select_fused_requested(environ=None) -> bool:
@@ -145,6 +169,15 @@ def local_candidates(
     # the caller owns these logits exclusively and never reads them again.
     if inplace and (logits_local.dtype != torch.float32 or not logits_local.is_contiguous()):
         raise ValueError("In-place IndexPool mask requires contiguous FP32 scratch")
+    # Opt-in 2-pass coarse-radix / split-CTA top-k
+    # (read-only over logits_local; skips the masked copy and torch.topk).
+    if radix_select_active() and logits_local.is_cuda:
+        from vllm.merlin import hy4_indexer_a2 as A2
+
+        if A2.can_use_radix_local(w, budget, size):
+            return A2.local_candidates_radix(
+                logits_local, upper, sharded, unit, size, rank, budget
+            )
     scores = logits_local if inplace else _candidate_scores(
         logits_local.device, t, w, use_reserved=use_reserved
     )
@@ -162,6 +195,12 @@ def merge_candidates(gathered, budget):
     """``merge_packed_candidates`` ([N, T, K, 2] -> [T, budget] int32), fused."""
     from vllm.merlin import hy4_group_select_kernels as K
 
+    # Opt-in single-kernel exact bitonic merge + sort.
+    if radix_select_active() and gathered.is_cuda:
+        from vllm.merlin import hy4_indexer_a2 as A2
+
+        if A2.can_use_radix_merge(budget):
+            return A2.merge_candidates_radix(gathered, budget)
     n, t, k, _ = gathered.shape
     s = torch.empty((t, n * k), dtype=torch.float32, device=gathered.device)
     g = torch.empty((t, n * k), dtype=torch.int64, device=gathered.device)

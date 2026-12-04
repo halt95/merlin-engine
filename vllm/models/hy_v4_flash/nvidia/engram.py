@@ -302,6 +302,17 @@ class FlashEngram(nn.Module):
             from vllm.merlin import hy4_residual_fusion
 
             self._residual_fusion = hy4_residual_fusion
+        # Decode cap max_num_seqs * (K + 1), read here: the model build runs under
+        # the engine config and the forward does not.
+        self._decode_cap = None
+        if (
+            self.pack_query_channels
+            or self.fuse_engram_epilogue
+            or self.fuse_engram_lookup_norm
+        ):
+            from vllm.merlin.hy4_decode_cap import decode_token_cap
+
+            self._decode_cap = decode_token_cap()
         self.hidden_size = config.hidden_size
         self.hc_mult = config.hc_mult
         self.rank = rank
@@ -365,7 +376,9 @@ class FlashEngram(nn.Module):
         x = rows * (rows.square().mean(-1, keepdim=True) + eps).rsqrt() * gamma
         x = x.to(hidden.dtype).flatten(1)
         # One pack replaces four norm copies.
-        queries = engram_queries(hidden, enabled=self.pack_query_channels)
+        queries = engram_queries(
+            hidden, enabled=self.pack_query_channels, max_tokens=self._decode_cap
+        )
         gates = []
         for channel in range(self.hc_mult):
             key = self._reduce(self.key_projs[channel](x))
@@ -423,7 +436,9 @@ class FlashEngram(nn.Module):
         """Hidden-state half; ``keys``/``signal`` are ``prepare``'s results."""
         if self._residual_fusion is not None:
             return self._finish_fused(hidden, hashes, keys, signal)
-        queries = engram_queries(hidden, enabled=self.pack_query_channels)
+        queries = engram_queries(
+            hidden, enabled=self.pack_query_channels, max_tokens=self._decode_cap
+        )
         gates = []
         for channel in range(self.hc_mult):
             gate = (
@@ -445,7 +460,11 @@ class FlashEngram(nn.Module):
             [norm.weight for norm in self.lookup_per_head_norms]
         ).float()
         x = residual_fusion.lookup_norm(
-            rows, gamma, dtype, enabled=self.fuse_engram_lookup_norm
+            rows,
+            gamma,
+            dtype,
+            enabled=self.fuse_engram_lookup_norm,
+            max_tokens=self._decode_cap,
         ).flatten(1)
         keys = [
             self.norm_key[channel](self._reduce(self.key_projs[channel](x)))
@@ -456,20 +475,32 @@ class FlashEngram(nn.Module):
     def _finish_fused(self, hidden, hashes, keys, value):
         """``finish`` on the ``_forward_fused`` operators."""
         residual_fusion = self._residual_fusion
-        queries = engram_queries(hidden, enabled=self.pack_query_channels)
+        queries = engram_queries(
+            hidden, enabled=self.pack_query_channels, max_tokens=self._decode_cap
+        )
         gates = []
         for channel in range(self.hc_mult):
             gate = (
                 keys[channel] * self.norm_query[channel](queries[channel])
             ).sum(-1) * self.hidden_size**-0.5
-            gates.append(residual_fusion.engram_gate(
-                gate, enabled=self.fuse_engram_epilogue
-            ))
+            gates.append(
+                residual_fusion.engram_gate(
+                    gate,
+                    enabled=self.fuse_engram_epilogue,
+                    max_tokens=self._decode_cap,
+                )
+            )
         gate = torch.stack(gates, dim=1)
         scales = torch.stack(list(self.unified_per_hc_scales)).float()
         return residual_fusion.engram_merge(
-            hidden, gate, value, self.unified_pre_gamma, scales, hashes,
+            hidden,
+            gate,
+            value,
+            self.unified_pre_gamma,
+            scales,
+            hashes,
             enabled=self.fuse_engram_epilogue,
+            max_tokens=self._decode_cap,
         )
 
     def _forward_fused(self, hidden, hashes):
@@ -480,10 +511,16 @@ class FlashEngram(nn.Module):
             [norm.weight for norm in self.lookup_per_head_norms]
         ).float()
         x = residual_fusion.lookup_norm(
-            rows, gamma, hidden.dtype, enabled=self.fuse_engram_lookup_norm
+            rows,
+            gamma,
+            hidden.dtype,
+            enabled=self.fuse_engram_lookup_norm,
+            max_tokens=self._decode_cap,
         ).flatten(1)
         # One pack replaces four norm copies.
-        queries = engram_queries(hidden, enabled=self.pack_query_channels)
+        queries = engram_queries(
+            hidden, enabled=self.pack_query_channels, max_tokens=self._decode_cap
+        )
         gates = []
         for channel in range(self.hc_mult):
             key = self._reduce(self.key_projs[channel](x))
@@ -491,13 +528,23 @@ class FlashEngram(nn.Module):
                 self.norm_key[channel](key)
                 * self.norm_query[channel](queries[channel])
             ).sum(-1) * self.hidden_size**-0.5
-            gates.append(residual_fusion.engram_gate(
-                gate, enabled=self.fuse_engram_epilogue
-            ))
+            gates.append(
+                residual_fusion.engram_gate(
+                    gate,
+                    enabled=self.fuse_engram_epilogue,
+                    max_tokens=self._decode_cap,
+                )
+            )
         gate = torch.stack(gates, dim=1)
         value = self._reduce(self.value_proj(x)).float()
         scales = torch.stack(list(self.unified_per_hc_scales)).float()
         return residual_fusion.engram_merge(
-            hidden, gate, value, self.unified_pre_gamma, scales, hashes,
+            hidden,
+            gate,
+            value,
+            self.unified_pre_gamma,
+            scales,
+            hashes,
             enabled=self.fuse_engram_epilogue,
+            max_tokens=self._decode_cap,
         )

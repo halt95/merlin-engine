@@ -62,11 +62,13 @@ def gated_pool(values, gates, ape, norm_weight, eps, *, experimental=False):
     return _gated_pool_torch(values, gates, ape, norm_weight, eps)
 
 
-def rotate_indexer(x, positions, rope_dim, parameters, *, fast=False):
+def rotate_indexer(x, positions, rope_dim, parameters, *, fast=False, inverse=None):
     if fast and x.is_cuda:
         from vllm.merlin.hy4_indexer_glue import rotate_indexer_fused
 
-        return rotate_indexer_fused(x, positions, rope_dim, parameters)
+        return rotate_indexer_fused(
+            x, positions, rope_dim, parameters, inverse=inverse
+        )
     if rope_dim == 0:
         return x
     if parameters.get("rope_type", "default") != "default":
@@ -181,15 +183,26 @@ def write_index_pool(cache, slots, quant, scales):
 
 
 def paged_mqa_logits(
-    q, cache, weights, owners, upper, table, max_groups, early_exit=False, *, out=None
+    q,
+    cache,
+    weights,
+    owners,
+    upper,
+    table,
+    max_groups,
+    early_exit=False,
+    *,
+    out=None,
+    tiled=False,
 ):
     if q.is_cuda:
         from vllm.merlin.hy4_kernels import paged_mqa_logits as kernel
 
         # early_exit: same scores, skipped tiles
+        # Tiled: opt-in BM=16 BN=64 prefill scorer
         return kernel(
             q, cache, weights, owners, upper, table, max_groups,
-            early_exit=early_exit, out=out,
+            early_exit=early_exit, out=out, tiled=tiled,
         )
     result = paged_mqa_logits_torch(q, cache, weights, owners, upper, table, max_groups)
     return result if out is None else out.copy_(result)

@@ -19,6 +19,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.merlin.inkling2_fp8kv_sw import kv_cache_view_dtype
+from vllm.merlin.inkling2_kv_scales import layer_scales
 from vllm.merlin.inkling2_sm86 import is_sm86_path
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
@@ -319,6 +320,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if cache_dtype not in supported:
             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
         self.fp8_kv = cache_dtype in ("fp8", "fp8_e4m3")
+        # {KV cache name: (k_scale, v_scale)} from the
+        # MERLIN_INKLING2_KV_SCALES sidecar, None without one (unit scale, kernels unchanged).
+        self.kv_scales = layer_scales(
+            vllm_config, [prefix, *(c.prefix for c in self.pass_caches)]
+        )
         if cache_dtype == "float16" and vllm_config.speculative_config is not None:
             raise ValueError("Inkling2 FP16 KV requires speculative decoding disabled")
         self.kv_cache = torch.tensor([])
@@ -373,6 +379,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         add_linear_lora(self.qkvr, k, x_k, [4])
         add_linear_lora(self.qkvr, v, x_v, [5])
         return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
+
+    def _kv_scale(self, cache_name: str) -> tuple[float, float]:
+        """The (K, V) FP8 scales of one loop pass's KV cache; (1.0, 1.0) is unit."""
+        return (1.0, 1.0) if self.kv_scales is None else self.kv_scales[cache_name]
 
     def _split_kv_cache(
         self, kv_cache: torch.Tensor
@@ -454,6 +464,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         q = q.view(num_tokens, self.num_heads, self.head_dim)
         attn_metadata = get_forward_context().attn_metadata
         layer_name, kv_cache = self._pass_cache(pass_idx)
+        kv_scale = self._kv_scale(layer_name)
         conv_state = self.conv_states[pass_idx]
         md = None
         if isinstance(attn_metadata, dict) and kv_cache.numel() > 0:
@@ -502,6 +513,8 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 clip_threshold=self.qk_clip,
                 rel_threshold=self.rel_clip,
                 norm_eps=self.eps,
+                k_scale=kv_scale[0],
+                v_scale=kv_scale[1],
             )
         if decode_splits:
             assert md is not None
@@ -515,6 +528,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 output[:num_decode_tokens],
                 decode_splits,
                 num_decodes,
+                kv_scale,
             )
         if num_decode_tokens < num_tokens:
             out = q.new_empty(
@@ -540,6 +554,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                     num_splits,
                     use_scheduler,
                     num_decodes,
+                    kv_scale,
                 )
             else:
                 out.zero_()
@@ -591,6 +606,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         output: torch.Tensor,
         num_splits: int,
         num_reqs: int,
+        kv_scale: tuple[float, float] = (1.0, 1.0),
     ) -> None:
         key_cache, value_cache = self._split_kv_cache(kv_cache)
         mixed = num_reqs < md.seq_lens.shape[0]
@@ -611,9 +627,12 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             cu_seqlens_q=md.query_start_loc[: num_reqs + 1],
             max_query_len=max_query_len,
             num_actual_tokens=num_tokens,
-            softmax_scale=self.scaling,
+            # K's scale folds into the softmax scale (the
+            # relative bias is added after it), V's is applied to the output by the kernel.
+            softmax_scale=self.scaling * kv_scale[0],
             is_local=self.is_local,
             num_splits=num_splits,
+            v_scale=kv_scale[1],
         )
 
     def _fa4_attention(
@@ -627,6 +646,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         num_splits: int,
         use_scheduler: bool,
         num_decodes: int,
+        kv_scale: tuple[float, float] = (1.0, 1.0),
     ) -> None:
         """FA4 for the requests after the first `num_decodes`."""
         num_decode_tokens = md.num_decode_tokens if num_decodes else 0
@@ -647,14 +667,17 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 cache_seqlens=md.seq_lens[num_decodes:],
                 cu_seqlens_q=cu_seqlens_q,
                 max_query_len=md.max_query_len,
-                softmax_scale=self.scaling,
+                softmax_scale=self.scaling * kv_scale[0],
                 window=self.sliding_window if self.is_local else 0,
                 num_splits=1,
                 mode=MODE_OUT_LSE,
+                v_scale=kv_scale[1],
             )
             out[nt:].zero_()
             lse[:, nt:].zero_()
             return
+        # FP8 KV is not served on the Blackwell data-center kernels.
+        assert kv_scale == (1.0, 1.0), "calibrated FP8 KV scales need the Triton attention kernels"
         _INKLING2_FA4_REL_ATTENTION_KERNEL(
             q[:nt],
             key_cache,
