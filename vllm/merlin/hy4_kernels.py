@@ -25,12 +25,14 @@ LN2 = tl.constexpr(0.6931471805599453)  # constexpr: read inside @triton.jit
 @triton.jit
 def _decode_e4m3(raw):
     bits = raw.to(tl.int32)
-    exponent = (bits >> 3) & 15
-    mantissa = bits & 7
-    normal = (((exponent + 120) << 23) | (mantissa << 20)).to(tl.float32, bitcast=True)
-    value = tl.where(exponent == 0, mantissa.to(tl.float32) / 512.0, normal)
-    value = tl.where((bits & 127) == 127, float("nan"), value)
-    return tl.where((bits & 128) != 0, -value, value)
+    sign = (bits & 128) << 24
+    mag = bits & 127
+    # mag >= 8 (exponent >= 1): shift E4M3 bias 7 -> FP32 bias 127 and fold sign into one bitcast.
+    normal = (sign | ((mag << 20) + (120 << 23))).to(tl.float32, bitcast=True)
+    sub_f = mag.to(tl.float32) * (1.0 / 512.0)
+    sub = (sub_f.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
+    value = tl.where(mag < 8, sub, normal)
+    return tl.where(mag == 127, (sign | 0x7FC00000).to(tl.float32, bitcast=True), value)
 
 
 @triton.jit
@@ -1055,15 +1057,37 @@ _sm_counts: dict[int, int] = {}
 
 
 def decode_splits(rows: int, head_groups: int, k: int, sms: int, block_n: int = 32) -> int:
-    """Splits per row: the smallest power of two giving at least 4 CTAs per SM,
-    capped at 32 and at one tile of top-k columns per split."""
+    """Splits per row: the largest power of two not exceeding one SM wave
+    (``ctas * splits <= sms``), floored at 2 when ``tiles >= 2`` (so ``SPLITS``
+    stays in the CUDA-graph-warmed ``{2, 4, 8, 16, 32}`` set) and capped at
+    32 and at top-k tiles per split."""
     ctas = max(rows * head_groups, 1)
-    want = 1
-    while want < 32 and ctas * want < 4 * sms:
-        want *= 2
     tiles = max(-(-k // block_n), 1)
+    want = 2 if tiles >= 2 else 1
+    while want < 32 and ctas * want * 2 <= sms:
+        want *= 2
     while want > 1 and want > tiles:
         want //= 2
+    return want
+
+
+def swa_decode_splits(rows: int, head_groups: int, k: int, sms: int) -> int | None:
+    """Split count in ``(1, 2, 4, 8)`` for dense SWA decode on ``sparse_mla``.
+
+    Picks the largest power of two <= 8 keeping ``rows * head_groups * splits <= sms``
+    and ``rows * splits <= 248`` (the reserved sparse workspace floor), with a
+    4-split fallback when ``rows * head_groups < 0.75 * sms`` to avoid underfilled
+    waves (e.g. ``t=48``). Avoids both >1-wave tail latency at ``t=12/16`` and the
+    ``splits=1`` cliff at ``t=32``.
+    """
+    if k <= 256:
+        return None
+    ctas = max(rows * head_groups, 1)
+    want = 1
+    while want < 8 and ctas * want * 2 <= sms and rows * want * 2 <= 248:
+        want *= 2
+    if want == 1 and ctas * 4 < 3 * sms and rows * 4 <= 248:
+        want = 4
     return want
 
 
@@ -1252,6 +1276,640 @@ def sparse_mla_decode(
         splits,
         sinks is not None and sink_owner,
         num_warps=8 if splits >= 16 else 4,
+    )
+    return output, lse
+
+
+# ---------------------------------------------------------------------------
+# Fast SM80+ prefill paths for SWA (block-tiled KV reuse) and Sparse MLA
+# (compacted valid indices + single-pass fused finish). Same mathematical
+# contract and sink-inclusive natural LSE as sparse_mla.
+# ---------------------------------------------------------------------------
+
+
+_swa_prefill_configs: dict[tuple, tuple[int, PartialConfig, PartialConfig]] = {}
+_sparse_prefill_configs: dict[tuple, tuple[int, PartialConfig]] = {}
+
+
+@triton.jit
+def _finalize_and_store_mla(
+    SINK,
+    OUT,
+    LSE,
+    rows,
+    heads,
+    live,
+    c,
+    H,
+    D: tl.constexpr,
+    C: tl.constexpr,
+    M: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    maximum,
+    denominator,
+    acc0,
+    acc1,
+    acc2,
+    acc3,
+):
+    if HAS_SINK:
+        sink = tl.load(SINK + heads, heads < H, float("-inf")) * LOG2E
+        next_max = tl.maximum(maximum, sink)
+        shift = tl.where(next_max == float("-inf"), 0.0, next_max)
+        w_m = tl.exp2(maximum - shift)
+        denominator = denominator * w_m + tl.exp2(sink - shift)
+    else:
+        w_m = tl.full((M,), 1.0, tl.float32)
+        shift = tl.where(maximum == float("-inf"), 0.0, maximum)
+    safe_den = tl.where(denominator > 0, denominator, 1.0)
+    scale_out = w_m / safe_den
+    state = rows.to(tl.int64) * H + heads.to(tl.int64)
+    out = OUT + state[:, None] * D + c[None]
+    tl.store(out, (acc0 * scale_out[:, None]).to(OUT.dtype.element_ty), live[:, None])
+    tl.store(out + C, (acc1 * scale_out[:, None]).to(OUT.dtype.element_ty), live[:, None])
+    tl.store(out + 2 * C, (acc2 * scale_out[:, None]).to(OUT.dtype.element_ty), live[:, None])
+    tl.store(out + 3 * C, (acc3 * scale_out[:, None]).to(OUT.dtype.element_ty), live[:, None])
+    total = tl.where(denominator > 0, (shift + tl.log2(safe_den)) * LN2, float("-inf"))
+    tl.store(LSE + state, total, live)
+
+
+@triton.jit(
+    do_not_specialize=["T", "I0", "S0", "NUM_BLOCKS", "N_ROWS"]
+)
+def _swa_check_shift(
+    IDX,
+    SLOTS,
+    IS_SHIFTED,
+    T,
+    I0,
+    S0,
+    NUM_BLOCKS,
+    N_ROWS,
+    W: tl.constexpr,
+    BQ: tl.constexpr,
+):
+    b = tl.program_id(0)
+    if b >= NUM_BLOCKS:
+        return
+    r0 = b * BQ
+    n = tl.minimum(BQ, T - r0)
+    if n <= 0:
+        tl.store(IS_SHIFTED + b, 0)
+        return
+
+    cols_w = tl.arange(0, W)
+    raw0 = tl.load(IDX + r0.to(tl.int64) * I0 + cols_w).to(tl.int64)
+    norm0 = tl.where((raw0 >= 0) & (raw0 < N_ROWS), raw0, -1).to(tl.int32)
+    tl.store(SLOTS + b.to(tl.int64) * S0 + cols_w, norm0)
+
+    ok = 1
+    cmp_mask = cols_w < (W - 1)
+    for i in range(1, BQ):
+        if i < n:
+            cur = tl.load(IDX + (r0 + i).to(tl.int64) * I0 + cols_w).to(tl.int64)
+            prev_shift = tl.load(
+                IDX + (r0 + i - 1).to(tl.int64) * I0 + (cols_w + 1),
+                cmp_mask,
+                0,
+            ).to(tl.int64)
+            eq = tl.where(cmp_mask, cur == prev_shift, True)
+            ok = ok & tl.min(eq.to(tl.int32), 0)
+            raw_new = tl.load(IDX + (r0 + i).to(tl.int64) * I0 + (W - 1)).to(tl.int64)
+            norm_new = tl.where((raw_new >= 0) & (raw_new < N_ROWS), raw_new, -1).to(tl.int32)
+            tl.store(SLOTS + b.to(tl.int64) * S0 + (W - 1 + i), norm_new)
+        else:
+            tl.store(SLOTS + b.to(tl.int64) * S0 + (W - 1 + i), -1)
+
+    tl.store(IS_SHIFTED + b, ok)
+
+
+@triton.jit(
+    do_not_specialize=["T", "Q0", "Q1", "K0", "S0", "N", "H"]
+)
+def _swa_prefill_tiled(
+    Q,
+    KV,
+    SLOTS,
+    IS_SHIFTED,
+    SINK,
+    OUT,
+    LSE,
+    T,
+    Q0,
+    Q1,
+    K0,
+    S0,
+    N,
+    H,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    W: tl.constexpr,
+    BQ: tl.constexpr,
+    BN: tl.constexpr,
+    HB: tl.constexpr,
+    SCALE: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+):
+    """CTA computes BQ query rows x HB heads reusing shared shifted KV window tiles."""
+    b = tl.program_id(0)
+    if tl.load(IS_SHIFTED + b) == 0:
+        return
+
+    C: tl.constexpr = 128
+    M_TILE: tl.constexpr = BQ * HB
+    hb = tl.program_id(1)
+    r0 = b * BQ
+    i_idx = tl.arange(0, M_TILE) // HB
+    h_idx = hb * HB + (tl.arange(0, M_TILE) % HB)
+    row_g = r0 + i_idx
+    q_live = (row_g < T) & (h_idx < H)
+    c = tl.arange(0, C)
+
+    q_ptrs = Q + row_g.to(tl.int64)[:, None] * Q0 + h_idx.to(tl.int64)[:, None] * Q1
+    q0 = tl.load(q_ptrs + c[None], q_live[:, None], 0.0)
+    q1 = tl.load(q_ptrs + C + c[None], q_live[:, None], 0.0)
+    q2 = tl.load(q_ptrs + 2 * C + c[None], q_live[:, None], 0.0)
+    q3 = tl.load(q_ptrs + 3 * C + c[None], q_live[:, None], 0.0)
+    r = tl.arange(0, R)
+    qr = tl.load(q_ptrs + D + r[None], q_live[:, None], 0.0)
+
+    maximum = tl.full((M_TILE,), float("-inf"), tl.float32)
+    denominator = tl.zeros((M_TILE,), tl.float32)
+    acc0 = tl.zeros((M_TILE, C), tl.float32)
+    acc1 = tl.zeros((M_TILE, C), tl.float32)
+    acc2 = tl.zeros((M_TILE, C), tl.float32)
+    acc3 = tl.zeros((M_TILE, C), tl.float32)
+
+    U_TOT: tl.constexpr = W + BQ - 1
+    for u0 in range(0, U_TOT, BN):
+        u = u0 + tl.arange(0, BN)
+        in_u = u < U_TOT
+        index = tl.load(SLOTS + b.to(tl.int64) * S0 + u, in_u, -1).to(tl.int64)
+        slot_valid = in_u & (index >= 0) & (index < N)
+        kv_rows = KV + index * K0
+        k0 = _latent_chunk(kv_rows, slot_valid, c, 0, C, True, q0.dtype)
+        score = tl.dot(q0, tl.trans(k0), out_dtype=tl.float32)
+        k1 = _latent_chunk(kv_rows, slot_valid, c, 1, C, True, q0.dtype)
+        score = tl.dot(q1, tl.trans(k1), score, out_dtype=tl.float32)
+        k2 = _latent_chunk(kv_rows, slot_valid, c, 2, C, True, q0.dtype)
+        score = tl.dot(q2, tl.trans(k2), score, out_dtype=tl.float32)
+        k3 = _latent_chunk(kv_rows, slot_valid, c, 3, C, True, q0.dtype)
+        score = tl.dot(q3, tl.trans(k3), score, out_dtype=tl.float32)
+        rope_ptr = (kv_rows + 528).to(tl.pointer_type(tl.bfloat16))
+        kr = tl.load(rope_ptr[:, None] + r[None], slot_valid[:, None], 0.0)
+        score = tl.dot(qr, tl.trans(kr.to(qr.dtype)), score, out_dtype=tl.float32)
+
+        mask = (
+            slot_valid[None, :]
+            & (u[None, :] >= i_idx[:, None])
+            & (u[None, :] < (i_idx[:, None] + W))
+            & q_live[:, None]
+        )
+        score = tl.where(mask, score * SCALE * LOG2E, float("-inf"))
+        next_max = tl.maximum(maximum, tl.max(score, 1))
+        safe_max = tl.where(next_max == float("-inf"), 0.0, next_max)
+        alpha = tl.exp2(maximum - safe_max)
+        probability = tl.exp2(score - safe_max[:, None])
+        weights = probability.to(q0.dtype)
+        acc0 = tl.dot(weights, k0, acc0 * alpha[:, None], out_dtype=tl.float32)
+        acc1 = tl.dot(weights, k1, acc1 * alpha[:, None], out_dtype=tl.float32)
+        acc2 = tl.dot(weights, k2, acc2 * alpha[:, None], out_dtype=tl.float32)
+        acc3 = tl.dot(weights, k3, acc3 * alpha[:, None], out_dtype=tl.float32)
+        denominator = denominator * alpha + tl.sum(probability, 1)
+        maximum = next_max
+
+    _finalize_and_store_mla(
+        SINK, OUT, LSE, row_g, h_idx, q_live, c, H, D, C, M_TILE, HAS_SINK,
+        maximum, denominator, acc0, acc1, acc2, acc3,
+    )
+
+
+@triton.jit(
+    do_not_specialize=["T", "Q0", "Q1", "K0", "I0", "N", "H"]
+)
+def _swa_boundary_rows(
+    Q,
+    KV,
+    IDX,
+    IS_SHIFTED,
+    SINK,
+    OUT,
+    LSE,
+    T,
+    Q0,
+    Q1,
+    K0,
+    I0,
+    N,
+    H,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    W: tl.constexpr,
+    BQ: tl.constexpr,
+    BN: tl.constexpr,
+    HB: tl.constexpr,
+    SCALE: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+):
+    """Per-row fallback for SWA seam blocks where IS_SHIFTED[b] == 0."""
+    b = tl.program_id(0)
+    if tl.load(IS_SHIFTED + b) != 0:
+        return
+
+    C: tl.constexpr = 128
+    hb = tl.program_id(1)
+    r0 = b * BQ
+    heads = hb * HB + tl.arange(0, HB)
+    hlive = heads < H
+    c = tl.arange(0, C)
+    r = tl.arange(0, R)
+
+    for i in range(0, BQ):
+        rq = r0 + i
+        if rq < T:
+            qrow = Q + rq.to(tl.int64) * Q0 + heads.to(tl.int64)[:, None] * Q1
+            q0 = tl.load(qrow + c[None], hlive[:, None], 0.0)
+            q1 = tl.load(qrow + C + c[None], hlive[:, None], 0.0)
+            q2 = tl.load(qrow + 2 * C + c[None], hlive[:, None], 0.0)
+            q3 = tl.load(qrow + 3 * C + c[None], hlive[:, None], 0.0)
+            qr = tl.load(qrow + D + r[None], hlive[:, None], 0.0)
+            maximum = tl.full((HB,), float("-inf"), tl.float32)
+            denominator = tl.zeros((HB,), tl.float32)
+            acc0 = tl.zeros((HB, C), tl.float32)
+            acc1 = tl.zeros((HB, C), tl.float32)
+            acc2 = tl.zeros((HB, C), tl.float32)
+            acc3 = tl.zeros((HB, C), tl.float32)
+            for start in range(0, W, BN):
+                col = start + tl.arange(0, BN)
+                idx = tl.load(IDX + rq.to(tl.int64) * I0 + col, col < W, -1).to(tl.int64)
+                val = (col < W) & (idx >= 0) & (idx < N)
+                kvr = KV + idx * K0
+                k0 = _latent_chunk(kvr, val, c, 0, C, True, q0.dtype)
+                sc = tl.dot(q0, tl.trans(k0), out_dtype=tl.float32)
+                k1 = _latent_chunk(kvr, val, c, 1, C, True, q0.dtype)
+                sc = tl.dot(q1, tl.trans(k1), sc, out_dtype=tl.float32)
+                k2 = _latent_chunk(kvr, val, c, 2, C, True, q0.dtype)
+                sc = tl.dot(q2, tl.trans(k2), sc, out_dtype=tl.float32)
+                k3 = _latent_chunk(kvr, val, c, 3, C, True, q0.dtype)
+                sc = tl.dot(q3, tl.trans(k3), sc, out_dtype=tl.float32)
+                rptr = (kvr + 528).to(tl.pointer_type(tl.bfloat16))
+                kr = tl.load(rptr[:, None] + r[None], val[:, None], 0.0)
+                sc = tl.dot(qr, tl.trans(kr.to(qr.dtype)), sc, out_dtype=tl.float32)
+                sc = tl.where(val[None, :], sc * SCALE * LOG2E, float("-inf"))
+                nmax = tl.maximum(maximum, tl.max(sc, 1))
+                smax = tl.where(nmax == float("-inf"), 0.0, nmax)
+                al = tl.exp2(maximum - smax)
+                pr = tl.exp2(sc - smax[:, None])
+                wt = pr.to(q0.dtype)
+                acc0 = tl.dot(wt, k0, acc0 * al[:, None], out_dtype=tl.float32)
+                acc1 = tl.dot(wt, k1, acc1 * al[:, None], out_dtype=tl.float32)
+                acc2 = tl.dot(wt, k2, acc2 * al[:, None], out_dtype=tl.float32)
+                acc3 = tl.dot(wt, k3, acc3 * al[:, None], out_dtype=tl.float32)
+                denominator = denominator * al + tl.sum(pr, 1)
+                maximum = nmax
+            _finalize_and_store_mla(
+                SINK, OUT, LSE, rq, heads, hlive, c, H, D, C, HB, HAS_SINK,
+                maximum, denominator, acc0, acc1, acc2, acc3,
+            )
+
+
+@triton.jit(
+    do_not_specialize=["Q0", "Q1", "K0", "I0", "H"]
+)
+def _sparse_prefill_fused(
+    Q,
+    KV,
+    IDX,
+    LENGTHS,
+    SINK,
+    OUT,
+    LSE,
+    Q0,
+    Q1,
+    K0,
+    I0,
+    H,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    SCALE: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+):
+    """Single-pass Sparse MLA prefill over compacted indices with fused sink/normalize."""
+    C: tl.constexpr = 128
+    row = tl.program_id(0).to(tl.int64)
+    heads = tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
+    c = tl.arange(0, C)
+    live = heads < H
+    q_row = Q + row * Q0 + heads.to(tl.int64)[:, None] * Q1
+    q0 = tl.load(q_row + c[None], live[:, None], 0.0)
+    q1 = tl.load(q_row + C + c[None], live[:, None], 0.0)
+    q2 = tl.load(q_row + 2 * C + c[None], live[:, None], 0.0)
+    q3 = tl.load(q_row + 3 * C + c[None], live[:, None], 0.0)
+    r = tl.arange(0, R)
+    qr = tl.load(q_row + D + r[None], live[:, None], 0.0)
+
+    maximum = tl.full((HEAD_BLOCK,), float("-inf"), tl.float32)
+    denominator = tl.zeros((HEAD_BLOCK,), tl.float32)
+    acc0 = tl.zeros((HEAD_BLOCK, C), tl.float32)
+    acc1 = tl.zeros((HEAD_BLOCK, C), tl.float32)
+    acc2 = tl.zeros((HEAD_BLOCK, C), tl.float32)
+    acc3 = tl.zeros((HEAD_BLOCK, C), tl.float32)
+
+    usable = tl.maximum(tl.load(LENGTHS + row), 0)
+    for start in range(0, usable, BLOCK_N):
+        column = start + tl.arange(0, BLOCK_N)
+        index = tl.load(IDX + row * I0 + column, column < usable, -1).to(tl.int64)
+        valid = (column < usable) & (index >= 0)
+        rows = KV + index * K0
+        k0 = _latent_chunk(rows, valid, c, 0, C, True, q0.dtype)
+        score = tl.dot(q0, tl.trans(k0), out_dtype=tl.float32)
+        k1 = _latent_chunk(rows, valid, c, 1, C, True, q0.dtype)
+        score = tl.dot(q1, tl.trans(k1), score, out_dtype=tl.float32)
+        k2 = _latent_chunk(rows, valid, c, 2, C, True, q0.dtype)
+        score = tl.dot(q2, tl.trans(k2), score, out_dtype=tl.float32)
+        k3 = _latent_chunk(rows, valid, c, 3, C, True, q0.dtype)
+        score = tl.dot(q3, tl.trans(k3), score, out_dtype=tl.float32)
+        rope_ptr = (rows + 528).to(tl.pointer_type(tl.bfloat16))
+        kr = tl.load(rope_ptr[:, None] + r[None], valid[:, None], 0.0)
+        score = tl.dot(qr, tl.trans(kr.to(qr.dtype)), score, out_dtype=tl.float32)
+        score = tl.where(valid[None], score * SCALE * LOG2E, float("-inf"))
+        next_max = tl.maximum(maximum, tl.max(score, 1))
+        safe_max = tl.where(next_max == float("-inf"), 0.0, next_max)
+        alpha = tl.exp2(maximum - safe_max)
+        probability = tl.exp2(score - safe_max[:, None])
+        weights = probability.to(q0.dtype)
+        acc0 = tl.dot(weights, k0, acc0 * alpha[:, None], out_dtype=tl.float32)
+        acc1 = tl.dot(weights, k1, acc1 * alpha[:, None], out_dtype=tl.float32)
+        acc2 = tl.dot(weights, k2, acc2 * alpha[:, None], out_dtype=tl.float32)
+        acc3 = tl.dot(weights, k3, acc3 * alpha[:, None], out_dtype=tl.float32)
+        denominator = denominator * alpha + tl.sum(probability, 1)
+        maximum = next_max
+
+    _finalize_and_store_mla(
+        SINK, OUT, LSE, row, heads, live, c, H, D, C, HEAD_BLOCK, HAS_SINK,
+        maximum, denominator, acc0, acc1, acc2, acc3,
+    )
+
+
+def _prefill_int32_scratch(device, need_ints: int) -> torch.Tensor:
+    """Borrow int32 scratch from the reserved boot workspace (idle during fused prefill),
+    or allocate cleanly when standalone callers did not reserve one."""
+    have = _SPARSE_WORKSPACE.get((device.type, device.index))
+    if have is not None and have[0].numel() >= need_ints:
+        return have[0].view(torch.int32)[:need_ints]
+    return torch.empty((need_ints,), dtype=torch.int32, device=device)
+
+
+def _swa_prefill_config(device, q, kv, indices, sinks, output, lse, t, h, d, r, w, scale, has_sink):
+    hb = 16
+    key = (device.index, d, r, w, q.dtype, hb, has_sink)
+    cached = _swa_prefill_configs.get(key)
+    if cached is not None:
+        return cached
+    limit = shared_memory_limit(device)
+    sink_arg = sinks if has_sink else q
+    tried = []
+    # Winning SM86 config first: BQ=4, BN=64, warps=8, stages=1; fall back for smaller shmem.
+    for bq, bn, warps in ((4, 64, 8), (4, 32, 8), (2, 32, 4), (2, 16, 4)):
+        nb = (t + bq - 1) // bq
+        s0 = (w + bq - 1 + 15) & ~15
+        slots = torch.empty((1, s0), dtype=torch.int32, device=device)
+        is_sh = torch.empty((1,), dtype=torch.int32, device=device)
+        grid = (nb, triton.cdiv(h, hb))
+        try:
+            c_main = _swa_prefill_tiled.warmup(
+                q, kv, slots, is_sh, sink_arg, output, lse,
+                t, q.stride(0), q.stride(1), kv.stride(0), s0, kv.shape[0], h,
+                D=d, R=r, W=w, BQ=bq, BN=bn, HB=hb, SCALE=float(scale), HAS_SINK=has_sink,
+                num_warps=warps, num_stages=1, grid=grid,
+            )
+            sh_main = int(c_main.metadata.shared)
+        except Exception as exc:
+            tried.append(f"BQ={bq},BN={bn}: {exc}")
+            continue
+        if sh_main > limit:
+            tried.append(f"BQ={bq},BN={bn}: {sh_main} B")
+            continue
+        for b_bn in (32, 16):
+            try:
+                c_bnd = _swa_boundary_rows.warmup(
+                    q, kv, indices, is_sh, sink_arg, output, lse,
+                    t, q.stride(0), q.stride(1), kv.stride(0), indices.stride(0), kv.shape[0], h,
+                    D=d, R=r, W=w, BQ=bq, BN=b_bn, HB=hb, SCALE=float(scale), HAS_SINK=has_sink,
+                    num_warps=4, num_stages=1, grid=grid,
+                )
+                sh_bnd = int(c_bnd.metadata.shared)
+            except Exception:
+                continue
+            if sh_bnd <= limit:
+                cfg = (
+                    bq,
+                    PartialConfig(bn, warps, 1, sh_main, limit),
+                    PartialConfig(b_bn, 4, 1, sh_bnd, limit),
+                )
+                _swa_prefill_configs[key] = cfg
+                return cfg
+    raise ValueError(
+        f"no SWA prefill config fits {limit} B shared memory ({', '.join(tried)})"
+    )
+
+
+def _sparse_prefill_config(device, q, kv, compact, counts, sinks, output, lse, t, h, d, r, scale, has_sink):
+    pref_hb = 32 if h >= 32 else 16
+    key = (device.index, d, r, q.dtype, pref_hb, has_sink)
+    cached = _sparse_prefill_configs.get(key)
+    if cached is not None:
+        return cached
+    limit = shared_memory_limit(device)
+    sink_arg = sinks if has_sink else q
+    tried = []
+    hb_candidates = (32, 16) if pref_hb == 32 else (16,)
+    # Winning SM86 config first: HB=min(32,H), BN=32, warps=8, stages=1; fall back cleanly.
+    for hb in hb_candidates:
+        grid = (t, triton.cdiv(h, hb))
+        for bn, warps in ((32, 8), (16, 8), (16, 4)):
+            try:
+                compiled = _sparse_prefill_fused.warmup(
+                    q, kv, compact, counts, sink_arg, output, lse,
+                    q.stride(0), q.stride(1), kv.stride(0), compact.stride(0), h,
+                    D=d, R=r, SCALE=float(scale), HEAD_BLOCK=hb, BLOCK_N=bn,
+                    HAS_SINK=has_sink, num_warps=warps, num_stages=1, grid=grid,
+                )
+            except Exception as exc:
+                tried.append(f"HB={hb},BN={bn}: {exc}")
+                continue
+            shared = int(compiled.metadata.shared)
+            tried.append(f"HB={hb},BN={bn}: {shared} B")
+            if shared <= limit:
+                cfg = (hb, PartialConfig(bn, warps, 1, shared, limit))
+                _sparse_prefill_configs[key] = cfg
+                return cfg
+    raise ValueError(
+        f"no sparse prefill config fits {limit} B shared memory ({', '.join(tried)})"
+    )
+
+
+def sparse_mla_prefill(
+    q,
+    kv,
+    indices,
+    scale,
+    *,
+    latent_dim=512,
+    sinks=None,
+    sink_owner=True,
+    lengths=None,
+    output_dtype=None,
+    use_reserved_output=True,
+    is_swa=False,
+):
+    """Fast SM80+ prefill path for Hy4 SWA and Sparse MLA with stock fallback."""
+    _require(q.ndim == 3 and kv.ndim == 2 and indices.ndim == 2, "invalid ranks")
+    t, h, width = q.shape
+    d, r = latent_dim, width - latent_dim
+    _require(
+        q.dtype in (torch.bfloat16, torch.float16) and h > 0,
+        "queries must be BF16/FP16 with nonempty heads",
+    )
+    _require(d in (16, 32, 64, 128, 256, 512), "unsupported latent dimension")
+    _require(r in (0, 16, 32, 64, 128), "unsupported rotary dimension")
+    packed = kv.dtype == torch.uint8
+    _require(
+        (packed and d == 512 and r == 64 and kv.shape[1] == 656)
+        or (not packed and kv.dtype == q.dtype and kv.shape[1] == width),
+        "incompatible KV layout or dtype",
+    )
+    _require(kv.stride(1) == 1, "KV columns must be contiguous")
+    if packed:
+        _require(kv.stride(0) % 4 == 0, "packed rows must be FP32 aligned")
+    _require(
+        indices.shape[0] == t and indices.dtype in (torch.int32, torch.int64),
+        "indices must be int32/int64 [T,K]",
+    )
+    _require(math.isfinite(scale) and scale > 0, "scale must be finite and positive")
+    tensors = [kv, indices]
+    if sinks is not None:
+        _require(sinks.shape == (h,) and sinks.dtype == torch.float32, "invalid sinks")
+        tensors.append(sinks)
+        sinks = sinks.contiguous()
+    if lengths is not None:
+        _integer_vector(lengths, t, "lengths")
+        tensors.append(lengths)
+        lengths = lengths.contiguous()
+    _cuda_tensors(q, *tensors)
+    q = q if q.stride(-1) == 1 else q.contiguous()
+    indices = indices if indices.stride(-1) == 1 else indices.contiguous()
+    k = indices.shape[1]
+    dtype = q.dtype if output_dtype is None else output_dtype
+    _require(
+        dtype in (torch.float32, torch.bfloat16, torch.float16), "invalid output dtype"
+    )
+    if (
+        not t
+        or not packed
+        or d != 512
+        or r != 64
+        or (is_swa and lengths is not None)
+        or kv.shape[0] >= (1 << 31)
+        or k == 0
+        or (is_swa and (k != 512 or t < 4))
+        or (not is_swa and k > 4096)
+    ):
+        return sparse_mla(
+            q,
+            kv,
+            indices,
+            scale,
+            latent_dim=latent_dim,
+            sinks=sinks,
+            sink_owner=sink_owner,
+            lengths=lengths,
+            num_splits=1,
+            output_dtype=output_dtype,
+            use_reserved_output=use_reserved_output,
+        )
+
+    output, lse = _sparse_outputs(q.device, t, h, d, dtype, use_reserved_output)
+    has_sink = sinks is not None and sink_owner
+    sink_arg = sinks if has_sink else q
+
+    if is_swa:
+        bq, main_cfg, bnd_cfg = _swa_prefill_config(
+            q.device, q, kv, indices, sinks, output, lse, t, h, d, r, k, scale, has_sink
+        )
+        nb = (t + bq - 1) // bq
+        s0 = (k + bq - 1 + 15) & ~15
+        slots_ints = nb * s0
+        is_sh_off = (slots_ints + 15) & ~15
+        scratch = _prefill_int32_scratch(q.device, is_sh_off + nb)
+        slots = scratch[:slots_ints].view(nb, s0)
+        is_shifted = scratch[is_sh_off : is_sh_off + nb]
+        _swa_check_shift[(nb,)](
+            indices, slots, is_shifted, t, indices.stride(0), s0, nb, kv.shape[0],
+            W=k, BQ=bq, num_warps=4,
+        )
+        grid = (nb, triton.cdiv(h, 16))
+        _swa_prefill_tiled[grid](
+            q, kv, slots, is_shifted, sink_arg, output, lse,
+            t, q.stride(0), q.stride(1), kv.stride(0), s0, kv.shape[0], h,
+            D=d, R=r, W=k, BQ=bq, BN=main_cfg.block_n, HB=16,
+            SCALE=float(scale), HAS_SINK=has_sink,
+            num_warps=main_cfg.num_warps, num_stages=1,
+        )
+        _swa_boundary_rows[grid](
+            q, kv, indices, is_shifted, sink_arg, output, lse,
+            t, q.stride(0), q.stride(1), kv.stride(0), indices.stride(0), kv.shape[0], h,
+            D=d, R=r, W=k, BQ=bq, BN=bnd_cfg.block_n, HB=16,
+            SCALE=float(scale), HAS_SINK=has_sink,
+            num_warps=bnd_cfg.num_warps, num_stages=1,
+        )
+        return output, lse
+
+    o0 = (k + 15) & ~15
+    compact_ints = t * o0
+    counts_off = (compact_ints + 15) & ~15
+    scratch = _prefill_int32_scratch(q.device, counts_off + t)
+    compact = scratch[:compact_ints].view(t, o0)
+    counts = scratch[counts_off : counts_off + t]
+    _compact_indices[(t,)](
+        indices,
+        lengths if lengths is not None else indices,
+        compact,
+        counts,
+        indices.stride(0),
+        o0,
+        k,
+        kv.shape[0],
+        lengths is not None,
+        BLOCK=triton.next_power_of_2(max(k, 1)),
+        num_warps=4,
+    )
+    hb, cfg = _sparse_prefill_config(
+        q.device, q, kv, compact, counts, sinks, output, lse, t, h, d, r, scale, has_sink
+    )
+    _sparse_prefill_fused[(t, triton.cdiv(h, hb))](
+        q,
+        kv,
+        compact,
+        counts,
+        sink_arg,
+        output,
+        lse,
+        q.stride(0),
+        q.stride(1),
+        kv.stride(0),
+        o0,
+        h,
+        D=d,
+        R=r,
+        SCALE=float(scale),
+        HEAD_BLOCK=hb,
+        BLOCK_N=cfg.block_n,
+        HAS_SINK=has_sink,
+        num_warps=cfg.num_warps,
+        num_stages=1,
     )
     return output, lse
 
