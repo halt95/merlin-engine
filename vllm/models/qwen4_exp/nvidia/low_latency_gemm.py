@@ -22,7 +22,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 from vllm.merlin.lebeche_mtp_gemm import (
-    MTP_FC_SHAPE,
+    MTP_FC_SHAPES,
     MTP_TC_MAX_M,
     MTP_TC_MIN_M,
     mtp_tc_gemm,
@@ -404,6 +404,75 @@ QWEN4_EXP_SM86_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
         3: SkinnyGemmConfig(3, 128, 1, k_unroll=2),  # 23.98 -> 19.9 us
         4: SkinnyGemmConfig(4, 32, 1, static_k=3072),  # 24.04 -> 20.09 us
     },
+    # Qwen4-35B-A3B (H=2048, hc=4, rank=256, E=256, inter=512) TP=2 shapes:
+    (272, 8192): {
+        1: SkinnyGemmConfig(1, 64, 1, static_k=8192),
+        2: SkinnyGemmConfig(2, 64, 1, static_k=8192),
+        3: SkinnyGemmConfig(3, 128, 2, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 1, static_k=8192),
+    },
+    (256, 8192): {
+        1: SkinnyGemmConfig(1, 64, 2, vector_width=2, static_k=8192),
+        2: SkinnyGemmConfig(2, 128, 1, static_k=8192),
+        3: SkinnyGemmConfig(3, 128, 2, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 1, static_k=8192),
+    },
+    (8192, 256): {
+        1: SkinnyGemmConfig(1, 32, 4, vector_width=2, static_k=256),
+        2: SkinnyGemmConfig(2, 32, 4, vector_width=2, static_k=256),
+        3: SkinnyGemmConfig(3, 32, 4, vector_width=2, static_k=256),
+        4: SkinnyGemmConfig(4, 32, 4, vector_width=2, static_k=256),
+    },
+    (256, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 1, vector_width=4, static_k=2048),
+    },
+    (1, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 256, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=4, static_k=2048),
+    },
+    (512, 2048): {
+        1: SkinnyGemmConfig(1, 256, 2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 2, vector_width=8, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 2, vector_width=4, static_k=2048),
+    },
+    (2048, 256): {
+        1: SkinnyGemmConfig(1, 32, 2, vector_width=2, static_k=256),
+        2: SkinnyGemmConfig(2, 32, 2, vector_width=2, static_k=256),
+        3: SkinnyGemmConfig(3, 32, 2, vector_width=2, static_k=256),
+        4: SkinnyGemmConfig(4, 32, 2, vector_width=2, static_k=256),
+    },
+    (32, 2048): {
+        1: SkinnyGemmConfig(1, 256, 2, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 2, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 2, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 2, vector_width=2, static_k=2048),
+    },
+    (5248, 2048): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2),
+        2: SkinnyGemmConfig(2, 64, 2),
+        3: SkinnyGemmConfig(3, 64, 1),
+        4: SkinnyGemmConfig(4, 64, 1),
+    },
+    (2048, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2),
+        2: SkinnyGemmConfig(2, 128, 1),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=2),
+        4: SkinnyGemmConfig(4, 32, 1, static_k=2048),
+    },
+    (1024, 2048): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=2),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=2),
+        4: SkinnyGemmConfig(4, 32, 1, static_k=2048),
+    },
     # MTP fc_embedding / fc_hidden, TP=2.
     (1280, 2560): {
         1: SkinnyGemmConfig(1, 64, 1, k_unroll=2),  # 10.67 -> 9.34 us
@@ -488,7 +557,7 @@ class Qwen4ExpLowLatencyEmbeddingMethod(
 def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     shape = (weight.shape[0], weight.shape[1])
     if (
-        shape == MTP_FC_SHAPE
+        shape in MTP_FC_SHAPES
         and mtp_tc_gemm_active()
         and not envs.VLLM_BATCH_INVARIANT
         and _is_packed_row_major(weight)

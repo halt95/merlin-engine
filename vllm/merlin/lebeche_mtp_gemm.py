@@ -27,6 +27,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 MTP_LL_EXTRA_SWITCH: bool = bool(read_registered("MERLIN_LEBECHE_MTP_LL_EXTRA"))
 
 MTP_FC_SHAPE = (1280, 2560)
+MTP_FC_SHAPES = ((1280, 2560), (1024, 2048))
 MTP_TC_MIN_M = 5
 MTP_TC_MAX_M = 32
 
@@ -80,7 +81,7 @@ def _mtp_tc_gemm_kernel(
 
 
 def mtp_tc_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """1-pass Triton Tensor-Core BF16 GEMM for contiguous (N=1280, K=2560), 5 <= M <= 32."""
+    """1-pass Triton Tensor-Core BF16 GEMM for contiguous MTP fc_hidden shapes, 5 <= M <= 32."""
     M, K = x.shape
     N = weight.shape[0]
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
@@ -112,28 +113,28 @@ def warmup_mtp_tc_gemm() -> None:
         return
     from vllm.merlin.triton_preload import preload_triton_kernels
 
-    N, K = MTP_FC_SHAPE
-    w_ptr = TritonWarmupTensor(torch.bfloat16, shape=(N, K))
-    for block_m in (16, 32):
-        x_ptr = TritonWarmupTensor(torch.bfloat16, shape=(block_m, K))
-        out_ptr = TritonWarmupTensor(torch.bfloat16, shape=(block_m, N))
-        _mtp_tc_gemm_kernel.warmup(
-            x_ptr,
-            w_ptr,
-            out_ptr,
-            block_m,
-            N,
-            K,
-            BLOCK_M=block_m,
-            BLOCK_N=32,
-            BLOCK_K=128,
-            num_warps=4,
-            num_stages=5,
-            grid=(triton.cdiv(N, 32),),
-        )
+    for N, K in MTP_FC_SHAPES:
+        w_ptr = TritonWarmupTensor(torch.bfloat16, shape=(N, K))
+        for block_m in (16, 32):
+            x_ptr = TritonWarmupTensor(torch.bfloat16, shape=(block_m, K))
+            out_ptr = TritonWarmupTensor(torch.bfloat16, shape=(block_m, N))
+            _mtp_tc_gemm_kernel.warmup(
+                x_ptr,
+                w_ptr,
+                out_ptr,
+                block_m,
+                N,
+                K,
+                BLOCK_M=block_m,
+                BLOCK_N=32,
+                BLOCK_K=128,
+                num_warps=4,
+                num_stages=5,
+                grid=(triton.cdiv(N, 32),),
+            )
     preload_triton_kernels(
         _mtp_tc_gemm_kernel,
         label="lebeche MTP fc_hidden TC GEMM",
-        expected=2,
+        expected=2 * len(MTP_FC_SHAPES),
     )
     _warmed_up = True

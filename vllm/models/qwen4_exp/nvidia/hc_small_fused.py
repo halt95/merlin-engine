@@ -80,6 +80,18 @@ HC_DOWN_SILU_SM86_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
             4, 128, 1 if HC_SM86_TUNE_SWITCH else 2, static_k=10240
         ),
     },
+    (272, 8192): {
+        1: SkinnyGemmConfig(1, 64, 1, static_k=8192),
+        2: SkinnyGemmConfig(2, 64, 1, static_k=8192),
+        3: SkinnyGemmConfig(3, 128, 2, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 1, static_k=8192),
+    },
+    (256, 8192): {
+        1: SkinnyGemmConfig(1, 64, 2, vector_width=2, static_k=8192),
+        2: SkinnyGemmConfig(2, 128, 1, static_k=8192),
+        3: SkinnyGemmConfig(3, 128, 2, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 1, static_k=8192),
+    },
     # Final HC mixer down projection.
     (320, 10240): {
         1: SkinnyGemmConfig(1, 64, 2, vector_width=2, static_k=10240),
@@ -92,6 +104,12 @@ HC_DOWN_SILU_SM86_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
 }
 # outputs_per_block counts weight rows: hc streams x inner indices per block.
 HC_UP_GATE_MIX_SM86_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
+    (8192, 256): {
+        1: SkinnyGemmConfig(1, 32, 4, vector_width=2, static_k=256),
+        2: SkinnyGemmConfig(2, 32, 4, vector_width=2, static_k=256),
+        3: SkinnyGemmConfig(3, 32, 4, vector_width=2, static_k=256),
+        4: SkinnyGemmConfig(4, 32, 4, vector_width=2, static_k=256),
+    },
     (10240, 320): {
         1: SkinnyGemmConfig(1, 32, 4, vector_width=2, static_k=320),
         2: SkinnyGemmConfig(2, 32, 4, vector_width=2, static_k=320),
@@ -375,7 +393,7 @@ class HcCombineNormCute:
         kernel = CuteHcCombineNorm(
             element_type=BFloat16,
             has_inj=has_inj,
-            warps_per_stream=10,
+            warps_per_stream=hc_dim // 256,
             hc=hc,
             hc_dim=hc_dim,
             eps=eps,
@@ -470,9 +488,10 @@ def _combine_norm_cute_ok(
         or block_output.dim() != 2
         or residual.shape[0] < 1
         or hc_count != 4
-        or residual.shape[1] != 10240
-        or block_output.shape != (residual.shape[0], 2560)
-        or norm_weight.numel() != 10240
+        or block_output.shape[1] not in (2048, 2560)
+        or residual.shape[1] != hc_count * block_output.shape[1]
+        or block_output.shape[0] != residual.shape[0]
+        or norm_weight.numel() != residual.shape[1]
         or residual.dtype != torch.bfloat16
         or block_output.dtype != torch.bfloat16
         or norm_weight.dtype != torch.bfloat16
@@ -1055,13 +1074,13 @@ def enable_qwen4_exp_hc_small_fused(module: nn.Module, dtype: torch.dtype) -> No
         if (
             HC_SM86_TUNE_SWITCH
             and child.hc_count == 4
-            and child.hidden_size == 2560
-            and child.hc_norm.weight.numel() == 10240
+            and child.hidden_size in (2048, 2560)
+            and child.hc_norm.weight.numel() == 4 * child.hidden_size
         ):
             child._hc_fast_combine_norm = True
             eps = float(child.config.rms_norm_eps)
-            cn_warmup.add((True, 4, 2560, eps))
-            cn_warmup.add((False, 4, 2560, eps))
+            cn_warmup.add((True, 4, child.hidden_size, eps))
+            cn_warmup.add((False, 4, child.hidden_size, eps))
 
         rank, hc = child.hc_lowrank, child.hc_count
         if child.use_combine:

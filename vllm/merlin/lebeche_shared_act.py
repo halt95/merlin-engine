@@ -65,6 +65,14 @@ CALLS = {"fused": 0, "fallback": 0, "fused_gate": 0, "fallback_gate": 0}
 # M = 1..4 reuse (block_size, vector_width) of QWEN4_EXP_SM86_GEMM_PLANS so
 # GEMM accumulation is bit-identical to commit fbc1a32.
 SHARED_GATE_UP_SILU_SM86_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
+    (512, 2048): {
+        1: SkinnyGemmConfig(1, 256, 2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 2, vector_width=8, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 2, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 64, 2, vector_width=8, static_k=2048),
+        8: SkinnyGemmConfig(8, 64, 2, vector_width=8, static_k=2048),
+    },
     (640, 2560): {
         1: SkinnyGemmConfig(1, 320, 2, vector_width=4, static_k=2560),
         2: SkinnyGemmConfig(2, 64, 2, vector_width=4, static_k=2560),
@@ -76,8 +84,8 @@ SHARED_GATE_UP_SILU_SM86_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig
 }
 
 
-# Virtual-thread (gate_block_size, gate_vector_width) for shared_expert_gate (1, 2560),
-# matching QWEN4_EXP_SM86_GEMM_PLANS[(1, 2560)] bit-for-bit at M = 1..4.
+# Virtual-thread (gate_block_size, gate_vector_width) for shared_expert_gate (1, K),
+# matching QWEN4_EXP_SM86_GEMM_PLANS[(1, K)] bit-for-bit at M = 1..4.
 SHARED_GATE_MATCH_PLANS: dict[int, tuple[int, int]] = {
     1: (256, 2),
     2: (320, 4),
@@ -85,6 +93,18 @@ SHARED_GATE_MATCH_PLANS: dict[int, tuple[int, int]] = {
     4: (128, 4),
     6: (64, 8),
     8: (64, 8),
+}
+
+SHARED_GATE_MATCH_PLANS_BY_K: dict[int, dict[int, tuple[int, int]]] = {
+    2560: SHARED_GATE_MATCH_PLANS,
+    2048: {
+        1: (256, 2),
+        2: (256, 4),
+        3: (128, 4),
+        4: (128, 4),
+        6: (64, 8),
+        8: (64, 8),
+    },
 }
 
 
@@ -397,7 +417,9 @@ def _lebeche_shared_gate_up_silu_gate(
     if shared_gate_active() and shape_dynamic_skinny_gemm.is_available():
         plan = SHARED_GATE_UP_SILU_SM86_PLANS.get((weight.shape[0], weight.shape[1]))
         config = None if plan is None else plan.get(x.shape[0])
-        gmatch = SHARED_GATE_MATCH_PLANS.get(x.shape[0])
+        gmatch = SHARED_GATE_MATCH_PLANS_BY_K.get(
+            weight.shape[1], SHARED_GATE_MATCH_PLANS
+        ).get(x.shape[0])
         if (
             config is not None
             and gmatch is not None
@@ -529,9 +551,10 @@ def maybe_register_mlp_with_gate(mlp: nn.Module) -> bool:
     plan = SHARED_GATE_UP_SILU_SM86_PLANS.get((n, k))
     if not plan:
         return False
+    gate_plans = SHARED_GATE_MATCH_PLANS_BY_K.get(k, SHARED_GATE_MATCH_PLANS)
     items: list[tuple[SkinnyGemmConfig, int, int]] = []
     for m_val, c in plan.items():
-        gmatch = SHARED_GATE_MATCH_PLANS.get(m_val)
+        gmatch = gate_plans.get(m_val)
         if (
             gmatch is not None
             and c.static_k == k
@@ -552,6 +575,7 @@ __all__ = [
     "CALLS",
     "SHARED_ACT_SWITCH",
     "SHARED_GATE_MATCH_PLANS",
+    "SHARED_GATE_MATCH_PLANS_BY_K",
     "SHARED_GATE_SWITCH",
     "SHARED_GATE_UP_SILU_SM86_PLANS",
     "maybe_register_mlp",
