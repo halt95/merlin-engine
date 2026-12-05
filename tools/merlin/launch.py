@@ -1959,12 +1959,28 @@ def _extra_dbo(extra: list[str]) -> bool:
 def _row_hy4_speed_defaults(p: dict, environ_in: dict, env: dict, notes: list[str],
                             extra: list[str] | None = None) -> None:
     """a hy4flash row's speed-flag defaults
-    (registry ROW_HY4_SPEED): each applies unless the caller exports
-    the name; a non-blank caller value wins, so NAME=0 opts out of one flag. The
-    row's MERLIN_COLD_EXPERTS_ADAPTIVE applies only with the cold-expert offload on
-    (it moves the offload's hot rows; without one it has nothing to do). The row's capacity words
-    (registry ROW_HY4_CAPACITY, the 1M opt-in row) apply the same way."""
+    (registry ROW_HY4_SPEED / ROW_HY4_CAPACITY / ROW_HY4_STRINGS): each applies unless
+    the caller exports the name; a non-blank caller value wins, so NAME=0 (or "" for
+    string knobs) opts out of one flag. The row's MERLIN_COLD_EXPERTS_ADAPTIVE applies
+    only with the cold-expert offload on (it moves the offload's hot rows; without one
+    it has nothing to do). The row's capacity words (registry ROW_HY4_CAPACITY, the 1M
+    opt-in row) apply the same way."""
     for k, v in R.row_env(p).items():
+        if k in R.ROW_HY4_STRINGS:
+            if k in environ_in:
+                mine = (environ_in.get(k) or "").strip()
+                if not mine:
+                    env.pop(k, None)
+                    notes.append(f"note: {k} cleared by your environment (row default was {v!r})")
+                else:
+                    if mine != v:
+                        notes.append(
+                            f"note: {k}={mine!r} from your environment overrides the {p['id']} row's {k}={v!r}"
+                        )
+                    env[k] = mine
+            else:
+                env[k] = v
+            continue
         if k not in R.ROW_HY4_SPEED + R.ROW_HY4_CAPACITY:
             continue
         if k == "MERLIN_COLD_EXPERTS_ADAPTIVE" and not env.get(FN_COLD_EXPERTS[0]) and k not in environ_in:
