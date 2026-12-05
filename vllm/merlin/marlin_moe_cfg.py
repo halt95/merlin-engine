@@ -27,6 +27,7 @@ Keys of one rule (comma separated, each at most once):
   the same number the heuristic uses; without EP it is the batch row count.
 * ``e`` ``topk`` ``k`` ``n``  exact-match filters on the local expert count,
   top-k, hidden size and per-expert intermediate size (omitted = any).
+* ``bits``  weight bit-width: ``4`` or ``8`` (omitted = any).
 * ``bm``    block size M: 8, 16, 32, 48 or 64 (omitted = engine's choice).
 * ``g1`` ``g2``  pinned ``THREAD_KxTHREAD_NxBLOCKS_PER_SM`` for the gate/up
   GEMM and the down GEMM; ``g`` sets both. Omitted = native auto choice.
@@ -101,7 +102,8 @@ ACK_BITWISE = "bitwise"
 ACK_NONEXACT = "nonexact"
 _ACKS = (ACK_BITWISE, ACK_NONEXACT)
 
-_KEYS = ("m", "e", "topk", "k", "n", "bm", "g", "g1", "g2", "ack")
+_KEYS = ("m", "e", "topk", "k", "n", "bits", "bm", "g", "g1", "g2", "ack")
+WEIGHT_BITS = (4, 8)
 
 
 def compiled_thread_configs(block_size_m: int) -> tuple[tuple[int, int], ...]:
@@ -150,6 +152,7 @@ class Rule:
     g1: GemmCfg | None
     g2: GemmCfg | None
     ack: str
+    bits: int | None = None
 
 
 @dataclass(frozen=True)
@@ -285,6 +288,12 @@ def _parse_rule(index: int, text: str) -> Rule:
     def opt(key: str) -> int | None:
         return _int(text, key, fields[key]) if key in fields else None
 
+    bits = opt("bits")
+    if bits is not None and bits not in WEIGHT_BITS:
+        raise ValueError(
+            f"{ENV_NAME}: rule {text!r}: bits={bits} not in {WEIGHT_BITS}"
+        )
+
     return Rule(
         index=index,
         text=text,
@@ -298,6 +307,7 @@ def _parse_rule(index: int, text: str) -> Rule:
         g1=g1,
         g2=g2,
         ack=ack,
+        bits=bits,
     )
 
 
@@ -365,23 +375,48 @@ def _warn_once(key: tuple[object, ...], msg: str, *args: object) -> None:
 
 
 _SHAPE_LOG_CAP = 64
-_shape_decisions: dict[tuple[int, ...], str] = {}
+_shape_decisions: dict[tuple[int | None, ...], str] = {}
 
 
-def _record_shape(shape: tuple[int, ...], outcome: str, skipped: list[str]) -> None:
+def _record_shape(
+    shape: tuple[int, int, int, int, int, int | None],
+    outcome: str,
+    skipped: list[str],
+) -> None:
     note = outcome + (" after " + "; ".join(skipped) if skipped else "")
     if _shape_decisions.get(shape) == note:
         return
     if len(_shape_decisions) >= _SHAPE_LOG_CAP and shape not in _shape_decisions:
         return
     _shape_decisions[shape] = note
+    m, e, topk, k, n, bits = shape
+    bits_suffix = f" bits={bits}" if bits is not None else ""
     logger.info(
-        "%s applied for M=%d E=%d topk=%d K=%d N=%d: %s", ENV_NAME, *shape, note
+        "%s applied for M=%d E=%d topk=%d K=%d N=%d%s: %s",
+        ENV_NAME,
+        m,
+        e,
+        topk,
+        k,
+        n,
+        bits_suffix,
+        note,
     )
 
 
-def _matches(rule: Rule, *, m: int, e: int, topk: int, k: int, n: int) -> bool:
+def _matches(
+    rule: Rule,
+    *,
+    m: int,
+    e: int,
+    topk: int,
+    k: int,
+    n: int,
+    bits: int | None = None,
+) -> bool:
     if m < rule.m_lo or (rule.m_hi is not None and m > rule.m_hi):
+        return False
+    if rule.bits is not None and bits != rule.bits:
         return False
     return all(
         want is None or want == have
@@ -414,6 +449,7 @@ def select_override(
     w13_shards: int,
     baseline_bm: int,
     min_bm: int = 8,
+    num_bits: int | None = None,
     rules: tuple[Rule, ...] | None = None,
 ) -> Decision | None:
     """The per-shape decision. ``None`` = keep the engine's own choice.
@@ -433,10 +469,10 @@ def select_override(
         if not enabled():
             return None
         rules = active_rules()
-    shape = (M, E, topk, K, N)
+    shape = (M, E, topk, K, N, num_bits)
     skipped: list[str] = []
     for rule in rules:
-        if not _matches(rule, m=M, e=E, topk=topk, k=K, n=N):
+        if not _matches(rule, m=M, e=E, topk=topk, k=K, n=N, bits=num_bits):
             continue
         bm = rule.bm if rule.bm is not None else baseline_bm
         pinned = rule.g1 is not None or rule.g2 is not None
