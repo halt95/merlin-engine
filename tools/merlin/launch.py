@@ -41,6 +41,7 @@ import native_build as NB  # noqa: E402
 import ple_store as PS  # noqa: E402
 import registry as R  # noqa: E402
 import context_size as C  # noqa: E402
+import topo_order as TO  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -2262,9 +2263,8 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         if env.get("P2P") == "ipc" and "ipc" not in modes:  # opt-in, never ignored
             raise LaunchError(f"P2P must be {p2p_mode} for {p['id']}, got 'ipc'", 1)
     mode = modes[p2p_mode] if p2p_mode else next(iter(modes.values()))
-    if topo_on and not (p["match"]["cards"] == 4 and (p2p_mode or "on") == "on"):
-        # the selector is for the four-card P2P-on layout; a no-P2P or non-quad row never used it
-        notes.append(f"topo: note: AUTO_TOPO applies to four-card P2P-on rows only; ignored for {p['id']} (P2P {p2p_mode or 'n/a'})")
+    if topo_on and (p2p_mode or "on") != "on":
+        notes.append(f"topo: note: AUTO_TOPO requires P2P on; ignored for {p['id']} (P2P {p2p_mode or 'n/a'})")
         topo_on = False
 
     def platform_env(e: dict[str, str]) -> None:
@@ -2591,7 +2591,20 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     plan = Plan("flash-next", checkpoint, p, ckpt, env, args, extra, repo, venv, tree, cache_root,
                 R.label_text(reg, p), p2p_mode, notes=notes, files=files,
                 scales_recipe=scales_recipe)
-    plan.topo = {"on": topo_on, "strict": auto_topo == "strict", "platform_env": platform_env, "here": here}
+    if topo_on and int(p["match"]["cards"]) == 4:
+        plan.topo = {"on": True, "mode": "quad", "strict": auto_topo == "strict", "platform_env": platform_env, "here": here}
+    elif topo_on:
+        plan.topo = {
+            "on": True,
+            "mode": "multi",
+            "strict": auto_topo == "strict",
+            "tp": int(lay["tp"]),
+            "pp": int(lay["pp"]),
+            "dcp": 1,
+            "heavy_pp_stage": int(lay["pp"]) - 1 if spec_method != "none" and int(lay["pp"]) > 1 else None,
+        }
+    else:
+        plan.topo = {"on": False, "strict": False, "platform_env": platform_env, "here": here}
     plan.caller_env = dict(environ_in)
     plan.notes += [f"WARNING: {w}" for w in dflash2_override_warnings(p, environ_in)]
     return plan
@@ -3622,6 +3635,12 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         )
     env["CUDA_VISIBLE_DEVICES"] = gpus
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    auto_topo = (env.get("AUTO_TOPO") or "0").strip()
+    hy4_topo_on = False
+    if auto_topo in ("1", "strict"):
+        hy4_topo_on = True
+    elif auto_topo not in ("0", ""):
+        notes.append(f"topo: note: AUTO_TOPO={auto_topo!r} is not 0, 1 or strict; the selector stays off")
     required = p["match"]["p2p"]
     p2p_mode = _knob(env, "P2P", "off" if required == "any" else required, True)
     if required == "on" and p2p_mode != "on":
@@ -3789,6 +3808,20 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     )
     if srv.get("vision", False):
         _vision_prefill_guard(plan)  # includes the final extra-argument threshold
+    if hy4_topo_on and cards > 1 and p2p_mode == "on":
+        plan.topo = {
+            "on": True,
+            "mode": "multi",
+            "strict": auto_topo == "strict",
+            "tp": tp,
+            "pp": pp,
+            "dcp": dcp,
+            "heavy_pp_stage": pp - 1 if dfly and pp > 1 else None,
+        }
+    elif hy4_topo_on:
+        notes.append(
+            f"topo: note: AUTO_TOPO skipped for {p['id']} (cards={cards}, P2P={p2p_mode})"
+        )
     # build() applies _fn_prefill_runs_final after the speculative-config merge:
     # when runs are enabled, CHUNK and nonzero LPT must meet its 256-token floor.
     plan.caller_env = environ_in
@@ -4237,7 +4270,39 @@ def _topology(plan: Plan) -> None:
     t = plan.topo
     env = plan.env
     plan.prefix = []
-    if not t["on"]:
+    if not t.get("on"):
+        return
+    if t.get("mode") == "multi":
+        raw_gpus = (env.get("CUDA_VISIBLE_DEVICES") or "").strip()
+        ordered, info = TO.detect_gpu_order(
+            raw_gpus,
+            tp=int(t["tp"]),
+            pp=int(t["pp"]),
+            dcp=int(t.get("dcp", 1)),
+            heavy_pp_stage=t.get("heavy_pp_stage"),
+        )
+        reason = info.get("reason", "")
+        if reason not in ("reordered", "kept_input", "trivial_or_duplicate"):
+            if t.get("strict"):
+                _say(f"topo: multi-GPU ordering unavailable ({reason}); AUTO_TOPO=strict refuses to guess")
+                raise LaunchError("", 1)
+            _say(f"topo: note: multi-GPU ordering unavailable ({reason}); keeping CUDA_VISIBLE_DEVICES={raw_gpus}")
+            return
+        env["CUDA_VISIBLE_DEVICES"] = ordered
+        env["TOPO_DECISION_JSON"] = json.dumps(
+            {"mode": "multi", "input": raw_gpus, "ordered": ordered, **info},
+            sort_keys=True,
+        )
+        if info.get("reordered"):
+            _say(
+                f"topo: reordered CUDA_VISIBLE_DEVICES {raw_gpus} -> {ordered} "
+                f"(TP={t['tp']} PP={t['pp']} DCP={t.get('dcp', 1)})"
+            )
+        else:
+            _say(
+                f"topo: kept CUDA_VISIBLE_DEVICES={ordered} "
+                f"(TP={t['tp']} PP={t['pp']} DCP={t.get('dcp', 1)})"
+            )
         return
     snapshot: dict[str, str | None] = {}
     for v in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "VLLM_SKIP_P2P_CHECK", "NCCL_P2P_LEVEL", "NCCL_PROTO", "PLE_HOME"):
