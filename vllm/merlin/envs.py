@@ -667,6 +667,10 @@ if TYPE_CHECKING:
     # stock. HEAD_BLOCK = 16 or 32 heads per CTA (unset: 32 when heads >= 32).
     MERLIN_HY4_SPARSE_DECODE: str | None = None
     MERLIN_HY4_SPARSE_DECODE_HEAD_BLOCK: str | None = None
+    MERLIN_HY4_SPARSE_DECODE_P_MODE: str | None = None
+    # 1 = Hy4 tiled SWA + compacted fused Sparse prefill kernels
+    # (vllm/merlin/hy4_kernels.py sparse_mla_prefill); unset/blank/0 = stock.
+    MERLIN_HY4_SPARSE_PREFILL: str | None = None
     # 1 = include t == 32 (c8 K=3 verify) in
     # sparse_mla's 8-way split-K path (vllm/merlin/hy4_kernels.py) and grow the
     # boot workspace floor to 32 * 8 rows; unset or 0 = stock t < 32 (byte-
@@ -1462,6 +1466,10 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_HY4_SPARSE_DECODE_HEAD_BLOCK": lambda: os.getenv(
         "MERLIN_HY4_SPARSE_DECODE_HEAD_BLOCK", None
     ),
+    "MERLIN_HY4_SPARSE_DECODE_P_MODE": lambda: os.getenv(
+        "MERLIN_HY4_SPARSE_DECODE_P_MODE", None
+    ),
+    "MERLIN_HY4_SPARSE_PREFILL": lambda: os.getenv("MERLIN_HY4_SPARSE_PREFILL", None),
 
     "MERLIN_HY4_SPARSE_SPLIT_32": lambda: _e2_strict_switch(
         "MERLIN_HY4_SPARSE_SPLIT_32", default=False
@@ -1850,6 +1858,12 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_HY4_MEMORY_READBACK",
     # On-only compile factor, below (off keeps key).
     "MERLIN_HY4_PREFILL_ATTN",
+    # On-only sparse decode P x V precision override ("input" / "ieee" / "split"):
+    # unset preserves the existing AOT cache key; non-empty is hashed below.
+    "MERLIN_HY4_SPARSE_DECODE_P_MODE",
+    # On-only sparse/SWA prefill kernel dispatch (strict 0/1); unset/0
+    # preserves the existing AOT cache key, 1 is hashed below.
+    "MERLIN_HY4_SPARSE_PREFILL",
     # Host-RAM KV tier size: adds a scheduler/worker-side connector whose
     # per-layer hooks are no-ops; the forward, its compiled artifacts and
     # captured graphs are the same with the tier on or off.
@@ -2131,6 +2145,12 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
     # Swaps eager prefill attention; off keeps the key.
     if MERLIN_ENV["MERLIN_HY4_PREFILL_ATTN"]():
         factors["MERLIN_HY4_PREFILL_ATTN"] = True
+    if MERLIN_ENV["MERLIN_HY4_SPARSE_DECODE_P_MODE"]():
+        factors["MERLIN_HY4_SPARSE_DECODE_P_MODE"] = (
+            MERLIN_ENV["MERLIN_HY4_SPARSE_DECODE_P_MODE"]().strip()
+        )
+    if (MERLIN_ENV["MERLIN_HY4_SPARSE_PREFILL"]() or "").strip() == "1":
+        factors["MERLIN_HY4_SPARSE_PREFILL"] = True
 
     # Dense Qwen4Exp FFN: "1" builds a different decoder module from the
     # same config.json, so it keys the AOT cache. Added only when on, so the
