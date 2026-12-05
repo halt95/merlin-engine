@@ -8438,7 +8438,8 @@
     ]
    },
    "evidence": [
-    "None: Qwen4-35B-A3B has not run on this hardware (the Flash-Next row fn-quad-20g-sm86 is untested)."
+    "None: Qwen4-35B-A3B has not run on this hardware (the Flash-Next row fn-quad-20g-sm86 is untested).",
+    "Community-validated 2026-12-05 on 4 x modded RTX 3080 20 GB (GA102 10de:2206, TP2xPP2+EP, P2P on over the dynamic-BAR1 615.71.09 route, 48 GiB KV RAM tier): boot 360 s, the pool read at boot is 3,389,862 tokens (equal to the replay figure), the Qwen 4 smoke passed 7 of 7; bench suite decode 177.4 / 151.6 tok/s (4K / 131K, thinking on) and 146.8 / 109.4 (thinking off), cold prefill 6,802-5,738 tok/s (10K-262K), exact-262K row 154.7 / 123.7 tok/s, needle panel 23/23 at 262K and 10/10 at 131K; a 1,047,025-token request answered and 3 x 261,025 tokens ran resident with 0 preemptions; see models/qwen4-35b-a3b/benchmarks/2026-12-05-axon-quad-3080-20g/BENCH-CARD.md."
    ],
    "notes": [
     "Qwen4-35B-A3B (official Qwen 4 MoE: 40 layers, 256 experts top-8, PLE on one layer with an FP8 n-gram table of ~19.07 GiB host RAM, MTP one layer) on fn-quad-20g-sm86's hardware, layout and interconnect, with its own KV pin; reasoning effort high by default.",
