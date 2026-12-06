@@ -271,6 +271,10 @@ if TYPE_CHECKING:
     # Not listed in MERLIN_IGNORED so captured graphs keep distinct AOT keys.
     VLLM_QWEN4_EXP_SM86_HC_FUSED: bool = True
     VLLM_QWEN4_EXP_SM86_LOW_LATENCY_GEMM: bool = True
+    # Qwen4Exp sm_86 FP8 QSA tuning table: "auto" (group_size 6/12/24 -> retuned,
+    # 4/8/16 or unknown -> sametree), "sametree" (stock reduction tree + 4 warps),
+    # or "retuned". Not in MERLIN_IGNORED (compile/AOT keyed).
+    VLLM_QWEN4_EXP_SM86_QSA_TABLE: str = "auto"
     VLLM_DRAFT_SEQ_LENS_NOSYNC: bool = True
     VLLM_DRAFT_SEQ_LENS_VERIFY: bool | None = None
     VLLM_DRAFT_BOUNDED_PLAN: bool = False
@@ -874,6 +878,22 @@ def _ple_disk_threads() -> int:
     return int(raw)
 
 
+_SM86_QSA_TABLE_MODES = ("auto", "sametree", "retuned")
+
+
+def _qwen4_exp_sm86_qsa_table() -> str:
+    """Parse ``VLLM_QWEN4_EXP_SM86_QSA_TABLE``: auto | sametree | retuned."""
+    raw = os.environ.get("VLLM_QWEN4_EXP_SM86_QSA_TABLE")
+    if raw is None or raw == "":
+        return "auto"
+    if raw in _SM86_QSA_TABLE_MODES:
+        return raw
+    raise ValueError(
+        "VLLM_QWEN4_EXP_SM86_QSA_TABLE must be one of "
+        f"'auto', 'sametree', 'retuned', got {raw!r}"
+    )
+
+
 def _e2_strict_switch(
     name: str,
     default: bool = False,
@@ -1194,6 +1214,7 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "VLLM_QWEN4_EXP_SM86_LOW_LATENCY_GEMM": lambda: _e2_strict_switch(
         "VLLM_QWEN4_EXP_SM86_LOW_LATENCY_GEMM", default=True, legacy="int"
     ),
+    "VLLM_QWEN4_EXP_SM86_QSA_TABLE": _qwen4_exp_sm86_qsa_table,
     # --- MTP draft-step seq_lens without a device sync ---
     # Draft step >= 2 takes the previous draft build's CPU seq_lens + 1 instead of a
     # blocking seq_lens.cpu(). On by default; VLLM_DRAFT_SEQ_LENS_NOSYNC=0 disables it.
@@ -2231,7 +2252,7 @@ def unknown_merlin_env_warning(name: str) -> str | None:
 
 # Knobs read at boot (Platform.validate_environ), so a bad value stops the server
 # before it serves rather than failing the first request that reads it.
-BOOT_CHECKED = ("VLLM_MERLIN_STRICT_WS_CAP",)
+BOOT_CHECKED = ("VLLM_MERLIN_STRICT_WS_CAP", "VLLM_QWEN4_EXP_SM86_QSA_TABLE")
 
 
 def check_at_boot() -> None:
