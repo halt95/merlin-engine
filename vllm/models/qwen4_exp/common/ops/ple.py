@@ -287,7 +287,16 @@ def ple_gate(
 
 
 # Dilated short convolution
-@triton.jit(do_not_specialize=["num_reqs", "bs_iters", "has_token_map"])
+@triton.jit(
+    do_not_specialize=["num_reqs", "bs_iters", "has_token_map", "state_idx_stride"],
+    do_not_specialize_on_alignment=[
+        "state_idx_ptr",
+        "qsl_ptr",
+        "num_acc_ptr",
+        "has_init_ptr",
+        "token_idx_ptr",
+    ],
+)
 def _ple_conv_kernel(
     x_ptr,
     state_ptr,
@@ -460,7 +469,16 @@ def _ple_conv_kernel(
 
 
 # Prefill and spec write back separately so every token reads the old state.
-@triton.jit(do_not_specialize=["has_token_map"])
+@triton.jit(
+    do_not_specialize=["has_token_map", "state_idx_stride"],
+    do_not_specialize_on_alignment=[
+        "state_idx_ptr",
+        "qsl_ptr",
+        "num_acc_ptr",
+        "has_init_ptr",
+        "token_idx_ptr",
+    ],
+)
 def _ple_conv_writeback_kernel(
     x_ptr,
     state_ptr,
