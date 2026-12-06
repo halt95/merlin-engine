@@ -24,14 +24,20 @@ from transformers import Qwen4ExpTextConfig
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, replace, set_current_vllm_config
-from vllm.distributed import get_pp_group
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.utils import (
     is_model_fused_shared_expert_compatible,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    ReplicatedLinear,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -265,28 +271,62 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.mtp_start_layer_idx,
         )
         with set_current_vllm_config(draft_vllm_config, prefix=prefix):
+            from vllm.merlin.envs import read_registered
+
             # residual_linear_shared fusion: fc_embedding projects the token
             # embedding, fc_hidden (shared across HC branches) projects the
             # backbone hidden; the embedding is added as a residual to every
             # branch (see mtp_residual_linear_shared.md).
-            self.fc_embedding = ColumnParallelLinear(
-                self.hidden_size,
-                self.hidden_size,
-                gather_output=True,
-                bias=False,
-                return_bias=False,
-                quant_config=draft_vllm_config.quant_config,
-                prefix=f"{prefix}.fc_embedding",
+            # When TP > 1 and H <= 4096, replicating these unquantized [H, H]
+            # matrices skips 2 synchronous NCCL AllGathers per draft step.
+            tp_size = get_tensor_model_parallel_world_size()
+            use_replicated_fc = (
+                bool(read_registered("VLLM_QWEN4_EXP_MTP_REPLICATED_FC"))
+                and tp_size > 1
+                and self.hidden_size <= 4096
             )
-            self.fc_hidden = ColumnParallelLinear(
-                self.hidden_size,
-                self.hidden_size,
-                gather_output=True,
-                bias=False,
-                return_bias=False,
-                quant_config=draft_vllm_config.quant_config,
-                prefix=f"{prefix}.fc_hidden",
-            )
+            if use_replicated_fc:
+                self.fc_embedding = ReplicatedLinear(
+                    self.hidden_size,
+                    self.hidden_size,
+                    bias=False,
+                    return_bias=False,
+                    quant_config=draft_vllm_config.quant_config,
+                    prefix=f"{prefix}.fc_embedding",
+                )
+                self.fc_hidden = ReplicatedLinear(
+                    self.hidden_size,
+                    self.hidden_size,
+                    bias=False,
+                    return_bias=False,
+                    quant_config=draft_vllm_config.quant_config,
+                    prefix=f"{prefix}.fc_hidden",
+                )
+                logger.info(
+                    "Qwen4ExpMTP: replicated fc_embedding/fc_hidden active "
+                    "(H=%d, TP=%d; skips 2 AllGathers/draft step)",
+                    self.hidden_size,
+                    tp_size,
+                )
+            else:
+                self.fc_embedding = ColumnParallelLinear(
+                    self.hidden_size,
+                    self.hidden_size,
+                    gather_output=True,
+                    bias=False,
+                    return_bias=False,
+                    quant_config=draft_vllm_config.quant_config,
+                    prefix=f"{prefix}.fc_embedding",
+                )
+                self.fc_hidden = ColumnParallelLinear(
+                    self.hidden_size,
+                    self.hidden_size,
+                    gather_output=True,
+                    bias=False,
+                    return_bias=False,
+                    quant_config=draft_vllm_config.quant_config,
+                    prefix=f"{prefix}.fc_hidden",
+                )
             self.layers = nn.ModuleList(
                 Qwen4ExpDecoderLayer(
                     draft_vllm_config,

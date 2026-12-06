@@ -1032,6 +1032,7 @@ class Qwen4ExpForCausalLM(
         orig_to_new_prefix={"model.language_model.": "model."}
     )
     requires_raw_input_tokens = True
+    vocab_parallel_argmax_env = "MERLIN_QWEN4_EXP_TARGET_ARGMAX"
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -1267,6 +1268,18 @@ class Qwen4ExpForCausalLM(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def compute_greedy_tokens(
+        self, hidden_states: torch.Tensor, nan_mode: str = "legacy"
+    ) -> torch.Tensor:
+        """Greedy token IDs from local vocab shards (without full AllGather)."""
+        logits = self.logits_processor(
+            self.lm_head, hidden_states, skip_gather=True
+        )
+        assert logits is not None
+        from vllm.merlin.vocab_parallel_argmax import vocab_parallel_argmax
+
+        return vocab_parallel_argmax(logits, self.config.vocab_size, nan_mode)
+
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.model._mtp_hidden_buffer
 
@@ -1322,6 +1335,7 @@ class Qwen4ExpForConditionalGeneration(
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
 
     requires_raw_input_tokens = True
+    vocab_parallel_argmax_env = "MERLIN_QWEN4_EXP_TARGET_ARGMAX"
 
     packed_modules_mapping = Qwen3_5ForConditionalGeneration.packed_modules_mapping | {
         "qkv_proj": Qwen4ExpForCausalLM.packed_modules_mapping["qkv_proj"],
@@ -1477,6 +1491,14 @@ class Qwen4ExpForConditionalGeneration(
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.language_model.get_mtp_target_hidden_states()
+
+    def compute_greedy_tokens(
+        self, hidden_states: torch.Tensor, nan_mode: str = "legacy"
+    ) -> torch.Tensor:
+        """Delegate greedy shard argmax to the underlying causal LM."""
+        return self.language_model.compute_greedy_tokens(
+            hidden_states, nan_mode=nan_mode
+        )
 
     def forward(
         self,
