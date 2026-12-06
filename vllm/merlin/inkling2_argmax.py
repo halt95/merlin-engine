@@ -5,13 +5,21 @@
 import numpy as np
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.merlin.vocab_parallel_argmax import (
     NAN_REJECTION,
     NAN_SAMPLER,
     greedy_verify_tokens,
 )
 
+logger = init_logger(__name__)
+
 HY4_TARGET_ARGMAX_ENV = "MERLIN_HY4_TARGET_ARGMAX"
+QWEN4_EXP_TARGET_ARGMAX_ENV = "MERLIN_QWEN4_EXP_TARGET_ARGMAX"
+_REGISTERED_TARGET_ARGMAX_ENVS = frozenset({
+    HY4_TARGET_ARGMAX_ENV,
+    QWEN4_EXP_TARGET_ARGMAX_ENV,
+})
 _INKLING2_ARCHS = frozenset({
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
@@ -31,15 +39,22 @@ def reset_vocab_parallel_sample_count() -> None:
     _VOCAB_PARALLEL_SAMPLE_COUNT = 0
 
 
-def _is_hy4_model(runner) -> bool:
+def _model_target_argmax_env(runner) -> str | None:
     model = getattr(runner, "model", None)
     if model is None:
-        return False
-    return getattr(model, "vocab_parallel_argmax_env", None) == HY4_TARGET_ARGMAX_ENV
+        return None
+    env_name = getattr(model, "vocab_parallel_argmax_env", None)
+    if env_name in _REGISTERED_TARGET_ARGMAX_ENVS:
+        return env_name
+    return None
+
+
+def _is_hy4_model(runner) -> bool:
+    return _model_target_argmax_env(runner) == HY4_TARGET_ARGMAX_ENV
 
 
 def _is_inkling2_model(runner) -> bool:
-    """True only for Inkling2 models (never Hy4 or other architectures)."""
+    """True only for Inkling2 models (never Hy4/Qwen4Exp or other architectures)."""
     model = getattr(runner, "model", None)
     if model is None:
         return False
@@ -59,15 +74,17 @@ def vocab_parallel_argmax_enabled(runner) -> bool:
     """True when the runner should take the vocab-parallel greedy path.
 
     - Inkling2 models are gated strictly by ``VLLM_INKLING2_VOCAB_PARALLEL_ARGMAX``.
-    - Hy4 models (declaring ``vocab_parallel_argmax_env = "MERLIN_HY4_TARGET_ARGMAX"``)
-      are gated strictly by default-zero ``MERLIN_HY4_TARGET_ARGMAX`` and require
-      ``TP > 1`` (at TP1 there is no full-vocab logits AllGather to skip).
-    Neither switch enables the other model family.
+    - Models declaring a registered ``vocab_parallel_argmax_env``
+      (``MERLIN_HY4_TARGET_ARGMAX`` for Hy4, ``MERLIN_QWEN4_EXP_TARGET_ARGMAX``
+      for Qwen4Exp) are gated strictly by their own registered switch and
+      require ``TP > 1`` (at TP1 there is no full-vocab logits AllGather to skip).
+    Neither switch enables any other model family.
     """
-    if _is_hy4_model(runner):
+    env_name = _model_target_argmax_env(runner)
+    if env_name is not None:
         from vllm.merlin.envs import read_registered
 
-        if not bool(read_registered(HY4_TARGET_ARGMAX_ENV)):
+        if not bool(read_registered(env_name)):
             return False
         parallel = getattr(
             getattr(runner, "vllm_config", None), "parallel_config", None
@@ -165,7 +182,13 @@ def try_vocab_parallel_sample(runner, hidden_states, input_batch, grammar_output
 
     global _VOCAB_PARALLEL_SAMPLE_COUNT
     rows = hidden_states[input_batch.logits_indices]
-    if _is_hy4_model(runner):
+    env_name = _model_target_argmax_env(runner)
+    if env_name is not None:
+        logger.info_once(
+            "Vocab-parallel target greedy argmax active (env=%s)",
+            env_name,
+            scope="process",
+        )
         # Order all-NaN blocks like the sampler this path replaces.
         target = compute(rows, nan_mode=NAN_REJECTION if verify else NAN_SAMPLER)
     else:
