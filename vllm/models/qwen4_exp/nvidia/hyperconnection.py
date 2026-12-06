@@ -45,6 +45,11 @@ from .ops.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from .ops.hc_down_silu_sm86 import (
+    hc_down_silu_sm86,
+    is_hc_down_silu_sm86_supported,
+    register_hc_down_silu_sm86_shape,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +119,16 @@ class GatedResidual(nn.Module):
                 and weight.dtype == torch.bfloat16
                 and current_platform.has_device_capability(90)
             )
+            self._use_hc_down_silu_sm86 = (
+                weight.dtype == torch.bfloat16
+                and is_hc_down_silu_sm86_supported(
+                    self.hc_lowrank, self.hc_count, weight.shape[1]
+                )
+            )
+            if self._use_hc_down_silu_sm86:
+                register_hc_down_silu_sm86_shape(
+                    self.hc_lowrank, self.hc_count, weight.shape[1]
+                )
         else:
             self.input_mix_weight_down = ReplicatedLinear(
                 self.hyper_hidden_size,
@@ -148,6 +163,13 @@ class GatedResidual(nn.Module):
         )
         if use_fused:
             return hc_down_silu(
+                xn,
+                self.input_mix_weight_down_block_inject.weight,
+                self.hc_lowrank,
+                self.hc_count,
+            )
+        if self._use_hc_down_silu_sm86 and not envs.VLLM_BATCH_INVARIANT:
+            return hc_down_silu_sm86(
                 xn,
                 self.input_mix_weight_down_block_inject.weight,
                 self.hc_lowrank,
