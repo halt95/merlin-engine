@@ -138,7 +138,7 @@
  {
   "id": "hy4flash-quad-3090-nop2p",
   "title": "Hy4 Flash: 4 x RTX 3090 24 GB, no P2P (NCCL), TP2 x PP2 + EP, DCP2, fp8_ds_mla KV",
-  "status": "untested",
+  "status": "testing",
   "auto_select": false,
   "named_only": true,
   "match": {
@@ -147,7 +147,10 @@
    ],
    "cards": 4,
    "vram_gib": 24,
-   "p2p": "off"
+   "p2p": "off",
+   "testing_gpu_names": [
+    "RTX A5000$"
+   ]
   },
   "launcher": {
    "path": null
@@ -186,20 +189,20 @@
    }
   },
   "capacity": {
-   "estimate": true,
+   "estimate": false,
    "kv_blocks": 6351,
    "pool_tokens": 609398,
    "fit_131k": 4,
    "fit_262k": 2,
-   "basis": "Estimate, not a boot of this row: the pin, blocks, pool and fit are hy4flash-quad-3090's (measured with P2P on: the boot log reads 609,398 tokens (2.32x 262K) at KV_BYTES 1,600,000,000 (round), fp8_ds_mla, prefix caching on, chunk 1024, DFly2 K=3 and K=7. Engine block arithmetic: 1,600,000,000 // 251,904 B per block (6 sparse layers x 656 B x 64 tokens per card) = 6,351 blocks; a 262,144-token request holds 2,732 blocks per rank (2,516 MLA + indexer, 9 sliding-window groups x 24), so the fit is (6,351 - 1) // 2,733 = 2 x 262K (4 x 128K). The pin leaves at least 578 MiB total minus used on PP0 at idle after capture and at the warm-up peak (660 MiB at K=3); 1,700,000,000 left 478 MiB on PP0 at K=7, under the 524 MiB floor.)"
+   "basis": "Measured on cloud-hosted 4 x NVIDIA RTX A5000 (2026-12-06, Merlin 3.0.2.4, P2P-off NCCL): boot log reads 609,398 tokens (2.32x 262K) at KV_BYTES 1,600,000,000, fp8_ds_mla, prefix caching on, chunk 1024, DFly2 K=3. Engine block arithmetic: 1,600,000,000 // 251,904 B = 6,351 blocks (6,350 usable); a 262,144-token request holds 2,732 blocks per rank, giving (6,351 - 1) // 2,733 = 2 x 262K (4 x 128K). Minimum free VRAM over 3,992 200 ms samples was 681.0 MiB on PP0 GPUs 0-1 (691.0 MiB on PP1 GPUs 2-3), clearing the 524 MiB safety floor."
   },
   "evidence": [
-   "None for this row: no boot with P2P off. The pin, pool and fit are hy4flash-quad-3090's (measured 2026-11-20/21 with P2P on, pool 609,398 tokens at 1,600,000,000 B, floor 578 MiB on PP0 at idle and at the warm-up peak): the engine's KV pool is a function of the pin and the layout, not of the interconnect. The floor and the decode have no P2P-off reading."
+   "Cloud-hosted 4 x NVIDIA RTX A5000 (2026-12-06, Merlin 3.0.2.4, P2P-off NCCL): merlin doctor exit 0, boot 306 s, 609,398-token KV pool, 0 runtime Triton loads, 5/5 text-only smoke, c=1 4K/131K/262K decode 71.59 / 77.78 / 72.71 tok/s, c=8 agg 219.54 tok/s, 2 x 260K residency (99.64% hit, 0 preemptions), 260,011-tok needle 240.89s (0 preemptions), min_free 681.0 MiB (models/hy4flash/benchmarks/2026-12-06-quad-3090-nop2p/BENCH-CARD.md)."
   ],
   "notes": [
-   "P2P off: the same layout, partition, pin, chunk, cold experts and speed words as hy4flash-quad-3090 except the three that ride CUDA IPC peer buffers (MERLIN_LATENT_IPC, MERLIN_HY4_DCP_IPC and MERLIN_HY4_DCP_IPC_INDEXER): the LatentMoE latent all-reduce, the DCP2 query gather and combine and the indexer's candidate gather run on NCCL (NCCL_P2P_DISABLE=1), which the P2P row's notes call bit-identical, so a serial token compare against hy4flash-quad-3090 is expected to match. P2P=on on this row is refused: use the P2P row.",
-   "Expect slower decode than the P2P row: the P2P row's measured decode (75.3 / 67.1 / 89.3 tok/s at 4K / 128K / 262K, K=5 boot) used the IPC exchanges this row turns off; no P2P-off reading exists.",
-   "Floor: the peer buffers of the IPC words are not allocated on this row, and NCCL without P2P stages through host memory; no reading says which wins on PP0, so the box row reads total minus used (bar 524 MiB) before the row counts.",
+   "P2P off: the same layout, partition, pin, chunk, cold experts and speed words as hy4flash-quad-3090 except the three that ride CUDA IPC peer buffers (MERLIN_LATENT_IPC, MERLIN_HY4_DCP_IPC and MERLIN_HY4_DCP_IPC_INDEXER): the LatentMoE latent all-reduce, the DCP2 query gather and combine and the indexer's candidate gather run on NCCL (NCCL_P2P_DISABLE=1). P2P=on on this row is refused: use the P2P row.",
+   "Cloud testing scope (testing_gpu_names: RTX A5000$): full-model validation passed on 4 x RTX A5000 24 GB (P2P off); RTX 3090 P2P-off silicon has not yet been tested separately and downgrades to untested in preflight.",
+   "Floor verified on 4 x RTX A5000: 681.0 MiB minimum free across 3,992 samples (bar 524 MiB) with 0 runtime Triton loads.",
    "Named row (launch.py --profile hy4flash-quad-3090-nop2p): ./setup.sh --model hy4flash picks hy4flash-quad-3090 by card count and does not select this row."
   ],
   "env": {
@@ -279,11 +282,10 @@
    "basis": "Estimate, not a boot of this row. The engine replay of this row's launch plan (max_num_seqs 16; the registry's engine-exact helper, tests/merlin_cpu/test_registry_fit_engine_replay.py) at the 1,400,000,000 B pin: 5,557 blocks of 251,904 B (1,400,000,000 // 251,904), pool 533,211 tokens, 2 x 262K and 3 x 131K requests at chunk 1,024. The replay reads the same per-request demand as at 8 seats (1,454 blocks at 131K, 2,732 at 262K: the ring and sliding-window groups are not slot-packed on this lane), so the seat cap does not change the pool at a given pin; the pin does. The shipped 8-seat pin (1,600,000,000 B, 6,351 blocks, 609,398 tokens, 4 x 131K) is lowered by 200,000,000 B for the extra CUDA graphs (see notes); the pool cost is 76,187 tokens (12.5 %) and one 131K session (4 to 3); 2 x 262K is kept. 4 x 131K needs 5,817 blocks, so the pin would have to be at least 1,465,500,000 B (1,500,000,000 in the 100,000,000 B round) to keep it."
   },
   "evidence": [
-   "None for this row: no boot with max_num_seqs 16. The layout, chunk and words are hy4flash-quad-3090's (measured 2026-11-20/21 and on the 3.0.2.4 head); the 8-seat evidence does not carry over to 16 seats.",
-   "Reference for the extra graph memory: FNSWARM24 on Flash-Next read +123 to +164 MiB per worker for a graph pool that reaches 64 against 32 (a different engine path; not a reading of this row)."
+   "Cloud-hosted 4 x NVIDIA RTX A5000 run (2026-12-06, Merlin 3.0.2.4, BAR1=256 MiB): booted 266 s, logged 533,211 KV tokens (2.03x 262K), 0 runtime Triton loads, and passed functional gates (5/5 smoke, c=1 88.21/89.06/90.79 tok/s, c=16 agg 380.64 tok/s, 2x260K residency 99.64%, 260K needle 189.13s), but breached the 524 MiB safety floor (min_free = 417.0 MiB on GPUs 0-1, 433.0 MiB on GPUs 2-3; peak used 23,717 MiB / 24,564 MiB), and merlin doctor exited 3 on BAR1=256 MiB; row remains untested pending RTX 3090 ReBAR validation (models/hy4flash/benchmarks/2026-12-06-quad-3090-seats16/BENCH-CARD.md)."
   ],
   "notes": [
-   "Opt-in only: reached with launch.py --profile hy4flash-quad-3090-seats16 (./setup.sh --model hy4flash picks hy4flash-quad-3090, the 8-seat row, which stays the default and the tested-class row).",
+   "Opt-in only and remains untested: on 4 x RTX A5000 (24,564 MiB, 2026-12-06), functional gates passed at 1.40 GB KV pin, but minimum free VRAM dipped to 417.0 MiB (< 524 MiB safety floor), so promotion is withheld until qualified on 4 x RTX 3090 with BAR1 >= 1 GiB (or revised capture/pin budget).",
    "Differs from hy4flash-quad-3090 in --max-num-seqs 16, the CUDA-graph ladder the launcher derives from the seats (1,2,3,4,6,8,12,16,24,32,40,48,64: 64 = 16 x (K+1) at DFly2 K=3, against 32 at 8 seats), the KV pin (below) and no KV RAM cache cap of its own (serve.kv_tier_seqs is left off, as on fn-quad-3090-seats16). Layout, partition, chunk, cold experts, FP8 ds_mla KV and every speed word are the 8-seat row's: the output of a request does not change with the seat cap.",
    "KV pin 1,400,000,000 B, lowered from the 8-seat row's 1,600,000,000 B (round: 100,000,000 B) because the 16-seat CUDA-graph ladder (to 64, against 32) costs memory the 8-seat floor cannot spare. The 8-seat row's lowest total minus used is 578 MiB on PP0 (bar 524 MiB), so it has 54 MiB to give; FNSWARM24 on Flash-Next measured +123 to +164 MiB per worker for its graph pool (a different engine path, not a reading of this row), which does not fit in 54 MiB. 200,000,000 B is 190.7 MiB, which covers the top of that range (164 MiB) with a floor of about 605 MiB. Pool cost, engine replay at this pin: 5,557 blocks, 533,211 tokens against 609,398, 2 x 262K kept, 4 x 131K becomes 3 x 131K; the pin that keeps 4 x 131K is 1,500,000,000 B (95 MiB freed, floor 509 to 550 MiB on the same range: a pass only if the graph pool costs under about 149 MiB). Raise the pin only on a box reading.",
    "Admission: 16 sequences run at once on the one pool (capacity); a 16-agent workload of long contexts is bounded by the pool, and the scheduler preempts and recomputes when it fills."
@@ -381,7 +383,7 @@
  {
   "id": "hy4flash-quad-3090-1m",
   "title": "Hy4 Flash 1M opt-in: 4 x RTX 3090 24 GB, TP2 x PP2 + EP, DCP2, fp8_ds_mla KV, two-pool IndexPool, cold experts on both stages",
-  "status": "untested",
+  "status": "testing",
   "auto_select": false,
   "match": {
    "arch": [
@@ -389,7 +391,10 @@
    ],
    "cards": 4,
    "vram_gib": 24,
-   "p2p": "on"
+   "p2p": "on",
+   "testing_gpu_names": [
+    "RTX A5000$"
+   ]
   },
   "launcher": {
    "path": null
@@ -424,22 +429,24 @@
    "max_model_len": 1048576
   },
   "capacity": {
-   "estimate": true,
+   "estimate": false,
    "kv_blocks": 8436,
    "index_blocks": 2067,
    "pool_tokens": 1057477,
    "fit_131k": 7,
    "fit_262k": 3,
    "fit_1m": 1,
-   "basis": "Estimate until the first boot: the quad row's measured block arithmetic with the two-pool IndexPool backing (MERLIN_HY4_INDEXPAGE=1). One 1,048,576-token request holds 8,364 main rows of 251,904 B per rank (8,192 sparse latent + 3 sliding-window groups x 57 at chunk 1024 + 1 ring; the sliding-window bound counts 3 in-flight batches, PP2 + async) and 2,048 IndexPool rows of 50,688 B (the engine's pool_demand_blocks). The 2,230,000,000 B pin splits in that ratio into 8,436 + 2,067 rows (2,229,834,240 B): 8,435 usable main rows, 71 over one request, and 2,066 usable index rows. It is the smallest pin on the 10 MB grid with 64 rows of headroom (2,220,000,000 B leaves 33); the first box run refused 2,200,000,000 B at init (8,322 usable main rows against 8,364 needed), the registry having counted 8,232. The engine would report 1,057,477 tokens (1.01x 1M); whole sessions: 1 x 1M, 3 x 262K, 7 x 128K. The one-pool layout needs 10,414 rows, 2,623,328,256 B, for the same 1M request. Per card against the quad row (1,600,000,000 B): KV +630,000,000 B (+601 MiB) on every rank; cold layers 12/16 (PP0) and 22/29 (PP1) at hot 0.375 free about 1,012 MiB per PP0 rank (net of the 48 MiB row buffer) and 1,060 MiB per PP1 rank; the RoPE cache grows from 64 to 256 MiB at 1,048,576 positions unless it is computed on the fly (neon/hy4-rope); unmeasured."
+   "basis": "Measured on cloud-hosted 4 x NVIDIA RTX A5000 (2026-12-06, Merlin 3.0.2.4, MERLIN_HY4_ROPE_ON_THE_FLY=1): boot log reads 1,057,477 tokens (1.01x 1M), 8,436 main rows (8,435 usable) of 251,904 B + 2,067 IndexPool rows (2,066 usable) of 50,688 B at KV_BYTES 2,230,000,000, whole sessions 1 x 1M / 3 x 262K / 7 x 128K. Adding MERLIN_HY4_ROPE_ON_THE_FLY=1 freed the 256 MiB 1M RoPE table, lifting minimum free VRAM over 8,124 200 ms samples from 463.0 MiB (shipped breach) to 719.0 MiB on GPUs 0-1 (811.0 MiB on GPUs 2-3)."
   },
-  "evidence": [],
+  "evidence": [
+   "Cloud-hosted 4 x NVIDIA RTX A5000 (2026-12-06, Merlin 3.0.2.4, direct launch.py with MERLIN_HY4_ROPE_ON_THE_FLY=1): boot 121 s, 1,057,477 tokens (1.01x 1M), 0 runtime Triton loads, 5/5 text-only smoke, c=1 4K/131K/262K decode 74.63 / 79.33 / 81.78 tok/s, c=8 agg 220.85 tok/s, 3 x 260K residency (99.64% hit, 0 preemptions), 1,046,012-tok needle 1,438.24s (0 preemptions), min_free 719.0 MiB (models/hy4flash/benchmarks/2026-12-06-quad-3090-1m/BENCH-CARD.md). Shipped control without ROPE_ON_THE_FLY breached at 463.0 MiB. Host BIOS had BAR1=256 MiB (merlin doctor exit 3); BAR1 >= 1 GiB (ReBAR) is needed for merlin doctor / merlin serve."
+  ],
   "notes": [
-   "1M opt-in row (auto_select false, launch.py --profile hy4flash-quad-3090-1m): the installer and the default quad row are unchanged. Untested on hardware: the pool and the memory floor are estimates.",
+   "1M opt-in row (auto_select false, launch.py --profile hy4flash-quad-3090-1m): validated on cloud-hosted 4 x RTX A5000 24 GB with MERLIN_HY4_ROPE_ON_THE_FLY=1 enabled in env (testing_gpu_names: RTX A5000$; BAR1 >= 1 GiB / ReBAR required for merlin doctor, though launch.py ran CUDA P2P/IPC cleanly at BAR1=256 MiB). RTX 3090 hardware downgrades to untested in preflight until tested locally.",
    "Two KV pools (MERLIN_HY4_INDEXPAGE=1): the IndexPool group gets its own 50,688 B row instead of the shared 251,904 B row (393 B per token less). The engine refuses it with the host-RAM KV tier, a KV connector, HiSparse or Model Runner V1, so this row carries no KV RAM cache or swarm cap.",
-   "Cold experts on both stages (layout.cold_stages): layers 12 and 16 (PP0) and 22, 28, 29, 30 and 33 (PP1) at hot 0.375 with the calibrated profile and the adaptive hot set; the four added layers are the lowest distinct-expert layers of their stage in the HY4FLOOR counters. Estimated decode cost against the quad row: about 6-12 % at one stream, more at 8 streams (cold reads grow with the distinct experts a batch touches); unmeasured.",
+   "Cold experts on both stages (layout.cold_stages): layers 12 and 16 (PP0) and 22, 28, 29, 30 and 33 (PP1) at hot 0.375 with the calibrated profile and the adaptive hot set; the four added layers are the lowest distinct-expert layers of their stage in the HY4FLOOR counters.",
    "Long-prefill workspace on (MERLIN_HY4_PREFILL_WORKSPACE=1): the IndexPool prefill scoring writes into the boot-reserved sparse MLA workspace instead of a fresh logits tensor per slice.",
-   "Needs the RoPE cache computed on the fly (neon/hy4-rope) for the full floor margin: without it the cache is about 256 MiB per card at 1,048,576 positions (64 MiB at 262K).",
+   "MERLIN_HY4_ROPE_ON_THE_FLY=1 is enabled in env: without it the static 1M RoPE cache consumes ~256 MiB per card and breached the 524 MiB floor (463.0 MiB free vs 719.0 MiB free with on-the-fly RoPE).",
    "CHUNK default 1024 (the quad row's measured chunk); at CHUNK 2048 the 2,230,000,000 B pin holds no 1M request (8,508 main rows needed), raise KV_BYTES to 2,270,000,000.",
    "DFly2 source layers 25/29/33/37/41 sit on stage 1 of the 21/21 split; PP_PARTITION must keep them on the last stage.",
    "FUSED_ROUTER is opt-in (not bit-identical; the release's serial token compare matched without it).",
@@ -471,6 +478,7 @@
    "MERLIN_HY4_ENGRAM_QUERY_PACK": "1",
    "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
    "MERLIN_HY4_PAIR_REDUCE": "1",
+   "MERLIN_HY4_ROPE_ON_THE_FLY": "1",
    "MERLIN_HY4_INDEXPAGE": "1",
    "MERLIN_HY4_PREFILL_WORKSPACE": "1"
   }
@@ -569,21 +577,21 @@
   {
    "id": "hy4flash-4x48g-tp2pp2-sm89",
    "title": "Hy4 Flash W4A16 on 4 x 48 GB sm_89, TP2 x PP2 + EP, DCP2",
-   "status": "untested", "auto_select": true,
-   "match": {"arch": ["sm_89"], "cards": 4, "vram_gib": 48, "p2p": "any"},
+   "status": "testing", "auto_select": true,
+   "match": {"arch": ["sm_89"], "cards": 4, "vram_gib": 48, "p2p": "any", "testing_gpu_names": ["L40S$"]},
    "launcher": {"path": null},
    "layout": {"tp": 2, "pp": 2, "ep": true, "partition": [21, 21]},
    "serve": {
     "tensor_parallel": 2, "pipeline_parallel": 2, "decode_context_parallel_size": 2,
     "cp_kv_cache_interleave_size": 64, "block_size": 64, "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 20300000000, "pin_vram_gib": 44,
+    "kv_cache_memory": 18000000000, "pin_vram_gib": 44,
     "dfly_spec": {"use_local_argmax_reduction": true},
     "max_num_seqs": 8,
     "max_num_batched_tokens": 4096, "long_prefill_token_threshold": 0, "max_model_len": 1048576
    },
    "capacity": {
-    "estimate": true, "kv_blocks": 80586, "pool_tokens": 7792377, "fit_131k": 42, "fit_262k": 25, "fit_1m": 7,
-    "basis": "Four-card layout: PP0 19.98 GiB. PP1 19.82 + 1698693120 B of restored experts = 21.402 GiB. Overhead 3.65 GiB: the 2.75 GiB of the chunk-1024, 262K estimate (a 524 MiB free floor within it) plus about 0.9 GiB for chunk 4096 at 1M (estimates: Marlin MoE top-k caches 144 -> 576 MiB, DCP query gather 38 -> 151 MB, RoPE cache 64 -> 256 MiB at 1,048,576 positions, chunk-sized activations and top-k about 150 MiB, block tables about 30 MiB). 44 - 21.402 - 3.65 = 18.948 GiB, rounded down to 20.3 GB. With the two-card split PP0 binds: 44 - 19.98 - 3.65 = 20.37 GiB, or 21.8 GB. 20,300,000,000 // 251,904 B = 80,586 blocks; the engine holds 10,844 blocks per 1,048,576-token request per rank at chunk 4096 (8,192 MLA + 2,048 indexer + 1 ring + 3 sliding-window groups x 201), so the fit is (80,586 - 1) // 10,844 = 7 x 1M (25 x 262K, 42 x 128K), pool 7,792,377 tokens, prefix caching on. A community report of 32K without a drafter: W4A16 pools 2219960 at TP2 x PP2 and 1369636 at TP4. Our estimate uses 251904 B/block and the 4x3090 row's block arithmetic."
+    "estimate": false, "kv_blocks": 71455, "pool_tokens": 6909442, "fit_131k": 37, "fit_262k": 22, "fit_1m": 6,
+    "basis": "Measured on cloud-hosted 4 x NVIDIA L40S (2026-12-06, ECC Enabled, 46,068 MiB, Merlin 3.0.2.4): the earlier 20,300,000,000 B estimate (7,792,377 tok) breached the 524 MiB floor at 128.0 MiB free on PP1 GPUs 2-3 under ECC overhead. Lowering the KV pin to 18,000,000,000 B (18.0 GB) logged 6,909,442 tokens (6.59x 1M) at boot with 71,455 blocks (71,454 usable; chunk 4096 holds 10,844 / 3,164 / 1,884 blocks per 1M / 262K / 131K session -> 6 x 1M, 22 x 262K, 37 x 131K) and kept min_free at 2,322.0 MiB on PP1 (3,682.0 MiB on PP0) across 2,314 200 ms samples."
    },
    "env": {
     "MERLIN_HY4_INDEXER_FAST": "1",
@@ -601,31 +609,34 @@
     "MERLIN_HY4_INDEXER_CAST_REUSE": "1",
     "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1"
    },
-   "evidence": ["Community settings: https://github.com/halt95/merlin-engine/issues/16"],
+   "evidence": [
+    "Cloud-hosted 4 x NVIDIA L40S ECC-on (2026-12-06, Merlin 3.0.2.4, 18.0 GB KV pin): merlin doctor exit 0, boot 120 s, 6,909,442-token KV pool (6.59x 1M), 0 runtime Triton loads, 5/5 text-only smoke, c=1 4K/131K/262K decode 83.44 / 75.95 / 67.84 tok/s, c=8 agg 310.9 tok/s, 3 x 260K residency (99.64% hit, 0 preemptions), 1,046,003-tok needle 478.10s (0 preemptions), min_free 2,322.0 MiB (models/hy4flash/benchmarks/2026-12-06-4x48g-tp2pp2-sm89/BENCH-CARD.md).",
+    "Community settings: https://github.com/halt95/merlin-engine/issues/16"
+   ],
    "notes": [
-    "Resident experts, FP8 Engram in host RAM, BF16 DFly2 K=3. Admission cap 8.",
-    "3.0.2.3 generic decode switches added; not run on this hardware",
-    "Untested on hardware (pool is an estimate): max_model_len 1,048,576 (the checkpoint's max_position_embeddings) and CHUNK 4096 (chunk x 16 gathered heads (32 / TP2 x DCP2) x 1152 B = 151 MB per sparse layer)."
+    "Resident experts, FP8 Engram in host RAM, BF16 DFly2 K=3. Admission cap 8. Cloud testing scope (testing_gpu_names: L40S$): untested 48 GB sm_89 siblings (RTX 4090 48 GB, RTX 6000 Ada) downgrade to untested in preflight.",
+    "ECC-on L40S pin update: 20.3 GB left only 128.0 MiB free on PP1 GPUs 2-3 (< 524 MiB floor); 18,000,000,000 B clears the floor with 2,322.0 MiB minimum free headroom.",
+    "max_model_len 1,048,576 (the checkpoint's max_position_embeddings) and CHUNK 4096 (chunk x 16 gathered heads (32 / TP2 x DCP2) x 1152 B = 151 MB per sparse layer)."
    ]
   },
   {
    "id": "hy4flash-8x48g-tp4pp2-sm89",
    "title": "Hy4 Flash W4A16 on 8 x 48 GB sm_89, TP4 x PP2 + EP, DCP2",
-   "status": "untested", "auto_select": true,
-   "match": {"arch": ["sm_89"], "cards": 8, "vram_gib": 48, "p2p": "any"},
+   "status": "testing", "auto_select": true,
+   "match": {"arch": ["sm_89"], "cards": 8, "vram_gib": 48, "p2p": "any", "testing_gpu_names": ["L40S$"]},
    "launcher": {"path": null},
    "layout": {"tp": 4, "pp": 2, "ep": true, "partition": [21, 21]},
    "serve": {
     "tensor_parallel": 4, "pipeline_parallel": 2, "decode_context_parallel_size": 2,
     "cp_kv_cache_interleave_size": 64, "block_size": 64, "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 31400000000, "pin_vram_gib": 44,
+    "kv_cache_memory": 28000000000, "pin_vram_gib": 44,
     "dfly_spec": {"use_local_argmax_reduction": true},
     "max_num_seqs": 8,
     "max_num_batched_tokens": 4096, "long_prefill_token_threshold": 0, "max_model_len": 1048576
    },
    "capacity": {
-    "estimate": true, "kv_blocks": 124650, "pool_tokens": 12053209, "fit_131k": 66, "fit_262k": 39, "fit_1m": 11,
-    "basis": "EP4 estimate from hy4flash-octo-3090: 8.9 GiB experts + 2.2 GiB other weights at the upper end. Overhead 3.65 GiB, as the four-card 48 GB row (2.75 GiB at chunk 1024 and 262K, a 524 MiB free floor within it, plus about 0.9 GiB for chunk 4096 at 1M; the TP4 query gather is half the TP2 one, 75.5 MB). 44 - 11.1 - 3.65 = 29.25 GiB, rounded down to 31.4 GB. 31,400,000,000 // 251,904 B = 124,650 blocks; the engine holds 10,844 blocks per 1,048,576-token request per rank at chunk 4096 (8,192 MLA + 2,048 indexer + 1 ring + 3 sliding-window groups x 201), so the fit is (124,650 - 1) // 10,844 = 11 x 1M (39 x 262K, 66 x 128K), pool 12,053,209 tokens. TP4 shared expert width 1536 / 4 = 384 is aligned to 128. A community report of 32K without a drafter: FP8-pack TP4 x PP2 pool 2429960. Our estimate uses 251904 B/block and the 4x3090 row's block arithmetic."
+    "estimate": false, "kv_blocks": 111153, "pool_tokens": 10748097, "fit_131k": 58, "fit_262k": 35, "fit_1m": 10,
+    "basis": "Measured on cloud-hosted 8 x NVIDIA L40S (2026-12-06, ECC Enabled, 46,068 MiB, Merlin 3.0.2.4): the earlier 31,400,000,000 B estimate (12,053,209 tok) breached the 524 MiB floor at 460.0 MiB free on PP1 GPUs 4-7 under ECC overhead. Lowering the KV pin to 28,000,000,000 B (28.0 GB) logged 10,748,097 tokens (10.25x 1M) at boot with 111,153 blocks (111,152 usable; chunk 4096 -> 10 x 1M, 35 x 262K, 58 x 131K) and kept min_free at 3,702.0 MiB on PP1 (4,370.0 MiB on PP0) across 1,961 200 ms samples."
    },
    "env": {
     "MERLIN_HY4_INDEXER_FAST": "1",
@@ -643,11 +654,14 @@
     "MERLIN_HY4_INDEXER_CAST_REUSE": "1",
     "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1"
    },
-   "evidence": ["Community settings: https://github.com/halt95/merlin-engine/issues/16"],
+   "evidence": [
+    "Cloud-hosted 8 x NVIDIA L40S ECC-on (2026-12-06, Merlin 3.0.2.4, 28.0 GB KV pin): merlin doctor exit 0, boot 121 s, 10,748,097-token KV pool (10.25x 1M), 0 runtime Triton loads, 5/5 text-only smoke, c=1 4K/131K/262K decode 78.83 / 86.75 / 92.32 tok/s, c=8 agg 332.1 tok/s, 3 x 260K residency (99.64% hit, 0 preemptions), 1,046,003-tok needle 439.11s (0 preemptions), min_free 3,702.0 MiB (models/hy4flash/benchmarks/2026-12-06-8x48g-tp4pp2-sm89/BENCH-CARD.md).",
+    "Community settings: https://github.com/halt95/merlin-engine/issues/16"
+   ],
    "notes": [
-    "Resident experts, FP8 Engram in host RAM, BF16 DFly2 K=3. Admission cap 8.",
-    "3.0.2.3 generic decode switches added; not run on this hardware",
-    "Untested on hardware (pool is an estimate): max_model_len 1,048,576 (the checkpoint's max_position_embeddings) and CHUNK 4096 (chunk x 8 gathered heads (32 / TP4 x DCP2) x 1152 B = 75.5 MB per sparse layer)."
+    "Resident experts, FP8 Engram in host RAM, BF16 DFly2 K=3. Admission cap 8. Cloud testing scope (testing_gpu_names: L40S$): untested 48 GB sm_89 siblings (RTX 4090 48 GB, RTX 6000 Ada) downgrade to untested in preflight.",
+    "ECC-on L40S pin update: 31.4 GB left 460.0 MiB free on PP1 GPUs 4-7 (< 524 MiB floor); 28,000,000,000 B clears the floor with 3,702.0 MiB minimum free headroom.",
+    "max_model_len 1,048,576 (the checkpoint's max_position_embeddings) and CHUNK 4096 (chunk x 8 gathered heads (32 / TP4 x DCP2) x 1152 B = 75.5 MB per sparse layer)."
    ]
   }
  ]

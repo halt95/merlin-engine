@@ -6,9 +6,12 @@ Merlin serves a W4A16 build of it (text only, vision off) behind one OpenAI-comp
 KV cache, DFly2 speculative decoding, expert parallelism and its Engram tables in pinned host RAM.
 
 > **Status: testing** on four RTX 3090s (`hy4flash-quad-3090`: full-model runs passed on the reference host, kernel parity
-> qualification pending). The eight-card 3090 row and the four- and eight-card 48 GB Ada rows are untested ⚫: a profile
-> ships, no run by us yet, and their KV pools are estimates. `merlin serve hy4flash`, `merlin doctor --model hy4flash`,
-> `merlin verify` and `merlin pull hy4flash` take the lane by name, like the other checkpoints (see [Serve it](#serve-it)).
+> qualification pending), plus cloud-hosted **testing** on `4 x RTX A5000` (`hy4flash-quad-3090-nop2p`, `hy4flash-quad-3090-1m`
+> with `MERLIN_HY4_ROPE_ON_THE_FLY=1`) and ECC-on `4 x` / `8 x L40S` (`hy4flash-4x48g-tp2pp2-sm89`,
+> `hy4flash-8x48g-tp4pp2-sm89`, pins lowered to `18.0 GB` / `28.0 GB` for `>= 524 MiB` headroom). `hy4flash-quad-3090-seats16`
+> (`417 MiB` min free on `4 x RTX A5000`), `hy4flash-octo-3090`, and non-`L40S` / non-`A5000` sibling cards remain untested ⚫.
+> `merlin serve hy4flash`, `merlin doctor --model hy4flash`, `merlin verify` and `merlin pull hy4flash` take the lane by name,
+> like the other checkpoints (see [Serve it](#serve-it)).
 
 Checkpoint: [halt95/Hy4-flash-W4A16-Merlin](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin), made from
 [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash).
@@ -71,12 +74,13 @@ venv/bin/merlin serve hy4flash ~/models/hy4flash                      # or just:
 
 ## Four RTX 3090 without P2P
 
-Setup refuses such a host (`hy4flash-quad-3090` is P2P-on only, and setup refuses before it downloads anything). The untested,
-named row `hy4flash-quad-3090-nop2p` is the quad row on NCCL (`NCCL_P2P_DISABLE=1`) without the three CUDA IPC words
-(`MERLIN_LATENT_IPC`, `MERLIN_HY4_DCP_IPC`, `MERLIN_HY4_DCP_IPC_INDEXER`); the launcher drops any of them you export, with a note. It is
-named-only: `merlin serve`, `merlin doctor` and setup never pick it, with or without `GPUS`, and `P2P=on` on it is refused
-(`merlin serve` and `merlin doctor --p2p on` both stop). On a host without P2P, a no-`--profile` run says so and names the row.
-Get the pack and start it by name:
+Setup refuses such a host (`hy4flash-quad-3090` is P2P-on only, and setup refuses before it downloads anything). The named
+row `hy4flash-quad-3090-nop2p` (**testing** on cloud-hosted `4 x RTX A5000`, untested on `RTX 3090`;
+[bench card](benchmarks/2026-12-06-quad-3090-nop2p/BENCH-CARD.md)) is the quad row on NCCL (`NCCL_P2P_DISABLE=1`) without the
+three CUDA IPC words (`MERLIN_LATENT_IPC`, `MERLIN_HY4_DCP_IPC`, `MERLIN_HY4_DCP_IPC_INDEXER`); the launcher drops any of them
+you export, with a note. It is named-only: `merlin serve`, `merlin doctor` and setup never pick it, with or without `GPUS`, and
+`P2P=on` on it is refused (`merlin serve` and `merlin doctor --p2p on` both stop). On a host without P2P, a no-`--profile` run
+says so and names the row. Get the pack and start it by name:
 
 ```bash
 venv/bin/merlin pull hy4flash --models-dir ~/models/hy4flash      # the verified pack (FP8 Engram tables, about 142 GiB)
@@ -84,8 +88,9 @@ venv/bin/merlin doctor --model hy4flash --profile hy4flash-quad-3090-nop2p
 venv/bin/merlin serve hy4flash ~/models/hy4flash --profile hy4flash-quad-3090-nop2p
 ```
 
-The 8-seat pin, fit and pool are the P2P row's (609,398 tokens measured with P2P on); there is no P2P-off reading yet. `--swarm`
-is refused on it (its host-tier cap is provisional), unlike the P2P quad row, which accepts it.
+The `1.60 GB` pin (`609,398` tokens) passed all 6 checklist gates on `4 x RTX A5000` (`min_free 681 MiB`, `c=1` `71.6–77.8 tok/s`,
+`260K` needle `240.9 s`); `RTX 3090` P2P-off silicon has not been run yet. `--swarm` is refused on it (its host-tier cap is
+provisional), unlike the P2P quad row, which accepts it.
 
 Host needs: about 142 GiB of disk for the FP8 Engram pack (about 200 GiB with the BF16 one); host RAM with the FP8 tables is
 60 GiB pinned and 140 GiB available before the start (BF16: 118 GiB pinned, 198 GiB available). Setup sizes the RAM, locked
@@ -97,12 +102,12 @@ memory and disk checks for the pack you chose and prints each failure with its f
 |---|---|---|---|
 | `hy4flash-quad-3090` | 4 x RTX 3090 24 GB with P2P, TP2 x PP2 + EP, DCP2, fp8_ds_mla KV (609,398-token pool measured) | 🟡 testing | 2 |
 | `hy4flash-octo-3090` | 8 x RTX 3090 24 GB with P2P, TP4 x PP2 + EP, DCP2 | ⚫ untested | ~13 |
-| `hy4flash-4x48g-tp2pp2-sm89` | 4 x 48 GB sm_89 (RTX 6000 Ada, L40S, RTX 4090 48 GB), TP2 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~25 |
-| `hy4flash-8x48g-tp4pp2-sm89` | 8 x 48 GB sm_89, TP4 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~39 |
+| `hy4flash-4x48g-tp2pp2-sm89` | 4 x 48 GB `sm_89`, TP2 x PP2 + EP, DCP2, 1M context, `18.0 GB` KV pin (**6,909,442** tokens measured on ECC-on `L40S`, `min_free 2,322 MiB`; `RTX 6000 Ada` / `4090-48g` untested; [card](benchmarks/2026-12-06-4x48g-tp2pp2-sm89/BENCH-CARD.md)) | 🟡 testing (`L40S$`) | 22 (`6 x 1M`) |
+| `hy4flash-8x48g-tp4pp2-sm89` | 8 x 48 GB `sm_89`, TP4 x PP2 + EP, DCP2, 1M context, `28.0 GB` KV pin (**10,748,097** tokens measured on ECC-on `L40S`, `min_free 3,702 MiB`; `RTX 6000 Ada` / `4090-48g` untested; [card](benchmarks/2026-12-06-8x48g-tp4pp2-sm89/BENCH-CARD.md)) | 🟡 testing (`L40S$`) | 35 (`10 x 1M`) |
 | `hy4flash-quad-3090-tp4` | Diagnostic, named only: 4 x RTX 3090 24 GB, TP4 (no PP) + EP4, DCP4; no pool figure | ⚫ untested | – |
-| `hy4flash-quad-3090-1m` | 1M opt-in, named only (`launch.py --profile hy4flash-quad-3090-1m`): 4 x RTX 3090 24 GB, TP2 x PP2 + EP, DCP2, two-pool IndexPool, cold experts on both stages; one 1M session (pool estimate) | ⚫ untested | ~3 |
-| `hy4flash-quad-3090-nop2p` | Named only (`launch.py --profile hy4flash-quad-3090-nop2p`): 4 x RTX 3090 24 GB without P2P, the quad row with NCCL and without the three CUDA IPC words; the quad row's pin and fit, takes the quad row's long-prefill workspace, no P2P-off reading | ⚫ untested | 2 |
-| `hy4flash-quad-3090-seats16` | 16 seats, named only (`launch.py --profile hy4flash-quad-3090-seats16`): 4 x RTX 3090 24 GB with P2P, CUDA-graph ladder to 64, KV pin lowered to 1.4e9 B for the extra graphs (engine replay: 533,211-token pool, 3 x 131K); takes the quad row's long-prefill workspace; no KV RAM cache cap | ⚫ untested | 2 |
+| `hy4flash-quad-3090-1m` | 1M opt-in, named only (`launch.py --profile hy4flash-quad-3090-1m`): 4 x 24 GB `sm_86`, TP2 x PP2 + EP, DCP2, two-pool IndexPool, cold experts on both stages, `MERLIN_HY4_ROPE_ON_THE_FLY=1` (**1,057,477** tokens / `1 x 1M` measured on `4 x RTX A5000`, `min_free 719 MiB`; `BAR1 >= 1 GiB` for `doctor`; [card](benchmarks/2026-12-06-quad-3090-1m/BENCH-CARD.md)) | 🟡 testing (`RTX A5000$`) | 3 (`1 x 1M`) |
+| `hy4flash-quad-3090-nop2p` | Named only (`launch.py --profile hy4flash-quad-3090-nop2p`): 4 x 24 GB `sm_86` without P2P, NCCL without the three CUDA IPC words (**609,398** tokens measured on `4 x RTX A5000`, `min_free 681 MiB`; [card](benchmarks/2026-12-06-quad-3090-nop2p/BENCH-CARD.md)) | 🟡 testing (`RTX A5000$`) | 2 |
+| `hy4flash-quad-3090-seats16` | 16 seats, named only (`launch.py --profile hy4flash-quad-3090-seats16`): 4 x 24 GB `sm_86` with P2P, CUDA-graph ladder to 64, KV pin `1.4e9 B` (`533,211` tokens booted on `4 x RTX A5000` with functional gates passing, but **`min_free = 417 MiB < 524 MiB` floor**; [card](benchmarks/2026-12-06-quad-3090-seats16/BENCH-CARD.md)) | ⚫ untested | 2 |
 
 The profiles are in [`tools/merlin/profiles/hy4flash.json`](../../tools/merlin/profiles/hy4flash.json). The four-card row
 turns on sixteen decode switches by default in 3.0.2.3 (`NAME=0` turns one off; the list is in the
@@ -140,7 +145,7 @@ has the method, the coverage table and what was not run.
 - Thinking: the served default effort is `high`. The template takes only `high` and `no_think`; send
   `"chat_template_kwargs": {"reasoning_effort": "no_think"}` to turn thinking off for a request.
 - Text only: the lane serves no images.
-- Context: 262,144 tokens on the four-card 3090 row; the eight-card 3090 row and both 48 GB Ada rows are set to 1,048,576 (untested).
+- Context: 262,144 tokens on the four-card 3090 default, no-P2P, and 16-seat rows; `1,048,576` tokens on `hy4flash-quad-3090-1m` (cloud `testing` on `RTX A5000$`), both 48 GB Ada rows (cloud `testing` on `L40S$`), and `hy4flash-octo-3090` (untested).
 - Known limits and the measured costs are under [Known limits](../../docs/CHANGELOG.md#known-limits) in the CHANGELOG.
 
 ## Licence

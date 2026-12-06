@@ -606,18 +606,18 @@ qualification is still to run, and on other cards the profile counts as untested
 </details>
 
 <details>
-<summary><b>Hy4 Flash</b>: 8 profiles, 1 testing</summary>
+<summary><b>Hy4 Flash</b>: 8 profiles, 5 testing</summary>
 
 | Profile | Hardware and layout | Status | 262K sessions |
 |---|---|---|---|
 | `hy4flash-quad-3090` | Hy4 Flash on 4 x RTX 3090 24 GB with P2P, TP2 x PP2 + EP, DCP2, fp8_ds_mla KV (609,398-token pool measured) | 🟡 testing | 2 |
 | `hy4flash-quad-3090-tp4` | Diagnostic: 4 x RTX 3090 24 GB, TP4 (no PP) + EP4, DCP4; no pool figure | ⚫ untested | – |
-| `hy4flash-quad-3090-1m` | 1M opt-in, named only: 4 x RTX 3090 24 GB, TP2 x PP2 + EP, DCP2, two-pool IndexPool, cold experts on both stages; one 1M session (pool estimate) | ⚫ untested | ~3 |
-| `hy4flash-quad-3090-nop2p` | Named only: 4 x RTX 3090 24 GB without P2P, the quad row on NCCL without the three CUDA IPC words; the quad row's pin and fit, no P2P-off reading | ⚫ untested | 2 |
-| `hy4flash-quad-3090-seats16` | 16 seats, named only: 4 x RTX 3090 24 GB with P2P, CUDA-graph ladder to 64, KV pin 1.4e9 B (533,211-token pool by the engine replay) | ⚫ untested | 2 |
+| `hy4flash-quad-3090-1m` | 1M opt-in, named only: 4 x 24 GB `sm_86` with P2P, TP2 x PP2 + EP, DCP2, two-pool IndexPool, cold experts on both stages, `MERLIN_HY4_ROPE_ON_THE_FLY=1`; 1,057,477-token pool measured on `RTX A5000$` ([card](../models/hy4flash/benchmarks/2026-12-06-quad-3090-1m/BENCH-CARD.md)) | 🟡 testing (`RTX A5000$`) | 3 (`1 x 1M`) |
+| `hy4flash-quad-3090-nop2p` | Named only: 4 x 24 GB `sm_86` without P2P, the quad row on NCCL without the three CUDA IPC words; 609,398-token pool and `681 MiB` free floor measured on `RTX A5000$` ([card](../models/hy4flash/benchmarks/2026-12-06-quad-3090-nop2p/BENCH-CARD.md)) | 🟡 testing (`RTX A5000$`) | 2 |
+| `hy4flash-quad-3090-seats16` | 16 seats, named only: 4 x 24 GB `sm_86` with P2P, CUDA-graph ladder to 64, KV pin `1.4e9 B` (`533,211` tokens booted on `RTX A5000$`, functional checks passed, **`min_free = 417 MiB < 524 MiB`**; [card](../models/hy4flash/benchmarks/2026-12-06-quad-3090-seats16/BENCH-CARD.md)) | ⚫ untested | 2 |
 | `hy4flash-octo-3090` | Hy4 Flash on 8 x RTX 3090 24 GB with P2P, TP4 x PP2 + EP, DCP2, fp8_ds_mla KV | ⚫ untested | ~13 |
-| `hy4flash-4x48g-tp2pp2-sm89` | Hy4 Flash W4A16 on 4 x 48 GB sm_89 (RTX 6000 Ada, L40S, RTX 4090 48 GB), TP2 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~25 |
-| `hy4flash-8x48g-tp4pp2-sm89` | Hy4 Flash W4A16 on 8 x 48 GB sm_89, TP4 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~39 |
+| `hy4flash-4x48g-tp2pp2-sm89` | Hy4 Flash W4A16 on 4 x 48 GB `sm_89`, TP2 x PP2 + EP, DCP2, 1M context, `18.0 GB` KV pin (`6,909,442` tokens / `2,322 MiB` free on ECC-on `L40S$`; `4090-48g` / `6000 Ada` untested; [card](../models/hy4flash/benchmarks/2026-12-06-4x48g-tp2pp2-sm89/BENCH-CARD.md)) | 🟡 testing (`L40S$`) | 22 (`6 x 1M`) |
+| `hy4flash-8x48g-tp4pp2-sm89` | Hy4 Flash W4A16 on 8 x 48 GB `sm_89`, TP4 x PP2 + EP, DCP2, 1M context, `28.0 GB` KV pin (`10,748,097` tokens / `3,702 MiB` free on ECC-on `L40S$`; `4090-48g` / `6000 Ada` untested; [card](../models/hy4flash/benchmarks/2026-12-06-8x48g-tp4pp2-sm89/BENCH-CARD.md)) | 🟡 testing (`L40S$`) | 35 (`10 x 1M`) |
 
 </details>
 
