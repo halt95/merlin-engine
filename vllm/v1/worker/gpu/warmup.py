@@ -252,6 +252,18 @@ def warmup_kernels(
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+            # When vocab-parallel greedy argmax is enabled, the plain greedy pass
+            # above takes try_vocab_parallel_sample and skips rejection_sampler.
+            # Passing logprobs=0 disables that bypass so BF16 rejection_sampler
+            # kernels and _topk_log_softmax_kernel(TOPK_BLOCK_SIZE=1) compile
+            # before READY (covering greedy logprobs=0 clients like benchmarks/suite).
+            _warmup_kernels(
+                model_runner,
+                worker_execute_model,
+                worker_sample_tokens,
+                greedy=True,
+                logprobs=0,
+            )
     finally:
         model_runner.adaptive_verification = adaptive_verification
         if adaptive_sampling:
@@ -264,6 +276,7 @@ def _warmup_kernels(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     greedy: bool = False,
+    logprobs: int | None = None,
 ) -> None:
     if model_runner.vllm_config.is_mm_encoder_only:
         return
@@ -337,7 +350,7 @@ def _warmup_kernels(
         pooling_params.verify(model_runner.model_config)
     else:
         sampling_params = (
-            SamplingParams(temperature=0)
+            SamplingParams(temperature=0, logprobs=logprobs)
             if greedy
             else SamplingParams.for_sampler_warmup()
         )
