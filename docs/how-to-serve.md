@@ -440,8 +440,7 @@ cards Inkling 2 Mini serves its native 1,048,576-token context by default since 
 sessions in the table are at 262K, and `MAXLEN=262144` serves 262,144 tokens as an optional override, which the KV host tier no longer needs;
 see the [hardware matrix](merlin/hardware-matrix.md)). `--swarm` is accepted on Hy4 Flash's four-card 3090 row (16 sessions: tested; 24 untested) and on
 Inkling 2 Mini's two- and four-card 3090 rows (24 sessions; tested on four cards, untested on two), experimental and off by default. The Hy4 Flash 3090 pool is the 3.0.2.3
-[bench-card](../benchmarks/2026-11-27/) figure, and the Inkling 2 Mini 3090 pools are the 3.0.2.4 re-pinned figures (164,666 / 1,146,340 / 2,971,967 tokens on one, two and four cards; the 3.0.2.3 bench cards read 138,982 / 1,052,074 / 2,747,953 at 262K context); the 48 GB Ada counts, the eight-card Hy4 Flash row and the
-Inkling 2 Mini 48 GB figures (marked ~) are estimates, not measured pools.
+[bench-card](../benchmarks/2026-11-27/) figure (`hy4flash-octo-3090` is `3,147,661` tokens measured on `8 x GA102`, [octo bench card](../models/hy4flash/benchmarks/2026-12-06-octo-3090/BENCH-CARD.md)), and the Inkling 2 Mini 3090 pools are the 3.0.2.4 re-pinned figures (164,666 / 1,146,340 / 2,971,967 tokens on one, two and four cards; the 3.0.2.3 bench cards read 138,982 / 1,052,074 / 2,747,953 at 262K context); the 48 GB Ada counts and Inkling 2 Mini 48 GB figures (marked ~) are estimates, not measured pools.
 
 On four 48 GB Ada cards Flash-Next also has an untested TP4 layout (`--profile fn-4x48g-tp4-sm89`) beside the TP2×PP2
 default; on eight, `fn-8x48g-tp2pp4-sm89`.
@@ -606,7 +605,7 @@ qualification is still to run, and on other cards the profile counts as untested
 </details>
 
 <details>
-<summary><b>Hy4 Flash</b>: 8 profiles, 1 testing</summary>
+<summary><b>Hy4 Flash</b>: 8 profiles, 2 testing</summary>
 
 | Profile | Hardware and layout | Status | 262K sessions |
 |---|---|---|---|
@@ -615,7 +614,7 @@ qualification is still to run, and on other cards the profile counts as untested
 | `hy4flash-quad-3090-1m` | 1M opt-in, named only: 4 x RTX 3090 24 GB, TP2 x PP2 + EP, DCP2, two-pool IndexPool, cold experts on both stages; one 1M session (pool estimate) | ⚫ untested | ~3 |
 | `hy4flash-quad-3090-nop2p` | Named only: 4 x RTX 3090 24 GB without P2P, the quad row on NCCL without the three CUDA IPC words; the quad row's pin and fit, no P2P-off reading | ⚫ untested | 2 |
 | `hy4flash-quad-3090-seats16` | 16 seats, named only: 4 x RTX 3090 24 GB with P2P, CUDA-graph ladder to 64, KV pin 1.4e9 B (533,211-token pool by the engine replay) | ⚫ untested | 2 |
-| `hy4flash-octo-3090` | Hy4 Flash on 8 x RTX 3090 24 GB with P2P, TP4 x PP2 + EP, DCP2, fp8_ds_mla KV | ⚫ untested | ~13 |
+| `hy4flash-octo-3090` | Hy4 Flash on 8 x RTX 3090 24 GB with P2P, TP4 x PP2 + EP, DCP2, fp8_ds_mla KV (3,147,661-token pool measured; [bench card](../models/hy4flash/benchmarks/2026-12-06-octo-3090/BENCH-CARD.md)) | 🟡 testing | 10 |
 | `hy4flash-4x48g-tp2pp2-sm89` | Hy4 Flash W4A16 on 4 x 48 GB sm_89 (RTX 6000 Ada, L40S, RTX 4090 48 GB), TP2 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~25 |
 | `hy4flash-8x48g-tp4pp2-sm89` | Hy4 Flash W4A16 on 8 x 48 GB sm_89, TP4 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~39 |
 

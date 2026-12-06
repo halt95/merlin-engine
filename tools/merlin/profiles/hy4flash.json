@@ -478,7 +478,7 @@
   {
    "id": "hy4flash-octo-3090",
    "title": "Hy4 Flash: 8 x RTX 3090 24 GB, TP4 x PP2 + EP, DCP2, fp8_ds_mla KV",
-   "status": "untested",
+   "status": "testing",
    "auto_select": false,
    "match": {
     "arch": [
@@ -486,7 +486,11 @@
     ],
     "cards": 8,
     "vram_gib": 24,
-    "p2p": "on"
+    "p2p": "on",
+    "testing_gpu_names": [
+     "RTX 3090$",
+     "RTX 3090 Ti$"
+    ]
    },
    "launcher": {
     "path": null
@@ -507,7 +511,7 @@
     "cp_kv_cache_interleave_size": 64,
     "block_size": 64,
     "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 10800000000,
+    "kv_cache_memory": 8200000000,
     "dfly_spec": {
      "use_local_argmax_reduction": true
     },
@@ -525,28 +529,30 @@
     }
    },
    "capacity": {
-    "estimate": true,
-    "kv_blocks": 42873,
-    "pool_tokens": 4145665,
-    "fit_131k": 22,
-    "fit_262k": 13,
+    "estimate": false,
+    "kv_blocks": 32552,
+    "pool_tokens": 3147661,
+    "fit_131k": 17,
+    "fit_262k": 10,
     "fit_1m": 3,
-    "basis": "Estimate until the first 8-card boot: the block arithmetic of the 4-card row (measured), per rank, since DCP2 inside TP4 shards tokens over 2 ranks with the same 6 sparse layers per stage. KV_BYTES 10,800,000,000 (round) // 251,904 B = 42,873 blocks; a 1,048,576-token request holds 10,844 blocks per rank at chunk 4096 (8,192 main + 2,048 indexer + 1 ring + 3 sliding-window groups x 201: the window plus the three chunks in flight under async PP2), so the fit is (42,873 - 1) // 10,844 = 3 x 1M (13 x 262K, 22 x 128K) and the engine reports 4,145,665 tokens (3.95x 1M), prefix caching on (replayed through the engine's own KV planning, tests/merlin_cpu/test_registry_fit_engine_replay.py; the earlier desk figure of 4 x 1M / 4,196,751 tokens undercounted a 1M request by 132 blocks). 4 x 1M needs 43,377 blocks, a pin of at least 10,926,839,808 B (11,000,000,000 round); the pin is unchanged here. Desk fit per card: experts at EP4 about 8.4-8.9 GiB, other weights about 2.0-2.2 GiB, activations and graphs about 1-1.5 GiB, KV 10.06 GiB: about 0.5-1 GiB free on each stage, near the 524 MiB floor; unmeasured."
+    "basis": "Measured on 8 x RTX 3090 24 GB (TP4 x PP2 + EP4, DCP2, fp8_ds_mla, prefix caching on, chunk 4096, DFly2 K=3, partition [21,21]): 8,200,000,000 B // 251,904 B per block = 32,552 blocks; one 1,048,576-token request holds 10,844 blocks per rank (8,192 MLA + 2,048 indexer + 1 ring + 3 SWA groups x 201), giving fit (32,552 - 1) // 10,844 = 3 x 1M (10 x 262K, 17 x 128K) and 3,147,661 pool tokens while preserving >= 1,545 MiB quiet / 1,537 MiB live free headroom at the 8.20 GB pin on PP1 across all 8 GPUs (well above the 524 MiB floor); the earlier 10,800,000,000 B estimate exceeds 24 GB free headroom on PP1."
    },
-   "evidence": [],
+   "evidence": [
+    "Community bench card (models/hy4flash/benchmarks/2026-12-06-octo-3090/BENCH-CARD.md): 8 x GA102 24 GB (7 x RTX 3090 + 1 x RTX 3090 Ti), single-socket EPYC 7532, multi-root-complex PCIe Gen4 x8 P2P=on, 225 W cap, measured 2026-12-05 (quiet) and 2026-12-06 (live co-tenant acceptance) on Merlin 3.0.2.4 at exact 8.20 GB KV pin (237 s boot, 32,552 blocks / 3,147,661 tokens = 3.00x 1M): quiet cold prefill 2,235 / 4,071 / 4,146 / 3,686 tok/s at 4K / 32K / 100K / 262K; warm TTFT 0.834s / 1.328s at 32K+512 / 100K+512; quiet single-stream c=1 decode 117.4 / 126.3 / 101.1 tok/s direct (18.56 / 18.87 / 20.02 ms/step) and 155.3 / 163.5 tok/s high at 4K / 32K / 131K; quiet concurrent c=4 359.1 ov / 345.9 agg tok/s (27.05 ms gap, 4,094 tok/s cold prefill) and c=8 564.5 ov / 516.6 agg tok/s (35.08 ms gap, 4,284 tok/s cold prefill; c=8 high 539.9 / 527.9); quiet 8/8 sanity coherent, 131K (4,042 tok/s) / 512K (3,114) / 768K (2,654) / 932K (2,403) needles all PASS, logit KL/PPL gate PASS (overall dPPL +0.00157%, 0 high-confidence flips), min_free 1,545 MiB quiet / 1,537 MiB live on GPU 6, and zero runtime Triton loads after boot warm-up; live co-tenant acceptance (2026-12-06): 5/5 text-only smoke PASS, 3 x 262K concurrent residency PASS (3/3, 99.64% cached re-send, 0 preemptions), true 1,046,011-token 1M needle PASS (0 preemptions)."
+   ],
    "notes": [
-    "Boot-attempt row: TP4 x DCP2 sink ownership is checked in the CPU tests, nothing has run on 8 cards.",
+    "Cloud/box testing scope (match.testing_gpu_names RTX 3090 / RTX 3090 Ti): 8 x 24 GB GA102 PCIe P2P=on with TP4 x PP2 + EP4, DCP2, partition [21,21].",
     "CHUNK default 4096: chunk x 16 gathered heads (32 / TP4 x DCP2) x 1152 B = 75.5 MB per sparse layer.",
     "KV RAM cache and swarm: implementation candidate with DFly2; hardware qualification pending.",
-    "The 3.0.2.2 speed flags valid without cold experts and off the TP2 IPC path: INDEXER_FAST, SWA_WINDOW_REUSE, DFLY_GRAPHS, INDEXER_SELECT. Not LATENT_IPC (its IPC kernel is measured at TP2 only) and not COLD_EXPERTS_ADAPTIVE (needs the cold-expert offload). Export NAME=0 to turn one off.",
-    "3.0.2.3 generic decode switches added; not run on this hardware",
-    "Untested on hardware (pool is an estimate): max_model_len 1,048,576 (the checkpoint's max_position_embeddings) for 3 sessions at 1M each (the engine's demand is 10,844 blocks per 1M request at chunk 4096; four need a pin of about 1.1e10 B).",
-    "FUSED_ROUTER is opt-in (not bit-identical; the release's serial token compare matched without it).",
-    "SPARSE_DECODE is opt-in (MERLIN_HY4_SPARSE_DECODE=1): its ieee and split P modes are under accuracy qualification.",
-    "Octo profile switches: MERLIN_HY4_DCP_IPC=1 and MERLIN_HY4_DCP_IPC_INDEXER=1 (DCP2 pairs (0,1) (2,3) (4,5) (6,7): the DCP query/LSE/output exchange and the indexer candidate gather on peer buffers, bit-identical to the stock collectives on eligible decode calls; prefill-sized calls, or a host without peer access on a pair, keep the stock NCCL path), MERLIN_HY4_ENGRAM_QUERY_PACK=1 (a copy of the exact BF16 (4,4,3072) case) and MERLIN_HY4_ROPE_ON_THE_FLY=1 (the same FP32 cos/sin computed per step instead of a cached table). All four are bitwise by design and measured on hy4flash-quad-3090 only; they are untested on 8-card hardware, pending an outside tester. Export NAME=0 to turn one off. Not on this row: MERLIN_LATENT_IPC, MERLIN_HY4_BF16_GEMM and MERLIN_HY4_PAIR_REDUCE (lossless candidates at TP4 EP4, not bitwise: each needs its own qualification)."
+    "Default octo speed stack: AUTO_TOPO=1 reorders GPUs to keep same-socket/switch TP4 groups contiguous before PP2 boundaries; VLLM_MERLIN_PP_DECODE_BALANCE=1 balances decode compute across PP stages; MERLIN_HY4_ROPE_ON_THE_FLY=1 computes cos/sin per step instead of caching tables; MERLIN_HY4_PREFILL_WORKSPACE=1 aliases prefill IndexPool scoring into the reserved sparse workspace; MERLIN_HY4_SPARSE_DECODE=1 (P_MODE=input) + MERLIN_HY4_SPARSE_SPLIT_32=1 + MERLIN_HY4_SPARSE_PREFILL=1 accelerate sparse/SWA attention with 0 runtime compiles; MERLIN_HY4_INDEXER_FAST2=1, MERLIN_HY4_INDEXER_TILED_SCORER=1, and MERLIN_HY4_INDEXER_RADIX_SELECT=1 accelerate IndexPool scoring/top-k; MERLIN_HY4_FUSE_IHC=1, MERLIN_HY4_FUSED_ROUTER=1, MERLIN_HY4_PAIR_REDUCE=1, MERLIN_HY4_ADAPTIVE_GATHER_COPY=1, MERLIN_LATENT_IPC=1, and MERLIN_HY4_BF16_GEMM=1 accelerate router/MoE/EP4 collectives; MERLIN_MARLIN_MOE_CFG pins qualified EP4 W4A16 block geometry (M=1 and M>=1024 bm=48). Export NAME=0 (or NAME=\"\" for string knobs) to turn any individual optimization off."
    ],
    "env": {
+    "AUTO_TOPO": "1",
+    "VLLM_MERLIN_PP_DECODE_BALANCE": "1",
     "MERLIN_HY4_INDEXER_FAST": "1",
+    "MERLIN_HY4_INDEXER_FAST2": "1",
+    "MERLIN_HY4_INDEXER_TILED_SCORER": "1",
+    "MERLIN_HY4_INDEXER_RADIX_SELECT": "1",
     "MERLIN_HY4_SWA_WINDOW_REUSE": "1",
     "MERLIN_HY4_DFLY_GRAPHS": "1",
     "MERLIN_HY4_INDEXER_SELECT": "1",
@@ -554,16 +560,28 @@
     "MERLIN_HY4_ENGRAM_LOOKUP_NORM": "1",
     "MERLIN_HY4_ATTN_GATE": "1",
     "MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR": "1",
+    "MERLIN_HY4_ADAPTIVE_GATHER_COPY": "1",
     "MERLIN_HY4_SNAPSHOT_GATHER_COPY": "1",
-    "MERLIN_HY4_ENGRAM_EARLY": "1",
-    "MERLIN_HY4_GATE_FP32": "1",
-    "MERLIN_HY4_SELECT_TOPK_UNSORTED": "1",
-    "MERLIN_HY4_INDEXER_CAST_REUSE": "1",
-    "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
     "MERLIN_HY4_DCP_IPC": "1",
     "MERLIN_HY4_DCP_IPC_INDEXER": "1",
     "MERLIN_HY4_ENGRAM_QUERY_PACK": "1",
-    "MERLIN_HY4_ROPE_ON_THE_FLY": "1"
+    "MERLIN_LATENT_IPC": "1",
+    "MERLIN_HY4_PAIR_REDUCE": "1",
+    "MERLIN_HY4_ENGRAM_EARLY": "1",
+    "MERLIN_HY4_GATE_FP32": "0",
+    "MERLIN_HY4_SELECT_TOPK_UNSORTED": "1",
+    "MERLIN_HY4_INDEXER_CAST_REUSE": "1",
+    "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
+    "MERLIN_HY4_ROPE_ON_THE_FLY": "1",
+    "MERLIN_HY4_PREFILL_WORKSPACE": "1",
+    "MERLIN_HY4_FUSE_IHC": "1",
+    "MERLIN_HY4_FUSED_ROUTER": "1",
+    "MERLIN_HY4_SPARSE_DECODE": "1",
+    "MERLIN_HY4_SPARSE_DECODE_P_MODE": "input",
+    "MERLIN_HY4_SPARSE_SPLIT_32": "1",
+    "MERLIN_HY4_SPARSE_PREFILL": "1",
+    "MERLIN_HY4_BF16_GEMM": "1",
+    "MERLIN_MARLIN_MOE_CFG": "m=1,e=128,topk=16,k=1536,n=1536,g=64x128x2,ack=bitwise;m=1024-,e=128,topk=16,k=1536,n=1536,bm=48,g=64x128x2,ack=bitwise"
    }
   },
   {

@@ -5,10 +5,12 @@ active per token, a 42-layer backbone with sparse (IndexPool) and sliding-window
 Merlin serves a W4A16 build of it (text only, vision off) behind one OpenAI-compatible endpoint, with FP8 `fp8_ds_mla`
 KV cache, DFly2 speculative decoding, expert parallelism and its Engram tables in pinned host RAM.
 
-> **Status: testing** on four RTX 3090s (`hy4flash-quad-3090`: full-model runs passed on the reference host, kernel parity
-> qualification pending). The eight-card 3090 row and the four- and eight-card 48 GB Ada rows are untested ⚫: a profile
-> ships, no run by us yet, and their KV pools are estimates. `merlin serve hy4flash`, `merlin doctor --model hy4flash`,
-> `merlin verify` and `merlin pull hy4flash` take the lane by name, like the other checkpoints (see [Serve it](#serve-it)).
+> **Status: testing** on four RTX 3090s (`hy4flash-quad-3090`, reference host; kernel parity qualification pending) and
+> eight RTX 3090s (`hy4flash-octo-3090`, community bench card on `7 x RTX 3090 + 1 x RTX 3090 Ti`: boot, `5/5` text smoke,
+> `3 x 262K` concurrent residency, `1M` needle, and `kl_ppl_gate` passed). The four- and eight-card 48 GB Ada rows
+> and named diagnostic/no-P2P/16-seat variants remain untested ⚫, and their KV pools are estimates. `merlin serve hy4flash`,
+> `merlin doctor --model hy4flash`, `merlin verify` and `merlin pull hy4flash` take the lane by name, like the other checkpoints
+> (see [Serve it](#serve-it)).
 
 Checkpoint: [halt95/Hy4-flash-W4A16-Merlin](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin), made from
 [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash).
@@ -52,8 +54,8 @@ venv/bin/merlin serve hy4flash ~/models/hy4flash                      # or just:
   download of setup, without the engine install or the host checks (`--dry-run` shows the pinned revision and the disk it needs).
 - **Doctor.** `merlin doctor --model hy4flash` fails a host whose RAM is below the pack's need (140 GiB available with the FP8
   tables, 198 GiB with BF16; the processes alone with `PLE_STORE=disk`), warns on a memlock limit below the pinned tables, and on a live
-  host checks MemAvailable, not just MemTotal. The eight-card rows say their need is unmeasured. All rows other than
-  `hy4flash-quad-3090` are untested.
+  host checks MemAvailable, not just MemTotal. Both `hy4flash-quad-3090` (reference host) and `hy4flash-octo-3090`
+  (community bench card) are testing; the remaining named diagnostic/no-P2P/16-seat and 48 GB Ada rows are untested.
 - **`--instances N`.** Each server pins its own Engram tables, so N servers need N times the single-server RAM (2 x 140 GiB with
   the FP8 pack) and N disjoint sets of four cards. The 3090 rows need P2P between the cards of each set; the 48 GB Ada rows
   take `p2p: any` and need none. That holds on eight 3090s (`merlin serve hy4flash --instances 2`:
@@ -96,7 +98,7 @@ memory and disk checks for the pack you chose and prints each failure with its f
 | Profile | Hardware and layout | Status | 262K sessions |
 |---|---|---|---|
 | `hy4flash-quad-3090` | 4 x RTX 3090 24 GB with P2P, TP2 x PP2 + EP, DCP2, fp8_ds_mla KV (609,398-token pool measured) | 🟡 testing | 2 |
-| `hy4flash-octo-3090` | 8 x RTX 3090 24 GB with P2P, TP4 x PP2 + EP, DCP2 | ⚫ untested | ~13 |
+| `hy4flash-octo-3090` | 8 x RTX 3090 24 GB with P2P, TP4 x PP2 + EP, DCP2, fp8_ds_mla KV (3,147,661-token pool measured) | 🟡 testing | 10 |
 | `hy4flash-4x48g-tp2pp2-sm89` | 4 x 48 GB sm_89 (RTX 6000 Ada, L40S, RTX 4090 48 GB), TP2 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~25 |
 | `hy4flash-8x48g-tp4pp2-sm89` | 8 x 48 GB sm_89, TP4 x PP2 + EP, DCP2, 1M context | ⚫ untested | ~39 |
 | `hy4flash-quad-3090-tp4` | Diagnostic, named only: 4 x RTX 3090 24 GB, TP4 (no PP) + EP4, DCP4; no pool figure | ⚫ untested | – |
@@ -108,7 +110,7 @@ The profiles are in [`tools/merlin/profiles/hy4flash.json`](../../tools/merlin/p
 turns on sixteen decode switches by default in 3.0.2.3 (`NAME=0` turns one off; the list is in the
 [CHANGELOG](../../docs/CHANGELOG.md#highlights-1)).
 
-The 262K-session column is the number of 262K requests that fit in the pool. For the eight-card row it is about 13, not 16, although the estimated pool of 4,145,665 tokens is 15.8 x 262,144: every request also holds 648 sliding-window blocks whatever its length, so a 262K request takes about 3,164 of the 42,873 blocks (a 1M request takes 10,844, which gives 3 x 1M). All of these are estimates until the first eight-card boot.
+The 262K-session column is the number of 262K requests that fit in the pool. For the eight-card row it is measured at `10` (`8,200,000,000 B // 251,904 = 32,552` blocks, `3,147,661` tokens = `3.00x 1M` or `17 x 128K`): every request holds `648` sliding-window blocks whatever its length, so a 262K request takes `3,164` blocks and a 1M request takes `10,844` blocks. The four- and eight-card 48 GB Ada counts remain estimates.
 
 ## Measured (3.0.2.4, `hy4flash-quad-3090`)
 
@@ -135,12 +137,19 @@ decode 112 / 103 / 109 tok/s at 4K / 130K / 262K, cold prefill 1,478 tok/s at 26
 254 tok/s for 8 agents of 16K, GSM8K-200 197 with thinking off, the sessions and needle panel. The 3.0.2.4 card
 has the method, the coverage table and what was not run.
 
+## Measured (3.0.2.4, `hy4flash-octo-3090`)
+
+From the [community octo bench card](benchmarks/2026-12-06-octo-3090/BENCH-CARD.md): measured on `7 x RTX 3090 + 1 x RTX 3090 Ti` (`225 W` cap, single-socket EPYC 7532 PCIe Gen4 x8 P2P=on, `8.20 GB` KV pin = `32,552` blocks / `3,147,661` tokens = `3.00x 1M`, `237 s` boot, `0` runtime Triton loads):
+
+- **Quiet speed (`2026-12-05`):** single-stream `c=1` decode `117.4 / 126.3 / 101.1 tok/s` (`no_think`) and `155.3 / 163.5 tok/s` (`high`) at `4K / 32K / 131K` (`18.56–20.02 ms/step`); cold prefill `2,235 / 4,071 / 4,146 / 3,686 tok/s` at `4K / 32K / 100K / 262K`; concurrent `c=4` `359.1` overlap / `345.9` agg `tok/s` (`27.05 ms` gap) and `c=8` `564.5` overlap / `516.6` agg `tok/s` (`35.08 ms` gap; `c=8` `high` `539.9 / 527.9`); `kl_ppl_gate` PASS (`+0.00157%` overall dPPL, `0` high-confidence flips across 4-way empirical controls).
+- **Live co-tenant acceptance gates (`2026-12-06`, alongside `4–8` live client requests):** `5/5` text/thinking/tool/streaming smoke PASS, `3 x 262K` simultaneous KV residency PASS (`3/3`, `99.64%` cached re-send, `0` preemptions), true `1,046,011`-token `1M` needle PASS (`0` preemptions), `min_free = 1,545 MiB` quiet / `1,537 MiB` live (`>= 524 MiB` floor).
+
 ## Using it
 
 - Thinking: the served default effort is `high`. The template takes only `high` and `no_think`; send
   `"chat_template_kwargs": {"reasoning_effort": "no_think"}` to turn thinking off for a request.
 - Text only: the lane serves no images.
-- Context: 262,144 tokens on the four-card 3090 row; the eight-card 3090 row and both 48 GB Ada rows are set to 1,048,576 (untested).
+- Context: 262,144 tokens on the four-card 3090 row; 1,048,576 tokens on the eight-card 3090 row (measured, `testing`, `3.00x 1M` pool) and both 48 GB Ada rows (untested).
 - Known limits and the measured costs are under [Known limits](../../docs/CHANGELOG.md#known-limits) in the CHANGELOG.
 
 ## Licence

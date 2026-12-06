@@ -404,7 +404,13 @@ ROW_HY4_SPEED = (
     # 3.0.2.4 (HY4PAR): RoPE cos/sin computed per step instead of read from the cached table; bitwise
     # identical. hy4flash-quad-3090 and hy4flash-octo-3090 only; a caller's NAME=0 turns it off.
     "MERLIN_HY4_ROPE_ON_THE_FLY",
+) + (
+    # Octo 8x24GB switches & generic prefill/PP flags (each 0/1; caller NAME=0 opts out).
+    "MERLIN_HY4_FUSE_IHC", "MERLIN_HY4_INDEXER_FAST2", "MERLIN_HY4_SPARSE_PREFILL",
+    "MERLIN_HY4_INDEXER_TILED_SCORER", "MERLIN_HY4_INDEXER_RADIX_SELECT",
+    "MERLIN_HY4_SPARSE_SPLIT_32", "VLLM_MERLIN_PP_DECODE_BALANCE", "AUTO_TOPO",
 )
+ROW_HY4_STRINGS = ("MERLIN_HY4_SPARSE_DECODE_P_MODE", "MERLIN_MARLIN_MOE_CFG")
 # The Hy4 capacity words a hy4flash row may default on (each a 0/1 engine knob, lossless;
 # a caller's export wins, NAME=0 = off): the two-pool IndexPool backing and the boot-reserved long-prefill workspace.
 # Only the 1M opt-in row (hy4flash-quad-3090-1m) carries them.
@@ -441,13 +447,19 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
     # (Hy4 Flash 3.0.2.2 defaults) the Hy4 speed flags, each "0" or "1"
     hy4 = reg.get("model") == "hy4flash"
     if hy4:
-        allowed = ROW_COLD_EXPERTS + ROW_HY4_SPEED + (ROW_HY4_LOGITS_CAP,) + ROW_HY4_CAPACITY
+        allowed = ROW_COLD_EXPERTS + ROW_HY4_SPEED + (ROW_HY4_LOGITS_CAP,) + ROW_HY4_CAPACITY + ROW_HY4_STRINGS
         extra = sorted(k for k in env if k not in allowed)
         if extra:
             return [f"{pid}: a hy4flash row's env may set only {', '.join(allowed)}, not {', '.join(extra)}"]
         bad = sorted(k for k in env if k in ROW_HY4_SPEED + ROW_HY4_CAPACITY and env[k] not in ("0", "1"))
         if bad:
             return [f"{pid}: a hy4flash row's speed flags must be \"0\" or \"1\": {', '.join(bad)}"]
+        bad_str = sorted(
+            k for k in env
+            if k in ROW_HY4_STRINGS and (not isinstance(env[k], str) or not env[k].strip())
+        )
+        if bad_str:
+            return [f"{pid}: a hy4flash row's string flags must be non-empty strings: {', '.join(bad_str)}"]
         cap = env.get(ROW_HY4_LOGITS_CAP)
         if cap is not None and not (isinstance(cap, str) and cap.isascii() and cap.isdigit() and 1 <= int(cap) <= 512):
             return [f"{pid}: a hy4flash row's {ROW_HY4_LOGITS_CAP} must be a whole number of MiB, 1 to 512"]
@@ -469,7 +481,8 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
         elif k in ROW_ENV_RESERVED:
             errs.append(f"{pid}: env may not set {k} (the layout / interconnect / launcher decides it, or it is instrumentation)")
         elif (k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS
-              and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY) and k not in ROW_INK_SPEED):
+              and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY + ROW_HY4_STRINGS)
+              and k not in ROW_INK_SPEED):
             errs.append(f"{pid}: env may set only {', '.join(ROW_COLD_EXPERTS)} among the MERLIN_ knobs, not {k}")
     prof = env.get(ROW_COLD_EXPERTS[0])
     if any(k in env for k in ROW_COLD_EXPERTS[1:]) and not prof:
