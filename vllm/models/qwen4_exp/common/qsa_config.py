@@ -2,10 +2,40 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """CPU dispatch and warmup coverage for QSA sparse attention."""
 
-#: Device capabilities (major * 10 + minor) with their own upstream tuning
-#: table (vllm#57273). Every other capability, sm_8x included, takes the
-#: default table.
-QSA_TUNED_CAPABILITIES = (90, 120)
+#: Device capabilities (major * 10 + minor) with their own tuning tables.
+#: sm_90 and sm_120 come from upstream (vllm#57273); sm_86 lifts FP8 E4M3
+#: num_warps on RTX 3080 (68-SM) while preserving the default reduction tree.
+#: Every other capability (sm_80, sm_89) takes the default table.
+QSA_TUNED_CAPABILITIES = (86, 90, 120)
+
+
+def _select_sm86_config(
+    base_programs: int, use_prefill_config: bool, is_fp8: bool
+) -> tuple[int, int, int]:
+    """(block_n, target_splits, num_warps) tuned on sm_86 (68-SM RTX 3080).
+
+    BF16 K/V retains the exact default table. FP8 E4M3 preserves the exact
+    (BLOCK_N, target_splits) reduction tree of the default table for
+    logit-gate parity while lifting num_warps to 4 to avoid Triton 3.8.0's
+    1/2-warp register spill cliff on sm_86.
+    """
+    if base_programs > 2048:
+        if not is_fp8:
+            return (32, 1, 1) if use_prefill_config else (64, 1, 2)
+        return (32, 1, 4) if use_prefill_config else (64, 1, 4)
+    if base_programs <= 24:
+        return 32, 64, 4
+    if base_programs <= 32:
+        return 32, 16, 4 if is_fp8 else 1
+    if base_programs <= 64:
+        return 32, 8, 4 if is_fp8 else 1
+    if base_programs <= 128:
+        return 32, 4, 4 if is_fp8 else 1
+    if base_programs <= 256:
+        return 32, 8, 4 if is_fp8 else 1
+    if base_programs <= 512:
+        return 64, 4, 4 if is_fp8 else 2
+    return 64, 1, 4 if is_fp8 else 2
 
 
 def _select_sm120_config(
@@ -108,6 +138,10 @@ def select_qsa_sparse_config(
         )
     elif capability == 90:
         BLOCK_N, target_splits, num_warps = _select_sm90_config(
+            base_programs, use_prefill_config, is_fp8
+        )
+    elif capability == 86:
+        BLOCK_N, target_splits, num_warps = _select_sm86_config(
             base_programs, use_prefill_config, is_fp8
         )
     elif base_programs > 2048:

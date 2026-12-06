@@ -39,10 +39,12 @@ def qsa_partial_num_stages(
     """``num_stages`` of the split-K partial launch (warps are unchanged).
 
     Serving and warm-up both call this, so the warmed binary is the served one.
-    Only the sm_8x default-table config BLOCK_N 64, 1 split, 2 warps drops to
-    one stage, for prefill and for a decode batch that selects the same config;
-    every other launch keeps 2 stages.
+    All ``sm_86`` launches (``tuning_capability == 86``) take 1 stage to avoid
+    Triton 3.8.0 register spills on E4M3 K/V. Otherwise only the default-table
+    config ``BLOCK_N 64, 1 split, 2 warps`` drops to one stage on sm_8x.
     """
+    if tuning_capability == 86:
+        return SM8X_PREFILL_NUM_STAGES
     if (
         tuning_capability is None
         and block_n == 64

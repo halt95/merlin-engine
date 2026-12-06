@@ -37,14 +37,14 @@ def qsa_e4m3_uses_native_cast() -> bool:
     return capability is not None and capability.to_int() >= 89
 
 
-# Upstream tuning tables apply only on sm_90/sm_120;
-# sm_86/89 keep the default table.
+# Upstream tuning tables apply on sm_90/sm_120; sm_86 uses measured FP8 E4M3
+# tables; sm_80/sm_89 keep the default table.
 @lru_cache(maxsize=1)
 def qsa_tuning_capability() -> int | None:
-    """The capability whose upstream tuning table QSA dispatch uses.
+    """The capability whose tuning table QSA dispatch uses.
 
-    sm_90 and sm_120 get upstream's arch tables (vllm#57273); everything else,
-    sm_86 and sm_89 included, returns None and keeps the default table.
+    sm_86, sm_90, and sm_120 get arch-specific tables; everything else,
+    sm_80 and sm_89 included, returns None and keeps the default table.
     """
     capability = current_platform.get_device_capability()
     if capability is None:
@@ -76,6 +76,21 @@ def _decode_e4m3_to_bf16(b):
     decoded = bits.to(tl.uint16).to(tl.float16, bitcast=True) * 256.0
     decoded = tl.where((b & 0x7F) == 0x7F, float("nan"), decoded)
     return decoded.to(tl.bfloat16)
+
+
+@triton.jit
+def _decode_e4m3_unscaled_to_fp16(b):
+    # Unscaled (divided by 2^8) FP16 decode with integer NaN selection; callers
+    # fold * 256.0 once outside the tile loop into scalar k_scale / v_scale.
+    b = b.to(tl.uint16)
+    bits = ((b & 0x80) << 8) | ((b & 0x7F) << 7)
+    bits = tl.where((b & 0x7F) == 0x7F, 0x7FFF, bits)
+    return bits.to(tl.uint16).to(tl.float16, bitcast=True)
+
+
+@triton.jit
+def _decode_e4m3_unscaled_to_bf16(b):
+    return _decode_e4m3_unscaled_to_fp16(b).to(tl.bfloat16)
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_requests"])
@@ -154,6 +169,11 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     if KV_DTYPE != 0:
         k_scale_value = tl.load(k_scale_ptr)
         v_scale_value = tl.load(v_scale_ptr)
+        if KV_DTYPE == 1:
+            # _decode_e4m3_unscaled_to_bf16 skips the per-element * 256.0
+            # exponent-bias normalization inside the tile loop; fold it once here.
+            k_scale_value = k_scale_value * 256.0
+            v_scale_value = v_scale_value * 256.0
 
     tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
 
@@ -213,8 +233,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 mask=valid[None, :],
                 other=0,
             )
-            # UNSCALED: k_scale is folded into the score scaling below.
-            keys = _decode_e4m3_to_bf16(key_bytes)
+            # UNSCALED: k_scale * 256.0 is folded into score scaling below.
+            keys = _decode_e4m3_unscaled_to_bf16(key_bytes)
         else:
             # KV_DTYPE 2 (E5M2) and 3 (native E4M3, SM89+; vllm#55557): the
             # fp8 -> BF16 cast is exact and the QK dot stays in Q's dtype.
@@ -256,8 +276,9 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 mask=valid[:, None],
                 other=0,
             )
-            # UNSCALED: v_scale is folded into the epilogue below.
-            values = _decode_e4m3_to_bf16(value_bytes)
+            # UNSCALED: v_scale * 256.0 is folded into the epilogue below; BF16 V
+            # matches _decode_e4m3_to_bf16 bit-for-bit without redundant rounding.
+            values = _decode_e4m3_unscaled_to_bf16(value_bytes)
         elif KV_DTYPE == 2:
             values = tl.load(
                 v_cache_ptr
