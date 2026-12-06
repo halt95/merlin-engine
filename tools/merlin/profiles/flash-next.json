@@ -8795,7 +8795,7 @@
   {
    "id": "fn-qwen4-35b-4x48g-tp2pp2-sm89",
    "title": "Qwen4-35B-A3B: 4 x 48 GB sm_89 (L40S, RTX 6000 Ada, modified RTX 4090 48 GB), TP2xPP2+EP, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 100,
    "latency": false,
    "match": {
@@ -8804,7 +8804,13 @@
     ],
     "cards": 4,
     "vram_gib": 48,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "L40S$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -8817,9 +8823,10 @@
    },
    "serve": {
     "max_num_seqs": 32,
-    "max_num_batched_tokens": 1024,
+    "max_num_batched_tokens": 2048,
     "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 41748004864,
+    "kv_cache_memory": 38117834752,
+    "draft_head": "int4",
     "capture_sizes": [
      1,
      2,
@@ -8839,6 +8846,7 @@
      112,
      128
     ],
+    "pin_vram_gib": 44,
     "max_model_len": 1048576
    },
    "interconnect": {
@@ -8886,30 +8894,34 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate, not measured (re-pinned for Qwen 4's own body with BF16 GDN, not Flash-Next's). Pin = 48 GiB card class - 5.57 GiB Qwen4-35B-A3B weights per rank on TP2xPP2 (binding stage) (GPU body ~21.3 GiB: INT4 routed experts, BF16 GDN, BF16 attention / shared expert / lm_head / MTP, vision replicated on the first stage; embeddings and PLE in host RAM) - 3.05 GiB non-weight overhead (the Flash-Next rows' rule, calibrated on fn-quad-3090's measured boot) - 0.5 GiB (the 524 MiB free-memory floor), rounded down to whole MiB; pool from the engine replay (get_kv_cache_configs on Qwen 4's per-stage specs) at that pin, max_model_len 1,048,576. A pool-only boot measures it.",
-    "pin_gib": 38.88,
-    "kv_blocks": 2949,
-    "pool_tokens": 11798481,
-    "fit_262k": 41,
-    "fit_131k": 75,
-    "fit_1m": 11,
+    "estimate": false,
+    "basis": "Measured on 4 x NVIDIA L40S (49,140 MiB reported, sm_89, P2P=on, TP2xPP2+EP, partition [21, 19], SEQS=32, CHUNK=2048, MTP K=3, draft_head int4, Marlin int4 draft MoE): 10,769,916 KV tokens (2,692 blocks of 12/13.5 MiB, 10.27 x 1M / 37 x 262K / 68 x 131K separate fits) at the ECC-on-safe 38,117,834,752 B (35.50 GiB, pin_vram_gib=44) pin with 3,590.0 MiB min free VRAM on 49,140 MiB GPUs (1,095 MiB >= 524 MiB free even on ECC-on 46,068 MiB L40S; trimmed 0.50 GiB from the 36.00 GiB full suite run that left 2,804 MiB / 309 MiB ECC-on headroom).",
+    "pin_gib": 35.5,
+    "kv_blocks": 2692,
+    "pool_tokens": 10769916,
+    "fit_262k": 37,
+    "fit_131k": 68,
+    "fit_1m": 10,
     "bytes_per_block_mib": [
      12,
      13.5
     ]
    },
    "evidence": [
-    "None: Qwen4-35B-A3B has not run on this hardware (the Flash-Next row fn-4x48g-tp2pp2-sm89 is untested)."
+    "Cloud-hosted 4 x NVIDIA L40S (49,140 MiB reported, sm_89, P2P=on all-pairs OK, TP2xPP2+EP, partition [21, 19], SEQS=32, CHUNK=2048, warm=0, MERLIN_PREFILL_JIT_WARMUP=1, draft_head=int4, VLLM_MERLIN_DRAFT_MOE_QUANT=int4): shipped ECC-on-safe pin 38,117,834,752 B (35.50 GiB, pin_vram_gib=44) yields 10,769,916 KV tokens (2,692 blocks, 10.27 x 1M) and passes 4/4 acceptance (7/7 smoke, 1,044,537-tok 1M needle 56.78 s / 0 preemptions, 3 x ~259.5K concurrent resident 32.10 s / 8.14% KV / 0 preemptions, 8 MP image 1.50 s peak 44,973 MiB on PP1 = 3,590.0 MiB free on 49,140 MiB and 1,095 MiB >= 524 MiB on ECC-on 46,068 MiB, 0 runtime JIT hits); full benchmarks/suite (--all --effort high, 0 invalid sends) at 36.00 GiB (boot 135 s, 10,921,999 tokens) measured decode 226.4 / 242.2 tok/s (4K/131K on, ITL 11.34/11.71 ms) and 177.6 / 191.9 (off), exact-262K 277.1 on / 223.1 off (cold TTFT 10.7 s), cold prefill 20,314 / 25,786 / 24,388 tok/s (10K/102K/262K), needle panel 23/23 at 262K and 10/10 at 131K, and 4/4 acceptance; see models/qwen4-35b-a3b/benchmarks/2026-12-06-4x-l40s-48g/BENCH-CARD.md.",
+    "Testing: cloud-hosted runs passed (P2P on); P2P off is untested; kernel parity qualification is still to run."
    ],
    "notes": [
-    "Qwen4-35B-A3B (official Qwen 4 MoE: 40 layers, 256 experts top-8, PLE on one layer with an FP8 n-gram table of ~19.07 GiB host RAM, MTP one layer) on fn-4x48g-tp2pp2-sm89's hardware, layout and interconnect, with its own KV pin; reasoning effort high by default.",
-    "Pool 11,798,481 tokens = 41 x 262K / 75 x 131K / 11 x 1M (2949 blocks) at the estimated pin 41,748,004,864 B per card; a pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
-    "Layer partition 21,19: the largest replay pool among the splits within 2 layers per stage of Flash-Next's 25,23 scaled to 40 layers.",
-    "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 11 x 1M or 41 x 262K (separate fits: the pool holds either, not a mix of the two).",
-    "FP8 KV scales: the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it)."
+    "Qwen4-35B-A3B (40 layers, 256 experts top-8, PLE on one layer, MTP one layer) on 4 x 48 GB sm_89: TP2xPP2+EP ([21, 19] split), SEQS=32, CHUNK=2048, MTP K=3, draft_head=int4, Marlin int4 draft MoE, prefill JIT warmup enabled by default; reasoning effort high.",
+    "Pool 10,769,916 tokens = 10.27 x 1M / 37 x 262K / 68 x 131K separate fits (2,692 blocks) at 38,117,834,752 B (35.50 GiB); pin_vram_gib=44 prevents double-docking on ECC-on 46,068 MiB L40S.",
+    "max_model_len 1,048,576 (Qwen 4's native context).",
+    "FP8 KV scales: uses the checkpoint's own qsa_kv_scales.json."
    ],
    "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident (where the replay fits them), and a Qwen 4 smoke (effort high, tools, image) answered.",
+   "env": {
+    "MERLIN_PREFILL_JIT_WARMUP": "1",
+    "VLLM_MERLIN_DRAFT_MOE_QUANT": "int4"
+   },
    "checkpoint": "qwen4-35b-a3b"
   },
   {
@@ -10536,7 +10548,7 @@
   {
    "id": "fn-qwen4-35b-1x48g-sm89",
    "title": "Qwen4-35B-A3B: 1 x 48 GB sm_89 (L40S / RTX 6000 Ada), TP1, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 100,
    "latency": false,
    "match": {
@@ -10545,7 +10557,10 @@
     ],
     "cards": 1,
     "vram_gib": 48,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "L40S$"
+    ]
    },
    "layout": {
     "tp": 1,
@@ -10555,9 +10570,10 @@
    },
    "serve": {
     "max_num_seqs": 8,
-    "max_num_batched_tokens": 1024,
+    "max_num_batched_tokens": 2048,
     "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 20984102912,
+    "draft_head": "int4",
     "capture_sizes": [
      1,
      2,
@@ -10586,8 +10602,8 @@
    "cuda_visible_devices": "0",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate, not measured (re-pinned for Qwen 4's own body with BF16 GDN, not Flash-Next's). Pin = 44 GiB card class - 21.21 GiB Qwen4-35B-A3B weights per rank on TP1 (GPU body ~21.3 GiB: INT4 routed experts, BF16 GDN, BF16 attention / shared expert / lm_head / MTP, vision replicated on the first stage; embeddings and PLE in host RAM) - 2.75 GiB non-weight overhead (the Flash-Next rows' rule, calibrated on fn-quad-3090's measured boot) - 0.5 GiB (the 524 MiB free-memory floor), rounded down to whole MiB; pool from the engine replay (get_kv_cache_configs on Qwen 4's per-stage specs) at that pin, max_model_len 1,048,576. A pool-only boot measures it.",
+    "estimate": false,
+    "basis": "Measured on 1 x NVIDIA L40S (49,140 MiB reported, sm_89, TP1, CHUNK=2048, MTP K=3, draft_head int4, Marlin int4 draft MoE): 1,708,938 KV tokens (428 blocks of 46.75 MiB, 1.63 x 1M / 6 x 262K / 10 x 131K separate fits) at 20,984,102,912 B (19.54 GiB, pin_vram_gib=44) with 3,410.0 MiB min free VRAM (>= 524 MiB; still 915 MiB headroom even on ECC-on 46,068 MiB L40S) across full suite, 3 x 262K concurrent residency, 1M needle, and 8 MP image.",
     "pin_gib": 19.54,
     "kv_blocks": 428,
     "pool_tokens": 1708938,
@@ -10599,15 +10615,20 @@
     ]
    },
    "evidence": [
-    "None: a Qwen4-35B-A3B row with no Flash-Next twin (Flash-Next does not fit this card count); never run."
+    "Cloud-hosted 1 x NVIDIA L40S (49,140 MiB reported, sm_89, SEQS=8, CHUNK=2048, warm=0, MERLIN_PREFILL_JIT_WARMUP=1, draft_head=int4, VLLM_MERLIN_DRAFT_MOE_QUANT=int4): KV pin 20,984,102,912 B (19.54 GiB, pin_vram_gib=44), boot 336 s (cold container page cache), pool 1,708,938 tokens (428 blocks, 1.63 x 1M); full benchmarks/suite (--all --effort high, 0 invalid sends) decode 188.0 / 196.1 tok/s (4K/131K on, ITL 14.25/14.51 ms) and 149.2 / 154.5 (off), exact-262K 215.0 on / 172.4 off (cold TTFT 19.0 s), cold prefill 13,422 / 14,653 / 13,766 tok/s (10K/102K/262K), needle panel 23/23 at 262K and 10/10 at 131K; long-context & vision acceptance passed: 1,044,568-tok 1M needle 102.98 s / 0 preemptions, 3 x ~259.5K concurrent resident 99.3% peak KV / 0 preemptions, 8 MP image 1.89 s with 3,410.0 MiB min free (915 MiB headroom vs ECC-on 46,068 MiB), 0 prefill/decode/vision runtime JIT hits; smoke scored 6/7 on the Tokyo nothink prompt while Berlin nothink, Tokyo thinking-on, and alternate Tokyo nothink prompts all streamed clean finish_reason='tool_calls' SSE deltas; see models/qwen4-35b-a3b/benchmarks/2026-12-06-1x-l40s-48g/BENCH-CARD.md.",
+    "Testing: cloud-hosted runs passed; kernel parity qualification is still to run."
    ],
    "notes": [
-    "New for Qwen4-35B-A3B (the model is smaller than Flash-Next): the Flash-Next words of fn-sm80-80g-x1 (MTP K=3, chunk 1024, restore points, QSA / indexer words, host embeddings, PLE in host RAM) on 1 card; reasoning effort high.",
-    "Pool 1,708,938 tokens = 6 x 262K / 10 x 131K / 1 x 1M (428 blocks) at the estimated pin 20,984,102,912 B per card; a pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
-    "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 1 x 1M or 6 x 262K (separate fits: the pool holds either, not a mix of the two).",
-    "FP8 KV scales: the checkpoint's own qsa_kv_scales.json."
+    "Qwen4-35B-A3B (40 layers, 256 experts top-8, PLE on one layer, MTP one layer) on 1 x 48 GB sm_89: MTP K=3, CHUNK=2048, draft_head=int4, Marlin int4 draft MoE, prefill JIT warmup enabled by default; reasoning effort high.",
+    "Pool 1,708,938 tokens = 6 x 262K / 10 x 131K / 1 x 1M separate fits (428 blocks) at 20,984,102,912 B (19.54 GiB); pin_vram_gib=44 preserves this pin on ECC-on 46,068 MiB L40S.",
+    "max_model_len 1,048,576 (Qwen 4's native context).",
+    "FP8 KV scales: uses the checkpoint's own qsa_kv_scales.json."
    ],
    "acceptance": "Pool-only boot at the estimated pin (pin adjusted to the 524 MiB free floor), pool equal to the replay figure, then a Qwen 4 smoke (effort high, tools, image) and the row's long-context send.",
+   "env": {
+    "MERLIN_PREFILL_JIT_WARMUP": "1",
+    "VLLM_MERLIN_DRAFT_MOE_QUANT": "int4"
+   },
    "checkpoint": "qwen4-35b-a3b"
   },
   {
@@ -12735,7 +12756,7 @@
   {
    "id": "fn-qwen4-35b-sm80-40g-x1",
    "title": "Qwen4-35B-A3B: 1 x 40 GB sm_80 (A100 40 GB / CMP 170HX 40 GB), TP1, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 100,
    "latency": false,
    "match": {
@@ -12744,7 +12765,10 @@
     ],
     "cards": 1,
     "vram_gib": 40,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "A100-PCIE-40GB$"
+    ]
    },
    "layout": {
     "tp": 1,
@@ -12754,9 +12778,10 @@
    },
    "serve": {
     "max_num_seqs": 8,
-    "max_num_batched_tokens": 1024,
+    "max_num_batched_tokens": 2048,
     "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 16152264704,
+    "kv_cache_memory": 15346958336,
+    "draft_head": "int4",
     "capture_sizes": [
      1,
      2,
@@ -12784,28 +12809,33 @@
    "cuda_visible_devices": "0",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate, not measured. Pin = 39.5 GiB card class - 21.21 GiB Qwen4-35B-A3B weights per rank on TP1 (GPU body ~21.3 GiB: INT4 routed experts, BF16 GDN, BF16 attention / shared expert / lm_head / MTP, vision replicated on the first stage; embeddings and PLE in host RAM) - 2.75 GiB non-weight overhead (the Flash-Next rows' rule, calibrated on fn-quad-3090's measured boot) - 0.5 GiB (the 524 MiB free-memory floor), rounded down to whole MiB; pool from the engine replay (get_kv_cache_configs on Qwen 4's per-stage specs) at that pin, max_model_len 1,048,576. A pool-only boot measures it.",
-    "pin_gib": 15.04,
-    "kv_blocks": 329,
-    "pool_tokens": 1312721,
+    "estimate": false,
+    "basis": "Measured on 1 x NVIDIA A100-PCIE-40GB (40,960 MiB, sm_80, TP1, CHUNK=2048, MTP K=3, draft_head int4, Marlin int4 draft MoE): 1,248,685 KV tokens (313 blocks of 46.75 MiB, 1.19 x 1M / 4 x 262K / 7 x 131K separate fits) at 15,346,958,336 B (14.29 GiB); lowered from the initial 15.04 GiB estimate (222.0 MiB free under 8 MP) to hold 694.0 MiB min free VRAM (>= 524 MiB floor) across full suite, 3 x 262K concurrent residency, 1M needle, and 8 MP image.",
+    "pin_gib": 14.29,
+    "kv_blocks": 313,
+    "pool_tokens": 1248685,
     "fit_262k": 4,
-    "fit_131k": 8,
+    "fit_131k": 7,
     "fit_1m": 1,
     "bytes_per_block_mib": [
      46.75
     ]
    },
    "evidence": [
-    "None: never run on this hardware (a Qwen4-35B-A3B row with no Flash-Next twin; its pool is an engine-replay estimate)."
+    "Cloud-hosted 1 x NVIDIA A100-PCIE-40GB (40,960 MiB, sm_80, SEQS=8, CHUNK=2048, warm=0, MERLIN_PREFILL_JIT_WARMUP=1, draft_head=int4, VLLM_MERLIN_DRAFT_MOE_QUANT=int4): calibrated KV pin 15,346,958,336 B (14.29 GiB), boot 145 s, pool 1,248,685 tokens (313 blocks, 1.19 x 1M); full benchmarks/suite (--all --effort high, 0 invalid sends) decode 201.8 / 209.6 tok/s (4K/131K on, ITL 12.47/12.92 ms) and 164.9 / 179.7 (off), exact-262K 227.7 on / 184.1 off (cold TTFT 32.6 s), cold prefill 8,528 / 8,532 / 8,043 tok/s (10K/102K/262K), needle panel 23/23 at 262K and 10/10 at 131K; acceptance gates 4/4 (7/7 smoke, 1,044,568-tok 1M needle 169.04 s / 0 preemptions, 3 x ~259.5K concurrent resident 99.68% peak KV / 0 preemptions, 8 MP image 2.46 s with 694.0 MiB min free >= 524 MiB), 0 prefill/decode/vision runtime JIT hits; see models/qwen4-35b-a3b/benchmarks/2026-12-06-1x-a100-40g/BENCH-CARD.md.",
+    "Testing: cloud-hosted runs passed; kernel parity qualification is still to run."
    ],
    "notes": [
-    "New for Qwen4-35B-A3B on a class Flash-Next has no row for: the layout family, interconnect and Flash-Next speed words of fn-sm80-80g-x1 (MTP K=3, chunk 1024, restore points, QSA / indexer words, host embeddings, PLE in host RAM) on 1 card, with its own KV pin; reasoning effort high.",
-    "Pool 1,312,721 tokens = 4 x 262K / 8 x 131K / 1 x 1M (329 blocks) at the estimated pin 16,152,264,704 B per card; a pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
-    "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 1 x 1M or 4 x 262K (separate fits: the pool holds either, not a mix of the two).",
-    "FP8 KV scales: the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it)."
+    "Qwen4-35B-A3B (40 layers, 256 experts top-8, PLE on one layer, MTP one layer) on 1 x 40 GB sm_80: MTP K=3, CHUNK=2048, draft_head=int4, Marlin int4 draft MoE, prefill JIT warmup enabled by default; reasoning effort high.",
+    "Pool 1,248,685 tokens = 1 x 1M / 4 x 262K / 7 x 131K separate fits (313 blocks) at 15,346,958,336 B (14.29 GiB); clears 3 x 262K concurrent (99.68% KV, 0 preemptions) and 8 MP image (694.0 MiB min free >= 524 MiB).",
+    "max_model_len 1,048,576 (Qwen 4's native context).",
+    "FP8 KV scales: uses the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it)."
    ],
    "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident (where the replay fits them), and a Qwen 4 smoke (effort high, tools, image) answered.",
+   "env": {
+    "MERLIN_PREFILL_JIT_WARMUP": "1",
+    "VLLM_MERLIN_DRAFT_MOE_QUANT": "int4"
+   },
    "checkpoint": "qwen4-35b-a3b"
   },
   {
