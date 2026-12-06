@@ -266,6 +266,11 @@ if TYPE_CHECKING:
     # Hashed only when on (add_merlin_compile_factors): off keeps main's key.
     MERLIN_FLASHINFER_WORKLOAD_TILE: bool = False
     VLLM_GDN_BA_SPLITK: bool = True
+    # Qwen4Exp sm_86 Triton fused mHC down+SiLU and low-latency BF16 GEMM.
+    # Strict 0/1, default on; 0 keeps stock cuBLAS Linear + hc_silu dispatch.
+    # Not listed in MERLIN_IGNORED so captured graphs keep distinct AOT keys.
+    VLLM_QWEN4_EXP_SM86_HC_FUSED: bool = True
+    VLLM_QWEN4_EXP_SM86_LOW_LATENCY_GEMM: bool = True
     VLLM_DRAFT_SEQ_LENS_NOSYNC: bool = True
     VLLM_DRAFT_SEQ_LENS_VERIFY: bool | None = None
     VLLM_DRAFT_BOUNDED_PLAN: bool = False
@@ -1174,6 +1179,12 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     # os.environ) so it is part of the compile cache key.
     "VLLM_GDN_BA_SPLITK": lambda: _e2_strict_switch(
         "VLLM_GDN_BA_SPLITK", default=True, legacy="int"
+    ),
+    "VLLM_QWEN4_EXP_SM86_HC_FUSED": lambda: _e2_strict_switch(
+        "VLLM_QWEN4_EXP_SM86_HC_FUSED", default=True, legacy="int"
+    ),
+    "VLLM_QWEN4_EXP_SM86_LOW_LATENCY_GEMM": lambda: _e2_strict_switch(
+        "VLLM_QWEN4_EXP_SM86_LOW_LATENCY_GEMM", default=True, legacy="int"
     ),
     # --- MTP draft-step seq_lens without a device sync ---
     # Draft step >= 2 takes the previous draft build's CPU seq_lens + 1 instead of a

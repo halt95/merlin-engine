@@ -233,6 +233,7 @@ def warm_num_accepted_kernels(runner: Any) -> bool:
     # The GDN in_proj_ba split-K kernel has the same boot gap (see below); the
     # worker calls this function once, after every warm-up and capture.
     warm_gdn_ba_splitk_kernels(runner)
+    warm_qwen4_exp_sm86_triton_kernels(runner)
     # Flash-Next PP0 compiled _post_update_kernel after READY in serving.
     warm_post_update_kernel(runner)
     warm_inkling2_combine_kernel()
@@ -463,6 +464,45 @@ def warm_gdn_ba_splitk_kernels(runner: Any) -> int:
             "shape(s), M=1..%d.", len(seen), ba_splitk.SPLITK_MAX_M,
         )
     return len(seen)
+
+
+def warm_qwen4_exp_sm86_triton_kernels(runner: Any) -> int:
+    """Compile and preload Qwen4Exp sm_86 Triton kernels at boot (fail-soft).
+
+    No-op unless CUDA ``sm_86`` is active and the Qwen4Exp sm_86 modules were
+    already imported (only that model family loads them).
+    """
+    import sys
+
+    total = 0
+    device = getattr(runner, "device", None)
+    hc_mod = sys.modules.get("vllm.models.qwen4_exp.nvidia.ops.hc_down_silu_sm86")
+    if hc_mod is not None and hasattr(hc_mod, "warm_hc_down_silu_sm86"):
+        try:
+            total += int(hc_mod.warm_hc_down_silu_sm86(device))
+        except Exception as exc:
+            logger.warning(
+                "Qwen4Exp sm_86 hc_down_silu warm-up failed (%s: %s).",
+                type(exc).__name__,
+                exc,
+            )
+
+    gemm_mod = sys.modules.get("vllm.models.qwen4_exp.nvidia.low_latency_gemm")
+    if gemm_mod is not None and hasattr(gemm_mod, "warm_sm86_low_latency_gemm"):
+        try:
+            total += int(gemm_mod.warm_sm86_low_latency_gemm(device))
+        except Exception as exc:
+            logger.warning(
+                "Qwen4Exp sm_86 low_latency_gemm warm-up failed (%s: %s).",
+                type(exc).__name__,
+                exc,
+            )
+    if total > 0:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return total
 
 
 # Scratch-only launches before serving.
