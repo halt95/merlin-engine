@@ -412,6 +412,22 @@ ROW_HY4_CAPACITY = ("MERLIN_HY4_INDEXPAGE", "MERLIN_HY4_PREFILL_WORKSPACE")
 # The Inkling speed word an inkling2-mini row may default on (3.0.2.3): a 0/1 engine knob, a caller's export
 # wins (NAME=0 = off). inkling2_lane applies it only where it acts (P2P on, TP2/TP4).
 ROW_INK_SPEED = ("MERLIN_INKLING2_PCIE_IPC_AR",)
+# Flash-Next row speed & string knobs (serving JIT, PP decode balance, topology, cold-expert staging, Qwen4Exp switches).
+ROW_FN_SPEED = (
+    "MERLIN_PREFILL_JIT_WARMUP",
+    "VLLM_MERLIN_PP_DECODE_BALANCE",
+    "AUTO_TOPO",
+    "MERLIN_COLD_STAGE",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE",
+    "VLLM_QWEN4_EXP_SM86_HC_FUSED",
+    "VLLM_QWEN4_EXP_SM86_LOW_LATENCY_GEMM",
+    "VLLM_QWEN4_EXP_MTP_REPLICATED_FC",
+    "MERLIN_QWEN4_EXP_TARGET_ARGMAX",
+)
+ROW_FN_STRINGS = (
+    "MERLIN_MARLIN_MOE_CFG",
+    "VLLM_QWEN4_EXP_SM86_QSA_TABLE",
+)
 # The IndexPool scoring-logits cap (MiB) a hy4flash row may carry: a whole number
 # 1..512 (the engine's own default is 512). The launcher default is 64; a caller's export wins over both.
 ROW_HY4_LOGITS_CAP = "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"
@@ -440,6 +456,7 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
     # A hy4flash row may carry the cold-expert defaults and
     # (Hy4 Flash 3.0.2.2 defaults) the Hy4 speed flags, each "0" or "1"
     hy4 = reg.get("model") == "hy4flash"
+    fn = reg.get("model") == "flash-next"
     if hy4:
         allowed = ROW_COLD_EXPERTS + ROW_HY4_SPEED + (ROW_HY4_LOGITS_CAP,) + ROW_HY4_CAPACITY
         extra = sorted(k for k in env if k not in allowed)
@@ -458,8 +475,15 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
         bad = sorted(k for k in env if env[k] not in ("0", "1"))
         if bad:
             return [f"{pid}: an inkling2-mini row's speed words must be \"0\" or \"1\": {', '.join(bad)}"]
-    elif reg.get("model") != "flash-next":
+    elif not fn:
         return [f"{pid}: env is for Flash-Next rows only (and the inkling2-mini speed word)"]
+    else:
+        bad = sorted(k for k in env if k in ROW_FN_SPEED and env[k] not in ("0", "1"))
+        if bad:
+            return [f"{pid}: a flash-next row's speed flags must be \"0\" or \"1\": {', '.join(bad)}"]
+        tbl = env.get("VLLM_QWEN4_EXP_SM86_QSA_TABLE")
+        if tbl is not None and tbl not in ("auto", "sametree", "retuned"):
+            return [f"{pid}: env VLLM_QWEN4_EXP_SM86_QSA_TABLE must be auto, sametree or retuned, got {tbl!r}"]
     if not isinstance(env, dict) or not env:
         return [f"{pid}: env must be a non-empty object of NAME: string value"]
     errs = []
@@ -469,11 +493,16 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
         elif k in ROW_ENV_RESERVED:
             errs.append(f"{pid}: env may not set {k} (the layout / interconnect / launcher decides it, or it is instrumentation)")
         elif (k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS
-              and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY) and k not in ROW_INK_SPEED):
-            errs.append(f"{pid}: env may set only {', '.join(ROW_COLD_EXPERTS)} among the MERLIN_ knobs, not {k}")
+              and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY)
+              and not (fn and k in ROW_FN_SPEED + ROW_FN_STRINGS)
+              and k not in ROW_INK_SPEED):
+            allowed_merlin = ROW_COLD_EXPERTS + (ROW_FN_SPEED + ROW_FN_STRINGS if fn else ())
+            errs.append(f"{pid}: env may set only {', '.join(allowed_merlin)} among the MERLIN_ knobs, not {k}")
     prof = env.get(ROW_COLD_EXPERTS[0])
     if any(k in env for k in ROW_COLD_EXPERTS[1:]) and not prof:
         errs.append(f"{pid}: env {ROW_COLD_EXPERTS[1]} / {ROW_COLD_EXPERTS[2]} need {ROW_COLD_EXPERTS[0]}")
+    if fn and any(k in env for k in ("MERLIN_COLD_STAGE", "MERLIN_COLD_EXPERTS_ADAPTIVE")) and not prof:
+        errs.append(f"{pid}: env MERLIN_COLD_STAGE / MERLIN_COLD_EXPERTS_ADAPTIVE need {ROW_COLD_EXPERTS[0]}")
     if isinstance(prof, str) and prof.strip():
         rel = Path(prof)
         if rel.is_absolute() or ".." in rel.parts or prof.startswith(("/", "\\")):
