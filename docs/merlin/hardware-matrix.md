@@ -153,6 +153,7 @@ This block is a verbatim registry export. Every `~` pool or fit is an **untested
 Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/preflight.py --emit matrix`.
 
 <!-- BEGIN matrix (generated: tools/merlin/preflight.py --emit matrix) -->
+
 | Profile | Cards | Arch | P2P | Layout | seqs | KV | Pool (tokens) | 262K / 131K | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | `fn-quad-3090` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 8 | fp8 | 924,993 | 3 / 6 | tested on the reference host |
@@ -161,8 +162,8 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-quad-3090-nop2p kv-bf16` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 3 | bf16 | ~486,838 | ~1 / 3 | untested / community-validated |
 | `fn-quad-3090-nop2p-pp4` | 4 x 24 GB | sm_86 | off | TP1xPP4 | 32 | fp8 | 906,581 | 3 / 6 | tested on the reference host with P2P off (2026-10-19) |
 | `fn-quad-3090-seats16` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 16 | fp8 | ~924,993 | ~3 / 6 | untested / community-validated |
-| `fn-octo-3090-tp2pp4` | 8 x 24 GB | sm_86 | any | TP2xPP4+EP | 32 | fp8 | ~4,656,696 | ~17 / 31 | untested / community-validated |
-| `fn-octo-3090-tp4pp2` | 8 x 24 GB | sm_86 | any | TP4xPP2+EP | 20 | fp8 | ~2,962,227 | ~11 / 20 | untested / community-validated |
+| `fn-octo-3090-tp2pp4` | 8 x 24 GB | sm_86 | any | TP2xPP4+EP | 32 | fp8 | 4,789,745 | 18 / 32 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
+| `fn-octo-3090-tp4pp2` | 8 x 24 GB | sm_86 | any | TP4xPP2+EP | 20 | fp8 | 2,962,227 | 11 / 20 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-2x48g-pp2-sm86` | 2 x 48 GB | sm_86 | any | TP1xPP2 | 9 | fp8 | ~1,419,322 | ~5 / 9 | untested / community-validated |
 | `fn-2x48g-pp2-sm86 kv-bf16` | 2 x 48 GB | sm_86 | any | TP1xPP2 | 4 | bf16 | ~726,513 | ~2 / 4 | untested / community-validated |
 | `fn-4x48g-tp2pp2-sm86` | 4 x 48 GB | sm_86 | any | TP2xPP2+EP | 32 | fp8 | ~6,767,060 | ~25 / 46 | untested / community-validated |
@@ -170,7 +171,7 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-quad-24g-sm89` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~924,993 | ~3 / 6 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-quad-24g-sm89 kv-bf16` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 3 | bf16 | ~486,838 | ~1 / 3 | untested / community-validated |
 | `fn-quad-24g-sm89-pp4` | 4 x 24 GB | sm_89 | off | TP1xPP4 | 32 | fp8 | ~506,083 | ~1 / 3 | untested / community-validated |
-| `fn-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
+| `fn-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | 265,888 | 1 / 1 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
 | `fn-quad-24g-sm80` | 4 x 24 GB | sm_80 | any | TP2xPP2+EP | 3 | fp8 | ~921,248 | ~3 / 6 | untested / community-validated |
 | `fn-2x48g-pp2-sm89` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 9 | fp8 | ~1,419,322 | ~5 / 9 | untested / community-validated |
@@ -296,6 +297,7 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-qwen4-35b-sm80-64g-x8-tp2pp4` | 8 x 64 GB | sm_80 | any | TP2xPP4+EP | 8 | fp8 | ~35,163,315 | ~123 / 225 | untested / community-validated |
 | `fn-qwen4-35b-sm80-80g-x3-pp3` | 3 x 80 GB | sm_80 | any | TP1xPP3 | 8 | fp8 | ~16,749,200 | ~58 / 107 | untested / community-validated |
 | `fn-qwen4-35b-sm80-80g-x8-tp2pp4` | 8 x 80 GB | sm_80 | any | TP2xPP4+EP | 8 | fp8 | ~44,876,651 | ~157 / 287 | untested / community-validated |
+
 <!-- END matrix -->
 
 The Super VL row is the reference entry in `tools/merlin/profiles/nemotron-super-vl.json`; its launcher is [`models/nemotron-super-vl/serve.sh`](../../models/nemotron-super-vl/serve.sh).
