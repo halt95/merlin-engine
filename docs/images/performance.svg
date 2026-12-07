@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1942" viewBox="0 0 1280 1942" role="img" aria-labelledby="ttl dsc">
 <title id="ttl">Decode and cold prefill speed from 4K to the full 262K context</title>
-<desc id="dsc">Decode tok/s at 4K, 130K and 262K, then cold prefill tok/s at 32K, 130K and 262K, per model and GPU count; no figure where a card has no read. Qwen4-35B-A3B 2× 3090: decode 275, 248, 252; prefill 9,004, no figure, 7,455; Qwen4-35B-A3B 4× 3090: decode 281, 264, 355; prefill 15,040, no figure, 14,366; Flash-Next 4× 3090: decode 178, 196, 204; prefill no figure, 7,056, 6,818; Swift1.5 4× 3090: decode 180, 185, 182; prefill 6,988, 6,954, 6,793; Swift1.5-Huihui 4× 3090: decode 178, 190, 203; prefill 7,095, 7,044, 6,893; Qwen3.8-27B 1× 3090: decode 131, 102, 75; prefill 1,140, 817, 587; Qwen3.8-27B 2× 3090: decode 248, 197, 160; prefill no figure, 1,547, 1,117; Qwen3.8-27B 4× 3090: decode 315, 296, 267; prefill no figure, 2,823, 2,118; ThinkingCap 2× 3090: decode 244, 179, 163; prefill 2,158, 1,541, 1,116; ThinkingCap 4× 3090: decode 287, 277, 274; prefill 3,709, 2,813, 2,118; Nemotron 3.5 Super VL 4× 3090: decode 105, 102, 101; prefill 5,420, 4,900, 4,193; Ornith 1.5 4× 3090: decode 152, 106, 106; prefill 6,076, 3,606, 2,302; Hy4 Flash 4× 3090: decode 112, 103, 109; prefill no figure, 1,724, 1,478; Inkling 2 Mini 1× 3090: decode 198, 144, no figure; prefill no figure, 1,671, no figure; Inkling 2 Mini 2× 3090: decode 294, 205, 137; prefill no figure, 3,395, 2,442; Inkling 2 Mini 4× 3090: decode 367, 283, 193; prefill no figure, 4,995, 3,599.</desc>
+<desc id="dsc">Decode tok/s at 4K, 130K and 262K, then cold prefill tok/s at 10K, 100K and 262K (Qwen4: 32K, none, 262K), per model and GPU count, from the bench cards. Qwen4-35B-A3B 2× 3090: decode 275, 248, 252; prefill 9,004, no figure, 7,455; Qwen4-35B-A3B 4× 3090: decode 281, 264, 355; prefill 15,040, no figure, 14,366; Flash-Next 4× 3090: decode 178, 196, 204; prefill 6,605, 7,013, 6,818; Swift1.5 4× 3090: decode 180, 185, 182; prefill 6,604, 6,964, 6,793; Swift1.5-Huihui 4× 3090: decode 178, 190, 203; prefill 6,720, 7,076, 6,893; Qwen3.8-27B 1× 3090: decode 131, 102, 75; prefill 1,234, 891, 587; Qwen3.8-27B 2× 3090: decode 248, 197, 160; prefill 2,345, 1,687, 1,117; Qwen3.8-27B 4× 3090: decode 316, 296, 267; prefill 3,903, 3,023, 2,118; ThinkingCap 2× 3090: decode 244, 179, 163; prefill 2,332, 1,679, 1,116; ThinkingCap 4× 3090: decode 287, 277, 274; prefill 3,900, 3,025, 2,118; Nemotron 3.5 Super VL 4× 3090: decode 105, 102, 101; prefill 4,874, 5,082, 4,193; Ornith 1.5 4× 3090: decode 152, 106, 106; prefill 6,484, 4,101, 2,302; Hy4 Flash 4× 3090: decode 112, 103, 109; prefill 1,816, 1,749, 1,478; Inkling 2 Mini 1× 3090: decode 198, 144, no figure; prefill 2,866, 1,877, no figure; Inkling 2 Mini 2× 3090: decode 294, 205, 137; prefill 5,484, 3,729, 2,442; Inkling 2 Mini 4× 3090: decode 367, 283, 193; prefill 7,673, 5,426, 3,599.</desc>
 <defs>
 <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0a0f24"/><stop offset="0.55" stop-color="#121638"/><stop offset="1" stop-color="#1d1145"/></linearGradient>
 <radialGradient id="glow" cx="0.9" cy="0.05" r="0.5"><stop offset="0" stop-color="#5b6cff" stop-opacity="0.22"/><stop offset="1" stop-color="#5b6cff" stop-opacity="0"/></radialGradient>
@@ -12,11 +12,11 @@
 <rect width="1280" height="1942" fill="url(#glow)"/>
 <text x="56" y="76" font-size="36" font-weight="700" fill="#ffffff">Decode and cold prefill speed, 4K to 262K context</text>
 <rect x="56" y="134" width="20" height="20" rx="5" fill="#3f4fa8"/>
-<text x="86" y="151" font-size="20" fill="#c9d1e6">Short prompt (4K decode, 32K prefill)</text>
-<rect x="473" y="134" width="20" height="20" rx="5" fill="#6f7fe8"/>
-<text x="503" y="151" font-size="20" fill="#c9d1e6">130K prompt</text>
-<rect x="646" y="134" width="20" height="20" rx="5" fill="#b9a4ff"/>
-<text x="676" y="151" font-size="20" fill="#c9d1e6">262K context (261,888 + 128)</text>
+<text x="86" y="151" font-size="20" fill="#c9d1e6">Short prompt</text>
+<rect x="238" y="134" width="20" height="20" rx="5" fill="#6f7fe8"/>
+<text x="268" y="151" font-size="20" fill="#c9d1e6">~100-130K prompt</text>
+<rect x="458" y="134" width="20" height="20" rx="5" fill="#b9a4ff"/>
+<text x="488" y="151" font-size="20" fill="#c9d1e6">262K prompt</text>
 <text x="392" y="196" font-size="22" font-weight="700" fill="#eef1fb">Decode, one stream (tok/s)</text>
 <text x="880" y="196" font-size="22" font-weight="700" fill="#eef1fb">Cold prefill (tok/s)</text>
 <line x1="392.0" y1="200" x2="392.0" y2="1846" stroke="#ffffff" stroke-opacity="0.16"/>
@@ -69,8 +69,10 @@
 <text x="577.4" y="466.0" font-size="19" font-weight="500" fill="#9aa4bf">196</text>
 <path d="M392.0,474.0 H569.6 Q574.6,474.0 574.6,479.0 V489.0 Q574.6,494.0 569.6,494.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="584.6" y="491.0" font-size="21" font-weight="700" fill="#ffffff">204</text>
-<path d="M880.0,449.0 H994.1 Q999.1,449.0 999.1,454.0 V464.0 Q999.1,469.0 994.1,469.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="1009.1" y="466.0" font-size="19" font-weight="500" fill="#9aa4bf">7,056</text>
+<path d="M880.0,424.0 H986.5 Q991.5,424.0 991.5,429.0 V439.0 Q991.5,444.0 986.5,444.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="1001.5" y="441.0" font-size="19" font-weight="500" fill="#9aa4bf">6,605</text>
+<path d="M880.0,449.0 H993.3 Q998.3,449.0 998.3,454.0 V464.0 Q998.3,469.0 993.3,469.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="1008.3" y="466.0" font-size="19" font-weight="500" fill="#9aa4bf">7,013</text>
 <path d="M880.0,474.0 H990.1 Q995.1,474.0 995.1,479.0 V489.0 Q995.1,494.0 990.1,494.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="1005.1" y="491.0" font-size="21" font-weight="700" fill="#ffffff">6,818</text>
 <text x="56" y="563" font-size="21" font-weight="600" fill="#eef1fb">Swift1.5<tspan font-weight="400" fill="#7f88a6" dx="7">4× 3090</tspan></text>
@@ -80,10 +82,10 @@
 <text x="567.6" y="562.0" font-size="19" font-weight="500" fill="#9aa4bf">185</text>
 <path d="M392.0,570.0 H549.9 Q554.9,570.0 554.9,575.0 V585.0 Q554.9,590.0 549.9,590.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="564.9" y="587.0" font-size="21" font-weight="700" fill="#ffffff">182</text>
-<path d="M880.0,520.0 H992.9 Q997.9,520.0 997.9,525.0 V535.0 Q997.9,540.0 992.9,540.0 H880.0 Z" fill="#3f4fa8"/>
-<text x="1007.9" y="537.0" font-size="19" font-weight="500" fill="#9aa4bf">6,988</text>
-<path d="M880.0,545.0 H992.3 Q997.3,545.0 997.3,550.0 V560.0 Q997.3,565.0 992.3,565.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="1007.3" y="562.0" font-size="19" font-weight="500" fill="#9aa4bf">6,954</text>
+<path d="M880.0,520.0 H986.4 Q991.4,520.0 991.4,525.0 V535.0 Q991.4,540.0 986.4,540.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="1001.4" y="537.0" font-size="19" font-weight="500" fill="#9aa4bf">6,604</text>
+<path d="M880.0,545.0 H992.5 Q997.5,545.0 997.5,550.0 V560.0 Q997.5,565.0 992.5,565.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="1007.5" y="562.0" font-size="19" font-weight="500" fill="#9aa4bf">6,964</text>
 <path d="M880.0,570.0 H989.6 Q994.6,570.0 994.6,575.0 V585.0 Q994.6,590.0 989.6,590.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="1004.6" y="587.0" font-size="21" font-weight="700" fill="#ffffff">6,793</text>
 <text x="56" y="659" font-size="21" font-weight="600" fill="#eef1fb">Swift1.5-Huihui<tspan font-weight="400" fill="#7f88a6" dx="7">4× 3090</tspan></text>
@@ -93,10 +95,10 @@
 <text x="572.0" y="658.0" font-size="19" font-weight="500" fill="#9aa4bf">190</text>
 <path d="M392.0,666.0 H568.7 Q573.7,666.0 573.7,671.0 V681.0 Q573.7,686.0 568.7,686.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="583.7" y="683.0" font-size="21" font-weight="700" fill="#ffffff">203</text>
-<path d="M880.0,616.0 H994.7 Q999.7,616.0 999.7,621.0 V631.0 Q999.7,636.0 994.7,636.0 H880.0 Z" fill="#3f4fa8"/>
-<text x="1009.7" y="633.0" font-size="19" font-weight="500" fill="#9aa4bf">7,095</text>
-<path d="M880.0,641.0 H993.9 Q998.9,641.0 998.9,646.0 V656.0 Q998.9,661.0 993.9,661.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="1008.9" y="658.0" font-size="19" font-weight="500" fill="#9aa4bf">7,044</text>
+<path d="M880.0,616.0 H988.4 Q993.4,616.0 993.4,621.0 V631.0 Q993.4,636.0 988.4,636.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="1003.4" y="633.0" font-size="19" font-weight="500" fill="#9aa4bf">6,720</text>
+<path d="M880.0,641.0 H994.4 Q999.4,641.0 999.4,646.0 V656.0 Q999.4,661.0 994.4,661.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="1009.4" y="658.0" font-size="19" font-weight="500" fill="#9aa4bf">7,076</text>
 <path d="M880.0,666.0 H991.3 Q996.3,666.0 996.3,671.0 V681.0 Q996.3,686.0 991.3,686.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="1006.3" y="683.0" font-size="21" font-weight="700" fill="#ffffff">6,893</text>
 <line x1="56" y1="708" x2="1224" y2="708" stroke="#ffffff" stroke-opacity="0.08"/>
@@ -107,10 +109,10 @@
 <text x="493.3" y="772.0" font-size="19" font-weight="500" fill="#9aa4bf">102</text>
 <path d="M392.0,780.0 H454.1 Q459.1,780.0 459.1,785.0 V795.0 Q459.1,800.0 454.1,800.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="469.1" y="797.0" font-size="21" font-weight="700" fill="#ffffff">75</text>
-<path d="M880.0,730.0 H894.2 Q899.2,730.0 899.2,735.0 V745.0 Q899.2,750.0 894.2,750.0 H880.0 Z" fill="#3f4fa8"/>
-<text x="909.2" y="747.0" font-size="19" font-weight="500" fill="#9aa4bf">1,140</text>
-<path d="M880.0,755.0 H888.8 Q893.8,755.0 893.8,760.0 V770.0 Q893.8,775.0 888.8,775.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="903.8" y="772.0" font-size="19" font-weight="500" fill="#9aa4bf">817</text>
+<path d="M880.0,730.0 H895.8 Q900.8,730.0 900.8,735.0 V745.0 Q900.8,750.0 895.8,750.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="910.8" y="747.0" font-size="19" font-weight="500" fill="#9aa4bf">1,234</text>
+<path d="M880.0,755.0 H890.0 Q895.0,755.0 895.0,760.0 V770.0 Q895.0,775.0 890.0,775.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="905.0" y="772.0" font-size="19" font-weight="500" fill="#9aa4bf">891</text>
 <path d="M880.0,780.0 H884.9 Q889.9,780.0 889.9,785.0 V795.0 Q889.9,800.0 884.9,800.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="899.9" y="797.0" font-size="21" font-weight="700" fill="#ffffff">587</text>
 <text x="56" y="869" font-size="21" font-weight="600" fill="#eef1fb">Qwen3.8-27B<tspan font-weight="400" fill="#7f88a6" dx="7">2× 3090</tspan></text>
@@ -120,19 +122,23 @@
 <text x="578.3" y="868.0" font-size="19" font-weight="500" fill="#9aa4bf">197</text>
 <path d="M392.0,876.0 H530.2 Q535.2,876.0 535.2,881.0 V891.0 Q535.2,896.0 530.2,896.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="545.2" y="893.0" font-size="21" font-weight="700" fill="#ffffff">160</text>
-<path d="M880.0,851.0 H901.1 Q906.1,851.0 906.1,856.0 V866.0 Q906.1,871.0 901.1,871.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="916.1" y="868.0" font-size="19" font-weight="500" fill="#9aa4bf">1,547</text>
+<path d="M880.0,826.0 H914.6 Q919.6,826.0 919.6,831.0 V841.0 Q919.6,846.0 914.6,846.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="929.6" y="843.0" font-size="19" font-weight="500" fill="#9aa4bf">2,345</text>
+<path d="M880.0,851.0 H903.5 Q908.5,851.0 908.5,856.0 V866.0 Q908.5,871.0 903.5,871.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="918.5" y="868.0" font-size="19" font-weight="500" fill="#9aa4bf">1,687</text>
 <path d="M880.0,876.0 H893.8 Q898.8,876.0 898.8,881.0 V891.0 Q898.8,896.0 893.8,896.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="908.8" y="893.0" font-size="21" font-weight="700" fill="#ffffff">1,117</text>
 <text x="56" y="965" font-size="21" font-weight="600" fill="#eef1fb">Qwen3.8-27B<tspan font-weight="400" fill="#7f88a6" dx="7">4× 3090</tspan></text>
-<path d="M392.0,922.0 H668.9 Q673.9,922.0 673.9,927.0 V937.0 Q673.9,942.0 668.9,942.0 H392.0 Z" fill="#3f4fa8"/>
-<text x="683.9" y="939.0" font-size="19" font-weight="500" fill="#9aa4bf">315</text>
+<path d="M392.0,922.0 H669.4 Q674.4,922.0 674.4,927.0 V937.0 Q674.4,942.0 669.4,942.0 H392.0 Z" fill="#3f4fa8"/>
+<text x="684.4" y="939.0" font-size="19" font-weight="500" fill="#9aa4bf">316</text>
 <path d="M392.0,947.0 H651.9 Q656.9,947.0 656.9,952.0 V962.0 Q656.9,967.0 651.9,967.0 H392.0 Z" fill="#6f7fe8"/>
 <text x="666.9" y="964.0" font-size="19" font-weight="500" fill="#9aa4bf">296</text>
 <path d="M392.0,972.0 H626.0 Q631.0,972.0 631.0,977.0 V987.0 Q631.0,992.0 626.0,992.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="641.0" y="989.0" font-size="21" font-weight="700" fill="#ffffff">267</text>
-<path d="M880.0,947.0 H922.6 Q927.6,947.0 927.6,952.0 V962.0 Q927.6,967.0 922.6,967.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="937.6" y="964.0" font-size="19" font-weight="500" fill="#9aa4bf">2,823</text>
+<path d="M880.0,922.0 H940.9 Q945.9,922.0 945.9,927.0 V937.0 Q945.9,942.0 940.9,942.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="955.9" y="939.0" font-size="19" font-weight="500" fill="#9aa4bf">3,903</text>
+<path d="M880.0,947.0 H926.0 Q931.0,947.0 931.0,952.0 V962.0 Q931.0,967.0 926.0,967.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="941.0" y="964.0" font-size="19" font-weight="500" fill="#9aa4bf">3,023</text>
 <path d="M880.0,972.0 H910.7 Q915.7,972.0 915.7,977.0 V987.0 Q915.7,992.0 910.7,992.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="925.7" y="989.0" font-size="21" font-weight="700" fill="#ffffff">2,118</text>
 <text x="56" y="1061" font-size="21" font-weight="600" fill="#eef1fb">ThinkingCap<tspan font-weight="400" fill="#7f88a6" dx="7">2× 3090</tspan></text>
@@ -142,10 +148,10 @@
 <text x="562.2" y="1060.0" font-size="19" font-weight="500" fill="#9aa4bf">179</text>
 <path d="M392.0,1068.0 H532.9 Q537.9,1068.0 537.9,1073.0 V1083.0 Q537.9,1088.0 532.9,1088.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="547.9" y="1085.0" font-size="21" font-weight="700" fill="#ffffff">163</text>
-<path d="M880.0,1018.0 H911.4 Q916.4,1018.0 916.4,1023.0 V1033.0 Q916.4,1038.0 911.4,1038.0 H880.0 Z" fill="#3f4fa8"/>
-<text x="926.4" y="1035.0" font-size="19" font-weight="500" fill="#9aa4bf">2,158</text>
-<path d="M880.0,1043.0 H901.0 Q906.0,1043.0 906.0,1048.0 V1058.0 Q906.0,1063.0 901.0,1063.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="916.0" y="1060.0" font-size="19" font-weight="500" fill="#9aa4bf">1,541</text>
+<path d="M880.0,1018.0 H914.4 Q919.4,1018.0 919.4,1023.0 V1033.0 Q919.4,1038.0 914.4,1038.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="929.4" y="1035.0" font-size="19" font-weight="500" fill="#9aa4bf">2,332</text>
+<path d="M880.0,1043.0 H903.3 Q908.3,1043.0 908.3,1048.0 V1058.0 Q908.3,1063.0 903.3,1063.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="918.3" y="1060.0" font-size="19" font-weight="500" fill="#9aa4bf">1,679</text>
 <path d="M880.0,1068.0 H893.8 Q898.8,1068.0 898.8,1073.0 V1083.0 Q898.8,1088.0 893.8,1088.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="908.8" y="1085.0" font-size="21" font-weight="700" fill="#ffffff">1,116</text>
 <text x="56" y="1157" font-size="21" font-weight="600" fill="#eef1fb">ThinkingCap<tspan font-weight="400" fill="#7f88a6" dx="7">4× 3090</tspan></text>
@@ -155,10 +161,10 @@
 <text x="649.9" y="1156.0" font-size="19" font-weight="500" fill="#9aa4bf">277</text>
 <path d="M392.0,1164.0 H632.2 Q637.2,1164.0 637.2,1169.0 V1179.0 Q637.2,1184.0 632.2,1184.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="647.2" y="1181.0" font-size="21" font-weight="700" fill="#ffffff">274</text>
-<path d="M880.0,1114.0 H937.6 Q942.6,1114.0 942.6,1119.0 V1129.0 Q942.6,1134.0 937.6,1134.0 H880.0 Z" fill="#3f4fa8"/>
-<text x="952.6" y="1131.0" font-size="19" font-weight="500" fill="#9aa4bf">3,709</text>
-<path d="M880.0,1139.0 H922.5 Q927.5,1139.0 927.5,1144.0 V1154.0 Q927.5,1159.0 922.5,1159.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="937.5" y="1156.0" font-size="19" font-weight="500" fill="#9aa4bf">2,813</text>
+<path d="M880.0,1114.0 H940.8 Q945.8,1114.0 945.8,1119.0 V1129.0 Q945.8,1134.0 940.8,1134.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="955.8" y="1131.0" font-size="19" font-weight="500" fill="#9aa4bf">3,900</text>
+<path d="M880.0,1139.0 H926.0 Q931.0,1139.0 931.0,1144.0 V1154.0 Q931.0,1159.0 926.0,1159.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="941.0" y="1156.0" font-size="19" font-weight="500" fill="#9aa4bf">3,025</text>
 <path d="M880.0,1164.0 H910.7 Q915.7,1164.0 915.7,1169.0 V1179.0 Q915.7,1184.0 910.7,1184.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="925.7" y="1181.0" font-size="21" font-weight="700" fill="#ffffff">2,118</text>
 <line x1="56" y1="1206" x2="1224" y2="1206" stroke="#ffffff" stroke-opacity="0.08"/>
@@ -169,10 +175,10 @@
 <text x="493.3" y="1270.0" font-size="19" font-weight="500" fill="#9aa4bf">102</text>
 <path d="M392.0,1278.0 H477.4 Q482.4,1278.0 482.4,1283.0 V1293.0 Q482.4,1298.0 477.4,1298.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="492.4" y="1295.0" font-size="21" font-weight="700" fill="#ffffff">101</text>
-<path d="M880.0,1228.0 H966.5 Q971.5,1228.0 971.5,1233.0 V1243.0 Q971.5,1248.0 966.5,1248.0 H880.0 Z" fill="#3f4fa8"/>
-<text x="981.5" y="1245.0" font-size="19" font-weight="500" fill="#9aa4bf">5,420</text>
-<path d="M880.0,1253.0 H957.7 Q962.7,1253.0 962.7,1258.0 V1268.0 Q962.7,1273.0 957.7,1273.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="972.7" y="1270.0" font-size="19" font-weight="500" fill="#9aa4bf">4,900</text>
+<path d="M880.0,1228.0 H957.2 Q962.2,1228.0 962.2,1233.0 V1243.0 Q962.2,1248.0 957.2,1248.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="972.2" y="1245.0" font-size="19" font-weight="500" fill="#9aa4bf">4,874</text>
+<path d="M880.0,1253.0 H960.8 Q965.8,1253.0 965.8,1258.0 V1268.0 Q965.8,1273.0 960.8,1273.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="975.8" y="1270.0" font-size="19" font-weight="500" fill="#9aa4bf">5,082</text>
 <path d="M880.0,1278.0 H945.8 Q950.8,1278.0 950.8,1283.0 V1293.0 Q950.8,1298.0 945.8,1298.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="960.8" y="1295.0" font-size="21" font-weight="700" fill="#ffffff">4,193</text>
 <line x1="56" y1="1320" x2="1224" y2="1320" stroke="#ffffff" stroke-opacity="0.08"/>
@@ -183,10 +189,10 @@
 <text x="496.9" y="1384.0" font-size="19" font-weight="500" fill="#9aa4bf">106</text>
 <path d="M392.0,1392.0 H481.9 Q486.9,1392.0 486.9,1397.0 V1407.0 Q486.9,1412.0 481.9,1412.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="496.9" y="1409.0" font-size="21" font-weight="700" fill="#ffffff">106</text>
-<path d="M880.0,1342.0 H977.5 Q982.5,1342.0 982.5,1347.0 V1357.0 Q982.5,1362.0 977.5,1362.0 H880.0 Z" fill="#3f4fa8"/>
-<text x="992.5" y="1359.0" font-size="19" font-weight="500" fill="#9aa4bf">6,076</text>
-<path d="M880.0,1367.0 H935.8 Q940.8,1367.0 940.8,1372.0 V1382.0 Q940.8,1387.0 935.8,1387.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="950.8" y="1384.0" font-size="19" font-weight="500" fill="#9aa4bf">3,606</text>
+<path d="M880.0,1342.0 H984.4 Q989.4,1342.0 989.4,1347.0 V1357.0 Q989.4,1362.0 984.4,1362.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="999.4" y="1359.0" font-size="19" font-weight="500" fill="#9aa4bf">6,484</text>
+<path d="M880.0,1367.0 H944.2 Q949.2,1367.0 949.2,1372.0 V1382.0 Q949.2,1387.0 944.2,1387.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="959.2" y="1384.0" font-size="19" font-weight="500" fill="#9aa4bf">4,101</text>
 <path d="M880.0,1392.0 H913.8 Q918.8,1392.0 918.8,1397.0 V1407.0 Q918.8,1412.0 913.8,1412.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="928.8" y="1409.0" font-size="21" font-weight="700" fill="#ffffff">2,302</text>
 <line x1="56" y1="1434" x2="1224" y2="1434" stroke="#ffffff" stroke-opacity="0.08"/>
@@ -197,8 +203,10 @@
 <text x="494.2" y="1498.0" font-size="19" font-weight="500" fill="#9aa4bf">103</text>
 <path d="M392.0,1506.0 H484.6 Q489.6,1506.0 489.6,1511.0 V1521.0 Q489.6,1526.0 484.6,1526.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="499.6" y="1523.0" font-size="21" font-weight="700" fill="#ffffff">109</text>
-<path d="M880.0,1481.0 H904.1 Q909.1,1481.0 909.1,1486.0 V1496.0 Q909.1,1501.0 904.1,1501.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="919.1" y="1498.0" font-size="19" font-weight="500" fill="#9aa4bf">1,724</text>
+<path d="M880.0,1456.0 H905.6 Q910.6,1456.0 910.6,1461.0 V1471.0 Q910.6,1476.0 905.6,1476.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="920.6" y="1473.0" font-size="19" font-weight="500" fill="#9aa4bf">1,816</text>
+<path d="M880.0,1481.0 H904.5 Q909.5,1481.0 909.5,1486.0 V1496.0 Q909.5,1501.0 904.5,1501.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="919.5" y="1498.0" font-size="19" font-weight="500" fill="#9aa4bf">1,749</text>
 <path d="M880.0,1506.0 H899.9 Q904.9,1506.0 904.9,1511.0 V1521.0 Q904.9,1526.0 899.9,1526.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="914.9" y="1523.0" font-size="21" font-weight="700" fill="#ffffff">1,478</text>
 <line x1="56" y1="1548" x2="1224" y2="1548" stroke="#ffffff" stroke-opacity="0.08"/>
@@ -207,8 +215,10 @@
 <text x="579.2" y="1587.0" font-size="19" font-weight="500" fill="#9aa4bf">198</text>
 <path d="M392.0,1595.0 H515.9 Q520.9,1595.0 520.9,1600.0 V1610.0 Q520.9,1615.0 515.9,1615.0 H392.0 Z" fill="#6f7fe8"/>
 <text x="530.9" y="1612.0" font-size="19" font-weight="500" fill="#9aa4bf">144</text>
-<path d="M880.0,1595.0 H903.2 Q908.2,1595.0 908.2,1600.0 V1610.0 Q908.2,1615.0 903.2,1615.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="918.2" y="1612.0" font-size="19" font-weight="500" fill="#9aa4bf">1,671</text>
+<path d="M880.0,1570.0 H923.4 Q928.4,1570.0 928.4,1575.0 V1585.0 Q928.4,1590.0 923.4,1590.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="938.4" y="1587.0" font-size="19" font-weight="500" fill="#9aa4bf">2,866</text>
+<path d="M880.0,1595.0 H906.7 Q911.7,1595.0 911.7,1600.0 V1610.0 Q911.7,1615.0 906.7,1615.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="921.7" y="1612.0" font-size="19" font-weight="500" fill="#9aa4bf">1,877</text>
 <text x="56" y="1709" font-size="21" font-weight="600" fill="#eef1fb">Inkling 2 Mini<tspan font-weight="400" fill="#7f88a6" dx="7">2× 3090</tspan></text>
 <path d="M392.0,1666.0 H650.1 Q655.1,1666.0 655.1,1671.0 V1681.0 Q655.1,1686.0 650.1,1686.0 H392.0 Z" fill="#3f4fa8"/>
 <text x="665.1" y="1683.0" font-size="19" font-weight="500" fill="#9aa4bf">294</text>
@@ -216,8 +226,10 @@
 <text x="585.5" y="1708.0" font-size="19" font-weight="500" fill="#9aa4bf">205</text>
 <path d="M392.0,1716.0 H509.6 Q514.6,1716.0 514.6,1721.0 V1731.0 Q514.6,1736.0 509.6,1736.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="524.6" y="1733.0" font-size="21" font-weight="700" fill="#ffffff">137</text>
-<path d="M880.0,1691.0 H932.3 Q937.3,1691.0 937.3,1696.0 V1706.0 Q937.3,1711.0 932.3,1711.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="947.3" y="1708.0" font-size="19" font-weight="500" fill="#9aa4bf">3,395</text>
+<path d="M880.0,1666.0 H967.5 Q972.5,1666.0 972.5,1671.0 V1681.0 Q972.5,1686.0 967.5,1686.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="982.5" y="1683.0" font-size="19" font-weight="500" fill="#9aa4bf">5,484</text>
+<path d="M880.0,1691.0 H937.9 Q942.9,1691.0 942.9,1696.0 V1706.0 Q942.9,1711.0 937.9,1711.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="952.9" y="1708.0" font-size="19" font-weight="500" fill="#9aa4bf">3,729</text>
 <path d="M880.0,1716.0 H916.2 Q921.2,1716.0 921.2,1721.0 V1731.0 Q921.2,1736.0 916.2,1736.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="931.2" y="1733.0" font-size="21" font-weight="700" fill="#ffffff">2,442</text>
 <text x="56" y="1805" font-size="21" font-weight="600" fill="#eef1fb">Inkling 2 Mini<tspan font-weight="400" fill="#7f88a6" dx="7">4× 3090</tspan></text>
@@ -227,10 +239,12 @@
 <text x="655.3" y="1804.0" font-size="19" font-weight="500" fill="#9aa4bf">283</text>
 <path d="M392.0,1812.0 H559.7 Q564.7,1812.0 564.7,1817.0 V1827.0 Q564.7,1832.0 559.7,1832.0 H392.0 Z" fill="#b9a4ff"/>
 <text x="574.7" y="1829.0" font-size="21" font-weight="700" fill="#ffffff">193</text>
-<path d="M880.0,1787.0 H959.3 Q964.3,1787.0 964.3,1792.0 V1802.0 Q964.3,1807.0 959.3,1807.0 H880.0 Z" fill="#6f7fe8"/>
-<text x="974.3" y="1804.0" font-size="19" font-weight="500" fill="#9aa4bf">4,995</text>
+<path d="M880.0,1762.0 H1004.5 Q1009.5,1762.0 1009.5,1767.0 V1777.0 Q1009.5,1782.0 1004.5,1782.0 H880.0 Z" fill="#3f4fa8"/>
+<text x="1019.5" y="1779.0" font-size="19" font-weight="500" fill="#9aa4bf">7,673</text>
+<path d="M880.0,1787.0 H966.6 Q971.6,1787.0 971.6,1792.0 V1802.0 Q971.6,1807.0 966.6,1807.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="981.6" y="1804.0" font-size="19" font-weight="500" fill="#9aa4bf">5,426</text>
 <path d="M880.0,1812.0 H935.7 Q940.7,1812.0 940.7,1817.0 V1827.0 Q940.7,1832.0 935.7,1832.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="950.7" y="1829.0" font-size="21" font-weight="700" fill="#ffffff">3,599</text>
-<text x="56" y="1920" font-size="18" fill="#9aa4bf">Thinking on. RTX 3090s at 220 W; each model's newest bench card. No bar where a card has no read.</text>
+<text x="56" y="1920" font-size="18" fill="#9aa4bf">Decode at 4K / 130K / 262K; prefill at 10K / 100K / 262K (Qwen4: 32K / none / 262K). Thinking on, 220 W.</text>
 </g>
 </svg>

@@ -1,19 +1,17 @@
 # Hy4 Flash · Merlin 3.0.2.5
 
-Tencent Hy4 Flash (220B MoE, text only), W4A16 on 4x RTX 3090. **Status: testing.**
+Tencent Hy4 Flash (220B MoE, text only), W4A16 on 4× RTX 3090. **Status: testing.**
 
 ```bash
 ./setup.sh --model hy4flash        # checks the host, downloads and verifies the pack, picks the row, serves on :8000
 ```
 
-Headline numbers, 4 x RTX 3090 (`hy4flash-quad-3090`), Merlin 3.0.2.5:
+Headline numbers, 4× RTX 3090 (`hy4flash-quad-3090`):
 
-- One-stream decode step: 24.4 ms
-- 8 streams: 36.1 tok/s per stream
-- Prefill at 32K: ~3,000 tok/s
-- GSM8K: 99/100
+- 112 tok/s one stream, 254 tok/s 8 at once, 262K context ([bench card](../../benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md), 3.0.2.3)
+- GSM8K-100: 98 with the 3.0.2.5 kernels ([kernel A/B](../../benchmarks/2026-12-06/README.md))
 
-Links: [Hugging Face](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) (from [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash)) · [bench card](../../benchmarks/2026-12-04/Hy4-Flash-BENCH-CARD.md) · [3.0.2.5 kernel A/B](../../benchmarks/2026-12-06/README.md)
+Links: [Hugging Face](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) (from [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash))
 
 ## Rows
 
@@ -41,7 +39,7 @@ venv/bin/merlin serve hy4flash ~/models/hy4flash                # same rows as s
 | `--models-dir`, `--host`, `--api-key`, `--port`, `--kv-ram-cache`, `--yes` | setup flags |
 | `--profile ID` | Name a row from [`hy4flash.json`](../../tools/merlin/profiles/hy4flash.json) |
 | `--instances N` | N servers on separate cards (140 GiB RAM each); eight cards needed |
-| `--swarm` | Experimental: 16 seats instead of 8 (quad 3090 row only) |
+| `--swarm` | Experimental: 16 concurrent requests instead of 8 (quad 3090 row only) |
 | `--ple-store disk` | Map Engram tables from the pack instead of pinning them |
 
 Layout flags (`--tp`, `--spec`, `--ple`, `--context`) are fixed by the row.
@@ -59,7 +57,7 @@ Layout flags (`--tp`, `--spec`, `--ple`, `--context`) are fixed by the row.
 
 - Thinking: default effort `high`; send `"chat_template_kwargs": {"reasoning_effort": "no_think"}` to turn it off per request.
 - Text only: no images.
-- Known limits: [CHANGELOG](../../docs/CHANGELOG.md#known-limits).
+- Known limits: [3.0.2.4 known limits](../../docs/CHANGELOG.md#known-limits).
 
 ## Licence
 

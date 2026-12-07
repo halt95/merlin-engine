@@ -1,3 +1,3 @@
-# Qwen4-35B-A3B, four and two RTX 3090 — Merlin 3.0.2.5 bench card, 2026-12-06
+# Qwen4-35B-A3B — Merlin 3.0.2.5 bench card
 
-The full card is [benchmarks/2026-12-06/Qwen4-35B-A3B-BENCH-CARD.md](../../../../benchmarks/2026-12-06/Qwen4-35B-A3B-BENCH-CARD.md): decode at 4K and 128K with DFlash2 (the 3.0.2.5 default) and MTP against the 3.0.2.4 tree in the same session, draft acceptance, 8 streams, the KV pool, 8 MP images and the memory floor, 32K and ten-seat cells and the code-edit cells of the suffix drafter, on four and two RTX 3090. Cells not re-measured in 3.0.2.5 are marked there. It is kept in one place; this file only points to it.
+The card is [benchmarks/2026-12-06/Qwen4-35B-A3B-BENCH-CARD.md](../../../../benchmarks/2026-12-06/Qwen4-35B-A3B-BENCH-CARD.md).

@@ -17,7 +17,7 @@ Qwen3.8-27B and its ThinkingCap fine-tune (W4A16, AWQ int4 body) at full 262K co
 
 | Measurement | TP4 (3.0.2.2) | TP2 (3.0.2.1) | 1 card (3.0.2.1) |
 |---|---|---|---|
-| Decode, 4K / 131K / 262K prompt | 315 / 296 / 267 tok/s | 248 / 197 / 160 tok/s | 131 / 102 / 75 tok/s |
+| Decode, 4K / 131K / 262K prompt | 316 / 296 / 267 tok/s | 248 / 197 / 160 tok/s | 131 / 102 / 75 tok/s |
 | Cold prefill, 10K / 100K / 262K prompt | 3,903 / 3,023 / 2,118 tok/s | 2,345 / 1,687 / 1,117 tok/s | 1,234 / 891 / 587 tok/s |
 | 8 agents × 16K, thinking on / off | 1,012 / 857 tok/s | 740 / 677 tok/s | n/a |
 | GSM8K-200, thinking off | 195 | 194 | 194 |

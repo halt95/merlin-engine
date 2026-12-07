@@ -1,20 +1,16 @@
 qwen4-2x	prefill_tok_s	32382	9004	final-confirm run, 2026-12-06 (2x) cold prefill 32K, mean of two runs
 qwen4-2x	prefill_tok_s	261888	7455	final 3.0.2.5 head, 2026-12-07 long-context run (2x) 261,888 tokens / ttft 35.13 s, median of two boots
-qwen4-2x	prefill_tok_s	1048304	5521	final 3.0.2.5 head, 2026-12-07 long-context run (2x) 1M needle prefill_tok_s
+qwen4-2x	prefill_tok_s	1048304	5300	card section 4: 1M needle, first token 196 to 201 s, 5,209 to 5,342 tok/s; plotted at ~5,300
 qwen4-quad	prefill_tok_s	32382	15040	shipped-default run, 2026-12-06 (4x) cold prefill 32K
 qwen4-quad	prefill_tok_s	261888	14366	long-context run, 2026-12-06 (4x) 261,888 tokens / ttft 18.23 s
-qwen4-quad	prefill_tok_s	1048304	10507	long-context run, 2026-12-06 (4x) 1M needle prefill_tok_s
+qwen4-quad	prefill_tok_s	1048304	10067	card section 4: 1M needle, first token 104 s, 10,067 tok/s
 qwen4-2x	decode_tok_s	4096	274.8	final 3.0.2.5 head, 2026-12-07 (2x) c1 d4k
 qwen4-2x	decode_tok_s	32768	256.8	final 3.0.2.5 head, 2026-12-07 (2x) c1 d32k
 qwen4-2x	decode_tok_s	131072	247.9	final 3.0.2.5 head, 2026-12-07 (2x) c1 d131k
 qwen4-2x	decode_tok_s	262144	251.5	final 3.0.2.5 head, 2026-12-07 long-context run (2x) c1 d261888 median of two boots
+qwen4-2x	decode_tok_s	1048576	270	card section 1: 1M c1, ~270, range 248 to 284
 qwen4-quad	decode_tok_s	4096	280.5	same-session run, 2026-12-06 (4x) c1 d4k
 qwen4-quad	decode_tok_s	32768	273.6	same-session run, 2026-12-06 (4x) c1 d32k
 qwen4-quad	decode_tok_s	131072	263.8	same-session run, 2026-12-06 (4x) c1 d131k
 qwen4-quad	decode_tok_s	262144	355.2	long-context run, 2026-12-06 (4x) c1 d261888 median of two boots
-qwen4-2x	itl_ms	4096	11.27	derived: 1000 / (decode 274.8 / (2.096 + 1)), same-cell accept
-qwen4-2x	itl_ms	32768	11.77	derived: 1000 / (decode 256.8 / (2.023 + 1)), same-cell accept
-qwen4-2x	itl_ms	131072	11.98	derived: 1000 / (decode 247.9 / (1.971 + 1)), same-cell accept
-qwen4-quad	itl_ms	4096	11.6	derived: 1000 / (decode 280.5 / (2.254 + 1)), same-cell accept
-qwen4-quad	itl_ms	32768	11.84	derived: 1000 / (decode 273.6 / (2.241 + 1)), same-cell accept
-qwen4-quad	itl_ms	131072	11.39	derived: 1000 / (decode 263.8 / (2.006 + 1)), same-cell accept
+qwen4-quad	decode_tok_s	1048576	272	card section 1: 1M c1, ~272, range 271 to 274

@@ -13,7 +13,7 @@ One directory per model: launcher, KV-scale sidecar, checkpoint checksums, licen
 | [ornith1.5/](ornith1.5/README.md) | [Ornith 1.5](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) | 4× RTX 3090, with or without P2P | [serve.sh](ornith1.5/serve.sh) | tested (`ornith-quad-3090`, `-nop2p`); 3 × 262K |
 | [hy4flash/](hy4flash/README.md) | [Hy4 Flash](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) | 4× RTX 3090, P2P; other rows untested | `./setup.sh --model hy4flash` | testing; Tencent Hy License 1.0 |
 | [inkling2-mini/](inkling2-mini/README.md) | [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (official, pinned revision) | 1, 2 or 4× RTX 3090; 48 GB Ada untested | `./setup.sh --model inkling2-mini` | experimental, testing; Apache-2.0 |
-| [qwen4-35b-a3b/](qwen4-35b-a3b/README.md) | [Qwen4-35B-A3B](https://huggingface.co/halt95/Qwen4-35B-A3B-W4A16-Merlin) | 2× or 4× RTX 3090 tested | [serve.sh](qwen4-35b-a3b/serve.sh), `./setup.sh --model qwen4-35b-a3b` | effort high, 8 MP; [bench card](qwen4-35b-a3b/benchmarks/2026-12-04/BENCH-CARD.md) |
+| [qwen4-35b-a3b/](qwen4-35b-a3b/README.md) | [Qwen4-35B-A3B](https://huggingface.co/halt95/Qwen4-35B-A3B-W4A16-Merlin) | 2× or 4× RTX 3090 tested | [serve.sh](qwen4-35b-a3b/serve.sh), `./setup.sh --model qwen4-35b-a3b` | effort high, 8 MP; [bench card](../benchmarks/2026-12-06/Qwen4-35B-A3B-BENCH-CARD.md) |
 
 Recipe versions stay at 3.0.0 in Merlin 3.0.2.5; changes are in the [changelog](../docs/CHANGELOG.md). A hardware recipe is not a claim of validation on every GPU with the same memory.
 

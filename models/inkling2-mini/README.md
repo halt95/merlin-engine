@@ -7,11 +7,7 @@ Thinking Machines' Inkling 2 Mini (official checkpoint, pinned commit `ed40e7da6
 merlin pull inkling2-mini && merlin serve inkling2-mini <folder>
 ```
 
-Both pick the profile by card count. Headline KV pools, Merlin 3.0.2.4, served context in brackets:
-
-- 1 x RTX 3090: 164,666 tokens (no 262K context on one card)
-- 2 x RTX 3090: 1,146,340 tokens (1M context): three 262K or six 131K sessions at once
-- 4 x RTX 3090: 2,971,967 tokens (1M context): same sessions
+Both pick the profile by card count.
 
 Links: [Hugging Face](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · bench cards [1 card](benchmarks/2026-11-27/BENCH-CARD.md), [2 cards](benchmarks/2026-11-27/TP2-BENCH-CARD.md), [4 cards](benchmarks/2026-11-27/TP4-BENCH-CARD.md) · [checksums](checkpoint.sha256)
 
@@ -47,7 +43,7 @@ Config: BF16 activations, FP8 E4M3 KV, host embeddings, full-vocabulary DSpark d
 
 - No quality, residency or host-tier qualification claim; the embedding table stays in host RAM and its RAM need is unmeasured.
 - Every 48 GB Ada figure is an estimate; no Ada card has run the model.
-- See [Known limits](../../docs/CHANGELOG.md#known-limits) and the [hardware matrix](../../docs/merlin/hardware-matrix.md).
+- See the [3.0.2.4 known limits](../../docs/CHANGELOG.md#known-limits) and the [hardware matrix](../../docs/merlin/hardware-matrix.md).
 
 ## Licence
 

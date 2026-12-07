@@ -28,50 +28,49 @@ Details: [Qwen4 page](merlin/qwen4.md) · [Qwen4 bench card](../benchmarks/2026-
 
 ### 3.0.2.5 highlights
 
-- Qwen4-35B-A3B on 2× RTX 3090: DFlash2 by default, ~275 tok/s at one stream (4K; 3.0.2.4: 173).
-- Qwen4-35B-A3B on 2× RTX 3090: ~1,097 tok/s at 8 streams, ~765 tok/s for 10 coding agents.
-- Coding agents (2× RTX 3090): 1 agent ~360 tok/s, 8 agents ~1,350-1,400 tok/s (short coding prompts, 1,024 out).
-- Qwen4-35B-A3B on 4× RTX 3090: ~1,182 tok/s at 8 streams (3.0.2.4: 659).
-- Hy4 Flash on 4× RTX 3090: sparse decode and prefill kernels on, +32 % prefill at 32K.
+Figures in brackets: the 3.0.2.4 build measured the same way in the same session.
+
+- Qwen4-35B-A3B on 2× RTX 3090: DFlash2 by default; 275 tok/s one stream (173), 1,097 tok/s at 8 streams (564).
+- Qwen4-35B-A3B on 4× RTX 3090: 281 tok/s one stream (191), 1,182 tok/s at 8 streams (659).
+- Coding agents on 2× RTX 3090, thinking off: 8 agents with 4K prompts 1,059 tok/s (771); 8 agents with ~65-token prompts ~1,350-1,400 tok/s.
+- Hy4 Flash on 4× RTX 3090: sparse decode and prefill kernels on by default.
 
 ### 3.0.2.5 new
 
-- Suffix lookup on top of DFlash2 (`MERLIN_QWEN4_SUFFIX_DRAFT`): about +50 % code-edit decode at one stream.
+- Qwen4 suffix lookup on top of DFlash2 (`MERLIN_QWEN4_SUFFIX_DRAFT`, on): drafts from the request's own text.
 - Qwen4 TP4 (`--tp 4`, expert parallelism off): opt-in, tested on 4× RTX 3090; TP4 with expert parallelism, and TP above 4, are refused.
-- `--swarm` tested with DFlash2 on two and four RTX 3090s: 0 failed requests.
-- `--ple-store disk` keeps the BF16 PLE table resident (`MERLIN_PLE_KEEP`): 1.4 % slower than RAM.
+- Qwen4 `--swarm`: 16 concurrent requests on 2× RTX 3090, 24 on 4×, with DFlash2.
+- `--ple-store disk`: a BF16 table is kept in the page cache (`MERLIN_PLE_KEEP=0` turns it off).
 - Opt-in: adaptive DFlash2 verify width (`MERLIN_QWEN4_DFLASH_ADAPTIVE_W=1`, needs `CHUNK=2048`).
-- Contributed: an EP4 Marlin MoE sweep tool and a [Qwen4 card on 4× RTX 3080 20 GB](../models/qwen4-35b-a3b/benchmarks/2026-12-05-quad-3080-20g/BENCH-CARD.md).
+- Contributed: an MoE kernel sweep tool and a [Qwen4 card on 4× RTX 3080 20 GB](../models/qwen4-35b-a3b/benchmarks/2026-12-05-quad-3080-20g/BENCH-CARD.md).
 
 ### 3.0.2.5 changed defaults
 
-- Qwen4-35B-A3B: DFlash2 is the drafter on the two tested rows; `--spec mtp` opts out.
-- Qwen4-35B-A3B: 10 seats on two cards and a 4,096-token chunk on both tested rows.
-- Qwen4-35B-A3B: grouped QSA sparse prefill on, 32K first token 10.5 % sooner.
-- Qwen4-35B-A3B: sm_86 QSA decode table on, +5.5 % at 8 streams.
-- Qwen4-35B-A3B: exact sampled-verify mask on the DFlash2 rows, +4.5 % at 8 streams.
-- Hy4 Flash on 4× RTX 3090: sparse decode, sparse prefill and folded E4M3 decode on (`NAME=0` turns one off).
-- Greedy output can differ from 3.0.2.4; each token-changing default passed a GSM8K equality check.
+- Qwen4-35B-A3B on 2× and 4× RTX 3090: DFlash2 is the drafter; `--spec mtp` opts out.
+- Qwen4-35B-A3B: 10 concurrent requests on 2× RTX 3090; 4,096-token prefill chunks on 2× and 4×.
+- Qwen4-35B-A3B: faster sparse prefill and decode kernels on.
+- Hy4 Flash on 4× RTX 3090: sparse decode, sparse prefill and the E4M3 decode fold on (`MERLIN_HY4_SPARSE_DECODE=0`, `MERLIN_HY4_SPARSE_PREFILL=0` or `MERLIN_HY4_E4M3_FOLD=0` turns one off).
+- Greedy output can differ from 3.0.2.4.
 
 ### 3.0.2.5 fixes
 
-- Idle streaming-input sessions free their KV and seat after 30 s; a closed session frees at once.
-- Marlin INT4 MoE scales permute by the GEMM K (fixes TP4 with expert parallelism off).
-- DFlash no longer overwrites draft KV near the context limit (vLLM #71874).
-- Qwen4 decode-step switches no longer reach Flash-Next.
+- Idle streaming-input sessions free their KV after 30 s; a closed session frees at once.
+- Qwen4 TP4 with expert parallelism off: the INT4 MoE scales are laid out correctly.
+- DFlash no longer overwrites draft KV near the context limit ([vLLM #71874](https://github.com/vllm-project/vllm/pull/71874)).
+- Qwen4 speed switches no longer change Flash-Next.
 - Hy4 Flash `--ple-store disk` boots again.
-- The KV host tier in an unconstrained container needs a shared lock path or an explicit opt-in.
-- Qwen4-35B-A3B: per-layer FP8 V-scale headroom: no V clipping at 1M context; output tokens change slightly.
-- Qwen4-35B-A3B 2× RTX 3090: two long prompts arriving together finish prefill together: two streams at 32K: first token 60 % sooner, decode +23 % (367 → 450 tok/s; 3.0.2.4 DFlash2).
+- The KV RAM cache in a container without a shared lock path now needs an explicit opt-in.
+- Qwen4-35B-A3B: no FP8 V-cache clipping at 1M context; output tokens change slightly.
+- Qwen4-35B-A3B on 2× RTX 3090: two long prompts that arrive together now prefill together (2 streams at 32K: 450 tok/s; 293).
 
-### 3.0.2.5 known issues
+### 3.0.2.5 before you upgrade
 
-- Upgrading: run `merlin pull qwen4-35b-a3b` once to fetch the DFlash2 drafter (0.79 GB); without it the row refuses.
+- Run `merlin pull qwen4-35b-a3b` once to fetch the DFlash2 drafter (0.79 GB); without it Qwen4 refuses to start.
 - The DFlash2 drafter has no stated licence; Merlin downloads it and does not redistribute it.
 
 ### 3.0.2.5 credits
 
-- [brandon-nuttall](https://github.com/brandon-nuttall): Hy4 sparse kernels, the EP4 sweep tool and the 4× RTX 3080 card.
+- [brandon-nuttall](https://github.com/brandon-nuttall): Hy4 sparse kernels, the MoE sweep tool and the 4× RTX 3080 card.
 - [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2): the Qwen4-35B-A3B DFlash2 drafter.
 
 ## Merlin 3.0.2.4

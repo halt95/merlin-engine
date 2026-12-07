@@ -51,35 +51,35 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 <sub>GPUs: RTX 3090 count. Other cards: see [Hardware](#hardware).</sub>
 
 **Qwen4-35B-A3B**
-- 2× RTX 3090: 275 tok/s one stream, 1,097 tok/s for 8 agents.
-- 4× RTX 3090: 280 tok/s one stream, 1,182 tok/s for 8 agents.
+- 2× RTX 3090: 275 tok/s one stream, 1,097 tok/s 8 at once, 1M context.
+- 4× RTX 3090: 281 tok/s one stream, 1,182 tok/s 8 at once, 1M context.
 - [Page](docs/merlin/qwen4.md) · [bench card](benchmarks/2026-12-06/Qwen4-35B-A3B-BENCH-CARD.md)
 
 **Flash-Next family** (Flash-Next, Swift1.5, Swift1.5-Huihui)
-- 4× RTX 3090: 178-180 tok/s one stream, 606-719 tok/s for 8 agents.
-- [Flash-Next bench card](models/flash-next/benchmarks/2026-11-27/BENCH-CARD.md)
+- 4× RTX 3090: 178 / 180 / 178 tok/s one stream, 606 / 688 / 719 tok/s 8 at once, 262K context.
+- Bench cards: [Flash-Next](models/flash-next/benchmarks/2026-11-27/BENCH-CARD.md) · [Swift1.5](models/swift1.5/benchmarks/2026-11-12/BENCH-CARD.md) · [Swift1.5-Huihui](models/swift1.5-huihui/benchmarks/2026-11-12/BENCH-CARD.md)
 
 **Qwen3.8-27B / ThinkingCap**
-- 1× RTX 3090: 131 tok/s one stream.
-- 2× RTX 3090: 248 / 244 tok/s one stream, 740 / 731 tok/s for 8 agents.
-- 4× RTX 3090: 315 / 287 tok/s one stream, 1,012 / 997 tok/s for 8 agents.
-- [27B bench card](models/qwen38-27b/benchmarks/2026-11-21/BENCH-CARD.md)
+- 1× RTX 3090: 131 tok/s one stream, 262K context.
+- 2× RTX 3090: 248 / 244 tok/s one stream, 740 / 731 tok/s 8 at once, 262K context.
+- 4× RTX 3090: 316 / 287 tok/s one stream, 1,012 / 997 tok/s 8 at once, 262K context.
+- Bench cards: [Qwen3.8-27B](models/qwen38-27b/benchmarks/2026-11-21/BENCH-CARD.md) · [ThinkingCap](models/thinkingcap/benchmarks/2026-11-21/BENCH-CARD.md)
 
 **Nemotron 3.5 Super VL / Ornith 1.5**
-- 4× RTX 3090: 105 / 152 tok/s one stream, 444 / 522 tok/s for 8 agents.
-- [Ornith bench card](models/ornith1.5/benchmarks/2026-11-21/BENCH-CARD.md)
+- 4× RTX 3090: 105 / 152 tok/s one stream, 444 / 522 tok/s 8 at once, 1M / 262K context.
+- Bench cards: [Nemotron 3.5 Super VL](models/nemotron-super-vl/benchmarks/2026-11-12/BENCH-CARD.md) · [Ornith 1.5](models/ornith1.5/benchmarks/2026-11-21/BENCH-CARD.md)
 
 **Hy4 Flash**
-- 4× RTX 3090: 112 tok/s one stream, 254 tok/s for 8 agents.
+- 4× RTX 3090: 112 tok/s one stream, 254 tok/s 8 at once, 262K context.
 - [Page](models/hy4flash/README.md) · [bench card](benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md)
 
 **Inkling 2 Mini**
-- 1× RTX 3090: 198 tok/s one stream.
-- 2× RTX 3090: 294 tok/s one stream, 838 tok/s for 8 agents.
-- 4× RTX 3090: 367 tok/s one stream, 1,153 tok/s for 8 agents.
-- [Page](models/inkling2-mini/README.md)
+- 1× RTX 3090: 198 tok/s one stream, 139K context.
+- 2× RTX 3090: 294 tok/s one stream, 838 tok/s 8 at once, 1M context.
+- 4× RTX 3090: 367 tok/s one stream, 1,153 tok/s 8 at once, 1M context.
+- [Page](models/inkling2-mini/README.md) · bench cards: [1×](models/inkling2-mini/benchmarks/2026-11-27/BENCH-CARD.md) · [2×](models/inkling2-mini/benchmarks/2026-11-27/TP2-BENCH-CARD.md) · [4×](models/inkling2-mini/benchmarks/2026-11-27/TP4-BENCH-CARD.md)
 
-<sub>RTX 3090 at 220 W with P2P and gpu-unlock. One stream at a 4K prompt; 8 agents is the summed decode of eight concurrent conversations. Figures from each model's newest bench card ([all cards](#performance)).</sub>
+<sub>RTX 3090 at 220 W with P2P. One stream at a ~4K prompt, thinking on; 8 at once is the summed decode of eight concurrent requests (eight 16K conversations; Qwen4: eight 4K prompts); context is the longest served. Figures from the bench cards linked above.</sub>
 
 ## Features
 
@@ -89,9 +89,8 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 - **Speculative decoding on by default:** DFlash2 on Qwen4-35B-A3B; MTP on the Flash-Next and 27B families.
 - **KV RAM cache:** evicted prefixes stay in host RAM and are restored on the next turn.
 - **Swarm mode:** a higher session cap, backed by the KV RAM cache.
-- **Vision, reasoning and tool calling** on every model except Hy4 Flash (text only); images up to 8 MP.
+- **Vision, reasoning and tool calling** on every model except Hy4 Flash (text only).
 - **One command:** `merlin serve <model>` picks the layout for your GPUs.
-- **Low idle power:** four idle 3090s draw 110 W.
 
 Every option: [How to serve](docs/how-to-serve.md) · [CHANGELOG](docs/CHANGELOG.md).
 
@@ -126,7 +125,7 @@ and [gpu-unlock](docs/merlin/hardware-matrix.md#optional-host-upgrade-gpu-unlock
 
 | Model | Host RAM | Disk |
 |---|---|---|
-| Qwen4-35B-A3B | ~69 GiB (estimate) | 42 GiB |
+| Qwen4-35B-A3B | 69 GiB | 42 GiB |
 | Flash-Next, Swift1.5, Swift1.5-Huihui | 96 GiB | 115 GiB |
 | Qwen3.8-27B, ThinkingCap | — | 16 GiB |
 | Nemotron 3.5 Super VL | — | 68 GiB |
@@ -147,8 +146,7 @@ Built on [vLLM](https://github.com/vllm-project/vllm) and the open-source work l
 
 ## Support
 
-Merlin is built and tested on one home machine. If it saves you time, you can support it on
-[Ko-fi](https://ko-fi.com/halt95).
+If Merlin saves you time, you can support it on [Ko-fi](https://ko-fi.com/halt95).
 
 ## Licence
 

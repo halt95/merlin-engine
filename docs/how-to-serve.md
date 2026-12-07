@@ -49,7 +49,7 @@ Commands run from the checkout as `venv/bin/merlin`.
 | `--wait-ready SECONDS` | with `--instances`: wait until every instance answers `/health` |
 | `--context SIZE` | tokens per request (`512k` = 524,288); past 262K adds YaRN ([below](#longer-context-with-yarn-flash-next)) |
 | `--spec mtp\|dflash2` | drafter; DFlash2 is the default on the 2× and 4× RTX 3090 Qwen4 rows |
-| `--swarm` | experimental: higher session cap on 4× RTX 3090 (KV RAM cache) |
+| `--swarm` | experimental: more concurrent requests where the model page lists it (KV RAM cache) |
 | `--kv-ram-cache SIZE` | experimental: keep evicted prefixes in host RAM (for example `24g`) |
 | `--ple fp8\|int6` | Flash-Next and Swift1.5 embedding table; `int6` saves about 9 GiB of host RAM |
 | `--ple-store ram\|disk` | experimental: keep the Flash-Next table on NVMe ([below](#the-ple-table-on-nvme-experimental)) |
@@ -173,8 +173,8 @@ Full 262K-token conversations held at once; `merlin serve` and `./setup.sh` pick
 | Setup | Flash-Next, Swift1.5, Huihui | Qwen3.8-27B, ThinkingCap | Ornith 1.5 | Qwen4-35B-A3B |
 |---|---|---|---|---|
 | 1× RTX 3090 | needs 4 cards | 🟢 1 | needs 4 cards | no row |
-| 2× RTX 3090 | needs 4 cards | 🟢 3 | needs 4 cards | 🟢 ~5 |
-| 4× RTX 3090 | 🟢 3 | 🟢 7 | 🟢 3 | 🟢 ~16 |
+| 2× RTX 3090 | needs 4 cards | 🟢 3 | needs 4 cards | ⚫ 6 |
+| 4× RTX 3090 | 🟢 3 | 🟢 7 | 🟢 3 | ⚫ 18 |
 | 8× RTX 3090 | ⚫ 17 | 🟢 2 servers × 7 | 🟢 2 servers × 3 | ⚫ ~37 (`--profile`) |
 
 Without P2P the same layouts run with P2P off (the 2-card Qwen4 row needs P2P).

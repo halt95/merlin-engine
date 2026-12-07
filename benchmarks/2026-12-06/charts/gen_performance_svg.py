@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Writes docs/images/performance.svg (the README speed chart): one image, one set of row labels, two panels.
-Left panel = single-stream decode (tok/s) at 4K / ~130K / 262K; right panel = cold prefill (tok/s) at 32K / ~130K / 262K.
+Left panel = single-stream decode (tok/s) at 4K / ~130K / 262K; right panel = cold prefill (tok/s) at 10K (Qwen4 32K) / ~100K / 262K.
 Each panel has its own scale. A missing measurement is simply no bar.
 
     python benchmarks/2026-12-06/charts/gen_performance_svg.py [repo root]
 
-Source: each model's newest bench card. Qwen4-35B-A3B (3.0.2.5 card) comes from POINTS in build_data.py: decode 4K / 130K / 262K,
-prefill = section 4 cold 32K and the cold 262K read (261,888 tokens / 35.13 s, two cards; 18.23 s, four cards). Its ladder TTFT at
-130K is a warm-prefix send, so the cold ~130K prefill is not measured: no bar. Older models: the cards named below; prefill at 32K and
-~130K = prompt tokens / TTFT of the single-stream ladder row, 262K = the card's cold-prefill row."""
+Source: the bench cards named below. Qwen4-35B-A3B (3.0.2.5 card) comes from POINTS in build_data.py: decode 4K / 130K / 262K,
+prefill = section 4 cold 32K and cold 262K; no cold ~100K cell, so no bar. Older models: decode = the single-stream ladder rows;
+prefill = the card's cold-prefill table cells at 10K / 100K / 262K (Inkling: the release-build rows)."""
 import sys
 from pathlib import Path
 
@@ -34,20 +33,20 @@ Q4D, Q4P = q4("qwen4-quad")
 # groups of rows: (name, gpus, decode [4K, ~130K, 262K], prefill [32K, ~130K, 262K]); a number = tok/s, (tokens, TTFT s) = tokens / TTFT
 GROUPS = [
     [("Qwen4-35B-A3B", "2", Q2D, Q2P), ("Qwen4-35B-A3B", "4", Q4D, Q4P)],
-    [("Flash-Next", "4", [178, 196, 204], [None, (130386, 18.48), 6818]),                       # 3.0.2.3 card
-     ("Swift1.5", "4", [180, 185, 182], [(32566, 4.66), (130386, 18.75), 6793]),                # 3.0.2.1 card
-     ("Swift1.5-Huihui", "4", [178, 190, 203], [(32566, 4.59), (130386, 18.51), 6893])],        # 3.0.2.1 card
-    [("Qwen3.8-27B", "1", [131, 102, 75], [(32566, 28.57), (130386, 159.68), 587]),             # 3.0.2.1 card
-     ("Qwen3.8-27B", "2", [248, 197, 160], [None, (130386, 84.30), 1117]),                      # 3.0.2.1 card
-     ("Qwen3.8-27B", "4", [315, 296, 267], [None, (130386, 46.19), 2118]),                      # 3.0.2.2 card
-     ("ThinkingCap", "2", [244, 179, 163], [(32566, 15.09), (130386, 84.61), 1116]),            # 3.0.2.1 card
-     ("ThinkingCap", "4", [287, 277, 274], [(32566, 8.78), (130386, 46.35), 2118])],            # 3.0.2.2 card
-    [("Nemotron 3.5 Super VL", "4", [105, 102, 101], [(34147, 6.30), (136625, 27.88), 4193])],  # 3.0.2.1 card
-    [("Ornith 1.5", "4", [152, 106, 106], [(32566, 5.36), (130386, 36.16), 2302])],             # 3.0.2.2 card
-    [("Hy4 Flash", "4", [112, 103, 109], [None, (130175, 75.52), 1478])],                       # 3.0.2.3 card
-    [("Inkling 2 Mini", "1", [198, 144, None], [None, (136515, 81.72), None]),                  # 3.0.2.3 cards
-     ("Inkling 2 Mini", "2", [294, 205, 137], [None, (136515, 40.21), 2442]),
-     ("Inkling 2 Mini", "4", [367, 283, 193], [None, (136515, 27.33), 3599])],
+    [("Flash-Next", "4", [178, 196, 204], [6605, 7013, 6818]),                       # 3.0.2.3 card
+     ("Swift1.5", "4", [180, 185, 182], [6604, 6964, 6793]),                # 3.0.2.1 card
+     ("Swift1.5-Huihui", "4", [178, 190, 203], [6720, 7076, 6893])],        # 3.0.2.1 card
+    [("Qwen3.8-27B", "1", [131, 102, 75], [1234, 891, 587]),             # 3.0.2.1 card
+     ("Qwen3.8-27B", "2", [248, 197, 160], [2345, 1687, 1117]),                      # 3.0.2.1 card
+     ("Qwen3.8-27B", "4", [315.5, 296, 267], [3903, 3023, 2118]),                      # 3.0.2.2 card
+     ("ThinkingCap", "2", [244, 179, 163], [2332, 1679, 1116]),            # 3.0.2.1 card
+     ("ThinkingCap", "4", [287, 277, 274], [3900, 3025, 2118])],            # 3.0.2.2 card
+    [("Nemotron 3.5 Super VL", "4", [105, 102, 101], [4874, 5082, 4193])],  # 3.0.2.1 card
+    [("Ornith 1.5", "4", [152, 106, 106], [6484, 4101, 2302])],             # 3.0.2.2 card
+    [("Hy4 Flash", "4", [112, 103, 109], [1816, 1749, 1478])],                       # 3.0.2.3 card
+    [("Inkling 2 Mini", "1", [198, 144, None], [2866, 1877, None]),                  # 3.0.2.3 cards
+     ("Inkling 2 Mini", "2", [294, 205, 137], [5484, 3729, 2442]),
+     ("Inkling 2 Mini", "4", [367, 283, 193], [7673, 5426, 3599])],
 ]
 
 
@@ -97,12 +96,12 @@ for x0, x1, vmax, ticks in ((DX0, DX1, DMAX, DTICKS), (PX0, PX1, PMAX, PTICKS)):
                     f'<text x="{x:.1f}" y="{gb + 26:.0f}" font-size="18" fill="#7f88a6" text-anchor="middle">{t:,}</text>\n')
 
 legend, lx = [], 56
-for col, lab in zip(COLS, ["Short prompt (4K decode, 32K prefill)", "130K prompt", "262K context (261,888 + 128)"]):
+for col, lab in zip(COLS, ["Short prompt", "~100-130K prompt", "262K prompt"]):
     legend.append(f'<rect x="{lx}" y="134" width="20" height="20" rx="5" fill="{col}"/>\n'
                   f'<text x="{lx + 30}" y="151" font-size="20" fill="#c9d1e6">{lab}</text>\n')
     lx += 30 + int(len(lab) * 9.4) + 40
 
-desc = ("Decode tok/s at 4K, 130K and 262K, then cold prefill tok/s at 32K, 130K and 262K, per model and GPU count; no figure where a card has no read. "
+desc = ("Decode tok/s at 4K, 130K and 262K, then cold prefill tok/s at 10K, 100K and 262K (Qwen4: 32K, none, 262K), per model and GPU count, from the bench cards. "
         + "; ".join(f"{n} {g}× 3090: decode " + ", ".join("no figure" if v is None else fmt(val(v)) for v in d)
                     + "; prefill " + ", ".join("no figure" if v is None else fmt(val(v)) for v in p) for grp in GROUPS for n, g, d, p in grp) + ".")
 
@@ -121,7 +120,7 @@ svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewB
 <text x="56" y="76" font-size="36" font-weight="700" fill="#ffffff">Decode and cold prefill speed, 4K to 262K context</text>
 {"".join(legend)}<text x="{DX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Decode, one stream (tok/s)</text>
 <text x="{PX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Cold prefill (tok/s)</text>
-{"".join(grid)}{"".join(out)}<text x="56" y="{H - 22}" font-size="18" fill="#9aa4bf">Thinking on. RTX 3090s at 220 W; each model's newest bench card. No bar where a card has no read.</text>
+{"".join(grid)}{"".join(out)}<text x="56" y="{H - 22}" font-size="18" fill="#9aa4bf">Decode at 4K / 130K / 262K; prefill at 10K / 100K / 262K (Qwen4: 32K / none / 262K). Thinking on, 220 W.</text>
 </g>
 </svg>
 '''
