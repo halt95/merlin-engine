@@ -3086,13 +3086,14 @@
    },
    "evidence": [
     "The Swift1.5 public release documents MTP K=3 and the 924,993-token pool; its serve/serve.sh supplies recalibrated scales.",
+    "Measured 2026-12-07 on 4 x RTX 3090 (225 W, full P2P, pure BF16 draft head; models/swift1.5/benchmarks/2026-12-07/BENCH-CARD.md): decode 176.2 / 192.5 / 199.9 tok/s at 4K / 131K / exact-262K (thinking on; 155.7 tok/s exact-262K thinking off), cold prefill 6620 / 7129 / 6915 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 3 x 262K with 0 preemptions (98.79% peak KV usage), 8 MP free VRAM 1,007.0 MiB (GPU 0), 0 post-ready runtime JIT hits, calibrated KL gate PASS (-0.0024% ΔPPL vs 3.0.2.4 baseline, 0 flips > 1.00).",
     "Merlin 3.0.0 release bench card (2026-10-20, release wheel, 4 x RTX 3090 at 220 W, full P2P; models/swift1.5/benchmarks/2026-10-20): decode 177 / 180 / 177 tok/s at 4K / 131K / 262K (thinking on), 3 x 262K and 6 x 131K resident with 0 preemptions, 8 agents 643 tok/s, GSM8K-200 197/200, pool 924,993; its needle panel (262K 23/23, 131K 10/10) is from the pre-release build.",
     "Supporting: the Merlin 3.0.0 pre-release bench run (2026-10-17, 4 x RTX 3090 at 220 W, full P2P): Swift 1.5 row GSM8K 198/200, needle 262K 23/23 and 131K 10/10, pool 924,993; its WARN flags were measurement artefacts."
    ],
    "notes": [
     "Recipe launcher models/swift1.5/serve.sh is a shim for tools/merlin/launch.py --profile fn-swift1.5-quad-3090 (regenerate with preflight.py --emit launcher).",
     "FGPC is on (since 3.0.2.1; `-- --no-enable-mamba-shared-prefix-checkpoint` turns it off). The 8 MP cap, TP2xPP2+EP partition 25,23, 4.1e9-byte KV pin and target pool 924,993 are inherited from Flash-Next.",
-    "Four-card draft head on (VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1, VLLM_MERLIN_DRAFT_HEAD_KERNEL=1), carried from fn-quad-3090, where it was measured with the same tokens, unchanged draft acceptance and the same pool (924,993). Export either word =0 to turn it off; SPEC=dflash2 and SPEC=none drop both. Not yet run on this checkpoint: its box row checks tokens against the row without the words.",
+    "Deterministic BF16 draft-head kernel on (VLLM_MERLIN_DRAFT_HEAD_KERNEL=1; four-card draft-head split off), plus AUTO_TOPO=1 and MERLIN_PREFILL_JIT_WARMUP=1, carried from fn-quad-3090 (pure-BF16 winner). Export VLLM_MERLIN_DRAFT_HEAD_KERNEL=0 or VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1 to override; SPEC=dflash2 and SPEC=none drop both.",
     "Restore points every 16,384 tokens (serve.prefix_cache_retention_interval, launcher word --prefix-cache-retention-interval 16384), carried from fn-quad-3090 (FNK45: identity SAME, 0.00 % pool loss, edited-turn TTFT at ~125K 18.67 s -> 2.09 s). Not yet run on this checkpoint. A BLOCK_SIZE that does not divide 16,384 drops the word with a note.",
     "KV fp8_e4m3 by default; the bf16 variant (--kv bf16, 3 seats, pool ~486,838 tokens = 1 x 262K / 3 x 131K) is fn-quad-3090's estimate, carried over. It skips the FP8 KV scale sidecar and has no DFlash2 geometry; untested on this checkpoint.",
     "Full-vocabulary MTP head, K=3 (DRAFT_HEAD=bf16|int8|int4 sets its precision; default bf16). There is no reduced draft vocabulary; the launcher refuses REDUCED_DRAFT_VOCAB.",
@@ -3101,8 +3102,9 @@
    ],
    "acceptance": "Tested on the reference host: the generated launcher qualified on 2026-10-16 on the 4x RTX 3090 reference host (boot, pool, prefix-cache/MTP, 8 MP vision, GSM8K-20) and passed the Merlin 3.0.0 release bench card (2026-10-20), after the pre-release bench run (2026-10-17).",
    "env": {
-    "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD": "1",
-    "VLLM_MERLIN_DRAFT_HEAD_KERNEL": "1"
+    "VLLM_MERLIN_DRAFT_HEAD_KERNEL": "1",
+    "AUTO_TOPO": "1",
+    "MERLIN_PREFILL_JIT_WARMUP": "1"
    },
    "checkpoint": "swift1.5",
    "recipe_launcher": "models/swift1.5/serve.sh"
@@ -3346,13 +3348,14 @@
    },
    "evidence": [
     "The Huihui recipe launcher supplies dense-recalibrated scales, distinct aliases and EDITED_TENSORS.txt validation.",
+    "Measured 2026-12-07 on 4 x RTX 3090 (225 W, full P2P, pure BF16 draft head; models/swift1.5-huihui/benchmarks/2026-12-07/BENCH-CARD.md): decode 182.8 / 195.4 / 199.7 tok/s at 4K / 131K / exact-262K (thinking on; 139.7 tok/s exact-262K thinking off), cold prefill 6723 / 7182 / 6925 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 3 x 262K with 0 preemptions (99.19% peak KV usage), 8 MP free VRAM 1,007.0 MiB (GPU 0), 0 post-ready runtime JIT hits, 7/7 KL gate PASS (-0.00008% ΔPPL vs 3.0.2.4 baseline, 0 flips).",
     "Merlin 3.0.0 release bench card (2026-10-20, release wheel, 4 x RTX 3090 at 220 W, full P2P; models/swift1.5-huihui/benchmarks/2026-10-20): decode 187 / 188 / 189 tok/s at 4K / 131K / 262K (thinking on), 3 x 262K and 6 x 131K resident with 0 preemptions, GSM8K-200 198/200, pool 924,993; its needle panel is from the pre-release build, and its 8 agents were re-run on the released install (2026-10-21, 660 tok/s).",
     "Supporting: the Merlin 3.0.0 pre-release bench run (2026-10-17, 4 x RTX 3090 at 220 W, full P2P) finished without a failure."
    ],
    "notes": [
     "Recipe launcher models/swift1.5-huihui/serve.sh is a shim for tools/merlin/launch.py --profile fn-swift1.5-huihui-quad-3090 (regenerate with preflight.py --emit launcher).",
     "FGPC is on (since 3.0.2.1; `-- --no-enable-mamba-shared-prefix-checkpoint` turns it off). The 8 MP cap, TP2xPP2+EP partition 25,23, 4.1e9-byte KV pin and target pool 924,993 are inherited from Flash-Next.",
-    "Four-card draft head on (VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1, VLLM_MERLIN_DRAFT_HEAD_KERNEL=1), carried from fn-quad-3090, where it was measured with the same tokens, unchanged draft acceptance and the same pool (924,993). Export either word =0 to turn it off; SPEC=dflash2 and SPEC=none drop both. Not yet run on this checkpoint: its box row checks tokens against the row without the words.",
+    "Deterministic BF16 draft-head kernel on (VLLM_MERLIN_DRAFT_HEAD_KERNEL=1; four-card draft-head split off), plus AUTO_TOPO=1 and MERLIN_PREFILL_JIT_WARMUP=1, carried from fn-quad-3090 (pure-BF16 winner). Export VLLM_MERLIN_DRAFT_HEAD_KERNEL=0 or VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1 to override; SPEC=dflash2 and SPEC=none drop both.",
     "Restore points every 16,384 tokens (serve.prefix_cache_retention_interval, launcher word --prefix-cache-retention-interval 16384), carried from fn-quad-3090 (FNK45: identity SAME, 0.00 % pool loss, edited-turn TTFT at ~125K 18.67 s -> 2.09 s). Not yet run on this checkpoint. A BLOCK_SIZE that does not divide 16,384 drops the word with a note.",
     "KV fp8_e4m3 by default; the bf16 variant (--kv bf16, 3 seats, pool ~486,838 tokens = 1 x 262K / 3 x 131K) is fn-quad-3090's estimate, carried over. It skips the FP8 KV scale sidecar and has no DFlash2 geometry; untested on this checkpoint.",
     "Full-vocabulary MTP head, K=3 (DRAFT_HEAD=bf16|int8|int4 sets its precision; default bf16). There is no reduced draft vocabulary; the launcher refuses REDUCED_DRAFT_VOCAB.",
@@ -3361,8 +3364,9 @@
    ],
    "acceptance": "Tested on the reference host: the generated launcher qualified on 2026-10-16 on the 4x RTX 3090 reference host (boot, pool, prefix-cache/MTP, 8 MP vision, GSM8K-20) and passed the Merlin 3.0.0 release bench card (2026-10-20).",
    "env": {
-    "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD": "1",
-    "VLLM_MERLIN_DRAFT_HEAD_KERNEL": "1"
+    "VLLM_MERLIN_DRAFT_HEAD_KERNEL": "1",
+    "AUTO_TOPO": "1",
+    "MERLIN_PREFILL_JIT_WARMUP": "1"
    },
    "checkpoint": "swift1.5-huihui",
    "recipe_launcher": "models/swift1.5-huihui/serve.sh"
@@ -4816,7 +4820,7 @@
   {
    "id": "fn-swift1.5-quad-20g-sm86",
    "title": "swift1.5: 4 x 20 GB sm_86 (RTX 3080 20GB, RTX A4500), TP2xPP2+EP, fp8 KV, 1 x 262K pin, static cold-expert offload",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -4825,7 +4829,13 @@
     ],
     "cards": 4,
     "vram_gib": 20,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "RTX 3080$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -4899,9 +4909,10 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "The fn-quad-20g-sm86 layout and pin; swift1.5 has the same weights shape. Estimate (untested row): KV pin 1,200,000,000 B per card (sized as 1 x 262K = 2 x 131K = 4 x 65K = 8 x 32K by token count, where the engine replay admits 1 x 262K and 1 x 131K because a 131K request needs 39 blocks with its lookahead block). The 265,888-token pool (72 blocks, 1.01 x 262K) was measured on the Flash-Next checkpoint in the 20 GB emulation on 4 x RTX 3090 (2026-11-06); nothing was booted on this checkpoint at 20 GB.",
+    "estimate": false,
+    "basis": "Measured 2026-12-07 on 4 x RTX 3080 20 GB (225 W, partition 25,23, cold layers 11,12,19,20,36,37, --kv-cache-memory 1200000000 per rank): engine pool 265,888 tokens (72 blocks, 1.01x at 262K; 637.0 MiB min free VRAM post-8 MP on GPU 0).",
     "pin_gib": 1.12,
+    "kv_blocks": 72,
     "pool_tokens": 265888,
     "fit_262k": 1,
     "fit_131k": 1,
@@ -4911,10 +4922,10 @@
     ]
    },
    "evidence": [
-    "None: swift1.5 has not run on 20 GB cards or in the 20 GB emulation. The vanilla row fn-quad-20g-sm86's fit, speed, identity and host-RAM figures were measured on the Flash-Next checkpoint in a 20 GB emulation on 4 x RTX 3090 (2026-11-06, re-measured 2026-11-07); see that row. They are not measurements of this checkpoint."
+    "Measured 2026-12-07 on 4 x RTX 3080 20 GB (P2P on, 225 W, cold layers 11,12,19,20,36,37, MERLIN_COLD_STAGE=1, MERLIN_COLD_EXPERTS_ADAPTIVE=1, NCCL 2ch/1MiB, VLLM_MERLIN_PP_DECODE_BALANCE=1, MERLIN_PREFILL_JIT_WARMUP=1, pure BF16 draft head; models/swift1.5/benchmarks/2026-12-07/BENCH-CARD.md): pool 265,888 tokens (72 blocks, 1.01x 262K), decode 155.7 / 149.1 / 149.6 tok/s at 4K / 131K / exact-262K (thinking on; 117.0 tok/s exact-262K thinking off), cold prefill 4787 / 5268 / 5068 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 8 MP free VRAM 637.0 MiB (GPU 0), 0 post-ready runtime JIT hits, +51.8% c=8 MTP throughput vs 3.0.2.4 baseline, 7/7 KL gate PASS (-0.00365% ΔPPL, 0 flips)."
    ],
    "notes": [
-    "swift1.5 on the fn-quad-20g-sm86 layout: same pin, KV dtype, concurrency, engine env and cold-expert set; its own scales and served names. Untested / community-validated: nothing was booted on this checkpoint at 20 GB.",
+    "swift1.5 on the fn-quad-20g-sm86 layout: same pin, KV dtype, concurrency, engine env and cold-expert set (layers 11,12,19,20,36,37); its own scales and served names.",
     "Matches RTX 3080 20GB, RTX A4500 (sm_86). The fn-quad-3090 layout (TP2xPP2+EP, partition 25/23, seqs 8, chunk 1024, the same capture sizes) with the KV pin cut to 1 x 262K; no KV variant, DFlash2 geometry or swarm cap, since none fits beside that pool on these cards.",
     "Static cold-expert offload, on by default from the row's env: for MoE layers 11, 12, 19, 20 (PP0) and 37 (PP1) the hottest half of each rank's experts stay on the GPU and the full master moves to pinned host RAM, read through UVA (placement only: output identical). Profile tools/merlin/profiles/expert_hot/flash-next-quad-20g.json, bound to config.json sha256 64f990cd...: the published Flash-Next, Swift1.5 and Swift1.5-Huihui checkpoints have the same config.json, so the engine's checkpoint check passes on swift1.5. Which experts are hottest was measured on Flash-Next. MERLIN_COLD_EXPERTS=0 (or blank) turns it off (the 20 GB fit was measured, on Flash-Next, with it on only); MERLIN_COLD_EXPERTS=<profile.json> replaces it.",
     "Engine env from the row (a non-blank value in your environment overrides each): VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64 and VLLM_E2_QSA_LOGITS_GRANULE_MB=64 (the other rows use 256), NCCL_BUFFSIZE=524288, NCCL_MAX_NCHANNELS=1, PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
@@ -4926,12 +4937,16 @@
    "env": {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
     "VLLM_E2_QSA_LOGITS_GRANULE_MB": "64",
-    "NCCL_BUFFSIZE": "524288",
-    "NCCL_MAX_NCHANNELS": "1",
+    "NCCL_BUFFSIZE": "1048576",
+    "NCCL_MAX_NCHANNELS": "2",
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "MERLIN_COLD_EXPERTS": "tools/merlin/profiles/expert_hot/flash-next-quad-20g.json",
-    "MERLIN_COLD_EXPERTS_LAYERS": "11,12,19,20,37",
-    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.5"
+    "MERLIN_COLD_EXPERTS_LAYERS": "11,12,19,20,36,37",
+    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.5",
+    "MERLIN_COLD_STAGE": "1",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE": "1",
+    "MERLIN_PREFILL_JIT_WARMUP": "1",
+    "VLLM_MERLIN_PP_DECODE_BALANCE": "1"
    },
    "checkpoint": "swift1.5"
   },
@@ -6123,7 +6138,7 @@
   {
    "id": "fn-swift1.5-huihui-quad-20g-sm86",
    "title": "swift1.5-huihui: 4 x 20 GB sm_86 (RTX 3080 20GB, RTX A4500), TP2xPP2+EP, fp8 KV, 1 x 262K pin, static cold-expert offload",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -6132,7 +6147,13 @@
     ],
     "cards": 4,
     "vram_gib": 20,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "RTX 3080$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -6206,9 +6227,10 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "The fn-quad-20g-sm86 layout and pin; swift1.5-huihui has the same weights shape. Estimate (untested row): KV pin 1,200,000,000 B per card (sized as 1 x 262K = 2 x 131K = 4 x 65K = 8 x 32K by token count, where the engine replay admits 1 x 262K and 1 x 131K because a 131K request needs 39 blocks with its lookahead block). The 265,888-token pool (72 blocks, 1.01 x 262K) was measured on the Flash-Next checkpoint in the 20 GB emulation on 4 x RTX 3090 (2026-11-06); nothing was booted on this checkpoint at 20 GB.",
+    "estimate": false,
+    "basis": "Measured 2026-12-07 on 4 x RTX 3080 20 GB (225 W, partition 25,23, cold layers 11,12,19,20,36,37, --kv-cache-memory 1200000000 per rank): engine pool 265,888 tokens (72 blocks, 1.01x at 262K; 637.0 MiB min free VRAM post-8 MP on GPU 0).",
     "pin_gib": 1.12,
+    "kv_blocks": 72,
     "pool_tokens": 265888,
     "fit_262k": 1,
     "fit_131k": 1,
@@ -6218,10 +6240,10 @@
     ]
    },
    "evidence": [
-    "None: swift1.5-huihui has not run on 20 GB cards or in the 20 GB emulation. The vanilla row fn-quad-20g-sm86's fit, speed, identity and host-RAM figures were measured on the Flash-Next checkpoint in a 20 GB emulation on 4 x RTX 3090 (2026-11-06, re-measured 2026-11-07); see that row. They are not measurements of this checkpoint."
+    "Measured 2026-12-07 on 4 x RTX 3080 20 GB (P2P on, 225 W, cold layers 11,12,19,20,36,37, MERLIN_COLD_STAGE=1, MERLIN_COLD_EXPERTS_ADAPTIVE=1, NCCL 2ch/1MiB, VLLM_MERLIN_PP_DECODE_BALANCE=1, MERLIN_PREFILL_JIT_WARMUP=1, pure BF16 draft head; models/swift1.5-huihui/benchmarks/2026-12-07/BENCH-CARD.md): pool 265,888 tokens (72 blocks, 1.01x 262K), decode 157.7 / 164.9 / 159.9 tok/s at 4K / 131K / exact-262K (thinking on; 113.4 tok/s exact-262K thinking off), cold prefill 4889 / 5377 / 5329 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 8 MP free VRAM 637.0 MiB (GPU 0), 0 post-ready runtime JIT hits, +50.0% c=8 MTP throughput vs 3.0.2.4 baseline, 7/7 KL gate PASS (+0.01911% ΔPPL, 0 flips)."
    ],
    "notes": [
-    "swift1.5-huihui on the fn-quad-20g-sm86 layout: same pin, KV dtype, concurrency, engine env and cold-expert set; its own scales and served names. Untested / community-validated: nothing was booted on this checkpoint at 20 GB.",
+    "swift1.5-huihui on the fn-quad-20g-sm86 layout: same pin, KV dtype, concurrency, engine env and cold-expert set (layers 11,12,19,20,36,37); its own scales and served names.",
     "Matches RTX 3080 20GB, RTX A4500 (sm_86). The fn-quad-3090 layout (TP2xPP2+EP, partition 25/23, seqs 8, chunk 1024, the same capture sizes) with the KV pin cut to 1 x 262K; no KV variant, DFlash2 geometry or swarm cap, since none fits beside that pool on these cards.",
     "Static cold-expert offload, on by default from the row's env: for MoE layers 11, 12, 19, 20 (PP0) and 37 (PP1) the hottest half of each rank's experts stay on the GPU and the full master moves to pinned host RAM, read through UVA (placement only: output identical). Profile tools/merlin/profiles/expert_hot/flash-next-quad-20g.json, bound to config.json sha256 64f990cd...: the published Flash-Next, Swift1.5 and Swift1.5-Huihui checkpoints have the same config.json, so the engine's checkpoint check passes on swift1.5-huihui. Which experts are hottest was measured on Flash-Next. MERLIN_COLD_EXPERTS=0 (or blank) turns it off (the 20 GB fit was measured, on Flash-Next, with it on only); MERLIN_COLD_EXPERTS=<profile.json> replaces it.",
     "Engine env from the row (a non-blank value in your environment overrides each): VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64 and VLLM_E2_QSA_LOGITS_GRANULE_MB=64 (the other rows use 256), NCCL_BUFFSIZE=524288, NCCL_MAX_NCHANNELS=1, PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
@@ -6233,12 +6255,16 @@
    "env": {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
     "VLLM_E2_QSA_LOGITS_GRANULE_MB": "64",
-    "NCCL_BUFFSIZE": "524288",
-    "NCCL_MAX_NCHANNELS": "1",
+    "NCCL_BUFFSIZE": "1048576",
+    "NCCL_MAX_NCHANNELS": "2",
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "MERLIN_COLD_EXPERTS": "tools/merlin/profiles/expert_hot/flash-next-quad-20g.json",
-    "MERLIN_COLD_EXPERTS_LAYERS": "11,12,19,20,37",
-    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.5"
+    "MERLIN_COLD_EXPERTS_LAYERS": "11,12,19,20,36,37",
+    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.5",
+    "MERLIN_COLD_STAGE": "1",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE": "1",
+    "MERLIN_PREFILL_JIT_WARMUP": "1",
+    "VLLM_MERLIN_PP_DECODE_BALANCE": "1"
    },
    "checkpoint": "swift1.5-huihui"
   },
