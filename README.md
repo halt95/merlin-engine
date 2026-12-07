@@ -97,9 +97,7 @@ Every option: [How to serve](docs/how-to-serve.md) · [CHANGELOG](docs/CHANGELOG
 
 ## Performance
 
-<img src="docs/images/decode.svg" alt="Single-stream decode at 4K, 130K and 262K context, every model" width="100%">
-
-<img src="docs/images/prefill.svg" alt="Cold prefill at 32K, 130K and 262K context, every model" width="100%">
+<img src="docs/images/performance.svg" alt="Single-stream decode and cold prefill speed from 4K to 262K context, every model" width="100%">
 
 **Bench cards:** [3.0.2.5](benchmarks/2026-12-06/README.md) · [3.0.2.4](benchmarks/2026-12-04/README.md) · [3.0.2.3](benchmarks/2026-11-27/README.md) · [3.0.2.2](benchmarks/2026-11-21/README.md) · [3.0.2.1](benchmarks/2026-11-12/README.md)
 

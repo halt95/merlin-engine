@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Writes docs/images/performance.svg (the README speed chart): one image, one set of row labels, two panels.
+Left panel = single-stream decode (tok/s) at 4K / ~130K / 262K; right panel = cold prefill (tok/s) at 32K / ~130K / 262K.
+Each panel has its own scale. A missing measurement is simply no bar.
+
+    python benchmarks/2026-12-06/charts/gen_performance_svg.py [repo root]
+
+Source: each model's newest bench card. Qwen4-35B-A3B (3.0.2.5 card) comes from POINTS in build_data.py: decode 4K / 130K / 262K,
+prefill = section 4 cold 32K and the cold 262K read (261,888 tokens / 35.13 s, two cards; 18.23 s, four cards). Its ladder TTFT at
+130K is a warm-prefix send, so the cold ~130K prefill is not measured: no bar. Older models: the cards named below; prefill at 32K and
+~130K = prompt tokens / TTFT of the single-stream ladder row, 262K = the card's cold-prefill row."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from build_data import POINTS  # noqa: E402
+
+ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[3]
+OUT = ROOT / "docs/images/performance.svg"
+W = 1280
+COLS = ["#3f4fa8", "#6f7fe8", "#b9a4ff"]
+DX0, DX1, DMAX, DTICKS = 392.0, 750.0, 400.0, [0, 100, 200, 300, 400]            # decode panel
+PX0, PX1, PMAX, PTICKS = 880.0, 1150.0, 16000.0, [0, 4000, 8000, 12000, 16000]  # prefill panel
+ROW, BAR, GAP = 96, 20, 5
+
+
+def q4(did):
+    d, p = POINTS[did]["decode_tok_s"], POINTS[did]["prefill_tok_s"]
+    return [d[4096][0], d[131072][0], d[262144][0]], [p[32382][0], None, p[261888][0]]
+
+
+Q2D, Q2P = q4("qwen4-2x")
+Q4D, Q4P = q4("qwen4-quad")
+# groups of rows: (name, gpus, decode [4K, ~130K, 262K], prefill [32K, ~130K, 262K]); a number = tok/s, (tokens, TTFT s) = tokens / TTFT
+GROUPS = [
+    [("Qwen4-35B-A3B", "2", Q2D, Q2P), ("Qwen4-35B-A3B", "4", Q4D, Q4P)],
+    [("Flash-Next", "4", [178, 196, 204], [None, (130386, 18.48), 6818]),                       # 3.0.2.3 card
+     ("Swift1.5", "4", [180, 185, 182], [(32566, 4.66), (130386, 18.75), 6793]),                # 3.0.2.1 card
+     ("Swift1.5-Huihui", "4", [178, 190, 203], [(32566, 4.59), (130386, 18.51), 6893])],        # 3.0.2.1 card
+    [("Qwen3.8-27B", "1", [131, 102, 75], [(32566, 28.57), (130386, 159.68), 587]),             # 3.0.2.1 card
+     ("Qwen3.8-27B", "2", [248, 197, 160], [None, (130386, 84.30), 1117]),                      # 3.0.2.1 card
+     ("Qwen3.8-27B", "4", [315, 296, 267], [None, (130386, 46.19), 2118]),                      # 3.0.2.2 card
+     ("ThinkingCap", "2", [244, 179, 163], [(32566, 15.09), (130386, 84.61), 1116]),            # 3.0.2.1 card
+     ("ThinkingCap", "4", [287, 277, 274], [(32566, 8.78), (130386, 46.35), 2118])],            # 3.0.2.2 card
+    [("Nemotron 3.5 Super VL", "4", [105, 102, 101], [(34147, 6.30), (136625, 27.88), 4193])],  # 3.0.2.1 card
+    [("Ornith 1.5", "4", [152, 106, 106], [(32566, 5.36), (130386, 36.16), 2302])],             # 3.0.2.2 card
+    [("Hy4 Flash", "4", [112, 103, 109], [None, (130175, 75.52), 1478])],                       # 3.0.2.3 card
+    [("Inkling 2 Mini", "1", [198, 144, None], [None, (136515, 81.72), None]),                  # 3.0.2.3 cards
+     ("Inkling 2 Mini", "2", [294, 205, 137], [None, (136515, 40.21), 2442]),
+     ("Inkling 2 Mini", "4", [367, 283, 193], [None, (136515, 27.33), 3599])],
+]
+
+
+def val(v):
+    return None if v is None else (float(v) if not isinstance(v, tuple) else v[0] / v[1])
+
+
+def fmt(v):
+    return f"{int(v + 0.5):,}"
+
+
+def bar(x0, sc, y, v, k):
+    e = x0 + v * sc
+    f, w = (21, 700) if k == 2 else (19, 500)
+    c = "#ffffff" if k == 2 else "#9aa4bf"
+    return (f'<path d="M{x0:.1f},{y:.1f} H{e - 5:.1f} Q{e:.1f},{y:.1f} {e:.1f},{y + 5:.1f} V{y + 15:.1f} Q{e:.1f},{y + 20:.1f} '
+            f'{e - 5:.1f},{y + 20:.1f} H{x0:.1f} Z" fill="{COLS[k]}"/>\n'
+            f'<text x="{e + 10:.1f}" y="{y + 17:.1f}" font-size="{f}" font-weight="{w}" fill="{c}">{fmt(v)}</text>\n')
+
+
+Y0 = 214.0
+out, tops = [], []
+y = Y0
+for gi, g in enumerate(GROUPS):
+    if gi:
+        y += 18
+        out.append(f'<line x1="56" y1="{y - 22:.0f}" x2="1224" y2="{y - 22:.0f}" stroke="#ffffff" stroke-opacity="0.08"/>\n')
+    for name, gpus, dec, pre in g:
+        out.append(f'<text x="56" y="{y + 43:.0f}" font-size="21" font-weight="600" fill="#eef1fb">{name}'
+                   f'<tspan font-weight="400" fill="#7f88a6" dx="7">{gpus}× 3090</tspan></text>\n')
+        for k, v in enumerate(dec):
+            if v is not None:
+                out.append(bar(DX0, (DX1 - DX0) / DMAX, y + (BAR + GAP) * k, float(v), k))
+        for k, v in enumerate(pre):
+            if v is not None:
+                out.append(bar(PX0, (PX1 - PX0) / PMAX, y + (BAR + GAP) * k, val(v), k))
+        tops.append(y)
+        y += ROW
+gb = tops[-1] + 70 + 14          # bottom of the grid
+H = int(gb + 96)
+
+grid = []
+for x0, x1, vmax, ticks in ((DX0, DX1, DMAX, DTICKS), (PX0, PX1, PMAX, PTICKS)):
+    for t in ticks:
+        x = x0 + t * (x1 - x0) / vmax
+        grid.append(f'<line x1="{x:.1f}" y1="{Y0 - 14:.0f}" x2="{x:.1f}" y2="{gb:.0f}" stroke="#ffffff" stroke-opacity="{0.16 if t == 0 else 0.06}"/>\n'
+                    f'<text x="{x:.1f}" y="{gb + 26:.0f}" font-size="18" fill="#7f88a6" text-anchor="middle">{t:,}</text>\n')
+
+legend, lx = [], 56
+for col, lab in zip(COLS, ["Short prompt (4K decode, 32K prefill)", "130K prompt", "262K context (261,888 + 128)"]):
+    legend.append(f'<rect x="{lx}" y="134" width="20" height="20" rx="5" fill="{col}"/>\n'
+                  f'<text x="{lx + 30}" y="151" font-size="20" fill="#c9d1e6">{lab}</text>\n')
+    lx += 30 + int(len(lab) * 9.4) + 40
+
+desc = ("Decode tok/s at 4K, 130K and 262K, then cold prefill tok/s at 32K, 130K and 262K, per model and GPU count; no figure where a card has no read. "
+        + "; ".join(f"{n} {g}× 3090: decode " + ", ".join("no figure" if v is None else fmt(val(v)) for v in d)
+                    + "; prefill " + ", ".join("no figure" if v is None else fmt(val(v)) for v in p) for grp in GROUPS for n, g, d, p in grp) + ".")
+
+svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-labelledby="ttl dsc">
+<title id="ttl">Decode and cold prefill speed from 4K to the full 262K context</title>
+<desc id="dsc">{desc}</desc>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0a0f24"/><stop offset="0.55" stop-color="#121638"/><stop offset="1" stop-color="#1d1145"/></linearGradient>
+<radialGradient id="glow" cx="0.9" cy="0.05" r="0.5"><stop offset="0" stop-color="#5b6cff" stop-opacity="0.22"/><stop offset="1" stop-color="#5b6cff" stop-opacity="0"/></radialGradient>
+<clipPath id="card"><rect width="{W}" height="{H}" rx="18"/></clipPath>
+</defs>
+<style>text{{font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif;font-variant-numeric:tabular-nums}}</style>
+<g clip-path="url(#card)">
+<rect width="{W}" height="{H}" fill="url(#bg)"/>
+<rect width="{W}" height="{H}" fill="url(#glow)"/>
+<text x="56" y="76" font-size="36" font-weight="700" fill="#ffffff">Decode and cold prefill speed, 4K to 262K context</text>
+{"".join(legend)}<text x="{DX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Decode, one stream (tok/s)</text>
+<text x="{PX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Cold prefill (tok/s)</text>
+{"".join(grid)}{"".join(out)}<text x="56" y="{H - 22}" font-size="18" fill="#9aa4bf">Thinking on. RTX 3090s at 220 W; each model's newest bench card. No bar where a card has no read.</text>
+</g>
+</svg>
+'''
+OUT.write_bytes(svg.encode("utf-8"))
+print("ok, height", H)

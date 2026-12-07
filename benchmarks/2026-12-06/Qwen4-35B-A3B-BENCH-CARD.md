@@ -52,7 +52,7 @@ Needle at depth 0.5, cold cache; prefill = prompt tokens / first-token time.
 
 | layout | prompt tokens | found | first token s | 3.0.2.4 (MTP) first token s | prefill tok/s |
 |---|---|---|---|---|---|
-| 2 × RTX 3090 | 262K | yes ×2 | 36 | 40.7 | 7,246 |
+| 2 × RTX 3090 | 262K | yes ×2 | 35.1 | 40.7 | 7,455 |
 | 2 × RTX 3090 | 1M | yes | 196 to 201 | 219.2 | 5,209 to 5,342 |
 | 4 × RTX 3090 | 262K | — | 18.2 | — | 14,366 |
 | 4 × RTX 3090 | 1M | yes ×2 | 104 | 117.5 | 10,067 |
