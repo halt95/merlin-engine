@@ -543,6 +543,31 @@ def _ple_conv_writeback_kernel(
         )
 
 
+# Disable alignment specialization on sliced metadata pointers (mixed-batch
+# prefill+decode) and stride specialization on state_idx_stride so neither
+# triggers runtime Triton JIT recompiles.
+_PLE_CONV_NO_ALIGN = (
+    "state_idx_ptr",
+    "qsl_ptr",
+    "num_acc_ptr",
+    "has_init_ptr",
+    "token_idx_ptr",
+)
+for _kernel_name in ("_ple_conv_kernel", "_ple_conv_writeback_kernel"):
+    _kernel = globals()[_kernel_name]
+    globals()[_kernel_name] = triton.jit(
+        _kernel.fn,
+        do_not_specialize=list(
+            dict.fromkeys([*(_kernel.do_not_specialize or ()), "state_idx_stride"])
+        ),
+        do_not_specialize_on_alignment=list(
+            dict.fromkeys(
+                [*(_kernel.do_not_specialize_on_alignment or ()), *_PLE_CONV_NO_ALIGN]
+            )
+        ),
+    )
+
+
 def ple_conv(
     inputs: torch.Tensor,
     residual: torch.Tensor,

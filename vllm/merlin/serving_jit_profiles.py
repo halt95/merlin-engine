@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Scratch checkpoint export, Nemotron and Inkling vision warmup.
 
 Inkling target sconv/attention and DSpark run in warm_runner."""
@@ -161,6 +160,104 @@ def warm_target_sampling(runner):
         )
 
 
+def warm_ple_short_conv(layer, dtype, warmed_shapes):
+    """Warm PLE dilated short-conv decode/prefill/spec Triton specializations."""
+    import torch
+
+    from vllm.model_executor.layers.mamba.mamba_utils import (
+        is_conv_state_dim_first,
+    )
+    from vllm.models.qwen4_exp.common.ops.ple import ple_conv
+
+    conv_state = _scratch(layer.kv_cache[0])
+    if not is_conv_state_dim_first():
+        conv_state = conv_state.transpose(-1, -2)
+    conv_weights = layer.conv1d.weight.squeeze(1)
+    state_capacity = int(layer.conv_state_len) + int(getattr(layer, "num_spec_tokens", 0))
+    if state_capacity > 0:
+        conv_state = conv_state[..., -state_capacity:]
+
+    channels = conv_weights.shape[0]
+    dilation = int(layer.short_conv_dilation)
+    spec_query_len = int(getattr(layer, "num_spec_tokens", 0)) + 1
+    shape_key = (
+        channels,
+        conv_weights.shape[1],
+        dilation,
+        conv_state.stride(),
+        spec_query_len,
+        dtype,
+    )
+    if shape_key in warmed_shapes:
+        return
+    warmed_shapes.add(shape_key)
+
+    device = conv_state.device
+    max_tokens = max(4, spec_query_len * 2)
+    inputs = torch.zeros((max_tokens, channels), dtype=dtype, device=device)
+    residual = torch.zeros((max_tokens, channels), dtype=dtype, device=device)
+    outer = torch.zeros((max_tokens, channels), dtype=dtype, device=device)
+    state_indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
+    has_init = torch.ones((2,), dtype=torch.bool, device=device)
+    qsl_p = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+    tok_p_i64 = torch.arange(max_tokens, dtype=torch.int64, device=device)
+
+    for tok_map in (None, tok_p_i64[:2]):
+        for init_arg in (None, has_init):
+            for outer_arg in (None, outer[:2]):
+                ple_conv(
+                    inputs=inputs[:2],
+                    residual=residual[:2],
+                    conv_state=conv_state,
+                    conv_weights=conv_weights,
+                    state_indices=state_indices,
+                    outer_residual=outer_arg,
+                    mode="decode",
+                    dilation=dilation,
+                    has_initial_states=init_arg,
+                    token_indices=tok_map,
+                )
+
+    for tok_map in (None, tok_p_i64[:4]):
+        for outer_arg in (None, outer[:4]):
+            ple_conv(
+                inputs=inputs[:4],
+                residual=residual[:4],
+                conv_state=conv_state,
+                conv_weights=conv_weights,
+                state_indices=state_indices,
+                outer_residual=outer_arg,
+                mode="prefill",
+                dilation=dilation,
+                query_start_loc=qsl_p,
+                has_initial_states=has_init,
+                token_indices=tok_map,
+            )
+
+    if spec_query_len > 1:
+        qsl_s = torch.tensor(
+            [0, spec_query_len, 2 * spec_query_len], dtype=torch.int32, device=device
+        )
+        num_acc = torch.ones((2,), dtype=torch.int32, device=device)
+        tok_s = tok_p_i64[: 2 * spec_query_len]
+        for tok_map in (None, tok_s):
+            for outer_arg in (None, outer[: 2 * spec_query_len]):
+                ple_conv(
+                    inputs=inputs[: 2 * spec_query_len],
+                    residual=residual[: 2 * spec_query_len],
+                    conv_state=conv_state,
+                    conv_weights=conv_weights,
+                    state_indices=state_indices,
+                    outer_residual=outer_arg,
+                    mode="spec",
+                    dilation=dilation,
+                    query_start_loc=qsl_s,
+                    num_accepted_tokens=num_acc,
+                    spec_query_len=spec_query_len,
+                    token_indices=tok_map,
+                )
+
+
 def warm_profiles(runner):
     import torch
 
@@ -173,9 +270,20 @@ def warm_profiles(runner):
     # Only the Inkling lane imports its vision encoder; other lanes skip it.
     inkling_vision = sys.modules.get("vllm.models.inkling2.nvidia.vision")
     inkling_encoder = getattr(inkling_vision, "Inkling2VisionEncoder", None)
+    ple_warmed = set()
     with torch.inference_mode():
         warm_target_sampling(runner)
         for layer in iter_layers(runner):
+            if (
+                hasattr(layer, "short_conv_dilation")
+                and hasattr(layer, "conv1d")
+                and isinstance(getattr(layer, "kv_cache", None), tuple)
+                and layer.kv_cache
+                and layer.kv_cache[0].numel() > 0
+            ):
+                warm_ple_short_conv(
+                    layer, runner.vllm_config.model_config.dtype, ple_warmed
+                )
             if isinstance(layer, MambaMixer2) or (
                 isinstance(layer, QwenGatedDeltaNetAttention)
                 and layer._exports_checkpoints
