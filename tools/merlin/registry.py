@@ -419,6 +419,20 @@ ROW_HY4_CAPACITY = ("MERLIN_HY4_INDEXPAGE", "MERLIN_HY4_PREFILL_WORKSPACE")
 # The Inkling speed word an inkling2-mini row may default on (3.0.2.3): a 0/1 engine knob, a caller's export
 # wins (NAME=0 = off). inkling2_lane applies it only where it acts (P2P on, TP2/TP4).
 ROW_INK_SPEED = ("MERLIN_INKLING2_PCIE_IPC_AR",)
+# Flash-Next row 0/1 speed switches (serving JIT, PP decode balance, topology, cold-expert staging, Qwen4Exp MTP/argmax).
+ROW_FN_SPEED = (
+    "MERLIN_PREFILL_JIT_WARMUP",
+    "VLLM_MERLIN_PP_DECODE_BALANCE",
+    "AUTO_TOPO",
+    "MERLIN_COLD_STAGE",
+    "MERLIN_COLD_EXPERTS_ADAPTIVE",
+    "VLLM_QWEN4_EXP_MTP_REPLICATED_FC",
+    "MERLIN_QWEN4_EXP_TARGET_ARGMAX",
+)
+ROW_FN_MERLIN_WORDS = ROW_FN_MERLIN_WORDS + tuple(
+    k for k in ROW_FN_SPEED
+    if k.startswith("MERLIN_") and k not in ROW_FN_MERLIN_WORDS
+)
 # The IndexPool scoring-logits cap (MiB) a hy4flash row may carry: a whole number
 # 1..512 (the engine's own default is 512). The launcher default is 64; a caller's export wins over both.
 ROW_HY4_LOGITS_CAP = "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"
@@ -488,6 +502,12 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
             errs.append(f"{pid}: env {ROW_COLD_EXPERTS[0]} must be a path relative to the repo")
         elif not (REPO_ROOT / rel).is_file():
             errs.append(f"{pid}: env {ROW_COLD_EXPERTS[0]} {prof} is not a file in the repo")
+    if reg.get("model") == "flash-next":
+        bad_fn = sorted(k for k in env if k in ROW_FN_SPEED and env[k] not in ("0", "1"))
+        if bad_fn:
+            errs.append(f"{pid}: a flash-next row's speed flags must be \"0\" or \"1\": {', '.join(bad_fn)}")
+        if any(k in env for k in ("MERLIN_COLD_STAGE", "MERLIN_COLD_EXPERTS_ADAPTIVE")) and not prof:
+            errs.append(f"{pid}: env MERLIN_COLD_STAGE / MERLIN_COLD_EXPERTS_ADAPTIVE need {ROW_COLD_EXPERTS[0]}")
     return errs
 
 
