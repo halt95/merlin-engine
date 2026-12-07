@@ -2673,8 +2673,9 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         env.pop("VLLM_E2_PLE_DISK_THREADS", None)
     # One constant 256 MiB QSA prefill-logits block (granule = cap): exact-size per-chunk blocks ratchet the
     # allocator reserve towards the card wall at 262K.
-    env["VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"] = "256"
-    env["VLLM_E2_QSA_LOGITS_GRANULE_MB"] = "256"
+    for k in ("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "VLLM_E2_QSA_LOGITS_GRANULE_MB"):
+        mine = (environ_in.get(k) or "").strip()
+        env[k] = mine or "256"
     if env.get("COUNTERS", "0") == "1":
         env["MERLIN_TOPK_EXACT_COUNTERS_LOG"] = "30"
         # The caller's read interval wins (the reading lags the counter by up to two intervals, so a short run

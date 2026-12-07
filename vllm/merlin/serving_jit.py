@@ -83,6 +83,21 @@ def schedules(token_limit, batch_limit, query_limit):
             if rows not in seen:
                 seen.add(rows)
                 yield rows
+    if query_limit > 1 and batch_limit >= 2:
+        prefill_min = query_limit + 1
+        if query_limit + prefill_min <= token_limit:
+            for p_len in sorted(
+                {prefill_min, min(token_limit - query_limit, max(prefill_min, 64))}
+            ):
+                rows = (query_limit, p_len)
+                if rows not in seen:
+                    seen.add(rows)
+                    yield rows
+                if batch_limit >= 3 and 1 + query_limit + p_len <= token_limit:
+                    rows = (1, query_limit, p_len)
+                    if rows not in seen:
+                        seen.add(rows)
+                        yield rows
 
 
 def shape_dummy(batch, rows, query_limit, context_len, prefill):
