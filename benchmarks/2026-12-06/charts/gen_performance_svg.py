@@ -6,7 +6,7 @@ Each panel has its own scale. A missing measurement is simply no bar.
     python benchmarks/2026-12-06/charts/gen_performance_svg.py [repo root]
 
 Source: the bench cards named below. Qwen4-35B-A3B (3.0.2.5 card) comes from POINTS in build_data.py: decode 4K / 130K / 262K,
-prefill = section 4 cold 32K and cold 262K; no cold ~100K cell, so no bar. Older models: decode = the single-stream ladder rows;
+prefill = section 4 cold 32K, cold 130K and cold 262K. Older models: decode = the single-stream ladder rows;
 prefill = the card's cold-prefill table cells at 10K / 100K / 262K (Inkling: the release-build rows)."""
 import sys
 from pathlib import Path
@@ -25,7 +25,8 @@ ROW, BAR, GAP = 96, 20, 5
 
 def q4(did):
     d, p = POINTS[did]["decode_tok_s"], POINTS[did]["prefill_tok_s"]
-    return [d[4096][0], d[131072][0], d[262144][0]], [p[32382][0], None, p[261888][0]]
+    k130 = min((k for k in p if 100000 < k < 140000), key=lambda k: abs(k - 131072))
+    return [d[4096][0], d[131072][0], d[262144][0]], [p[32382][0], p[k130][0], p[261888][0]]
 
 
 Q2D, Q2P = q4("qwen4-2x")
@@ -101,7 +102,7 @@ for col, lab in zip(COLS, ["Short prompt", "~100-130K prompt", "262K prompt"]):
                   f'<text x="{lx + 30}" y="151" font-size="20" fill="#c9d1e6">{lab}</text>\n')
     lx += 30 + int(len(lab) * 9.4) + 40
 
-desc = ("Decode tok/s at 4K, 130K and 262K, then cold prefill tok/s at 10K, 100K and 262K (Qwen4: 32K, none, 262K), per model and GPU count, from the bench cards. "
+desc = ("Decode tok/s at 4K, 130K and 262K, then cold prefill tok/s at 10K, 100K and 262K (Qwen4: 32K, 130K, 262K), per model and GPU count, from the bench cards. "
         + "; ".join(f"{n} {g}× 3090: decode " + ", ".join("no figure" if v is None else fmt(val(v)) for v in d)
                     + "; prefill " + ", ".join("no figure" if v is None else fmt(val(v)) for v in p) for grp in GROUPS for n, g, d, p in grp) + ".")
 
@@ -120,7 +121,7 @@ svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewB
 <text x="56" y="76" font-size="36" font-weight="700" fill="#ffffff">Decode and cold prefill speed, 4K to 262K context</text>
 {"".join(legend)}<text x="{DX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Decode, one stream (tok/s)</text>
 <text x="{PX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Cold prefill (tok/s)</text>
-{"".join(grid)}{"".join(out)}<text x="56" y="{H - 22}" font-size="18" fill="#9aa4bf">Decode at 4K / 130K / 262K; prefill at 10K / 100K / 262K (Qwen4: 32K / none / 262K). Thinking on, 220 W.</text>
+{"".join(grid)}{"".join(out)}<text x="56" y="{H - 22}" font-size="18" fill="#9aa4bf">Decode at 4K / 130K / 262K; prefill at 10K / 100K / 262K (Qwen4: 32K / 130K / 262K). Thinking on, 220 W.</text>
 </g>
 </svg>
 '''

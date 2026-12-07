@@ -1,16 +1,18 @@
 qwen4-2x	prefill_tok_s	32382	9004	final-confirm run, 2026-12-06 (2x) cold prefill 32K, mean of two runs
+qwen4-2x	prefill_tok_s	129983	7920	chat endpoint, thinking on, natural replies, cold, release build, 2026-12-07 (2x) 129,983 tokens, first token 16.4 s
 qwen4-2x	prefill_tok_s	261888	7455	final 3.0.2.5 head, 2026-12-07 long-context run (2x) 261,888 tokens / ttft 35.13 s, median of two boots
 qwen4-2x	prefill_tok_s	1048304	5300	card section 4: 1M needle, first token 196 to 201 s, 5,209 to 5,342 tok/s; plotted at ~5,300
 qwen4-quad	prefill_tok_s	32382	15040	shipped-default run, 2026-12-06 (4x) cold prefill 32K
+qwen4-quad	prefill_tok_s	129986	14600	chat endpoint, thinking on, natural replies, cold, release build, 2026-12-07 (4x) 129,986 tokens, first token 8.8 to 9.0 s
 qwen4-quad	prefill_tok_s	261888	14366	long-context run, 2026-12-06 (4x) 261,888 tokens / ttft 18.23 s
 qwen4-quad	prefill_tok_s	1048304	10067	card section 4: 1M needle, first token 104 s, 10,067 tok/s
 qwen4-2x	decode_tok_s	4096	274.8	final 3.0.2.5 head, 2026-12-07 (2x) c1 d4k
 qwen4-2x	decode_tok_s	32768	256.8	final 3.0.2.5 head, 2026-12-07 (2x) c1 d32k
 qwen4-2x	decode_tok_s	131072	247.9	final 3.0.2.5 head, 2026-12-07 (2x) c1 d131k
-qwen4-2x	decode_tok_s	262144	251.5	final 3.0.2.5 head, 2026-12-07 long-context run (2x) c1 d261888 median of two boots
+qwen4-2x	decode_tok_s	262144	229	chat endpoint, thinking on, natural replies, cold, release build, 2026-12-07 (2x) 262K decode, median ~229, range 214 to 244
 qwen4-2x	decode_tok_s	1048576	270	card section 1: 1M c1, ~270, range 248 to 284
 qwen4-quad	decode_tok_s	4096	280.5	same-session run, 2026-12-06 (4x) c1 d4k
 qwen4-quad	decode_tok_s	32768	273.6	same-session run, 2026-12-06 (4x) c1 d32k
 qwen4-quad	decode_tok_s	131072	263.8	same-session run, 2026-12-06 (4x) c1 d131k
-qwen4-quad	decode_tok_s	262144	355.2	long-context run, 2026-12-06 (4x) c1 d261888 median of two boots
+qwen4-quad	decode_tok_s	262144	248	chat endpoint, thinking on, natural replies, cold, release build, 2026-12-07 (4x) 262K decode, median ~248, range 231 to 264
 qwen4-quad	decode_tok_s	1048576	272	card section 1: 1M c1, ~272, range 271 to 274

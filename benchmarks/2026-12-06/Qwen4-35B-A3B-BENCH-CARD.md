@@ -11,12 +11,12 @@ Thinking on, 256 tokens out, median with the range.
 | 2 × RTX 3090 | 4K | 274.8 | 173.2 | 212.6 to 282.1 |
 | 2 × RTX 3090 | 32K | 256.8 | 175.0 | 226.7 to 267.3 |
 | 2 × RTX 3090 | 130K | 247.9 | 185.4 | 239.5 to 265.1 |
-| 2 × RTX 3090 | 262K | 251.5 | — | 251.0 to 252.0 |
+| 2 × RTX 3090 | 262K | ~229 | — | 214 to 244 |
 | 2 × RTX 3090 | 1M | ~270 | — | 248 to 284 |
 | 4 × RTX 3090 | 4K | 280.5 | 191.4 | 263.0 to 281.6 |
 | 4 × RTX 3090 | 32K | 273.6 | 185.5 | 255.4 to 299.7 |
 | 4 × RTX 3090 | 130K | 263.8 | 199.0 | 254.9 to 272.3 |
-| 4 × RTX 3090 | 262K | 355.2 | — | 355.1 to 355.2 |
+| 4 × RTX 3090 | 262K | ~248 | — | 231 to 264 |
 | 4 × RTX 3090 | 1M | ~272 | — | 271 to 274 |
 
 ![Qwen4-35B-A3B · Merlin 3.0.2.5, two and four RTX 3090: cold prefill and single-stream decode, 4K to 1M](qwen4-35b-a3b-merlin-3.0.2.5-ctx-pp-tg-itl.png)
@@ -52,8 +52,10 @@ Needle at depth 0.5, cold cache; prefill = prompt tokens / first-token time.
 
 | layout | prompt tokens | found | first token s | 3.0.2.4 re-run first token s | prefill tok/s |
 |---|---|---|---|---|---|
+| 2 × RTX 3090 | 130K | — | 16.4 | — | ~7,920 |
 | 2 × RTX 3090 | 262K | yes ×2 | 35.1 | 40.7 | 7,455 |
 | 2 × RTX 3090 | 1M | yes | 196 to 201 | 219.2 | 5,209 to 5,342 |
+| 4 × RTX 3090 | 130K | — | 8.8 to 9.0 | — | ~14,600 |
 | 4 × RTX 3090 | 262K | — | 18.2 | — | 14,366 |
 | 4 × RTX 3090 | 1M | yes ×2 | 104 | 117.5 | 10,067 |
 
@@ -93,4 +95,4 @@ Real 8 MP images; lowest free room per card (total minus used) over the image wi
 
 Pack: [halt95/Qwen4-35B-A3B-W4A16-Merlin](https://huggingface.co/halt95/Qwen4-35B-A3B-W4A16-Merlin) and the drafter `RadixArk/Qwen4-35B-A3B-Dflash2` ([model README](../../models/qwen4-35b-a3b/README.md)). Earlier card: [3.0.2.4](../2026-12-04/Qwen4-35B-A3B-BENCH-CARD.md).
 
-Sources: measured on the 3.0.2.5 release build at 220 W, 2 × RTX 3090 on 2026-12-07 and 4 × RTX 3090 on 2026-12-06 (cold 32K prefill and GSM8K-100 from the 2026-12-06 runs; 1M and 2 × 262K needles on 2026-12-07). 3.0.2.4 re-run: the 3.0.2.4 build measured the same way.
+Sources: measured on the 3.0.2.5 release build at 220 W, 2 × RTX 3090 on 2026-12-07 and 4 × RTX 3090 on 2026-12-06 (cold 32K prefill and GSM8K-100 from the 2026-12-06 runs; 1M and 2 × 262K needles on 2026-12-07). 262K, 1M and 130K: chat endpoint, natural replies, 2026-12-07. 3.0.2.4 re-run: the 3.0.2.4 build measured the same way.

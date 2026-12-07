@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1942" viewBox="0 0 1280 1942" role="img" aria-labelledby="ttl dsc">
 <title id="ttl">Decode and cold prefill speed from 4K to the full 262K context</title>
-<desc id="dsc">Decode tok/s at 4K, 130K and 262K, then cold prefill tok/s at 10K, 100K and 262K (Qwen4: 32K, none, 262K), per model and GPU count, from the bench cards. Qwen4-35B-A3B 2× 3090: decode 275, 248, 252; prefill 9,004, no figure, 7,455; Qwen4-35B-A3B 4× 3090: decode 281, 264, 355; prefill 15,040, no figure, 14,366; Flash-Next 4× 3090: decode 178, 196, 204; prefill 6,605, 7,013, 6,818; Swift1.5 4× 3090: decode 180, 185, 182; prefill 6,604, 6,964, 6,793; Swift1.5-Huihui 4× 3090: decode 178, 190, 203; prefill 6,720, 7,076, 6,893; Qwen3.8-27B 1× 3090: decode 131, 102, 75; prefill 1,234, 891, 587; Qwen3.8-27B 2× 3090: decode 248, 197, 160; prefill 2,345, 1,687, 1,117; Qwen3.8-27B 4× 3090: decode 316, 296, 267; prefill 3,903, 3,023, 2,118; ThinkingCap 2× 3090: decode 244, 179, 163; prefill 2,332, 1,679, 1,116; ThinkingCap 4× 3090: decode 287, 277, 274; prefill 3,900, 3,025, 2,118; Nemotron 3.5 Super VL 4× 3090: decode 105, 102, 101; prefill 4,874, 5,082, 4,193; Ornith 1.5 4× 3090: decode 152, 106, 106; prefill 6,484, 4,101, 2,302; Hy4 Flash 4× 3090: decode 112, 103, 109; prefill 1,816, 1,749, 1,478; Inkling 2 Mini 1× 3090: decode 198, 144, no figure; prefill 2,866, 1,877, no figure; Inkling 2 Mini 2× 3090: decode 294, 205, 137; prefill 5,484, 3,729, 2,442; Inkling 2 Mini 4× 3090: decode 367, 283, 193; prefill 7,673, 5,426, 3,599.</desc>
+<desc id="dsc">Decode tok/s at 4K, 130K and 262K, then cold prefill tok/s at 10K, 100K and 262K (Qwen4: 32K, 130K, 262K), per model and GPU count, from the bench cards. Qwen4-35B-A3B 2× 3090: decode 275, 248, 229; prefill 9,004, 7,920, 7,455; Qwen4-35B-A3B 4× 3090: decode 281, 264, 248; prefill 15,040, 14,600, 14,366; Flash-Next 4× 3090: decode 178, 196, 204; prefill 6,605, 7,013, 6,818; Swift1.5 4× 3090: decode 180, 185, 182; prefill 6,604, 6,964, 6,793; Swift1.5-Huihui 4× 3090: decode 178, 190, 203; prefill 6,720, 7,076, 6,893; Qwen3.8-27B 1× 3090: decode 131, 102, 75; prefill 1,234, 891, 587; Qwen3.8-27B 2× 3090: decode 248, 197, 160; prefill 2,345, 1,687, 1,117; Qwen3.8-27B 4× 3090: decode 316, 296, 267; prefill 3,903, 3,023, 2,118; ThinkingCap 2× 3090: decode 244, 179, 163; prefill 2,332, 1,679, 1,116; ThinkingCap 4× 3090: decode 287, 277, 274; prefill 3,900, 3,025, 2,118; Nemotron 3.5 Super VL 4× 3090: decode 105, 102, 101; prefill 4,874, 5,082, 4,193; Ornith 1.5 4× 3090: decode 152, 106, 106; prefill 6,484, 4,101, 2,302; Hy4 Flash 4× 3090: decode 112, 103, 109; prefill 1,816, 1,749, 1,478; Inkling 2 Mini 1× 3090: decode 198, 144, no figure; prefill 2,866, 1,877, no figure; Inkling 2 Mini 2× 3090: decode 294, 205, 137; prefill 5,484, 3,729, 2,442; Inkling 2 Mini 4× 3090: decode 367, 283, 193; prefill 7,673, 5,426, 3,599.</desc>
 <defs>
 <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0a0f24"/><stop offset="0.55" stop-color="#121638"/><stop offset="1" stop-color="#1d1145"/></linearGradient>
 <radialGradient id="glow" cx="0.9" cy="0.05" r="0.5"><stop offset="0" stop-color="#5b6cff" stop-opacity="0.22"/><stop offset="1" stop-color="#5b6cff" stop-opacity="0"/></radialGradient>
@@ -44,10 +44,12 @@
 <text x="647.9" y="231.0" font-size="19" font-weight="500" fill="#9aa4bf">275</text>
 <path d="M392.0,239.0 H608.9 Q613.9,239.0 613.9,244.0 V254.0 Q613.9,259.0 608.9,259.0 H392.0 Z" fill="#6f7fe8"/>
 <text x="623.9" y="256.0" font-size="19" font-weight="500" fill="#9aa4bf">248</text>
-<path d="M392.0,264.0 H612.1 Q617.1,264.0 617.1,269.0 V279.0 Q617.1,284.0 612.1,284.0 H392.0 Z" fill="#b9a4ff"/>
-<text x="627.1" y="281.0" font-size="21" font-weight="700" fill="#ffffff">252</text>
+<path d="M392.0,264.0 H592.0 Q597.0,264.0 597.0,269.0 V279.0 Q597.0,284.0 592.0,284.0 H392.0 Z" fill="#b9a4ff"/>
+<text x="607.0" y="281.0" font-size="21" font-weight="700" fill="#ffffff">229</text>
 <path d="M880.0,214.0 H1026.9 Q1031.9,214.0 1031.9,219.0 V229.0 Q1031.9,234.0 1026.9,234.0 H880.0 Z" fill="#3f4fa8"/>
 <text x="1041.9" y="231.0" font-size="19" font-weight="500" fill="#9aa4bf">9,004</text>
+<path d="M880.0,239.0 H1008.6 Q1013.6,239.0 1013.6,244.0 V254.0 Q1013.6,259.0 1008.6,259.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="1023.6" y="256.0" font-size="19" font-weight="500" fill="#9aa4bf">7,920</text>
 <path d="M880.0,264.0 H1000.8 Q1005.8,264.0 1005.8,269.0 V279.0 Q1005.8,284.0 1000.8,284.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="1015.8" y="281.0" font-size="21" font-weight="700" fill="#ffffff">7,455</text>
 <text x="56" y="353" font-size="21" font-weight="600" fill="#eef1fb">Qwen4-35B-A3B<tspan font-weight="400" fill="#7f88a6" dx="7">4× 3090</tspan></text>
@@ -55,10 +57,12 @@
 <text x="653.0" y="327.0" font-size="19" font-weight="500" fill="#9aa4bf">281</text>
 <path d="M392.0,335.0 H623.1 Q628.1,335.0 628.1,340.0 V350.0 Q628.1,355.0 623.1,355.0 H392.0 Z" fill="#6f7fe8"/>
 <text x="638.1" y="352.0" font-size="19" font-weight="500" fill="#9aa4bf">264</text>
-<path d="M392.0,360.0 H704.9 Q709.9,360.0 709.9,365.0 V375.0 Q709.9,380.0 704.9,380.0 H392.0 Z" fill="#b9a4ff"/>
-<text x="719.9" y="377.0" font-size="21" font-weight="700" fill="#ffffff">355</text>
+<path d="M392.0,360.0 H609.0 Q614.0,360.0 614.0,365.0 V375.0 Q614.0,380.0 609.0,380.0 H392.0 Z" fill="#b9a4ff"/>
+<text x="624.0" y="377.0" font-size="21" font-weight="700" fill="#ffffff">248</text>
 <path d="M880.0,310.0 H1128.8 Q1133.8,310.0 1133.8,315.0 V325.0 Q1133.8,330.0 1128.8,330.0 H880.0 Z" fill="#3f4fa8"/>
 <text x="1143.8" y="327.0" font-size="19" font-weight="500" fill="#9aa4bf">15,040</text>
+<path d="M880.0,335.0 H1121.4 Q1126.4,335.0 1126.4,340.0 V350.0 Q1126.4,355.0 1121.4,355.0 H880.0 Z" fill="#6f7fe8"/>
+<text x="1136.4" y="352.0" font-size="19" font-weight="500" fill="#9aa4bf">14,600</text>
 <path d="M880.0,360.0 H1117.4 Q1122.4,360.0 1122.4,365.0 V375.0 Q1122.4,380.0 1117.4,380.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="1132.4" y="377.0" font-size="21" font-weight="700" fill="#ffffff">14,366</text>
 <line x1="56" y1="402" x2="1224" y2="402" stroke="#ffffff" stroke-opacity="0.08"/>
@@ -245,6 +249,6 @@
 <text x="981.6" y="1804.0" font-size="19" font-weight="500" fill="#9aa4bf">5,426</text>
 <path d="M880.0,1812.0 H935.7 Q940.7,1812.0 940.7,1817.0 V1827.0 Q940.7,1832.0 935.7,1832.0 H880.0 Z" fill="#b9a4ff"/>
 <text x="950.7" y="1829.0" font-size="21" font-weight="700" fill="#ffffff">3,599</text>
-<text x="56" y="1920" font-size="18" fill="#9aa4bf">Decode at 4K / 130K / 262K; prefill at 10K / 100K / 262K (Qwen4: 32K / none / 262K). Thinking on, 220 W.</text>
+<text x="56" y="1920" font-size="18" fill="#9aa4bf">Decode at 4K / 130K / 262K; prefill at 10K / 100K / 262K (Qwen4: 32K / 130K / 262K). Thinking on, 220 W.</text>
 </g>
 </svg>
