@@ -370,6 +370,7 @@ def fused_marlin_moe(
             w13_shards=2 if activation.is_gated else 1,
             baseline_bm=block_size_m,
             min_bm=16 if input_dtype is not None and input_dtype.itemsize == 1 else 8,
+            num_bits=num_bits,
         )
         if override is not None:
             block_size_m = override.block_size_m

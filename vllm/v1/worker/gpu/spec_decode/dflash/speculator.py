@@ -655,7 +655,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         return self.draft_tokens[:num_reqs]
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_num_tokens"])
 def _prepare_dflash_inputs_kernel(
     # Outputs
     out_input_ids_ptr,

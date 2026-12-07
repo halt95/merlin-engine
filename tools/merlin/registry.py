@@ -381,9 +381,12 @@ def _check_blocked(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
 # MERLIN_COLD_EXPERTS = a profile path relative to the repo, with the optional layer / hot-fraction overrides. A
 # caller's MERLIN_COLD_EXPERTS replaces the row's profile; blank or 0 turns the offload off.
 ROW_COLD_EXPERTS = ("MERLIN_COLD_EXPERTS", "MERLIN_COLD_EXPERTS_LAYERS", "MERLIN_COLD_EXPERTS_HOT_FRAC")
-# A Flash-Next registry row may turn the exact sampled-verify mask on for itself
-# (engine default off; set on the Qwen4 rows it was measured on).
-ROW_FN_MERLIN_WORDS = ("MERLIN_SAMPLED_VERIFY_EXACT_MASK",)
+# A Flash-Next registry row may carry 0/1 speed/correctness words
+# (engine defaults off; a caller's export wins, NAME=0 clears).
+ROW_FN_MERLIN_WORDS = (
+    "MERLIN_SAMPLED_VERIFY_EXACT_MASK",
+    "MERLIN_PREFILL_JIT_WARMUP",
+)
 # The Hy4 speed flags a hy4flash row may default on
 # (3.0.2.2); each is a 0/1 engine knob, and a caller's export wins (NAME=0 = off)
 ROW_HY4_SPEED = (
@@ -447,6 +450,7 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
     # A hy4flash row may carry the cold-expert defaults and
     # (Hy4 Flash 3.0.2.2 defaults) the Hy4 speed flags, each "0" or "1"
     hy4 = reg.get("model") == "hy4flash"
+    fn = reg.get("model") == "flash-next"
     if hy4:
         allowed = ROW_COLD_EXPERTS + ROW_HY4_SPEED + (ROW_HY4_LOGITS_CAP,) + ROW_HY4_CAPACITY
         extra = sorted(k for k in env if k not in allowed)
@@ -465,8 +469,12 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
         bad = sorted(k for k in env if env[k] not in ("0", "1"))
         if bad:
             return [f"{pid}: an inkling2-mini row's speed words must be \"0\" or \"1\": {', '.join(bad)}"]
-    elif reg.get("model") != "flash-next":
+    elif not fn:
         return [f"{pid}: env is for Flash-Next rows only (and the inkling2-mini speed word)"]
+    else:
+        bad = sorted(k for k in env if k in ROW_FN_MERLIN_WORDS and env[k] not in ("0", "1"))
+        if bad:
+            return [f"{pid}: a flash-next row's speed words must be \"0\" or \"1\": {', '.join(bad)}"]
     if not isinstance(env, dict) or not env:
         return [f"{pid}: env must be a non-empty object of NAME: string value"]
     errs = []
@@ -477,8 +485,9 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
             errs.append(f"{pid}: env may not set {k} (the layout / interconnect / launcher decides it, or it is instrumentation)")
         elif (k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS
               and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY) and k not in ROW_INK_SPEED
-              and k not in ROW_FN_MERLIN_WORDS):
-            errs.append(f"{pid}: env may set only {', '.join(ROW_COLD_EXPERTS)} among the MERLIN_ knobs, not {k}")
+              and not (fn and k in ROW_FN_MERLIN_WORDS)):
+            allowed_merlin = ROW_COLD_EXPERTS + (ROW_FN_MERLIN_WORDS if fn else ())
+            errs.append(f"{pid}: env may set only {', '.join(allowed_merlin)} among the MERLIN_ knobs, not {k}")
     prof = env.get(ROW_COLD_EXPERTS[0])
     if any(k in env for k in ROW_COLD_EXPERTS[1:]) and not prof:
         errs.append(f"{pid}: env {ROW_COLD_EXPERTS[1]} / {ROW_COLD_EXPERTS[2]} need {ROW_COLD_EXPERTS[0]}")
