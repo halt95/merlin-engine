@@ -20,6 +20,7 @@ import registry  # noqa: E402
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _OCTO_BENCH_CARD = "models/hy4flash/benchmarks/2026-12-06-octo-3090/BENCH-CARD.md"
+_OCTO_PHASE5_BENCH_CARD = "models/hy4flash/benchmarks/2026-12-07-octo-3090-phase5/BENCH-CARD.md"
 
 
 class Hy4FlashOctoProfileTests(unittest.TestCase):
@@ -48,10 +49,11 @@ class Hy4FlashOctoProfileTests(unittest.TestCase):
         self.assertEqual(octo["capacity"]["fit_1m"], 3)
 
         self.assertEqual(quad["serve"]["kv_cache_memory"], 1_600_000_000)
-        self.assertNotIn("MERLIN_HY4_SPARSE_PREFILL", quad.get("env", {}))
-        self.assertNotIn("MERLIN_MARLIN_MOE_CFG", quad.get("env", {}))
-        self.assertNotIn("MERLIN_HY4_SPARSE_PREFILL", ada.get("env", {}))
-        self.assertNotIn("MERLIN_MARLIN_MOE_CFG", ada.get("env", {}))
+        for p_other in (quad, ada):
+            self.assertNotIn("MERLIN_HY4_SPARSE_PREFILL", p_other.get("env", {}))
+            self.assertNotIn("MERLIN_MARLIN_MOE_CFG", p_other.get("env", {}))
+            self.assertNotIn("MERLIN_HY4_TARGET_ARGMAX", p_other.get("env", {}))
+            self.assertNotIn("MERLIN_HY4_PREFILL_ATTN", p_other.get("env", {}))
 
         with tempfile.TemporaryDirectory() as td:
             ckpt = Path(td)
@@ -65,6 +67,7 @@ class Hy4FlashOctoProfileTests(unittest.TestCase):
             )
             self.assertEqual(plan.env.get("AUTO_TOPO"), "1")
             self.assertEqual(plan.env.get("VLLM_MERLIN_PP_DECODE_BALANCE"), "1")
+            self.assertEqual(plan.env.get("MERLIN_HY4_TARGET_ARGMAX"), "1")
             self.assertEqual(plan.env.get("MERLIN_LATENT_IPC"), "1")
             self.assertEqual(plan.env.get("MERLIN_HY4_PAIR_REDUCE"), "1")
             self.assertEqual(plan.env.get("MERLIN_HY4_FUSE_IHC"), "1")
@@ -72,6 +75,7 @@ class Hy4FlashOctoProfileTests(unittest.TestCase):
             self.assertEqual(plan.env.get("MERLIN_HY4_INDEXER_FAST2"), "1")
             self.assertEqual(plan.env.get("MERLIN_HY4_INDEXER_TILED_SCORER"), "1")
             self.assertEqual(plan.env.get("MERLIN_HY4_INDEXER_RADIX_SELECT"), "1")
+            self.assertEqual(plan.env.get("MERLIN_HY4_PREFILL_ATTN"), "1")
             self.assertEqual(plan.env.get("MERLIN_HY4_PREFILL_WORKSPACE"), "1")
             self.assertEqual(plan.env.get("MERLIN_HY4_SPARSE_DECODE"), "1")
             self.assertEqual(plan.env.get("MERLIN_HY4_SPARSE_DECODE_P_MODE"), "input")
@@ -89,6 +93,8 @@ class Hy4FlashOctoProfileTests(unittest.TestCase):
                 {
                     "GPUS": "0,1,3,4,5,6,7,8",
                     "AUTO_TOPO": "0",
+                    "MERLIN_HY4_TARGET_ARGMAX": "0",
+                    "MERLIN_HY4_PREFILL_ATTN": "0",
                     "MERLIN_HY4_SPARSE_PREFILL": "0",
                     "MERLIN_HY4_INDEXER_RADIX_SELECT": "0",
                     "MERLIN_MARLIN_MOE_CFG": "",
@@ -96,6 +102,8 @@ class Hy4FlashOctoProfileTests(unittest.TestCase):
                 [],
             )
             self.assertEqual(plan_opt_out.env.get("AUTO_TOPO"), "0")
+            self.assertEqual(plan_opt_out.env.get("MERLIN_HY4_TARGET_ARGMAX"), "0")
+            self.assertEqual(plan_opt_out.env.get("MERLIN_HY4_PREFILL_ATTN"), "0")
             self.assertEqual(plan_opt_out.env.get("MERLIN_HY4_SPARSE_PREFILL"), "0")
             self.assertEqual(plan_opt_out.env.get("MERLIN_HY4_INDEXER_RADIX_SELECT"), "0")
             self.assertNotIn("MERLIN_MARLIN_MOE_CFG", plan_opt_out.env)
@@ -106,9 +114,10 @@ class Hy4FlashOctoProfileTests(unittest.TestCase):
         by_id = {p["id"]: p for p in reg["profiles"]}
         octo = by_id["hy4flash-octo-3090"]
 
-        bench_card = _REPO_ROOT / _OCTO_BENCH_CARD
-        self.assertTrue(bench_card.is_file(), f"missing bench card: {bench_card}")
-        self.assertTrue(any(_OCTO_BENCH_CARD in entry for entry in octo.get("evidence", [])))
+        for card_rel in (_OCTO_BENCH_CARD, _OCTO_PHASE5_BENCH_CARD):
+            bench_card = _REPO_ROOT / card_rel
+            self.assertTrue(bench_card.is_file(), f"missing bench card: {bench_card}")
+            self.assertTrue(any(card_rel in entry for entry in octo.get("evidence", [])))
 
         for spec in ("8x3090:ram=256", "7x3090+1x3090ti:ram=256"):
             with self.subTest(spec=spec):

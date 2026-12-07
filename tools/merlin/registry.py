@@ -409,6 +409,8 @@ ROW_HY4_SPEED = (
     "MERLIN_HY4_FUSE_IHC", "MERLIN_HY4_INDEXER_FAST2", "MERLIN_HY4_SPARSE_PREFILL",
     "MERLIN_HY4_INDEXER_TILED_SCORER", "MERLIN_HY4_INDEXER_RADIX_SELECT",
     "MERLIN_HY4_SPARSE_SPLIT_32", "VLLM_MERLIN_PP_DECODE_BALANCE", "AUTO_TOPO",
+    # Phase 5 deep-optimization additions (vocab-parallel greedy target argmax & hybrid SWA/dense-prefix cuBLAS prefill).
+    "MERLIN_HY4_TARGET_ARGMAX", "MERLIN_HY4_PREFILL_ATTN",
 )
 ROW_HY4_STRINGS = ("MERLIN_HY4_SPARSE_DECODE_P_MODE", "MERLIN_MARLIN_MOE_CFG")
 # The Hy4 capacity words a hy4flash row may default on (each a 0/1 engine knob, lossless;
