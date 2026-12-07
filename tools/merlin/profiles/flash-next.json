@@ -8350,7 +8350,7 @@
   {
    "id": "fn-qwen4-35b-quad-20g-sm86",
    "title": "Qwen4-35B-A3B: 4 x 20 GB sm_86 (RTX 3080 20GB, RTX A4500), TP2xPP2+EP, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 100,
    "latency": false,
    "match": {
@@ -8359,7 +8359,13 @@
     ],
     "cards": 4,
     "vram_gib": 20,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "RTX 3080$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -8387,7 +8393,20 @@
      24,
      32
     ],
-    "max_model_len": 1048576
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "qwen4_dflash2": {
+     "draft": "RadixArk/Qwen4-35B-A3B-Dflash2",
+     "draft_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+     "num_speculative_tokens": 7,
+     "chunk": 4096,
+     "kv_cache_memory": 11405146624,
+     "kv_blocks": 906,
+     "pool_tokens": 3554162,
+     "fit_262k": 11,
+     "status": "tested",
+     "basis": "Measured on 4 x RTX 3080 20 GB (modded GA102 10de:2206, 225 W cap, P2P on over driver 615.71.09, Merlin 3.0.2.5): shipped default SPEC=dflash2 K=7, chunk 4096, PP [21, 19], FP8 KV pin 11,405,146,624 B -> 906 blocks ([11.25, 12.0] MiB/block), 3,554,162 tokens = 3.39 x 1M (11 x 262K resident fit); benchmarks/suite decode 271.7 / 240.3 / 234.2 tok/s (4K / 131K / exact-262K, thinking on) and 159.4 / 153.9 / 165.0 tok/s (thinking off), cold prefill 9,164 / 11,216 / 10,611 tok/s (10K / 102K / 262K), needle panel 23/23 at 262K and 10/10 at 131K; deterministic accept-ab c=1 260.42 tok/s (13.07 ms/step, mean accept 3.43), c=8 909.55 overlap / 797.50 aggregate tok/s (23.18 ms/step, mean accept 3.47); acceptance 4/4 (7/7 smoke, 3 x 262K 0 preemptions, 1,044,568-token 1M needle in 131.1 s at 7,966 tok/s, 8 MP image floor 1,017 MiB >= 524 MiB bar), 0 runtime prefill/decode/spec Triton JITs."
+    }
    },
    "interconnect": {
     "modes": {
@@ -8434,8 +8453,8 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate, not measured (re-pinned for Qwen 4's own body with BF16 GDN, not Flash-Next's). Pin = 20 GiB card class - 5.57 GiB Qwen4-35B-A3B weights per rank on TP2xPP2 (binding stage) (GPU body ~21.3 GiB: INT4 routed experts, BF16 GDN, BF16 attention / shared expert / lm_head / MTP, vision replicated on the first stage; embeddings and PLE in host RAM) - 2.75 GiB non-weight overhead (the Flash-Next rows' rule, calibrated on fn-quad-3090's measured boot) - 0.5 GiB (the 524 MiB free-memory floor), rounded down to whole MiB; pool from the engine replay (get_kv_cache_configs on Qwen 4's per-stage specs) at that pin, max_model_len 1,048,576. A pool-only boot measures it.",
+    "estimate": false,
+    "basis": "Measured at boot on 4 x RTX 3080 20 GB with P2P enabled (Merlin 3.0.2.5): MTP KV pin 12,005,146,624 B -> 848 blocks ([12, 13.5] MiB/block), 3,389,862 tokens = 3.23 x 1M (11 x 262K / 21 x 131K / 3 x 1M; 8 MP image floor 615 MiB >= 524 MiB with 48g host KV RAM tier); shipped default DFlash2 K=7 KV pin 11,405,146,624 B -> 906 blocks ([11.25, 12.0] MiB/block), 3,554,162 tokens = 3.39 x 1M (11 x 262K / 3 x 1M; 8 MP image floor 1,017 MiB).",
     "pin_gib": 11.18,
     "kv_blocks": 848,
     "pool_tokens": 3389862,
@@ -8448,12 +8467,12 @@
     ]
    },
    "evidence": [
-    "None: Qwen4-35B-A3B has not run on this hardware (the Flash-Next row fn-quad-20g-sm86 is untested).",
+    "Community-validated 2026-12-07 on 4 x RTX 3080 20 GB (GA102 10de:2206, TP2xPP2+EP, P2P on over driver 615.71.09, Merlin 3.0.2.5): shipped BF16 DFlash2 K=7 default (chunk 4096, PP [21,19], 3,554,162 tokens = 3.39 x 1M; benchmarks/suite 4K/131K/262K 271.7/240.3/234.2 tok/s thinking on, cold prefill 9,164-11,216 tok/s, 23/23 @ 262K & 10/10 @ 131K, 1M needle 131.1 s, 3 x 262K 0 preemptions, 8 MP floor 1,017 MiB); MTP 3,389,862 tokens (0.000000 KL vs stock baseline, 8 MP floor 615 MiB w/ 48g host tier); see models/qwen4-35b-a3b/benchmarks/2026-12-07-quad-3080-20g/BENCH-CARD.md.",
     "Community-validated 2026-12-05 on 4 x modded RTX 3080 20 GB (GA102 10de:2206, TP2xPP2+EP, P2P on over the dynamic-BAR1 615.71.09 route, 48 GiB KV RAM tier): boot 360 s, the pool read at boot is 3,389,862 tokens (equal to the replay figure), the Qwen 4 smoke passed 7 of 7; bench suite decode 177.4 / 151.6 tok/s (4K / 131K, thinking on) and 146.8 / 109.4 (thinking off), cold prefill 6,802-5,738 tok/s (10K-262K), exact-262K row 154.7 / 123.7 tok/s, needle panel 23/23 at 262K and 10/10 at 131K; a 1,047,025-token request answered and 3 x 261,025 tokens ran resident with 0 preemptions; see models/qwen4-35b-a3b/benchmarks/2026-12-05-quad-3080-20g/BENCH-CARD.md."
    ],
    "notes": [
     "Qwen4-35B-A3B (official Qwen 4 MoE: 40 layers, 256 experts top-8, PLE on one layer with an FP8 n-gram table of ~19.07 GiB host RAM, MTP one layer) on fn-quad-20g-sm86's hardware, layout and interconnect, with its own KV pin; reasoning effort high by default.",
-    "Pool 3,389,862 tokens = 11 x 262K / 21 x 131K / 3 x 1M (848 blocks) at the estimated pin 12,005,146,624 B per card; a pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
+    "Pool 3,389,862 tokens = 11 x 262K / 21 x 131K / 3 x 1M (848 blocks) at the MTP pin 12,005,146,624 B per card, or 3,554,162 tokens = 11 x 262K / 3 x 1M (906 blocks) at the default BF16 DFlash2 K=7 pin 11,405,146,624 B per card.",
     "Layer partition 21,19: the largest replay pool among the splits within 2 layers per stage of Flash-Next's 25,23 scaled to 40 layers.",
     "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 3 x 1M or 11 x 262K (separate fits: the pool holds either, not a mix of the two).",
     "FP8 KV scales: the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it).",
@@ -8461,11 +8480,10 @@
    ],
    "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident (where the replay fits them), and a Qwen 4 smoke (effort high, tools, image) answered.",
    "env": {
-    "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
-    "VLLM_E2_QSA_LOGITS_GRANULE_MB": "64",
-    "NCCL_BUFFSIZE": "524288",
-    "NCCL_MAX_NCHANNELS": "1",
-    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
+    "NCCL_BUFFSIZE": "8388608",
+    "NCCL_MAX_NCHANNELS": "8",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    "MERLIN_SAMPLED_VERIFY_EXACT_MASK": "1"
    },
    "checkpoint": "qwen4-35b-a3b"
   },
@@ -10831,7 +10849,7 @@
   {
    "id": "fn-qwen4-35b-2x20g-sm86",
    "title": "Qwen4-35B-A3B: 2 x 20 GB sm_86 (RTX 3080 20 GB / RTX A4500), TP2+EP, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 100,
    "latency": false,
    "match": {
@@ -10840,7 +10858,13 @@
     ],
     "cards": 2,
     "vram_gib": 20,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "RTX 3080$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -10852,7 +10876,7 @@
     "max_num_seqs": 8,
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 6299844608,
+    "kv_cache_memory": 5494538240,
     "capture_sizes": [
      1,
      2,
@@ -10864,7 +10888,20 @@
      16,
      24,
      32
-    ]
+    ],
+    "default_spec": "dflash2",
+    "qwen4_dflash2": {
+     "draft": "RadixArk/Qwen4-35B-A3B-Dflash2",
+     "draft_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+     "num_speculative_tokens": 7,
+     "chunk": 2048,
+     "kv_cache_memory": 5242880000,
+     "kv_blocks": 222,
+     "pool_tokens": 793614,
+     "fit_262k": 3,
+     "status": "tested",
+     "basis": "Measured on 2 x RTX 3080 20 GB (modded GA102 10de:2206, 225 W cap, P2P on over driver 615.71.09, Merlin 3.0.2.5): shipped default SPEC=dflash2 K=7, chunk 2048, FP8 KV pin 5,242,880,000 B -> 222 blocks (22.5 MiB/block), 793,614 tokens = 3.03 x 262K; benchmarks/suite decode 264.0 / 233.2 / 261.8 tok/s (4K / 131K / exact-262K, thinking on) and 150.7 / 151.6 / 193.2 tok/s (thinking off), cold prefill 6,279 / 5,864 / 5,415 tok/s (10K / 102K / 262K), needle panel 23/23 at 262K and 10/10 at 131K; deterministic accept-ab c=1 238.07 tok/s (13.39 ms/step, mean accept 3.22), c=8 864.18 overlap / 775.48 aggregate tok/s (24.98 ms/step, mean accept 3.36); acceptance 3/3 (7/7 smoke, 3 x 262K 0 preemptions at 100.0% peak KV, 8 MP image floor 949 MiB >= 524 MiB bar), 0 runtime prefill/decode/spec Triton JITs; 0.000000 prefill/AR KL vs stock DFlash2."
+    }
    },
    "interconnect": {
     "modes": {
@@ -10906,33 +10943,36 @@
       "disable_custom_all_reduce": true
      }
     },
-    "default": "off"
+    "default": "on"
    },
    "cuda_visible_devices": "0,1",
-   "warm": 0,
+   "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate, not measured. Pin = 20 GiB card class - 10.88 GiB Qwen4-35B-A3B weights per rank on TP2 (GPU body ~21.3 GiB: INT4 routed experts, BF16 GDN, BF16 attention / shared expert / lm_head / MTP, vision replicated on the first stage; embeddings and PLE in host RAM) - 2.75 GiB non-weight overhead (the Flash-Next rows' rule, calibrated on fn-quad-3090's measured boot) - 0.5 GiB (the 524 MiB free-memory floor), rounded down to whole MiB; pool from the engine replay (get_kv_cache_configs on Qwen 4's per-stage specs) at that pin, max_model_len 262,144. A pool-only boot measures it.",
-    "pin_gib": 5.87,
-    "kv_blocks": 242,
-    "pool_tokens": 902524,
+    "estimate": false,
+    "basis": "Measured at boot on 2 x RTX 3080 20 GB with P2P enabled (Merlin 3.0.2.5): MTP KV pin lowered from the 6,299,844,608 B estimate (which hit 63 MiB free and failed the 8 MP image check) to 5,494,538,240 B -> 211 blocks (24.75 MiB/block), 786,432 tokens = 3.00 x 262K (3 x 262K / 5 x 131K by engine replay; 8 MP image floor 867 MiB >= 524 MiB); shipped default DFlash2 K=7 KV pin 5,242,880,000 B -> 222 blocks (22.5 MiB/block), 793,614 tokens = 3.03 x 262K (8 MP image floor 949 MiB).",
+    "pin_gib": 5.12,
+    "kv_blocks": 211,
+    "pool_tokens": 786432,
     "fit_262k": 3,
-    "fit_131k": 6,
+    "fit_131k": 5,
     "bytes_per_block_mib": [
      24.75
     ]
    },
    "evidence": [
-    "None: never run on this hardware (a Qwen4-35B-A3B row with no Flash-Next twin; its pool is an engine-replay estimate)."
+    "Community-validated 2026-12-07 on 2 x RTX 3080 20 GB (GA102 10de:2206, TP2+EP, P2P on over driver 615.71.09, Merlin 3.0.2.5): shipped BF16 DFlash2 K=7 default (chunk 2048, 793,614 tokens = 3.03 x 262K; benchmarks/suite 4K/131K/262K 264.0/233.2/261.8 tok/s thinking on, cold prefill 6,279-5,415 tok/s, 23/23 @ 262K & 10/10 @ 131K, 3 x 262K 0 preemptions, 8 MP floor 949 MiB); MTP 786,432 tokens (0.000000 prefill/AR KL vs stock baseline, 8 MP floor 867 MiB); see models/qwen4-35b-a3b/benchmarks/2026-12-07-2x-3080-20g/BENCH-CARD.md."
    ],
    "notes": [
-    "New for Qwen4-35B-A3B on a class Flash-Next has no row for: the layout family, interconnect and Flash-Next speed words of fn-quad-24g-sm89 (MTP K=3, chunk 1024, restore points, QSA / indexer words, host embeddings, PLE in host RAM) on 2 cards, with its own KV pin; reasoning effort high.",
-    "Pool 902,524 tokens = 3 x 262K / 6 x 131K (242 blocks) at the estimated pin 6,299,844,608 B per card; a pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
+    "Qwen4-35B-A3B on 2 x 20 GB sm_86 (TP2+EP): serves BF16 DFlash2 K=7 at chunk 2048 by default (MTP K=3 at chunk 1024 with --spec mtp), P2P on by default, QSA/indexer words, host embeddings, PLE in host RAM, and reasoning effort high.",
+    "Measured pools: 793,614 tokens (222 blocks, 3.03 x 262K) at the default BF16 DFlash2 K=7 pin 5,242,880,000 B per card, and 786,432 tokens (211 blocks, 3.00 x 262K = 3 x 262K / 5 x 131K) at the MTP pin 5,494,538,240 B per card (lowered from the 6,299,844,608 B estimate so 8 MP images stay above the 524 MiB free floor).",
     "max_model_len 262,144: at 1M the replay gives 0 x 1M and 3 x 262K (below the 3 x 262K rule).",
     "FP8 KV scales: the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it)."
    ],
    "acceptance": "Pool-only boot at the estimated pin (pin adjusted to the 524 MiB free floor), pool equal to the replay figure, then a Qwen 4 smoke (effort high, tools, image) and the row's long-context send.",
-   "checkpoint": "qwen4-35b-a3b"
+   "checkpoint": "qwen4-35b-a3b",
+   "env": {
+    "MERLIN_SAMPLED_VERIFY_EXACT_MASK": "1"
+   }
   },
   {
    "id": "fn-qwen4-35b-3x20g-pp3-sm86",
