@@ -67,6 +67,16 @@ class SpecJitWarmupTests(unittest.TestCase):
         attrs = _find_triton_do_not_specialize(spec_path, "_prepare_dflash_inputs_kernel")
         self.assertIn("max_num_tokens", attrs)
 
+    def test_rejection_sampler_do_not_specialize_num_logits(self) -> None:
+        spec_dir = _REPO / "vllm" / "v1" / "worker" / "gpu" / "spec_decode"
+        for rel, fn_name in (
+            ("rejection_sampler.py", "_gather_draft_sampled_kernel"),
+            ("rejection_sampler_utils.py", "_compute_local_logits_stats_kernel"),
+            ("rejection_sampler_utils.py", "_compute_local_residual_mass_kernel"),
+        ):
+            attrs = _find_triton_do_not_specialize(spec_dir / rel, fn_name)
+            self.assertIn("num_logits", attrs)
+
     def test_qsa_logits_env_honors_caller_override_on_qwen4_2card(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ckpt = Path(td)
