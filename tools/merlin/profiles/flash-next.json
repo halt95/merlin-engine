@@ -1176,8 +1176,8 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate: same layout and per-card KV pin as fn-quad-3090 (fp8 KV), whose pool is measured on sm_86; the cloud-hosted 4 x RTX 4090 24 GB (2026-10-18, P2P off) booted this pin to the same 924,993-token pool.",
+    "estimate": false,
+    "basis": "Measured 2026-12-07 on cloud-hosted 4 x RTX 4090 24 GB (P2P=off, chunk 2048, shipped KV_BYTES=4100000000 = 3.82 GiB): pool 924,993 tokens (248 blocks, 3.53x at 262K; 3 x 262K held with 0 preemptions at 99.19% peak KV, 8 MP min_free=526.0 MiB on GPU 1).",
     "pin_gib": 3.82,
     "kv_blocks": 248,
     "pool_tokens": 924993,
@@ -1189,6 +1189,7 @@
     ]
    },
    "evidence": [
+    "Measured 2026-12-07 on cloud-hosted 4 x RTX 4090 24 GB (P2P=off, Merlin 3.0.2.4 stock wheel, chunk 2048, pure BF16 draft head; models/flash-next/benchmarks/2026-12-07-community/BENCH-CARD.md): pool 924,993 tokens (3.53x 262K), decode 191.1 / 190.5 / 190.5 tok/s at 4K / 131K / exact-262K (thinking on; 165.9 tok/s exact-262K thinking off), cold prefill 12,084 / 14,602 / 14,125 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 3 x 262K 0 preemptions (99.19% KV peak), 8 MP free VRAM 526.0 MiB (GPU 1).",
     "Cloud-hosted 4 x RTX 4090 24 GB, measured 2026-10-18 (P2P off, fp8 KV, chunk 1024): pool 924,993 tokens, needles 262K-32K 4/4 exact (262K in 48.8 s), coherence 3/3, 8 MP image correct (1,063 MiB minimum free). The shipped chunk 2048 measured +8-20 % prefill on the same cards (131K TTFT 22.5 s against 24.4-27.0 s at 1024, step time unchanged); its 8 MP image and 262K checks have not run yet (CHUNK=1024 falls back to the checked chunk).",
     "Testing: the runs above were on cloud-hosted hardware; kernel parity qualification is still to run."
    ],
@@ -1205,7 +1206,7 @@
   {
    "id": "fn-quad-24g-sm89-pp4",
    "title": "4 x 24 GB sm_89 (RTX 4090), no P2P, PP4 x TP1, fp8 KV (named prefill alternative)",
-   "status": "untested",
+   "status": "testing",
    "rank": 2,
    "auto_select": false,
    "latency": false,
@@ -1215,7 +1216,13 @@
     ],
     "cards": 4,
     "vram_gib": 24,
-    "p2p": "off"
+    "p2p": "off",
+    "testing_gpu_names": [
+     "RTX 4090$"
+    ],
+    "status_p2p_modes": [
+     "off"
+    ]
    },
    "layout": {
     "tp": 1,
@@ -1274,8 +1281,8 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "Pool 506,083 tokens measured on a cloud-hosted 4 x RTX 4090 (no P2P, PCIe Gen4 x16; 2026-10-18), PP4 x TP1, partition 12/13/13/10, max_num_seqs 32, at a 2,500,000,000-byte per-card pin (140 stage-3 blocks, not a whole-block pin). A cloud-hosted run, not a reference-host measurement, so the row stays an estimate. The sm_86 row's 250-block pin is not measured on Ada; raise this pin only after a pool + 8 MP image headroom boot on the card.",
+    "estimate": false,
+    "basis": "Measured 2026-10-18 and 2026-12-07 on cloud-hosted 4 x RTX 4090 24 GB (P2P=off, PP4 x TP1, partition 12/13/13/10, max_num_seqs 32, KV_BYTES=2500000000 = 2.33 GiB): pool 506,083 tokens (140 stage-3 blocks, 1.93x at 262K; 1 x 262K / 3 x 131K, 8 MP min_free=2,344.0 MiB on GPU 0).",
     "pin_gib": 2.33,
     "kv_blocks": 140,
     "pool_tokens": 506083,
@@ -1283,6 +1290,7 @@
     "fit_131k": 3
    },
    "evidence": [
+    "Measured 2026-12-07 on cloud-hosted 4 x RTX 4090 24 GB (P2P=off, Merlin 3.0.2.4 stock wheel, pure BF16 draft head; models/flash-next/benchmarks/2026-12-07-community/BENCH-CARD.md): pool 506,083 tokens (1.93x 262K), decode 152.4 / 154.9 / 169.2 tok/s at 4K / 131K / exact-262K (thinking on; 121.4 tok/s exact-262K thinking off), cold prefill 16,485 / 20,907 / 20,577 tok/s at 10K / 100K / 262K (12.7s TTFT at 262K), needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 8 MP free VRAM 2,344.0 MiB (GPU 0).",
     "2026-10-18, cloud-hosted 4 x RTX 4090 (no P2P, PCIe Gen4 x16), this layout through launch.py at the 2.5e9 pin: needles 4/4 exact (262K 19.0 s cold), 8 MP image PASS, minimum free 2.7-3.3 GB per card, coherence PASS, 0 OOM.",
     "The same cloud-hosted cards against fn-quad-24g-sm89 (TP2xPP2+EP, P2P off), seeded rows: c1 TTFT 4K 0.41 vs 0.92 s, 131K 8.5-8.6 vs 25-27 s, 262K 17.3 vs 47-55 s; real-text c1 decode 146.6 vs 138.6 tok/s (ITL 19.0 vs 16.4 ms). The TP2xPP2 prefill there is bound by host-staged NCCL (75-76 % of GPU time in a 32K prefill profile).",
     "Not run on the reference host (no Ada card here); evidence from cloud-hosted cards only."
@@ -1658,7 +1666,7 @@
   {
    "id": "fn-2x48g-pp2-sm89",
    "title": "2 x 48 GB sm_89 (L40S, RTX 6000 Ada, modified RTX 4090 48 GB), PP2 x TP1, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -1667,7 +1675,13 @@
     ],
     "cards": 2,
     "vram_gib": 48,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "NVIDIA L40S$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 1,
@@ -1749,36 +1763,35 @@
    "cuda_visible_devices": "0,1",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate: same layout and per-card KV pin as fn-2x48g-pp2-sm86 (fp8 KV), whose pool is derived on sm_86; the sm_89 native E4M3 path is not measured on any Ada card. Pin rounded down to whole KV blocks (380 x 31,195,136 B; engine-truth probe: same 380 blocks / 1,419,322 tokens).",
-    "pin_gib": 11.04,
-    "kv_blocks": 380,
-    "pool_tokens": 1419322,
-    "fit_262k": 5,
-    "fit_131k": 9,
+    "estimate": false,
+    "basis": "Measured 2026-12-07 on cloud-hosted 2 x NVIDIA L40S (46,068 MiB ECC-on; 45.0 GiB class, P2P=on) with KV_BYTES=7500000000 (6.98 GiB): pool 895,034 tokens (3.41x at 262K; 3 x 262K held with 0 preemptions at 98.33% peak KV, 8 MP min_free=1,106.0 MiB on GPU 0). Nominal 48 GB pin 11,854,151,680 B remains unmeasured on full 48 GB Ada cards.",
+    "pin_gib": 6.98,
+    "pool_tokens": 895034,
+    "fit_262k": 3,
+    "fit_131k": 6,
     "bytes_per_block_mib": [
      28,
      29.8
     ]
    },
    "evidence": [
-    "None: no run report yet; the demand signal is community RTX 4090 / 4080 Super 32 GB users."
+    "Measured 2026-12-07 on cloud-hosted 2 x NVIDIA L40S (ECC-on 46,068 MiB, P2P=on, Merlin 3.0.2.4 stock wheel, KV_BYTES=7500000000, pure BF16 draft head; models/flash-next/benchmarks/2026-12-07-community/BENCH-CARD.md): pool 895,034 tokens (3.41x 262K), decode 121.5 / 120.2 / 135.7 tok/s at 4K / 131K / exact-262K (thinking on; 105.8 tok/s exact-262K thinking off), cold prefill 10,023 / 11,542 / 11,280 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 3 x 262K 0 preemptions (98.33% KV peak), 8 MP free VRAM 1,106.0 MiB (GPU 0)."
    ],
    "notes": [
-    "KV default is fp8_e4m3: the engine admits E4M3 KV on sm_89+ through upstream's native cast (vllm/models/qwen4_exp/nvidia/qsa.py, _validated_qsa_fp8_dtype), but that path has not run on any Ada card, so the row stays untested. Pool 1,419,322 tokens = 5 x 262K / 9 x 131K at fp8 KV; the selectable bf16 variant (generate its launcher with python tools/merlin/preflight.py --emit launcher --profile fn-2x48g-pp2-sm89 --kv bf16) keeps the earlier bf16 sizing: pool 726,513 tokens = 2 x 262K / 4 x 131K, seqs 4. The fp8 default exports the VLLM_QSA_KV_SCALES sidecar (E4M3-only); the bf16 variant does not.",
-    "An L40S reports ~45 GiB, about 3 GiB under the 48 GiB class: lower KV_BYTES by that amount (preflight prints the figure).",
+    "KV default is fp8_e4m3: native Ada E4M3 cast verified on cloud-hosted 2 x L40S (2026-12-07, KV_BYTES=7500000000 -> pool 895,034 tokens = 3.41x 262K, 1,106.0 MiB free post-8 MP). Nominal 48 GB estimate 1,419,322 tokens at 11,854,151,680 B and the bf16 variant (pool 726,513 tokens = 2 x 262K / 4 x 131K, seqs 4) remain unmeasured on 48 GB cards. The fp8 default exports VLLM_QSA_KV_SCALES.",
+    "An ECC-on L40S reports 46,068 MiB (~45.0 GiB): export KV_BYTES=7500000000 to maintain >= 1.1 GiB free headroom through 8 MP images alongside 3 x 262K resident slots (98.33% peak KV).",
     "Ada workstation / datacenter cards have no P2P in the stock driver: default P2P=off.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
     "The FP8 scheduler admits 9 sequences, the estimated 131K fit at the registry pin.",
     "KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs)."
    ],
-   "acceptance": "Kernel parity and native E4M3 KV and kernel parity on Ada (needs sm_89 hardware access)."
+   "acceptance": "Testing on cloud-hosted 2 x NVIDIA L40S (P2P=on, ECC-on, KV_BYTES=7500000000): 7/7 smoke, 3 x 262K 0 preemptions, 8 MP min_free=1,106.0 MiB, 23/23 262K needles, 0 invalid sends. P2P=off mode and full 48 GB cards remain untested."
   },
   {
    "id": "fn-4x48g-tp2pp2-sm89",
    "title": "4 x 48 GB sm_89 (L40S, RTX 6000 Ada, modified RTX 4090 48 GB), TP2xPP2+EP, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -1787,7 +1800,13 @@
     ],
     "cards": 4,
     "vram_gib": 48,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "NVIDIA L40S$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -1889,30 +1908,29 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate: same layout and per-card KV pin as fn-4x48g-tp2pp2-sm86 (fp8 KV), whose pool is derived on sm_86; the sm_89 native E4M3 path is not measured on any Ada card. Pin rounded down to whole KV blocks (1808 x 16,515,072 B; engine-truth probe: same 1808 blocks / 6,767,060 tokens).",
-    "pin_gib": 27.81,
-    "kv_blocks": 1808,
-    "pool_tokens": 6767060,
-    "fit_262k": 25,
-    "fit_131k": 46,
+    "estimate": false,
+    "basis": "Measured 2026-12-07 on cloud-hosted 4 x NVIDIA L40S (46,068 MiB ECC-on; 45.0 GiB class, 3.0 GiB under 48 GB) with KV_BYTES=25500000000 (23.75 GiB, P2P=on): pool 5,778,402 tokens (22.04x at 262K; 21 x 262K / 39 x 131K floor, 3 x 262K held with 0 preemptions at 50.29% peak KV, 8 MP min_free=1,256.0 MiB on GPU 2). Preflight's linear 26,625,441,792 B pin left only 334.0 MiB free on PP1 due to 128 CUDA-graph capture overhead (< 524 MiB floor). Nominal 48 GB pin 29,859,250,176 B remains unmeasured on full 48 GB Ada cards.",
+    "pin_gib": 23.75,
+    "pool_tokens": 5778402,
+    "fit_262k": 21,
+    "fit_131k": 39,
     "bytes_per_block_mib": [
      14,
      15.8
     ]
    },
    "evidence": [
-    "None: no run report yet; the demand signal is community RTX 4090 / 4080 Super 32 GB users."
+    "Measured 2026-12-07 on cloud-hosted 4 x NVIDIA L40S (ECC-on 46,068 MiB, P2P=on, Merlin 3.0.2.4 stock wheel, KV_BYTES=25500000000, pure BF16 draft head; models/flash-next/benchmarks/2026-12-07-community/BENCH-CARD.md): pool 5,778,402 tokens (22.04x 262K), decode 161.7 / 176.9 / 177.7 tok/s at 4K / 131K / exact-262K (thinking on; 138.2 tok/s exact-262K thinking off), cold prefill 11,290 / 13,032 / 13,664 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 3 x 262K 0 preemptions (50.29% KV peak), 8 MP free VRAM 1,256.0 MiB (GPU 2)."
    ],
    "notes": [
-    "KV default is fp8_e4m3: the engine admits E4M3 KV on sm_89+ through upstream's native cast (vllm/models/qwen4_exp/nvidia/qsa.py, _validated_qsa_fp8_dtype), but that path has not run on any Ada card, so the row stays untested. Pool 6,767,060 tokens = 25 x 262K / 46 x 131K at fp8 KV; the selectable bf16 variant (tools/merlin/launchers/serve-4x48g-tp2pp2-sm89-kv-bf16.sh) keeps the earlier bf16 sizing: pool 3,580,138 tokens = 13 x 262K / 24 x 131K, seqs 8. The fp8 default exports the VLLM_QSA_KV_SCALES sidecar (E4M3-only); the bf16 variant does not.",
-    "An L40S reports ~45 GiB: lower KV_BYTES by ~3 GiB. Default P2P=off (stock driver).",
+    "KV default is fp8_e4m3: native Ada E4M3 cast verified on cloud-hosted 4 x L40S (2026-12-07, KV_BYTES=25500000000 -> pool 5,778,402 tokens = 22.04x 262K, 1,256.0 MiB free post-8 MP). Nominal 48 GB estimate 6,767,060 tokens at 29,859,250,176 B and the bf16 variant (pool 3,580,138 tokens = 13 x 262K / 24 x 131K, seqs 8) remain unmeasured on 48 GB cards. The fp8 default exports VLLM_QSA_KV_SCALES.",
+    "An ECC-on L40S reports 46,068 MiB (~45.0 GiB): preflight's linear 26.63 GB shortfall pin left 334 MiB free on PP1 (< 524 MiB floor) due to 128 CUDA-graph capture overhead; set KV_BYTES=25500000000 for >= 1.2 GiB free through 8 MP images. Default P2P=off (stock driver; cloud P2P=on validated with FLASHINFER_PCIE_IPC).",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
     "max-num-seqs is capped at the 131K-session fit and at 32 so admitted sessions stay resident.",
     "KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs)."
    ],
-   "acceptance": "Kernel parity and native E4M3 KV and kernel parity on Ada (needs sm_89 hardware access)."
+   "acceptance": "Testing on cloud-hosted 4 x NVIDIA L40S (P2P=on, ECC-on, KV_BYTES=25500000000): 7/7 smoke, 3 x 262K 0 preemptions, 8 MP min_free=1,256.0 MiB, 23/23 262K needles, 0 invalid sends. P2P=off mode and full 48 GB cards remain untested."
   },
   {
    "id": "fn-quad-32g-sm89",
@@ -2053,7 +2071,7 @@
   {
    "id": "fn-sm80-80g-x1",
    "title": "1 x 80 GB sm_80 (A100), single card, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -2062,7 +2080,13 @@
     ],
     "cards": 1,
     "vram_gib": 80,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "A100-SXM4-80GB$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 1,
@@ -2074,7 +2098,7 @@
     "max_num_seqs": 2,
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 10458759168,
+    "kv_cache_memory": 8000000000,
     "capture_sizes": [
      1,
      2,
@@ -2097,34 +2121,33 @@
    "cuda_visible_devices": "0",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 10458759168 B; binding block 57933824 B (180 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 344,532 tokens (93 blocks; 1 x 262K / 2 x 131K).",
-    "pin_gib": 9.74,
-    "kv_blocks": 180,
-    "pool_tokens": 670339,
-    "fit_262k": 2,
-    "fit_131k": 4,
+    "estimate": false,
+    "basis": "Measured 2026-12-07 on cloud-hosted 1 x NVIDIA A100-SXM4-80GB (81,920 MiB ECC-on, KV_BYTES=8000000000 = 7.45 GiB): pool 513,053 tokens (1.96x at 262K; 1 x 262K / 3 x 131K floor, 8 MP min_free=2,435.0 MiB on GPU 0). Lowered from 10,458,759,168 B estimate to preserve >= 2.4 GiB free headroom through 8 MP images under ECC-on.",
+    "pin_gib": 7.45,
+    "pool_tokens": 513053,
+    "fit_262k": 1,
+    "fit_131k": 3,
     "bytes_per_block_mib": [
      55.25
     ]
    },
    "evidence": [
-    "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
+    "Measured 2026-12-07 on cloud-hosted 1 x A100-SXM4-80GB (ECC-on, Merlin 3.0.2.4 stock wheel, FP8 KV byte decoder, KV_BYTES=8000000000, pure BF16 draft head; models/flash-next/benchmarks/2026-12-07-community/BENCH-CARD.md): pool 513,053 tokens (1.96x 262K), decode 173.3 / 192.3 / 197.1 tok/s at 4K / 131K / exact-262K (thinking on; 139.8 tok/s exact-262K thinking off), cold prefill 4,745 / 4,949 / 4,587 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 8 MP free VRAM 2,435.0 MiB (GPU 0)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 670,339 tokens = 2 x 262K / 4 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (344,532 tokens = 1 x 262K / 2 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) verified on cloud-hosted 1 x A100-SXM4-80GB (ECC-on, KV_BYTES=8000000000): pool 513,053 tokens (1.96x 262K), 2,435.0 MiB free post-8 MP.",
     "TP1 PP1: no expert parallel, no pipeline, no interconnect traffic.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
     "max-num-seqs is capped at the 131K-session fit and at 8 (the only concurrency the engine is qualified at) so admitted sessions stay resident.",
     "KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs)."
    ],
-   "acceptance": "BF16 status and evidence remain as recorded above. FP8 KV is opt-in and untested by us on sm_80; future hardware validation covers pool boot, output agreement, long-context needles and resident concurrency."
+   "acceptance": "Testing on cloud-hosted 1 x A100-SXM4-80GB (ECC-on, KV=8000000000): 7/7 smoke, 8 MP min_free=2,435.0 MiB, 23/23 262K needles, 0 invalid sends."
   },
   {
    "id": "fn-sm80-80g-x2-tp2",
    "title": "2 x 80 GB sm_80 (A100), TP2+EP, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -2133,7 +2156,13 @@
     ],
     "cards": 2,
     "vram_gib": 80,
-    "p2p": "on"
+    "p2p": "on",
+    "testing_gpu_names": [
+     "A100-SXM4-80GB$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -2145,7 +2174,7 @@
     "max_num_seqs": 20,
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 46173257728,
+    "kv_cache_memory": 42000000000,
     "capture_sizes": [
      1,
      2,
@@ -2208,34 +2237,33 @@
    "cuda_visible_devices": "0,1",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 46173257728 B; binding block 30670848 B (1505 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,980,951 tokens (797 blocks; 11 x 262K / 20 x 131K).",
-    "pin_gib": 43,
-    "kv_blocks": 1505,
-    "pool_tokens": 5632351,
-    "fit_262k": 21,
-    "fit_131k": 38,
+    "estimate": false,
+    "basis": "Measured 2026-12-07 on cloud-hosted 2 x NVIDIA A100-SXM4-80GB (81,920 MiB ECC-on, NV12 P2P=on, KV_BYTES=42000000000 = 39.12 GiB): pool 5,123,042 tokens (19.54x at 262K; 19 x 262K / 34 x 131K floor, 3 x 262K held with 0 preemptions at 56.58% KV peak, 8 MP min_free=1,829.0 MiB on GPU 0). Lowered from 46,173,257,728 B estimate to guarantee >= 524 MiB headroom through 8 MP images under ECC-on.",
+    "pin_gib": 39.12,
+    "pool_tokens": 5123042,
+    "fit_262k": 19,
+    "fit_131k": 34,
     "bytes_per_block_mib": [
      29.25
     ]
    },
    "evidence": [
-    "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
+    "Measured 2026-12-07 on cloud-hosted 2 x A100-SXM4-80GB (ECC-on, NV12 P2P=on, Merlin 3.0.2.4 stock wheel, FP8 KV byte decoder, KV_BYTES=42000000000, pure BF16 draft head; models/flash-next/benchmarks/2026-12-07-community/BENCH-CARD.md): pool 5,123,042 tokens (19.54x 262K), decode 217.5 / 224.0 / 247.0 tok/s at 4K / 131K / exact-262K (thinking on; 184.4 tok/s exact-262K thinking off), cold prefill 6,566 / 7,413 / 6,955 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 3 x 262K 0 preemptions (56.58% KV peak), 8 MP free VRAM 1,829.0 MiB (GPU 0)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,632,351 tokens = 21 x 262K / 38 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,980,951 tokens = 11 x 262K / 20 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) verified on cloud-hosted 2 x A100-SXM4-80GB (ECC-on, NV12, KV_BYTES=42000000000): pool 5,123,042 tokens (19.54x 262K), 247.0 tok/s exact-262K decode (thinking on), 1,829.0 MiB free post-8 MP.",
     "A100 80 GB cards (SXM or PCIe) report P2P over NVLink / PCIe: default P2P=on.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
     "max-num-seqs is capped at the 131K-session fit and at 32 so admitted sessions stay resident.",
     "KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs)."
    ],
-   "acceptance": "BF16 status and evidence remain as recorded above. FP8 KV is opt-in and untested by us on sm_80; future hardware validation covers pool boot, output agreement, long-context needles and resident concurrency."
+   "acceptance": "Testing on cloud-hosted 2 x A100-SXM4-80GB (ECC-on, P2P=on, KV=42000000000): 7/7 smoke, 3 x 262K 0 preemptions, 8 MP min_free=1,829.0 MiB, 23/23 262K needles, 0 invalid sends."
   },
   {
    "id": "fn-sm80-80g-x2-pp2",
    "title": "2 x 80 GB sm_80 (A100) without P2P, PP2 x TP1, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 2,
    "latency": false,
    "match": {
@@ -2244,7 +2272,13 @@
     ],
     "cards": 2,
     "vram_gib": 80,
-    "p2p": "off"
+    "p2p": "off",
+    "testing_gpu_names": [
+     "A100-SXM4-80GB$"
+    ],
+    "status_p2p_modes": [
+     "off"
+    ]
    },
    "layout": {
     "tp": 1,
@@ -2259,7 +2293,7 @@
     "max_num_seqs": 19,
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 46203666432,
+    "kv_cache_memory": 42000000000,
     "capture_sizes": [
      1,
      2,
@@ -2298,34 +2332,33 @@
    "cuda_visible_devices": "0,1",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 46203666432 B; binding block 31195136 B (1481 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 2,853,624 tokens (763 blocks; 10 x 262K / 19 x 131K).",
-    "pin_gib": 43.03,
-    "kv_blocks": 1481,
-    "pool_tokens": 5542473,
-    "fit_262k": 21,
-    "fit_131k": 37,
+    "estimate": false,
+    "basis": "Measured 2026-12-07 on cloud-hosted 2 x NVIDIA A100-SXM4-80GB (81,920 MiB ECC-on, P2P=off mode, KV_BYTES=42000000000 = 39.12 GiB): pool 5,036,909 tokens (19.21x at 262K; 19 x 262K / 33 x 131K floor, 3 x 262K held with 0 preemptions at 57.55% KV peak, 8 MP min_free=4,751.0 MiB on GPU 1).",
+    "pin_gib": 39.12,
+    "pool_tokens": 5036909,
+    "fit_262k": 19,
+    "fit_131k": 33,
     "bytes_per_block_mib": [
      28,
      29.75
     ]
    },
    "evidence": [
-    "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
+    "Measured 2026-12-07 on cloud-hosted 2 x A100-SXM4-80GB (ECC-on, P2P=off, Merlin 3.0.2.4 stock wheel, FP8 KV byte decoder, KV_BYTES=42000000000, pure BF16 draft head; models/flash-next/benchmarks/2026-12-07-community/BENCH-CARD.md): pool 5,036,909 tokens (19.21x 262K), decode 161.6 / 182.1 / 182.7 tok/s at 4K / 131K / exact-262K (thinking on; 142.1 tok/s exact-262K thinking off), cold prefill 7,145 / 7,908 / 7,678 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 3 x 262K 0 preemptions (57.55% KV peak), 8 MP free VRAM 4,751.0 MiB (GPU 1)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 5,542,473 tokens = 21 x 262K / 37 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (2,853,624 tokens = 10 x 262K / 19 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) verified on cloud-hosted 2 x A100-SXM4-80GB (ECC-on, P2P=off mode, KV_BYTES=42000000000): pool 5,036,909 tokens (19.21x 262K), 4,751.0 MiB free post-8 MP.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
     "max-num-seqs is capped at the 131K-session fit and at 32 so admitted sessions stay resident.",
     "KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs)."
    ],
-   "acceptance": "BF16 status and evidence remain as recorded above. FP8 KV is opt-in and untested by us on sm_80; future hardware validation covers pool boot, output agreement, long-context needles and resident concurrency."
+   "acceptance": "Testing on cloud-hosted 2 x A100-SXM4-80GB (ECC-on, P2P=off, KV=42000000000): 7/7 smoke, 3 x 262K 0 preemptions, 8 MP min_free=4,751.0 MiB, 23/23 262K needles, 0 invalid sends."
   },
   {
    "id": "fn-sm80-80g-x4-tp2pp2",
    "title": "4 x 80 GB sm_80 (A100), TP2xPP2+EP, fp8 KV",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -2334,7 +2367,13 @@
     ],
     "cards": 4,
     "vram_gib": 80,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "A100-SXM4-80GB$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -2349,7 +2388,7 @@
     "max_num_seqs": 32,
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
-    "kv_cache_memory": 64199589888,
+    "kv_cache_memory": 60000000000,
     "capture_sizes": [
      1,
      2,
@@ -2415,30 +2454,29 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 0,
    "capacity": {
-    "estimate": true,
-    "basis": "FP8 KV is the default on sm_80; engine-fit estimate, unmeasured on sm_80: same per-card pin 64199589888 B; binding block 16515072 B (3887 blocks). Arithmetic follows get_kv_cache_configs/get_kv_cache_capacity: reserve one shared ring block (null-block admission is checked separately), 70 blocks per 262K request and 38 per 131K request. BF16 main pages shrink to E4M3 bytes; compressed BF16 indexer pages and ring state keep their dtype. Covered by the CPU engine-capacity harness; not yet run by us on sm_80. The earlier BF16 default at this pin held 7,703,288 tokens (2058 blocks; 28 x 262K / 52 x 131K).",
-    "pin_gib": 59.79,
-    "kv_blocks": 3887,
-    "pool_tokens": 14552736,
-    "fit_262k": 55,
-    "fit_131k": 99,
+    "estimate": false,
+    "basis": "Measured 2026-12-07 on cloud-hosted 4 x NVIDIA A100-SXM4-80GB (81,920 MiB ECC-on, NVLink NV12 P2P=on, KV_BYTES=60000000000 = 55.88 GiB): pool 13,601,528 tokens (51.89x at 262K; 51 x 262K / 92 x 131K floor, 3 x 262K held with 0 preemptions at 21.31% KV peak, 8 MP min_free=1,555.0 MiB on GPU 2). Shipped prior estimate 64,199,589,888 B (59.79 GiB) OOM'd at startup on real A100-SXM4-80GB (58.72 GiB free out of 79.28 GiB ECC-on usable before KV allocation due to 20.55 GiB PP1 weights + CUDA/NCCL/NVLink context).",
+    "pin_gib": 55.88,
+    "pool_tokens": 13601528,
+    "fit_262k": 51,
+    "fit_131k": 92,
     "bytes_per_block_mib": [
      14,
      15.75
     ]
    },
    "evidence": [
-    "None: no A100 run report exists; the only sm_80 Flash-Next reports are CMP 170HX rigs."
+    "Measured 2026-12-07 on cloud-hosted 4 x A100-SXM4-80GB (ECC-on, NV12 P2P=on, Merlin 3.0.2.4 stock wheel, FP8 KV byte decoder, KV_BYTES=60000000000, pure BF16 draft head; models/flash-next/benchmarks/2026-12-07-community/BENCH-CARD.md): pool 13,601,528 tokens (51.89x 262K), decode 201.5 / 215.5 / 217.3 tok/s at 4K / 131K / exact-262K (thinking on; 187.2 tok/s exact-262K thinking off), cold prefill 12,163 / 13,883 / 13,269 tok/s at 10K / 100K / 262K, needle 262K 23/23 and 131K 10/10, 0 invalid sends, 7/7 smoke, 3 x 262K 0 preemptions (21.31% KV peak), 8 MP free VRAM 1,555.0 MiB (GPU 2)."
    ],
    "notes": [
-    "FP8 KV (fp8_e4m3, Merlin byte decoder) is the default on sm_80: pool 14,552,736 tokens = 55 x 262K / 99 x 131K is an engine-fit estimate at the same per-card pin and admission cap, unmeasured on sm_80. FP8 status: ⚫ untested (a profile ships, not yet run by us, expected to work); FP8 exports the checkpoint/recipe VLLM_QSA_KV_SCALES sidecar. The earlier BF16 default (7,703,288 tokens = 28 x 262K / 52 x 131K) and its runs do not qualify FP8.",
+    "FP8 KV (fp8_e4m3, Merlin byte decoder) verified on cloud-hosted 4 x A100-SXM4-80GB (ECC-on, NV12): pin lowered from 64,199,589,888 B (which OOM'd with 58.72 GiB free before KV allocation) to 60,000,000,000 B (55.88 GiB), yielding 13,601,528 tokens (51.89x 262K) and 1,555.0 MiB free post-8 MP.",
     "A100 80 GB cards (SXM or PCIe) report P2P over NVLink / PCIe: default P2P=on.",
     "WARM defaults to 0 because the persisted Triton autotune is sm_86 only.",
     "Host RAM does not depend on the card: ~47.7 GiB pinned FP8 PLE table inside the qualified 96 GB allocation (69 GiB measured floor).",
     "max-num-seqs is capped at the 131K-session fit and at 32 so admitted sessions stay resident.",
     "KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs)."
    ],
-   "acceptance": "BF16 status and evidence remain as recorded above. FP8 KV is opt-in and untested by us on sm_80; future hardware validation covers pool boot, output agreement, long-context needles and resident concurrency."
+   "acceptance": "Testing on cloud-hosted 4 x A100-SXM4-80GB (ECC-on, P2P=on, KV=60000000000): 7/7 smoke, 3 x 262K 0 preemptions, 8 MP min_free=1,555.0 MiB, 23/23 262K needles, 0 invalid sends. P2P=off / ipc modes remain untested."
   },
   {
    "id": "fn-sm80-64g-x2-pp2",

@@ -126,22 +126,22 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-2x48g-pp2-sm86 kv-bf16` | 2 x 48 GB | sm_86 | any | TP1xPP2 | 4 | bf16 | ~726,513 | ~2 / 4 | untested / community-validated |
 | `fn-4x48g-tp2pp2-sm86` | 4 x 48 GB | sm_86 | any | TP2xPP2+EP | 32 | fp8 | ~6,767,060 | ~25 / 46 | untested / community-validated |
 | `fn-4x48g-tp2pp2-sm86 kv-bf16` | 4 x 48 GB | sm_86 | any | TP2xPP2+EP | 8 | bf16 | ~3,580,138 | ~13 / 24 | untested / community-validated |
-| `fn-quad-24g-sm89` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~924,993 | ~3 / 6 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
+| `fn-quad-24g-sm89` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | 924,993 | 3 / 6 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-quad-24g-sm89 kv-bf16` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 3 | bf16 | ~486,838 | ~1 / 3 | untested / community-validated |
-| `fn-quad-24g-sm89-pp4` | 4 x 24 GB | sm_89 | off | TP1xPP4 | 32 | fp8 | ~506,083 | ~1 / 3 | untested / community-validated |
+| `fn-quad-24g-sm89-pp4` | 4 x 24 GB | sm_89 | off | TP1xPP4 | 32 | fp8 | 506,083 | 1 / 3 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
 | `fn-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~265,888 | ~1 / 1 | untested / community-validated |
 | `fn-quad-24g-sm80` | 4 x 24 GB | sm_80 | any | TP2xPP2+EP | 3 | fp8 | ~921,248 | ~3 / 6 | untested / community-validated |
-| `fn-2x48g-pp2-sm89` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 9 | fp8 | ~1,419,322 | ~5 / 9 | untested / community-validated |
+| `fn-2x48g-pp2-sm89` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 9 | fp8 | 895,034 | 3 / 6 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-2x48g-pp2-sm89 kv-bf16` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 4 | bf16 | ~726,513 | ~2 / 4 | untested / community-validated |
-| `fn-4x48g-tp2pp2-sm89` | 4 x 48 GB | sm_89 | any | TP2xPP2+EP | 32 | fp8 | ~6,767,060 | ~25 / 46 | untested / community-validated |
+| `fn-4x48g-tp2pp2-sm89` | 4 x 48 GB | sm_89 | any | TP2xPP2+EP | 32 | fp8 | 5,778,402 | 21 / 39 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-4x48g-tp2pp2-sm89 kv-bf16` | 4 x 48 GB | sm_89 | any | TP2xPP2+EP | 8 | bf16 | ~3,580,138 | ~13 / 24 | untested / community-validated |
 | `fn-quad-32g-sm89` | 4 x 32 GB | sm_89 | any | TP2xPP2+EP | 19 | fp8 | ~2,868,604 | ~10 / 19 | untested / community-validated |
 | `fn-quad-32g-sm89 kv-bf16` | 4 x 32 GB | sm_89 | any | TP2xPP2+EP | 8 | bf16 | ~1,516,690 | ~5 / 10 | untested / community-validated |
-| `fn-sm80-80g-x1` | 1 x 80 GB | sm_80 | any | TP1xPP1 | 2 | fp8 | ~670,339 | ~2 / 4 | untested / community-validated |
-| `fn-sm80-80g-x2-tp2` | 2 x 80 GB | sm_80 | on | TP2xPP1+EP | 20 | fp8 | ~5,632,351 | ~21 / 38 | untested / community-validated |
-| `fn-sm80-80g-x2-pp2` | 2 x 80 GB | sm_80 | off | TP1xPP2 | 19 | fp8 | ~5,542,473 | ~21 / 37 | untested / community-validated |
-| `fn-sm80-80g-x4-tp2pp2` | 4 x 80 GB | sm_80 | any | TP2xPP2+EP | 32 | fp8 | ~14,552,736 | ~55 / 99 | untested / community-validated |
+| `fn-sm80-80g-x1` | 1 x 80 GB | sm_80 | any | TP1xPP1 | 2 | fp8 | 513,053 | 1 / 3 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
+| `fn-sm80-80g-x2-tp2` | 2 x 80 GB | sm_80 | on | TP2xPP1+EP | 20 | fp8 | 5,123,042 | 19 / 34 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
+| `fn-sm80-80g-x2-pp2` | 2 x 80 GB | sm_80 | off | TP1xPP2 | 19 | fp8 | 5,036,909 | 19 / 33 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
+| `fn-sm80-80g-x4-tp2pp2` | 4 x 80 GB | sm_80 | any | TP2xPP2+EP | 32 | fp8 | 13,601,528 | 51 / 92 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-sm80-64g-x2-pp2` | 2 x 64 GB | sm_80 | any | TP1xPP2 | 12 | fp8 | ~3,475,280 | ~13 / 23 | untested / community-validated |
 | `fn-sm80-32g-x4-pp4` | 4 x 32 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~2,370,218 | ~9 / 15 | untested / community-validated |
 | `fn-sm80-32g-x3-pp3` | 3 x 32 GB | sm_80 | any | TP1xPP3 | 3 | fp8 | ~913,863 | ~3 / 6 | untested / community-validated |
