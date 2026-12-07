@@ -65,6 +65,9 @@ _FAST_IDS: bool = envs.VLLM_E2_PLE_FAST_IDS
 _PLE_STORE: str = envs.VLLM_E2_PLE_STORE
 _PLE_WARM: bool = envs.VLLM_E2_PLE_WARM
 _PLE_DISK_THREADS: int = envs.VLLM_E2_PLE_DISK_THREADS
+# Keep the disk table resident: None = on for the BF16 table only.
+_PLE_KEEP: bool | None = envs.MERLIN_PLE_KEEP
+_PLE_MLOCK: bool = envs.MERLIN_PLE_MLOCK
 
 
 class Qwen4ExpPLEFileBackedEmbedding(Qwen4ExpPLEDeviceEmbedding):
@@ -194,6 +197,8 @@ class Qwen4ExpNGramEmbeddingPull(PleOffloadLayer, Qwen4ExpNGramEmbedding):
             parts,
             threads=_PLE_DISK_THREADS,
             warm=_PLE_WARM,
+            keep=_PLE_KEEP,
+            mlock=_PLE_MLOCK,
         )
         logger.info("%s", table.proof_line())
         return table

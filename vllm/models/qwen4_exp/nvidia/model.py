@@ -324,6 +324,11 @@ def _maybe_load_qsa_static_kv_scales(model: nn.Module) -> None:
     applied = load_qsa_static_kv_scales(
         model, path, strict=True, expected_layer_names=expected
     )
+    # Official Qwen 4 + MERLIN_QWEN4_QSA_V_HEADROOM=1: per-layer power-of-two V headroom
+    from vllm.merlin.qwen4_qsa_v_headroom import apply_v_headroom, describe_v_headroom, v_headroom_factors
+    v_factors = v_headroom_factors(str(getattr(inner.config, "model_type", "") or ""), local_qsa, applied)
+    if apply_v_headroom(local_qsa, v_factors):
+        logger.info("Qwen4Exp QSA: %s", describe_v_headroom(v_factors))
     shown = ", ".join(sorted(applied)[:4])
     logger.info(
         "Qwen4Exp QSA: applied static K/V scales from %s to %d of %d layer(s) "

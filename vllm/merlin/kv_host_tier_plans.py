@@ -470,6 +470,7 @@ class TierPlans:
                 allow_partial_hash_hits=src.enable_partial_hash_hits,
                 num_prefill_lookahead=cfg.num_prefill_lookahead_tokens,
                 causal_sliding_window_kv=sliding_window_context_kv_is_causal(spec),
+                keep_eagle_tail_unit=spec is not None and spec.dflash_no_block_drop(),
             )
             pool = s._gpu_block_pool
             assert pool is not None, "bind the GPU block pool before a lookup"

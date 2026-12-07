@@ -91,6 +91,9 @@ if _qsa_clip_raw and not (math.isfinite(_qsa_clip_interval) and _qsa_clip_interv
         f"{_QSA_CLIP_ENV} must be a finite positive number of seconds, got {_qsa_clip_raw!r}"
     )
 _qsa_clip_counters: dict[str, torch.Tensor] = {}
+# Per layer [k, v] peak |x| / ceiling (written, finite rows): >1 is how far past the
+# scale a run reached (how much headroom it needed); <1 is the headroom left.
+_qsa_clip_peaks: dict[str, torch.Tensor] = {}
 # The reader must never block on the compute stream; see
 # guard_telemetry.NonBlockingReader.
 from vllm.v1.worker.guard_telemetry import (  # noqa: E402
@@ -103,7 +106,11 @@ _qsa_clip_lock = threading.Lock()
 
 
 def _qsa_clip_reader() -> None:
+    # A reading lags the counter by up to two intervals: write a pass line on every
+    # change (a short run read "layers=0" from the one pre-traffic line) and warn when no layer was seen.
     last: dict[str, tuple[int, int]] = {}
+    peaks_seen: dict[str, tuple[float, float]] = {}
+    seen: tuple[int, int, int] | None = None
     passes = 0
     while True:
         time.sleep(_qsa_clip_interval)
@@ -113,7 +120,16 @@ def _qsa_clip_reader() -> None:
             for name, ctr in list(_qsa_clip_counters.items()):
                 if not _qsa_clip_nb.registered(name):
                     _qsa_clip_nb.register(name, ctr)  # reader thread: never capturing
+            for name, pk in list(_qsa_clip_peaks.items()):
+                if not _qsa_clip_nb.registered((name, "peak")):
+                    _qsa_clip_nb.register((name, "peak"), pk)
             ready = _qsa_clip_nb.poll()
+            for name in list(_qsa_clip_peaks):
+                row = ready.get((name, "peak"))
+                peak = None if row is None else (round(float(row[0]), 3), round(float(row[1]), 3))
+                if peak is not None and peak != peaks_seen.get(name):
+                    peaks_seen[name] = peak
+                    logger.info("QSA clip peak on %s: k %.3f v %.3f of the E4M3 ceiling (above 1 clips)", name, *peak)
             for name, ctr in list(_qsa_clip_counters.items()):
                 row = ready.get(name)
                 if row is None:
@@ -139,13 +155,23 @@ def _qsa_clip_reader() -> None:
                         v_total,
                     )
                 last[name] = (k_total, v_total)
-            if passes % 10 == 1:
+            state = (len(_qsa_clip_counters), totals_k, totals_v)
+            if passes % 10 == 1 or state != seen:
                 logger.info(
                     "QSA clip counters alive: %d layer(s), totals k=%d v=%d",
                     len(_qsa_clip_counters),
                     totals_k,
                     totals_v,
                 )
+            elif state[0] == 0:
+                logger.warning(
+                    "QSA clip counter armed but no FP8 layer has reached it after %d pass(es) of %.0fs: either no"
+                    " request has run, or the K/V write path in use does not call the counter (a zero total then"
+                    " means nothing)",
+                    passes,
+                    _qsa_clip_interval,
+                )
+            seen = state
         except Exception:
             logger.exception("QSA clip reader pass failed; thread continues")
 
@@ -201,6 +227,20 @@ def _qsa_clip_count(
         v_over = v_over[:n] & written
     ctr[0] += k_over.sum()
     ctr[1] += v_over.sum()
+    # Running peak |x| / ceiling over written, finite elements.
+    pk = _qsa_clip_peaks.get(layer.layer_name)
+    if pk is None:
+        pk = torch.zeros(2, dtype=torch.float32, device=key.device)
+        _qsa_clip_peaks[layer.layer_name] = pk
+    k_abs = key.detach().float().abs()
+    v_abs = value.detach().float().abs()
+    k_abs = torch.where(torch.isfinite(k_abs), k_abs, 0.0)
+    v_abs = torch.where(torch.isfinite(v_abs), v_abs, 0.0)
+    if slot_mapping is not None:
+        k_abs = torch.where(written, k_abs[:n], 0.0)
+        v_abs = torch.where(written, v_abs[:n], 0.0)
+    if k_abs.numel():
+        torch.maximum(pk, torch.stack((k_abs.amax() / k_ceiling[0], v_abs.amax() / v_ceiling[0])), out=pk)
 
 
 _QSA_FP8_CACHE_DTYPES = ("fp8", "fp8_e4m3")
@@ -461,6 +501,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         output_gate: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        num_decode_tokens: int = 0,
     ) -> torch.Tensor:
         del key, value
         if output_scale is not None or output_block_scale is not None:
@@ -471,7 +512,10 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             raise NotImplementedError("QSA does not support sliding-window attention")
 
         num_tokens = attn_metadata.num_actual_tokens
-        output.zero_()
+        # MERLIN_QWEN4_QSA_PAD_ZERO: padding rows only
+        from vllm.merlin.qwen4_sm86_kernels import qsa_zero_output
+
+        qsa_zero_output(output, num_tokens)
         if num_tokens == 0:
             return output
 
@@ -515,20 +559,92 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 else "  (DEFAULT 1.0 -- no static calibration loaded)",
             )
 
+        # The grouped-row kernel serves
+        # genuine prefill rows only. The side metadata's decode/prefill split
+        # (decode and spec-verify requests lead the batch) routes the first
+        # num_decode_tokens rows through the stock call exactly as with the
+        # switch off; a batch with no prefill, or the switch off, never reads
+        # the grouped state (compress_ratio stays None).
+        compress_ratio = None
+        decode_rows = 0
+        split = _qsa_grouped_split(
+            layer, use_prefill_config, num_tokens, num_decode_tokens
+        )
+        if split is not None:
+            compress_ratio, decode_rows = split
+        if decode_rows:
+            qsa_sparse_paged_attention(
+                query[:decode_rows],
+                key_cache,
+                value_cache,
+                logical_indices[:decode_rows],
+                attn_metadata.block_table,
+                token_to_req[:decode_rows],
+                use_prefill_config,
+                out=output[:decode_rows],
+                k_scale=layer._k_scale,
+                v_scale=layer._v_scale,
+                output_gate=output_gate[:decode_rows],
+            )
         qsa_sparse_paged_attention(
-            query[:num_tokens],
+            query[decode_rows:num_tokens],
             key_cache,
             value_cache,
-            logical_indices,
+            logical_indices[decode_rows:],
             attn_metadata.block_table,
-            token_to_req,
+            token_to_req[decode_rows:],
             use_prefill_config,
-            out=output[:num_tokens],
+            out=output[decode_rows:num_tokens],
             k_scale=layer._k_scale,
             v_scale=layer._v_scale,
-            output_gate=output_gate[:num_tokens],
+            output_gate=output_gate[decode_rows:num_tokens],
+            # The grouped-row prefill
+            # kernel needs the indexer's compress ratio (None keeps stock).
+            compress_ratio=compress_ratio,
         )
         return output
+
+
+_QWEN4_OFFICIAL_TEXT_TYPES = frozenset(
+    {"qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text"}
+)
+
+
+def _qsa_grouped_split(
+    layer: torch.nn.Module,
+    use_prefill_config: bool,
+    num_tokens: int,
+    num_decode_tokens: int,
+) -> tuple[int, int] | None:
+    """(compress_ratio, decode_rows) when the grouped-row kernel may run on the
+    trailing prefill rows, else None (the whole batch takes the stock call).
+
+    Decode and spec-verify batches (use_prefill_config False, i.e. at most
+    1 + num_speculative_tokens query rows per request) and prefill tails
+    shorter than the grouped minimum return None before any grouped state is
+    read, so they are the switch-off call with no added work."""
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_grouped import MIN_GROUPED_ROWS
+
+    if not use_prefill_config or num_tokens - num_decode_tokens < MIN_GROUPED_ROWS:
+        return None
+    compress_ratio = _qsa_grouped_compress_ratio(layer)
+    if compress_ratio is None:
+        return None
+    return compress_ratio, num_decode_tokens
+
+
+def _qsa_grouped_compress_ratio(layer: torch.nn.Module) -> int | None:
+    """The indexer's compress ratio when MERLIN_QWEN4_QSA_SPARSE_PREFILL=1 and
+    the layer belongs to an official Qwen 4 checkpoint; None keeps stock."""
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_grouped import grouped_prefill_on
+
+    if not grouped_prefill_on() or not getattr(
+        layer, "qsa_grouped_prefill_model", False
+    ):
+        return None
+    indexer = getattr(layer, "indexer", None)
+    ratio = getattr(indexer, "compress_ratio", None)
+    return int(ratio) if ratio else None
 
 
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
@@ -687,6 +803,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
+        # Official Qwen 4 checkpoints
+        # only; Flash-Next (qwen4_exp*) keeps the stock kernel.
+        self.qsa_grouped_prefill_model = (
+            str(getattr(config, "model_type", "") or "") in _QWEN4_OFFICIAL_TEXT_TYPES
+        )
 
         self.attn_backend = Qwen4ExpQSAFlashAttentionBackend
         self.impl = Qwen4ExpQSAFlashAttentionImpl(
@@ -865,6 +986,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             token_to_req=side_metadata.token_to_req,
             use_prefill_config=main_metadata.max_query_len > self._max_decode_query_len,
             output_gate=output_gate,
+            # Leading decode/verify rows.
+            num_decode_tokens=side_metadata.num_decode_tokens,
         )
 
     def forward(

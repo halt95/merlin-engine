@@ -145,6 +145,14 @@ def model_types() -> frozenset[str]:
     return frozenset((*CANONICAL_MODEL_TYPES, *extra))
 
 
+def is_official_qwen4_model_type(model_type: str) -> bool:
+    """Whether ``model_type`` is an official Qwen 4 (``qwen4``, ``qwen4_moe``,
+    ...): a ``qwen4`` name outside the canonical Flash-Next family."""
+    return model_type.startswith("qwen4") and not model_type.startswith(
+        CANONICAL_MODEL_TYPES[0]
+    )
+
+
 def expand_by_role(values: Mapping[str, _V]) -> dict[str, _V]:
     """{role: value} -> {arch name: value} for the canonical, built-in and
     aliased names."""

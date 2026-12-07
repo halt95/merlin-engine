@@ -2,6 +2,20 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """CPU-only checks for the implemented Qwen variants; no final Qwen 4 defaults."""
 
+def _flashnext_family():
+    """The family-name table, loaded by path: this file is also run by path."""
+    import importlib.util
+    import pathlib
+
+    spec = importlib.util.spec_from_file_location(
+        "_merlin_flashnext_family",
+        pathlib.Path(__file__).resolve().parents[1] / "flashnext_family.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def value(config, key, default=None):
     return config.get(key, default) if isinstance(config, dict) else getattr(config, key, default)
 
@@ -155,7 +169,9 @@ def canonical_config(raw, family):
             if positive(text, "indexer_kv_heads") != 1:
                 raise ValueError("unimplemented QSA indexer KV head count")
         check_mtp_layer_types(text, ATTENTION_TYPES)
-        root_type, text_type, cls = "qwen4_exp", "qwen4_exp_text", "Qwen4Exp"
+        table = _flashnext_family()
+        root_type, text_type = table.CANONICAL_MODEL_TYPES
+        cls = table.CANONICAL_ARCH["causal_lm"].removesuffix("ForCausalLM")
     multimodal = "vision_config" in cfg
     cfg["architectures"] = [cls + ("ForConditionalGeneration" if multimodal else "ForCausalLM")]
     cfg["model_type"] = root_type if "text_config" in cfg else text_type

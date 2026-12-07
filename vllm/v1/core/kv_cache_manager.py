@@ -161,6 +161,7 @@ class KVCacheManager:
         enable_mamba_shared_prefix_checkpoint: bool = False,
         *,
         causal_sliding_window_kv: bool,
+        keep_eagle_tail_unit: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -194,6 +195,7 @@ class KVCacheManager:
             metrics_collector=self.metrics_collector,
             num_prefill_lookahead=num_prefill_lookahead,
             causal_sliding_window_kv=causal_sliding_window_kv,
+            keep_eagle_tail_unit=keep_eagle_tail_unit,
         )
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
@@ -1005,6 +1007,9 @@ class KVCacheManager:
             and request.status
             not in (RequestStatus.FINISHED_ERROR, RequestStatus.FINISHED_IGNORED)
             and request.num_output_tokens > 0
+            # A streaming session its
+            # client closed has no next turn to hold the prefix for.
+            and not request.stream_closed
         )
 
     def _take_grace_pin(self, request: Request, blocks: list[KVCacheBlock]) -> int:

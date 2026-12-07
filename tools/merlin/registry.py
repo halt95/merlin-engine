@@ -152,7 +152,7 @@ def hy4_pool(kv_blocks: int, max_model_len: int, chunk: int) -> int:
 #           in_flight = (PP 2 + 1 async batch) x max_num_batched_tokens (VllmConfig.max_in_flight_tokens)
 #         + 1 ring block;
 #   index = the IndexPool group cdiv(cdiv(L, 2), 256) (block 256 = 4 x 64; 512 at 262,144 tokens).
-# That is (2,220, 512) at 262,144 tokens and chunk 1024 (indexpage-sol.md) and (8,364, 2,048) at 1,048,576. The pin is
+# That is (2,220, 512) at 262,144 tokens and chunk 1024 (the measured block arithmetic) and (8,364, 2,048) at 1,048,576. The pin is
 # split in the demand ratio of one max_model_len request (split_budget); 1.6e9 B gives (6,069, 1,401). The one-pool
 # decomposition above (2,516 + 9 x cdiv(511 + chunk, 64)) was fitted at 262,144 tokens only: its constant part is 216
 # where the engine's is 172, so scaled to a longer request it undercounts by 44 blocks per 262,144 tokens.
@@ -381,6 +381,9 @@ def _check_blocked(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
 # MERLIN_COLD_EXPERTS = a profile path relative to the repo, with the optional layer / hot-fraction overrides. A
 # caller's MERLIN_COLD_EXPERTS replaces the row's profile; blank or 0 turns the offload off.
 ROW_COLD_EXPERTS = ("MERLIN_COLD_EXPERTS", "MERLIN_COLD_EXPERTS_LAYERS", "MERLIN_COLD_EXPERTS_HOT_FRAC")
+# A Flash-Next registry row may turn the exact sampled-verify mask on for itself
+# (engine default off; set on the Qwen4 rows it was measured on).
+ROW_FN_MERLIN_WORDS = ("MERLIN_SAMPLED_VERIFY_EXACT_MASK",)
 # The Hy4 speed flags a hy4flash row may default on
 # (3.0.2.2); each is a 0/1 engine knob, and a caller's export wins (NAME=0 = off)
 ROW_HY4_SPEED = (
@@ -404,6 +407,10 @@ ROW_HY4_SPEED = (
     # 3.0.2.4 (HY4PAR): RoPE cos/sin computed per step instead of read from the cached table; bitwise
     # identical. hy4flash-quad-3090 and hy4flash-octo-3090 only; a caller's NAME=0 turns it off.
     "MERLIN_HY4_ROPE_ON_THE_FLY",
+) + (
+    # 3.0.2.5 (GitHub PR #21): Hy4 sparse decode graphs, sparse prefill and the folded E4M3 decode (each 0/1;
+    # hy4flash-quad-3090 defaults them on; a caller's NAME=0 turns one off). MERLIN_HY4_SPARSE_DECODE is above.
+    "MERLIN_HY4_SPARSE_DECODE_GRAPHS", "MERLIN_HY4_SPARSE_PREFILL", "MERLIN_HY4_E4M3_FOLD",
 )
 # The Hy4 capacity words a hy4flash row may default on (each a 0/1 engine knob, lossless;
 # a caller's export wins, NAME=0 = off): the two-pool IndexPool backing and the boot-reserved long-prefill workspace.
@@ -469,7 +476,8 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
         elif k in ROW_ENV_RESERVED:
             errs.append(f"{pid}: env may not set {k} (the layout / interconnect / launcher decides it, or it is instrumentation)")
         elif (k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS
-              and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY) and k not in ROW_INK_SPEED):
+              and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY) and k not in ROW_INK_SPEED
+              and k not in ROW_FN_MERLIN_WORDS):
             errs.append(f"{pid}: env may set only {', '.join(ROW_COLD_EXPERTS)} among the MERLIN_ knobs, not {k}")
     prof = env.get(ROW_COLD_EXPERTS[0])
     if any(k in env for k in ROW_COLD_EXPERTS[1:]) and not prof:
@@ -572,6 +580,68 @@ def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
         errs.append(f"{pid}: serve.qwen4_dflash2 status must be untested or tested")
     if not str(geo["basis"]).strip():
         errs.append(f"{pid}: serve.qwen4_dflash2 needs a basis")
+    # Optional: the DFlash2 lane's own default sequence cap (the MTP lane keeps
+    # serve.max_num_seqs); at least the row's cap and at most its swarm cap, which needs --swarm and its own pin
+    seats = geo.get("max_num_seqs")
+    if seats is not None:
+        top = int((srv.get("kv_tier_seqs") or {}).get("max_num_seqs") or 64)
+        if not (isinstance(seats, int) and not isinstance(seats, bool) and int(srv["max_num_seqs"]) <= seats <= top):
+            errs.append(f"{pid}: serve.qwen4_dflash2 max_num_seqs must be a whole number from the row's "
+                        f"{srv['max_num_seqs']} to {top}")
+    # Optional: the DFlash2 lane's own default prefill chunk (CHUNK; the MTP lane keeps
+    # serve.max_num_batched_tokens): a whole number the row's 4,096-token block tiles or divides, below the row's 1M context
+    chunk = geo.get("chunk")
+    if chunk is not None:
+        if not (isinstance(chunk, int) and not isinstance(chunk, bool) and 256 <= chunk <= 8192
+                and (4096 % chunk == 0 or chunk % 4096 == 0)):
+            errs.append(f"{pid}: serve.qwen4_dflash2 chunk must be a whole number of tokens from 256 to 8192 that divides "
+                        "or is a multiple of the 4,096-token block")
+    # Optional: the swarm launch's own pin with DFlash2 (the swarm step's SEQS x (K + 1)
+    # rows, its larger graphs and the drafter come out of it) and the qualification marker --swarm with --spec dflash2 is
+    # gated on: untested keeps it refused, tested (a qualification run covered the row) accepts it.
+    sw = geo.get("swarm")
+    if sw is not None:
+        gate = srv.get("kv_tier_seqs") or {}
+        pin = sw.get("kv_cache_memory") if isinstance(sw, dict) else None
+        if not isinstance(sw, dict) or sw.get("status") not in ("untested", "tested") or not str(sw.get("basis", "")).strip():
+            errs.append(f"{pid}: serve.qwen4_dflash2.swarm needs kv_cache_memory, a status of untested or tested, and a basis")
+        elif not (isinstance(pin, int) and not isinstance(pin, bool) and 0 < pin < geo["kv_cache_memory"]):
+            errs.append(f"{pid}: serve.qwen4_dflash2.swarm kv_cache_memory must be a positive integer below the DFlash2 pin "
+                        f"{geo['kv_cache_memory']:,} B")
+        elif not gate or gate.get("status") == SWARM_PROVISIONAL:
+            errs.append(f"{pid}: serve.qwen4_dflash2.swarm needs the row's swarm cap (serve.kv_tier_seqs)")
+    return errs
+
+
+DEFAULT_SPECS = ("mtp", "dflash2")
+
+
+def _check_default_spec(p: dict[str, Any]) -> list[str]:
+    """``serve.default_spec``, the drafter a row serves when the caller
+    names none. Only a Qwen4-35B-A3B row carries it, and ``dflash2`` only on a row with a tested serve.qwen4_dflash2
+    geometry (and, when the row has a swarm cap, a tested DFlash2 swarm pin, so --swarm picks it by default too)."""
+    pid, srv = p["id"], p.get("serve") or {}
+    if "default_spec" not in srv:
+        return []
+    spec = srv["default_spec"]
+    if spec not in DEFAULT_SPECS:
+        return [f"{pid}: serve.default_spec must be one of {', '.join(DEFAULT_SPECS)}, got {spec!r}"]
+    if p.get("checkpoint") != "qwen4-35b-a3b":
+        return [f"{pid}: serve.default_spec is for qwen4-35b-a3b rows only"]
+    if spec == "mtp":
+        return []
+    geo = srv.get("qwen4_dflash2")
+    if not isinstance(geo, dict):
+        return [f"{pid}: serve.default_spec dflash2 needs the row's serve.qwen4_dflash2 geometry"]
+    errs = []
+    if geo.get("status") != LABEL_TESTED:
+        errs.append(f"{pid}: serve.default_spec dflash2 needs serve.qwen4_dflash2 status tested (a qualification run covered the row)")
+    gate = srv.get("kv_tier_seqs") or {}
+    if gate and gate.get("status") != SWARM_PROVISIONAL:
+        sw = geo.get("swarm")
+        if not isinstance(sw, dict) or sw.get("status") != LABEL_TESTED:
+            errs.append(f"{pid}: serve.default_spec dflash2 needs serve.qwen4_dflash2.swarm status tested: --swarm takes "
+                        "the DFlash2 swarm pin by default")
     return errs
 
 
@@ -761,6 +831,7 @@ def _check_flash_next_profile(
             if not str(dfl["basis"]).strip():
                 errs.append(f"{pid}: serve.dflash2 needs a basis")
     errs.extend(_check_qwen4_dflash2(p))
+    errs.extend(_check_default_spec(p))
     if srv["capture_sizes"] != capture_sizes_for(srv["max_num_seqs"]):
         errs.append(
             f"{pid}: capture_sizes do not match the ladder for max_num_seqs={srv['max_num_seqs']}"

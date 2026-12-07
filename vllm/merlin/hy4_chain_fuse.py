@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Hy4 chain-fusion candidates. Flags are frozen before compilation/capture.
 
 Selection, router arithmetic and expert arithmetic remain stock. Runtime shape

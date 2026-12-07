@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Exact token comparisons over the last 4096 committed positions."""
 from vllm.triton_utils import tl, triton
 

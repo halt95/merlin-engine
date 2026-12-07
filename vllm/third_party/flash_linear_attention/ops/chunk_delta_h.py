@@ -11,6 +11,7 @@
 
 import torch
 
+from vllm.merlin import qwen4_sm86_kernels as _q4_sm86
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
@@ -344,6 +345,7 @@ def chunk_gated_delta_rule_fwd_h(
         V=V,
         BT=BT,
         USE_EXP2=use_exp2,
-        **_SM8X_LAUNCH,
+        # MERLIN_QWEN4_SM86_GDN_PREFILL (Qwen 4, sm_86)
+        **_q4_sm86.gdn_prefill_launch(_SM8X_LAUNCH, _q4_sm86.GDN_H_SM86_QWEN4, K, V),
     )
     return h, v_new, final_state

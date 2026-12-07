@@ -163,7 +163,7 @@ def split_budget(
     give), then whole rows go one at a time to the pool whose usable rows per
     request are lowest while one still fits: the leftover never buys a row the
     binding pool cannot use. 1.6e9 B, rows (251,904, 50,688), demand
-    (2,220, 512) -> (6,069, 1,401), 1,599,819,264 B (indexpage-sol.md)."""
+    (2,220, 512) -> (6,069, 1,401), 1,599,819,264 B (the measured block arithmetic)."""
     wm, wi = widths
     dm, di = demand
     if min(wm, wi, dm, di) <= 0:
@@ -297,7 +297,7 @@ def two_pool_concurrency(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
 ) -> float:
     """Max concurrency of ``max_model_len`` requests: the smaller pool limit,
-    each pool's null row excluded (indexpage-sol.md: 716,526 at 1.6e9 B)."""
+    each pool's null row excluded (716,526 at 1.6e9 B, measured arithmetic)."""
     cap = pool_capacity(vllm_config, kv_cache_config)
     max_model_len = vllm_config.model_config.max_model_len
     logger.info_once(

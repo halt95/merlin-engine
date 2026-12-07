@@ -1,19 +1,17 @@
 # Changelog
 
-Every Merlin release in one place, newest first. Until 3.0.0 each model shipped from its own repository with its own
-version numbers; here each sits under the engine release it ran on, with its original tag named. Figures under the 2.x
-releases were measured on vLLM 0.28-0.30 when they shipped and are kept as published; they are not re-measured on 3.0.0.
-Figures under 3.0.0 and 3.0.1 were measured on vLLM 0.32; the 3.0.2 figures are measured on 0.33 except those marked as carried over from 3.0.1. The 3.0.2.1 figures are measured on 0.33 on every row of its table; each bench card lists the earlier panels it carries over. 3.0.2.2 re-measured four lanes on 0.33 and carries the rest from 3.0.2.1 after a spot check (‡). 3.0.2.3 re-measures Flash-Next and Hy4 Flash on 0.33 and benches Inkling 2 Mini on one, two and four cards; every other lane keeps its 3.0.2.2 or 3.0.2.1 figures. 3.0.2.4 adds Qwen4-35B-A3B (tested on four and two RTX 3090; single runs) and re-measures Hy4 Flash on four cards against its previous row; every other lane keeps its earlier figures.
+Every Merlin release, newest first. Figures are as published for each release.
 
 | Release | Date | Engine | Models |
 |---|---|---|---|
-| [3.0.2.4](#merlin-3024) | 2026-12-04 | vLLM 0.33.0 | Qwen4-35B-A3B (new, tested on four and two RTX 3090, single runs); Hy4 Flash quad row re-measured; Inkling 2 Mini pools re-pinned; the other models carried from 3.0.2.3 and earlier |
-| [3.0.2.3](#merlin-3023) | 2026-11-28 | vLLM 0.33.0 | Flash-Next and Hy4 Flash re-measured, Inkling 2 Mini (experimental) benched on one, two and four cards; the other models carried from 3.0.2.2 and 3.0.2.1 |
-| [3.0.2.2](#merlin-3022) | 2026-11-21 | vLLM 0.33.0 | Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap, Nemotron 3.5 Super VL, Ornith 1.5, Hy4 Flash |
-| [3.0.2.1](#merlin-3021) | 2026-11-12 | vLLM 0.33.0 | Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap, Nemotron 3.5 Super VL, Ornith 1.5 |
-| [3.0.2](#merlin-302) | 2026-11-05 | vLLM 0.33.0 | Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap, Nemotron 3.5 Super VL, Ornith 1.5 |
-| [3.0.1](#merlin-301) | 2026-11-02 | vLLM 0.32.0 | Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap, Nemotron 3.5 Super VL, Ornith 1.5 |
-| [3.0.0](#merlin-300) | 2026-10-22 | vLLM 0.32.0 | Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap, Nemotron 3.5 Super VL, Ornith 1.5 |
+| [3.0.2.5](#merlin-3025) | 2026-12-07 | vLLM 0.33.0 | Qwen4-35B-A3B on DFlash2, Hy4 Flash sparse kernels |
+| [3.0.2.4](#merlin-3024) | 2026-12-04 | vLLM 0.33.0 | Qwen4-35B-A3B (new); Hy4 Flash and Inkling 2 Mini updates |
+| [3.0.2.3](#merlin-3023) | 2026-11-28 | vLLM 0.33.0 | Inkling 2 Mini (new, experimental); Flash-Next and Hy4 Flash updates |
+| [3.0.2.2](#merlin-3022) | 2026-11-21 | vLLM 0.33.0 | Seven launch models, Hy4 Flash (new) |
+| [3.0.2.1](#merlin-3021) | 2026-11-12 | vLLM 0.33.0 | Seven launch models |
+| [3.0.2](#merlin-302) | 2026-11-05 | vLLM 0.33.0 | Seven launch models |
+| [3.0.1](#merlin-301) | 2026-11-02 | vLLM 0.32.0 | Seven launch models |
+| [3.0.0](#merlin-300) | 2026-10-22 | vLLM 0.32.0 | Seven launch models |
 | [2.5.3](#v253) | 2026-10-12 | Merlin engine v2.5.2 (vLLM 0.30.0) | Flash-Next, Swift1.5-Huihui (new); Qwen3.8-27B v1.3.0 / v1.3.1 and ThinkingCap (new) |
 | [2.5.2](#v252) | 2026-10-12 | Merlin engine v2.5.2 (vLLM 0.30.0) | Flash-Next |
 | [2.5.1](#v251) | 2026-10-06 | vLLM 0.30.0 + Merlin commits | Flash-Next, Swift1.5 |
@@ -22,18 +20,59 @@ Figures under 3.0.0 and 3.0.1 were measured on vLLM 0.32; the 3.0.2 figures are 
 | [2](#v2) | 2026-09-17 | vLLM pre-0.30 | Flash-Next |
 | [1](#v1) | 2026-09 | vLLM 0.28.0 + patches | Flash-Next |
 
-## Unreleased (3.0.2.5)
+## Merlin 3.0.2.5
 
-### New
+Released 2026-12-07. Engine: vLLM 0.33.0. Tag `merlin-v3.0.2.5`. Wheel and sha256: [`release/merlin-wheel.sha256`](../release/merlin-wheel.sha256).
 
-Each entry ends with its default (ON or OFF).
+Details: [Qwen4 page](merlin/qwen4.md) · [Qwen4 bench card](../benchmarks/2026-12-06/Qwen4-35B-A3B-BENCH-CARD.md) · [Hy4 Flash page](../models/hy4flash/README.md).
 
-- **`--swarm` on the two-card RTX 3090 row, tested (experimental).** `fn-qwen4-35b-2x3090` takes `--swarm` with its own cap: 16 seats (default 8) with the KV RAM cache at 12 GiB per rank or more (`--kv-ram-cache 24g` on two ranks) and a swarm KV pin of 8,849,981,440 B per card (1.25 GiB below the 8-seat pin). One run on 2 x RTX 3090 (2026-12-04): 16 seats for 12 rounds plus a concurrent 524,288-token session; 1,137 requests, 0 failed, 0 preemptions; total throughput 563-617 tok/s per agent round on tool loops (one round 286) and 229-384 on repo-fix rounds; time to first token about 1.5-1.8 s; KV pool 1,360,747 tokens; GPU free-memory floor never below 2,006 MiB against the 524 MiB bar, sampled every 20 ms; prefix-cache hit rate 87.8 %; the 524,288-token needle was found (time to first token 164.4 s); the KV RAM cache served 3,328 restores, the first host-tier restores seen on Qwen 4 (a small number). Qwen4 `--swarm` is now tested on 2 x RTX 3090 (16 seats) and on 4 x RTX 3090 with P2P (24 seats); 4 x RTX 3090 without P2P is still untested ⚫. Default: OFF.
+### 3.0.2.5 highlights
 
-### Docs
+- Qwen4-35B-A3B on 2× RTX 3090: DFlash2 by default, ~275 tok/s at one stream (4K; 3.0.2.4: 173).
+- Qwen4-35B-A3B on 2× RTX 3090: ~1,097 tok/s at 8 streams, ~765 tok/s for 10 coding agents.
+- Coding agents (2× RTX 3090): 1 agent ~360 tok/s, 8 agents ~1,350-1,400 tok/s (short coding prompts, 1,024 out).
+- Qwen4-35B-A3B on 4× RTX 3090: ~1,182 tok/s at 8 streams (3.0.2.4: 659).
+- Hy4 Flash on 4× RTX 3090: sparse decode and prefill kernels on, +32 % prefill at 32K.
 
-- **Qwen4 DFlash2 on two RTX 3090: quality, image floor and pool now measured (opt-in, unchanged).** One run on 2 x RTX 3090 (2026-12-04, effort high, greedy): paired GSM8K-100 gave 99 of 100 for MTP and 98 of 100 for DFlash2 (they differ on one question, so the two are equal); an 8 MP image smoke passed on DFlash2 with the GPU free memory never below 1,904 MiB against the 524 MiB bar; the DFlash2 KV pin of 9,592,158,720 B gives a 1,602,540-token pool (MTP pin: 1,564,859). The 3.0.2.4 note that these two checks were not run is superseded for the two-card row. On four RTX 3090 DFlash2 still works with its speed gain not established. Default: OFF.
-- **Docs fixes after the 3.0.2.4 audit.** The README's Qwen4 row labels its decode cell as 128K (262K was not measured) and its 8-agent cell as 8 streams at 4K; the README's Hy4 Flash entry links the 3.0.2.4 known limits and carries the 3.0.2.4 quad-row comparison; the Qwen4 bench card lists `--swarm` as tested on two RTX 3090 (16 seats) and on four with P2P (24 seats), four without P2P untested; the `--swarm` row of the serving guide gives the KV RAM cache per lane (12 GiB per card, 3 GiB on Hy4 Flash) instead of one 48g figure; the DFlash2 help text of `merlin serve` and setup calls the Qwen4 drafter measured on the box instead of untested.
+### 3.0.2.5 new
+
+- Suffix lookup on top of DFlash2 (`MERLIN_QWEN4_SUFFIX_DRAFT`): about +50 % code-edit decode at one stream.
+- Qwen4 TP4 (`--tp 4`, expert parallelism off): opt-in, tested on 4× RTX 3090; TP4 with expert parallelism, and TP above 4, are refused.
+- `--swarm` tested with DFlash2 on two and four RTX 3090s: 0 failed requests.
+- `--ple-store disk` keeps the BF16 PLE table resident (`MERLIN_PLE_KEEP`): 1.4 % slower than RAM.
+- Opt-in: adaptive DFlash2 verify width (`MERLIN_QWEN4_DFLASH_ADAPTIVE_W=1`, needs `CHUNK=2048`).
+- Contributed: an EP4 Marlin MoE sweep tool and a [Qwen4 card on 4× RTX 3080 20 GB](../models/qwen4-35b-a3b/benchmarks/2026-12-05-quad-3080-20g/BENCH-CARD.md).
+
+### 3.0.2.5 changed defaults
+
+- Qwen4-35B-A3B: DFlash2 is the drafter on the two tested rows; `--spec mtp` opts out.
+- Qwen4-35B-A3B: 10 seats on two cards and a 4,096-token chunk on both tested rows.
+- Qwen4-35B-A3B: grouped QSA sparse prefill on, 32K first token 10.5 % sooner.
+- Qwen4-35B-A3B: sm_86 QSA decode table on, +5.5 % at 8 streams.
+- Qwen4-35B-A3B: exact sampled-verify mask on the DFlash2 rows, +4.5 % at 8 streams.
+- Hy4 Flash on 4× RTX 3090: sparse decode, sparse prefill and folded E4M3 decode on (`NAME=0` turns one off).
+- Greedy output can differ from 3.0.2.4; each token-changing default passed a GSM8K equality check.
+
+### 3.0.2.5 fixes
+
+- Idle streaming-input sessions free their KV and seat after 30 s; a closed session frees at once.
+- Marlin INT4 MoE scales permute by the GEMM K (fixes TP4 with expert parallelism off).
+- DFlash no longer overwrites draft KV near the context limit (vLLM #71874).
+- Qwen4 decode-step switches no longer reach Flash-Next.
+- Hy4 Flash `--ple-store disk` boots again.
+- The KV host tier in an unconstrained container needs a shared lock path or an explicit opt-in.
+- Qwen4-35B-A3B: per-layer FP8 V-scale headroom: no V clipping at 1M context; output tokens change slightly.
+- Qwen4-35B-A3B 2× RTX 3090: two long prompts arriving together finish prefill together: two streams at 32K: first token 60 % sooner, decode +23 % (367 → 450 tok/s; 3.0.2.4 DFlash2).
+
+### 3.0.2.5 known issues
+
+- Upgrading: run `merlin pull qwen4-35b-a3b` once to fetch the DFlash2 drafter (0.79 GB); without it the row refuses.
+- The DFlash2 drafter has no stated licence; Merlin downloads it and does not redistribute it.
+
+### 3.0.2.5 credits
+
+- [brandon-nuttall](https://github.com/brandon-nuttall): Hy4 sparse kernels, the EP4 sweep tool and the 4× RTX 3080 card.
+- [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2): the Qwen4-35B-A3B DFlash2 drafter.
 
 ## Merlin 3.0.2.4
 
@@ -61,7 +100,7 @@ Each entry ends with its default (ON or OFF).
   - **Behaviour.** Reasoning effort is **high** by default (Qwen4 has levels xhigh, high, low and off, no medium; every Qwen3.8 lane stays at medium); `reasoning_effort: "off"` works and `thinking: 0` means off. `PLE_TABLE=bf16` on `merlin serve` (or `--ple bf16` on setup, pull and verify; serve has no `--ple bf16`) selects the BF16 n-gram table. The n-gram table and the token embedding take about 20 GiB of host RAM with the FP8 table (the table alone about 19 GiB) and about 39 GiB with the BF16 table (about 38 GiB for the table). `--ple-store disk` is experimental for Qwen4: with the FP8 table (measured on two RTX 3090: frees ~19 GiB, 177.5 vs 177.9 tok/s), three runs each, there is no measurable cost; the BF16 table (`PLE_TABLE=bf16`) also works from disk (run on two RTX 3090: smoke and a 260,000-token needle pass) but decoded about 11 % slower than from RAM (155.1 against 173.9 tok/s, one stream, 4K) on a host whose page cache was busy with other model files, because the kernel kept evicting parts of the 38 GiB table. Opt-in only; the launcher warns when free page cache is below the BF16 table size, and the decode cost's recovery is tracked. The whole-server host RAM need has not been measured.
   - **Measured on 3.0.2.4 (single runs, effort high, MTP on unless noted; every figure is one run).** Decode at 4K: 192.6 tok/s on four RTX 3090 (TP2 x PP2) and 178.3 tok/s on two (TP2); MTP off 127.9 tok/s on four. Decode at 128K: 180.6 tok/s (four), 161.4 tok/s (two). Eight streams at 4K: 396 tok/s on four. 1M-token needle (1,048,304-token prompt): found, first token in 117.5 s (prefill 8.9k tok/s) on four and 219.2 s on two; 262K needle on two: 40.7 s. KV pool, read at boot (one run each): four RTX 3090 4,306,651 tokens at the 262K speed boot and 4,602,528 at the 1M quality boot (the 1M needle ran on that boot); two RTX 3090 1,564,859 tokens after the 8 MP re-pin (the 219.2 s needle ran at the earlier 1,628,894-token pin); every other pool is an estimate. Quality: GSM8K-300 paired, 294 of 300 for the pack against 293 of 300 for the BF16 model: parity, not lossless; the pack used 12.3 % more completion tokens.
   - **DFlash2 (opt-in, new).** `--spec dflash2` on `fn-qwen4-35b-quad-3090` and `fn-qwen4-35b-2x3090`: RadixArk's `Qwen4-35B-A3B-Dflash2` drafter (K=7, drafter revision `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`, BF16 draft KV beside the FP8 target KV, the MTP pin less 600,000,000 B). `./setup.sh --model qwen4-35b-a3b --spec dflash2` (or `merlin pull qwen4-35b-a3b --spec dflash2`) fetches the drafter at its pinned revision into `qwen4-35b-a3b-dflash2` beside the checkpoint folder, and `merlin serve qwen4-35b-a3b <checkpoint folder> --spec dflash2` starts it; every other Qwen4 row refuses it, and `--swarm` is refused beside it. `SPEC=dflash2` with the launcher keeps working. MTP (K=3) stays the default (OFF). On two RTX 3090 (one run, 2026-12-04, one stream, 4K, reasoning on) DFlash2 K=7 decodes 225.0 tok/s against 177.6 tok/s for MTP K=3 on the same tree (+26.7 %), with output identical to MTP at temperature 0 (3 of 3 prompts, 256 tokens) and 1.92 tokens accepted per draft against 1.27 for MTP on mixed reasoning text (the publisher's 4.4 is measured on code). The two-card pin 9,592,158,720 B (pool about 1.60M tokens by the replay); boot 500 s. On four RTX 3090 (TP2xPP2) it works (boot, a smoke with an image); its speed gain on four cards is not established (single-stream decode on that row is too noisy to call a gain), and output identity against MTP on four cards is not measured. Use `--spec dflash2` on two RTX 3090 (+26.7 %, steady). Not run on DFlash2: the 8 MP image floor and a GSM8K comparison. The drafter is RadixArk's work and is credited as such. RadixArk publishes the drafter without a licence (no licence field in its model card and no licence file at the pinned revision, read anonymously on 2026-12-04); Merlin does not redistribute it, setup fetches it from RadixArk's own repository, and the target model Qwen4-35B-A3B is Apache-2.0.
-  - **`--swarm` on the two four-card RTX 3090 rows (new, experimental).** `fn-qwen4-35b-quad-3090` and `fn-qwen4-35b-quad-3090-nop2p` take `--swarm`: 24 seats (default 8) with the KV RAM cache at 12 GiB per rank or more (48g on four ranks); tested (one run on 4 x RTX 3090: 24 seats for 12 rounds plus a concurrent 1M-token session, 1,724 requests, 0 failures, GPU memory floor at least 1.3 GiB) on `fn-qwen4-35b-quad-3090`, untested ⚫ (expected to work; the same swarm settings passed on the P2P quad row) on `fn-qwen4-35b-quad-3090-nop2p`. Every other Qwen4 row, the two-card row included, refuses it (its cap is provisional). Default: OFF.
+  - **`--swarm` on the two four-card RTX 3090 rows (new, experimental).** `fn-qwen4-35b-quad-3090` and `fn-qwen4-35b-quad-3090-nop2p` take `--swarm`: 24 seats (default 8) with the KV RAM cache at 12 GiB per rank or more (48g on four ranks); tested (one run on 4 x RTX 3090: 24 seats for 12 rounds plus a concurrent 1M-token session, 1,724 requests, 0 failures, GPU memory floor at least 1.3 GiB, text only, no image sent) on `fn-qwen4-35b-quad-3090`, untested ⚫ (expected to work; the same swarm settings passed on the P2P quad row) on `fn-qwen4-35b-quad-3090-nop2p`. Every other Qwen4 row, the two-card row included, refuses it (its cap is provisional). Default: OFF.
   - **Not in 3.0.2.4:** any Qwen4 row at tensor parallel 4.
   - Default: loads only when a Qwen4 checkpoint is given, no effect on any other lane.
 - **Hy4 Flash in `merlin serve`, `list`, `doctor`, `verify` and `pull`, and `--instances`.** `merlin serve hy4flash` and `merlin doctor --model hy4flash` pick the row from the cards (four or eight RTX 3090, four or eight 48 GB Ada); `merlin verify` rehashes the pack against `models/hy4flash/checkpoint.sha256` (FP8, or the BF16 list); `merlin pull hy4flash` is the verified download without the engine install; `merlin serve hy4flash --instances 2` runs two servers on eight 3090s or eight 48 GB cards and refuses four cards, no P2P or too little host RAM with the reason. `--ple int6` is refused for the lane. Default: ON (new commands; no serving change). The serve smoke with two instances has not been run.

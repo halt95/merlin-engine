@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Default-off observation and fixed-K3 lookup replacement for Hy4 DFly."""
 import json
 

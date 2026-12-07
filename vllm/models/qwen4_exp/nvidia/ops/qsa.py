@@ -14,6 +14,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     triton_scalar_specialization_rep,
 )
 from vllm.models.qwen4_exp.common.qsa_config import (
+    QSA_SM86_QWEN4_CAPABILITY,
     QSA_TUNED_CAPABILITIES,
     qsa_sparse_warmup_profiles,
 )
@@ -53,6 +54,27 @@ def qsa_tuning_capability() -> int | None:
     return value if value in QSA_TUNED_CAPABILITIES else None
 
 
+# MERLIN_QWEN4_SM86_QSA_DECODE
+def qsa_dispatch_capability() -> int | None:
+    """``qsa_tuning_capability()``, or the Qwen 4 sm_86 decode table's
+    pseudo-capability where that switch applies (read at every launch and
+    warm-up, so both pick the same table)."""
+    capability = qsa_tuning_capability()
+    if capability is None:
+        from vllm.merlin.qwen4_sm86_kernels import qsa_sm86_decode_table_on
+
+        if qsa_sm86_decode_table_on():
+            return QSA_SM86_QWEN4_CAPABILITY
+    return capability
+
+
+# MERLIN_QWEN4_QSA_E4M3_FOLD
+def qsa_e4m3_fold() -> bool:
+    from vllm.merlin.qwen4_sm86_kernels import qsa_e4m3_fold_on
+
+    return qsa_e4m3_fold_on()
+
+
 # E4M3 byte decode for sm_8x, which has no fp8e4nv
 # on sm_86.
 @triton.jit
@@ -74,6 +96,27 @@ def _decode_e4m3_to_bf16(b):
     b = b.to(tl.uint16)
     bits = ((b & 0x80) << 8) | ((b & 0x7F) << 7)
     decoded = bits.to(tl.uint16).to(tl.float16, bitcast=True) * 256.0
+    decoded = tl.where((b & 0x7F) == 0x7F, float("nan"), decoded)
+    return decoded.to(tl.bfloat16)
+
+
+# MERLIN_QWEN4_QSA_E4M3_FOLD
+@triton.jit
+def _decode_e4m3_to_bf16_unscaled(b):
+    # _decode_e4m3_to_bf16 without its x256: E4M3 value * 2^-8, as BF16. The
+    # FP16 bit pattern holds that value exactly (FP16 subnormals included,
+    # magnitudes 2^-17 .. 1.75), and BF16 holds it exactly too (3 significant
+    # bits, exponent far inside BF16's normal range), so this is the stock
+    # decode divided by exactly 2^8, for all 256 codes (NaN stays NaN). The
+    # kernel puts the 2^8 back in its scalar score and V epilogue scales.
+    # Multiplying by a power of two only moves the exponent, so scores and
+    # outputs are bit-identical to the stock decode as long as no FP32
+    # intermediate (a q*k or p*v product, a partial sum) drops below the FP32
+    # normal range 2^-126 where the stock one did not: that needs |q| < 2^-109
+    # against a nonzero key, or an output partial that small.
+    b = b.to(tl.uint16)
+    bits = ((b & 0x80) << 8) | ((b & 0x7F) << 7)
+    decoded = bits.to(tl.uint16).to(tl.float16, bitcast=True)
     decoded = tl.where((b & 0x7F) == 0x7F, float("nan"), decoded)
     return decoded.to(tl.bfloat16)
 
@@ -120,6 +163,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     KV_DTYPE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    # x256 of the E4M3 byte decode in the scalars
+    E4M3_FOLD: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -154,6 +199,13 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     if KV_DTYPE != 0:
         k_scale_value = tl.load(k_scale_ptr)
         v_scale_value = tl.load(v_scale_ptr)
+    # The decode's 2^8, once per program
+    if KV_DTYPE == 1 and E4M3_FOLD:
+        score_scale = softmax_scale_log2 * k_scale_value * 256.0
+        output_scale = v_scale_value * 256.0
+    elif KV_DTYPE != 0:
+        score_scale = softmax_scale_log2 * k_scale_value
+        output_scale = v_scale_value
 
     tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
 
@@ -214,7 +266,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 other=0,
             )
             # UNSCALED: k_scale is folded into the score scaling below.
-            keys = _decode_e4m3_to_bf16(key_bytes)
+            if E4M3_FOLD:
+                keys = _decode_e4m3_to_bf16_unscaled(key_bytes)
+            else:
+                keys = _decode_e4m3_to_bf16(key_bytes)
         else:
             # KV_DTYPE 2 (E5M2) and 3 (native E4M3, SM89+; vllm#55557): the
             # fp8 -> BF16 cast is exact and the QK dot stays in Q's dtype.
@@ -238,7 +293,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             # the BF16 re-quantization of the scaled key (which for a
             # non-power-of-two scale also lost mantissa bits). Strictly fewer
             # roundings than the per-element form it replaces.
-            scores *= softmax_scale_log2 * k_scale_value
+            scores *= score_scale
         scores = tl.where(valid[None, :], scores, -1.0e20)
         next_max = tl.maximum(max_value, tl.max(scores, axis=1))
         alpha = tl.math.exp2(max_value - next_max)
@@ -257,7 +312,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 other=0,
             )
             # UNSCALED: v_scale is folded into the epilogue below.
-            values = _decode_e4m3_to_bf16(value_bytes)
+            if E4M3_FOLD:
+                values = _decode_e4m3_to_bf16_unscaled(value_bytes)
+            else:
+                values = _decode_e4m3_to_bf16(value_bytes)
         elif KV_DTYPE == 2:
             values = tl.load(
                 v_cache_ptr
@@ -301,7 +359,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         # cache element per tile. Safe under split-K too -- every partial is
         # scaled by the same constant before the LSE merge, which is itself
         # linear in the partial outputs.
-        normalized_output *= v_scale_value
+        normalized_output *= output_scale
     output_mask = head_offsets[:, None] < GROUP_SIZE
     if NUM_SPLITS == 1:
         # Preserve the unfused path's BF16 attention-output rounding before
@@ -605,6 +663,7 @@ def qsa_sparse_paged_attention(
     _force_num_warps: int | None = None,
     *,
     output_gate: torch.Tensor,
+    compress_ratio: int | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA over paged BF16 or FP8 (E4M3 via static scalar scales) K/V caches.
 
@@ -715,13 +774,33 @@ def qsa_sparse_paged_attention(
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     selection_width = logical_indices.shape[1] - 1  # trailing column is the count
+    # MERLIN_QWEN4_QSA_SPARSE_PREFILL:
+    # prefill launches run the grouped-row kernel (qsa_grouped.py) when the
+    # caller passes the indexer's compress ratio.
+    if compress_ratio is not None:
+        from vllm.models.qwen4_exp.nvidia.ops import qsa_grouped
+        if qsa_grouped.grouped_prefill_on() and qsa_grouped.grouped_supported(
+            num_rows=q.shape[0],
+            use_prefill_config=use_prefill_config,
+            compress_ratio=compress_ratio,
+            selection_width=selection_width,
+            page_size=k_cache.shape[1],
+            num_cache_blocks=k_cache.shape[0],
+            group_size=group_size,
+            head_dim=q.shape[2],
+        ):
+            return qsa_grouped.qsa_sparse_grouped_attention(
+                q, k_cache, v_cache, logical_indices, block_table, token_to_req,
+                out, output_gate_view, k_scale_ptr, v_scale_ptr, kv_dtype,
+                compress_ratio,
+            )
     block_n, partial_warps, num_tiles, num_splits = _select_config(
         q.shape[0],
         k_cache.shape[2],
         use_prefill_config,
         selection_width,
         is_fp8=kv_dtype != 0,
-        capability=qsa_tuning_capability(),
+        capability=qsa_dispatch_capability(),
     )
     if _force_num_warps is not None:
         partial_warps = _force_num_warps
@@ -784,9 +863,10 @@ def qsa_sparse_paged_attention(
         KV_DTYPE=kv_dtype,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
+        E4M3_FOLD=kv_dtype == 1 and qsa_e4m3_fold(),
         num_warps=partial_warps,
         num_stages=qsa_partial_num_stages(
-            block_n, partial_warps, num_splits, qsa_tuning_capability()
+            block_n, partial_warps, num_splits, qsa_dispatch_capability()
         ),
     )
     if num_splits == 1:
@@ -820,6 +900,7 @@ def warmup_qsa_sparse_paged_attention(
     selection_width: int,
     max_num_rows: int = 8192,
     max_num_decode_rows: int | None = None,
+    compress_ratio: int | None = None,
 ) -> tuple[tuple[int, int, int], ...]:
     """Compile every production-reachable split-K/merge specialization."""
     head_dim = kv_cache.shape[-1] // 2
@@ -838,7 +919,7 @@ def warmup_qsa_sparse_paged_attention(
         max_num_rows=max_num_rows,
         max_num_decode_rows=max_num_decode_rows,
         is_fp8=key_cache.dtype != torch.bfloat16,
-        capability=qsa_tuning_capability(),
+        capability=qsa_dispatch_capability(),
     )
 
     # Scalars constant per deployment get their real values (their divisibility
@@ -956,9 +1037,11 @@ def warmup_qsa_sparse_paged_attention(
             KV_DTYPE=warm_kv_dtype,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
+
+            E4M3_FOLD=warm_kv_dtype == 1 and qsa_e4m3_fold(),
             num_warps=warps,
             num_stages=qsa_partial_num_stages(
-                block_n, warps, num_splits, qsa_tuning_capability()
+                block_n, warps, num_splits, qsa_dispatch_capability()
             ),
             grid=(num_rows, num_kv_heads, num_splits),
         )
@@ -982,6 +1065,20 @@ def warmup_qsa_sparse_paged_attention(
                 grid=(num_rows, num_query_heads),
             )
         warmed.append((block_n, num_splits, warps))
+    # The grouped-row prefill kernels.
+    if compress_ratio is not None:
+        from vllm.models.qwen4_exp.nvidia.ops import qsa_grouped
+        if qsa_grouped.grouped_prefill_on():
+            qsa_grouped.warmup_grouped(
+                key_cache.view(warm_cache_dtype),
+                value_cache.view(warm_cache_dtype),
+                block_table,
+                num_query_heads=num_query_heads,
+                selection_width=selection_width,
+                compress_ratio=compress_ratio,
+                kv_dtype=warm_kv_dtype,
+                max_num_rows=max_num_rows,
+            )
     # Load the binaries now, not mid-forward.
     from vllm.merlin.triton_preload import preload_qsa_sparse_kernels
     preload_qsa_sparse_kernels(warmed)

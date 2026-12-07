@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Worker-local, cumulative compile calls after the final warmup boundary."""
 
 import atexit

@@ -13,6 +13,7 @@
 
 import torch
 
+from vllm.merlin import qwen4_sm86_kernels as _q4_sm86
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
@@ -192,6 +193,7 @@ def chunk_fwd_o(
         K=K,
         V=V,
         BT=BT,
-        **_SM8X_LAUNCH,
+        # MERLIN_QWEN4_SM86_GDN_PREFILL (Qwen 4, sm_86)
+        **_q4_sm86.gdn_prefill_launch(_SM8X_LAUNCH, _q4_sm86.GDN_O_SM86_QWEN4, K, V),
     )
     return o

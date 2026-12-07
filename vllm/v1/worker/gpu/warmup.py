@@ -11,6 +11,7 @@ import torch
 
 from vllm import PoolingParams, SamplingParams
 from vllm.logger import init_logger
+from vllm.merlin import qwen4_suffix_draft
 from vllm.model_executor.warmup.startup_timing import startup_warmup_phase
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.math_utils import cdiv
@@ -411,7 +412,11 @@ def _warmup_kernels(
         req_computed = [prompt_len] * num_reqs
         req_blocks = [list(prefill_block_counts) for _ in range(num_reqs)]
 
-        def _run_decode_step(indices: list[int], spec_flags: list[bool]) -> None:
+        def _run_decode_step(
+            indices: list[int],
+            spec_flags: list[bool],
+            suffix_step: bool = False,
+        ) -> None:
             """Decode `indices`, spec-decoding the ones flagged in `spec_flags`."""
             cached_req_data = CachedRequestData.make_empty()
             cached_req_data.req_ids = [req_ids[i] for i in indices]
@@ -440,6 +445,7 @@ def _warmup_kernels(
 
             decode_output = SchedulerOutput.make_empty()
             decode_output.num_spec_tokens_to_schedule = num_spec_steps
+            decode_output.merlin_suffix_step = suffix_step
             decode_output.scheduled_cached_reqs = cached_req_data
             decode_output.num_scheduled_tokens = step_num_scheduled_tokens
             decode_output.scheduled_spec_decode_tokens = step_spec_tokens
@@ -484,6 +490,12 @@ def _warmup_kernels(
 
         for step_indices, step_spec_flags in decode_steps:
             _run_decode_step(step_indices, step_spec_flags)
+        # Warm the suffix lookup kernels and
+        # the point-mass verify: one suffix propose, then the step verifying it
+        # (config-keyed, so every rank runs the same steps).
+        if use_spec_decode and qwen4_suffix_draft.active(model_runner.vllm_config):
+            _run_decode_step([0], [True], suffix_step=True)
+            _run_decode_step([0], [True])
 
     # Clean up - process finish_req_ids.
     cleanup_output = SchedulerOutput.make_empty()

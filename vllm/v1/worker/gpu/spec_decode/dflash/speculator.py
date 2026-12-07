@@ -382,6 +382,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_reqs, self.num_speculative_steps
         )
 
+
     def _query_pad_end(self) -> int:
         """Where the query-buffer pad ends this step: the widest query pass,
         or further when the shared slot-mapping rows still hold a wider step's
@@ -773,7 +774,9 @@ def _prepare_dflash_inputs_kernel(
     ).to(tl.int64)
     # A null block is never a writable cache slot. This can occur when a
     # sliding-window block table contains evicted/global padding entries.
-    q_resident = is_query & (q_block_id != 0)
+    # Nor is a position at or past the context
+    # limit: its clamped block lookup lands on an earlier position's slot.
+    q_resident = is_query & (q_block_id != 0) & (query_pos < max_model_len)
     local_q_slot = cp_local_slot(
         query_pos,
         q_block_id,

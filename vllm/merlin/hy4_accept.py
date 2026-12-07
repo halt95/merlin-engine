@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Pure helpers for fixed-width Hy4 copy proposals and acceptance observations."""
 
 

@@ -1,7 +1,7 @@
 <!-- Modified by the Merlin project from the upstream vLLM README; see NOTICE. -->
 # Merlin engine
 
-Merlin is a vLLM fork tuned for NVIDIA Ampere and Ada (**sm_80, sm_86 and sm_89**) GPUs, with model recipes for the seven checkpoints below, plus the Hy4 Flash, Inkling 2 Mini and Qwen4-35B-A3B lanes. **Merlin 3.0.2.4 is built on vLLM 0.33.0.** It combines the engine, launchers, checkpoint checksums and installation tooling in one repository. Model weights stay on Hugging Face.
+Merlin is a vLLM fork tuned for NVIDIA Ampere and Ada (**sm_80, sm_86 and sm_89**) GPUs, with model recipes for the seven checkpoints below, plus the Hy4 Flash, Inkling 2 Mini and Qwen4-35B-A3B lanes. **Merlin 3.0.2.5 is built on vLLM 0.33.0.** It combines the engine, launchers, checkpoint checksums and installation tooling in one repository. Model weights stay on Hugging Face.
 
 The fork carries the sm_86 FP8 QSA attention reader, host-memory PLE embedding offload, RecoverSSM, prefix-cache retention, persistent top-k and guard telemetry. It serves an OpenAI-compatible API with vision, reasoning and tool calling. See the [upstream vLLM README](https://github.com/vllm-project/vllm/blob/v0.33.0/README.md) and [vLLM documentation](https://docs.vllm.ai/); Merlin changes are described in [CHANGELOG.md](../CHANGELOG.md) and [NOTICE](../../NOTICE).
 
@@ -22,7 +22,7 @@ The [models/ index](../../models/README.md) leads to each recipe's launchers, re
 | [Inkling 2 Mini](../../models/inkling2-mini/README.md) | none | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (official checkpoint) | 1, 2 or 4× RTX 3090 (experimental, testing); `./setup.sh --model inkling2-mini` |
 | [Qwen4-35B-A3B](../../models/qwen4-35b-a3b/README.md) | none | [Qwen4-35B-A3B-W4A16-Merlin](https://huggingface.co/halt95/Qwen4-35B-A3B-W4A16-Merlin) | 4× or 2× RTX 3090 tested (new in 3.0.2.4); 60 rows, the rest untested; `./setup.sh --model qwen4-35b-a3b` |
 
-Recipe versions stay at 3.0.0 in Merlin 3.0.2.4 (the VERSION files are unchanged); the recipe changes are in the
+Recipe versions stay at 3.0.0 in Merlin 3.0.2.5 (the VERSION files are unchanged); the recipe changes are in the
 [changelog](../CHANGELOG.md). The previous public release is Merlin 3.0.2.3.
 
 ## Install and serve
@@ -42,12 +42,12 @@ git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./s
 
 Ctrl+C stops the server; `./setup.sh` again starts it straight away with the saved answers; `git pull && ./setup.sh` updates the engine without re-downloading the model. `--yes --model 27b` answers nothing, `--dry-run` shows the plan, `--reconfigure` asks again; every option, the update flow, where things live and how to uninstall are in [docs/SETUP.md](../../docs/SETUP.md), and [docs/how-to-serve.md](../../docs/how-to-serve.md) walks through it end to end. Nothing is installed system-wide (uv and Python 3.13 live under `.merlin/`, the engine in `venv/`).
 
-**Manual route.** From the Merlin 3.0.2.4 checkout, install once with the shared [release/install-env.sh](../../release/install-env.sh), download a checkpoint, then serve it:
+**Manual route.** From the Merlin 3.0.2.5 checkout, install once with the shared [release/install-env.sh](../../release/install-env.sh), download a checkpoint, then serve it:
 
 ```bash
 # Run from the repository root.
-curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.4/vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh ./venv   # prebuilt engine for sm_80, sm_86 and sm_89, checked against release/merlin-wheel.sha256
+curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.5/vllm-0.33.0+merlin3.0.2.5.ed77c70e36-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.5.ed77c70e36-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh ./venv   # prebuilt engine for sm_80, sm_86 and sm_89, checked against release/merlin-wheel.sha256
 # without MERLIN_WHEEL the installer compiles the engine instead (about 1.5 hours on 8 cores)
 
 # Download the checkpoint separately with the Hugging Face CLI.
@@ -55,8 +55,8 @@ venv/bin/hf download halt95/Qwen3.8-Flash-Next-W4A16-Merlin --revision cec53e9f9
 (cd /path/to/flash-next && sha256sum -c /path/to/merlin-engine/models/flash-next/checkpoint.sha256)
 
 # Serve it.
-python3 merlin_cli.py serve /path/to/flash-next          # identifies the checkpoint, picks the profile for this host, starts vllm
-python3 merlin_cli.py serve /path/to/flash-next --dry-run   # show the resolved cards, environment and vllm command first
+venv/bin/merlin serve /path/to/flash-next          # identifies the checkpoint, picks the profile for this host, starts vllm
+venv/bin/merlin serve /path/to/flash-next --dry-run   # show the resolved cards, environment and vllm command first
 ```
 
 `merlin serve` works for every checkpoint (Flash-Next, Swift1.5, Swift1.5-Huihui, 27B, ThinkingCap, Nemotron Super VL, Ornith 1.5, Inkling 2 Mini, Hy4 Flash): it reads `config.json` and the recipes' checksum lists to name the checkpoint (or take the name first: `merlin serve 27b /path/to/27b`), picks the largest **tested** layout that fits the GPUs it finds (a bigger host gets a card subset and a hint for the free cards; `--tp N`, `--profile ID`, `--instances N` and `GPUS=` narrow or multiply the choice), and starts the server through the one launcher, `tools/merlin/launch.py`. Every launcher knob (`PORT`, `HOST`, `KV_BYTES`, `MAX_PIXELS`, `RECOVERSSM`, `LPT`, `CHUNK`, `BLOCK_SIZE`, ...) is an environment variable, as before.

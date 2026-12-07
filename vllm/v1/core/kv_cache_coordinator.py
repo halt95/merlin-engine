@@ -116,6 +116,7 @@ class KVCacheCoordinator(ABC):
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_prefill_lookahead: int = 0,
         num_hash_lookahead_tokens: int = 0,
+        keep_eagle_tail_unit: bool = False,
     ):
         self.kv_cache_config = kv_cache_config
         # The scheduling granularity (LCM of all group block sizes), must be a multiple
@@ -160,6 +161,11 @@ class KVCacheCoordinator(ABC):
         # Lookahead hashes clear ``use_eagle``: groups stay flagged, none drops.
         # See ``drop_eagle_group_ids``.
         self._eagle_drop_cleared = bool(num_hash_lookahead_tokens) and not use_eagle
+        # MERLIN_DFLASH_NO_BLOCK_DROP:
+        # DFlash lookups keep the trailing hash unit, while ``use_eagle`` keeps
+        # the EAGLE checkpoint geometry (Mamba checkpoints, scheduler splits).
+        if keep_eagle_tail_unit:
+            self._eagle_drop_cleared = True
 
         # During chunked prefill with EAGLE, the single next prefill lookahead
         # token past the chunk boundary is combined with the final hidden state
@@ -777,6 +783,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         allow_partial_hash_hits: bool = True,
         *,
         causal_sliding_window_kv: bool,
+        keep_eagle_tail_unit: bool = False,
     ):
         super().__init__(
             kv_cache_config,
@@ -792,6 +799,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
             num_prefill_lookahead=num_prefill_lookahead,
+            keep_eagle_tail_unit=keep_eagle_tail_unit,
         )
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
@@ -1180,6 +1188,9 @@ def get_kv_cache_coordinator(
     allow_partial_hash_hits: bool = True,
     *,
     causal_sliding_window_kv: bool,
+    # Hybrid lookups only; a
+    # single-group or uncached coordinator keeps the drop.
+    keep_eagle_tail_unit: bool = False,
 ) -> KVCacheCoordinator:
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
@@ -1228,4 +1239,5 @@ def get_kv_cache_coordinator(
         num_prefill_lookahead=num_prefill_lookahead,
         allow_partial_hash_hits=allow_partial_hash_hits,
         causal_sliding_window_kv=causal_sliding_window_kv,
+        keep_eagle_tail_unit=keep_eagle_tail_unit,
     )

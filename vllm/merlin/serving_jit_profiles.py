@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Scratch checkpoint export, Nemotron and Inkling vision warmup.
 
 Inkling target sconv/attention and DSpark run in warm_runner."""

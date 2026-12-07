@@ -1811,11 +1811,24 @@ class EngineCoreProc(EngineCore):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
             block = self.process_input_queue_block
+            # Wake in time to release the
+            # blocks of a parked streaming session while nothing else runs.
+            idle_streaming = getattr(self.scheduler, "idle_streaming", None)
+            idle_wait = (
+                idle_streaming.seconds_to_next_release()
+                if block and idle_streaming is not None
+                else None
+            )
             try:
                 with get_watch_dog().disable():
-                    req = self.input_queue.get(block=block)
+                    req = self.input_queue.get(
+                        block=block, timeout=idle_wait
+                    )
                 self._handle_client_request(*req)
             except queue.Empty:
+                if idle_wait is not None:
+                    idle_streaming.evict_expired(self.scheduler)
+                    continue
                 break
             if not block:
                 break

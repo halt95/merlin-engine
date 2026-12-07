@@ -12,4 +12,7 @@ repository's LICENSE file, as read anonymously from the Hub on 2026-12-04 (blob 
 11,544 bytes with CRLF line ends, stored here with LF; the file is the same at the pinned revision and at the repository head 849378c8db). Its copyright line reads
 "Copyright 2026 Alibaba Cloud". The Apache-2.0 terms apply to the quantised checkpoint as a derivative work.
 
+The default DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2) has no stated licence; it is downloaded from RadixArk by
+setup and merlin pull, not redistributed; --spec mtp opts out.
+
 "Qwen" and "Alibaba Cloud" are their owners' names, used here only to describe the origin of the weights.

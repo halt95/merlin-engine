@@ -1622,6 +1622,8 @@ def apply_top_k_top_p_triton(
     p: torch.Tensor | None,
     mask_value: float = float("-inf"),
 
+    *,
+    exact: bool = False,
 ) -> torch.Tensor:
     """Apply combined top-k and top-p masking using Triton.
 
@@ -1636,6 +1638,7 @@ def apply_top_k_top_p_triton(
         p: [batch_size] float32 tensor of top-p values per row (0 to 1),
             or None to disable top-p
         mask_value: Value for masked positions (default: -inf)
+        exact: Use the exact kernel on supported sampled-verify inputs.
 
     Returns:
         The masked logits tensor. It may or may not be modified in-place.
@@ -1649,6 +1652,14 @@ def apply_top_k_top_p_triton(
 
     if batch_size == 0 or not (topk_enabled or topp_enabled):
         return logits
+
+    if exact and logits.is_cuda and mask_value == float("-inf"):
+        from vllm.v1.sample.ops import topk_topp_exact_triton
+
+        if topk_topp_exact_triton.is_supported(vocab_size):
+            assert k is None or k.shape == (batch_size,)
+            assert p is None or p.shape == (batch_size,)
+            return topk_topp_exact_triton.apply_top_k_top_p_triton(logits, k, p)
 
     # The Triton kernel supports arbitrary row strides, but it still assumes
     # the vocab dimension is laid out contiguously within each row.

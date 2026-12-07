@@ -1,4 +1,4 @@
-NOTICE — Merlin 3.0.2.4
+NOTICE — Merlin 3.0.2.5
 Copyright 2026 halt95 (Merlin modifications)
 
 Upstream attribution
@@ -90,7 +90,7 @@ base and compare:
   git diff --name-status --no-renames 4ba787ec99 HEAD
   git diff 4ba787ec99 HEAD -- <path>
 
-For the published release, use the merlin-v3.0.2.4 tag in place of HEAD. Source
+For the published release, use the merlin-v3.0.2.5 tag in place of HEAD. Source
 files retain their applicable notices. Each modified upstream file, including
 CMakeLists.txt and the modified csrc/ files, carries the line "Modified by the Merlin
 project; see NOTICE." This central record supplements those notices.
@@ -159,8 +159,8 @@ Jurgen Schmied and Zihua Wu. Several previous ports are now part
 of the upstream base. See upstream history for their original attribution.
 
 Additional credits: pondzikk (vLLM contributions); lucifer1004 (uniform multi-token FlashInfer decode on Ampere); brandon-nuttall
-(the YaRN past 262K report, the SEQS and MAXLEN launcher fix, LocalArgmaxMixin and the TP2 x PP4
-community rig); R-omk (the YaRN past 262K crash report and recipes); peakcrosser7 (Flash-Next
+(the YaRN past 262K report, the SEQS and MAXLEN launcher fix, LocalArgmaxMixin, the TP2 x PP4
+community rig, and for 3.0.2.5 the Hy4 Flash sparse decode and prefill kernels, GitHub #21, the EP4 Marlin MoE sweep harness, GitHub #23, and the 4 x RTX 3080 20 GB Qwen4 community bench card, GitHub #25); R-omk (the YaRN past 262K crash report and recipes); peakcrosser7 (Flash-Next
 model support and original PLE offload); CoolShades (the idle-power report and first fix behind the v2.5.2 engine fix); Jon-Nielsen (TP4 x PP2 serving kit); mgabor3141 (Swift reports and the club-3090
 discussion #1572 report); jbeemer1 (the KV RAM cache slowdown report, 3.0.2.1);
 the-crypt-keeper (the Hy4 Flash indexer kernel report, L40S measurements and the glibc floor report, 3.0.2.3); bakiburakogun (PLE pull multi-node pipeline parallelism, 3.0.2.3);
@@ -171,8 +171,9 @@ proposal and its first measurements on Merlin);
 incoai (the Qwen3.8-Flash-Next-DFlash2 drafter, Apache-2.0, downloaded by setup at a pinned revision and not shipped);
 the club-3090 community (an sm_80 FP8 KV decoder port shared in github.com/noonghunna/club-3090 discussion #1735,
 which informed the sm_80 FP8 KV opt-in; Merlin serves it through its own sm_86 byte-decoder path); DominikBucko (MTP INT4 packing
-recipe); Neiko2002, Yarikdevcom, noonghunna and tfriedel (independent work on the same hardware class); Intel (AutoRound experts); RadixArk (FP8 PLE table); Qwen, UkisAI,
+recipe); Neiko2002, Yarikdevcom, noonghunna and tfriedel (independent work on the same hardware class); Intel (AutoRound experts); RadixArk (FP8 PLE table; the Qwen4-35B-A3B-Dflash2 drafter); Qwen, UkisAI,
 huihui-ai, philbert, BottleCap AI, NVIDIA and ornith-ai (source models and checkpoints).
+The RadixArk Qwen4-35B-A3B-Dflash2 drafter has no stated licence and is not shipped; setup and `merlin pull` fetch it at a pinned revision by default on the two Qwen4 DFlash2 rows, and `--spec mtp` opts out.
 
 FlashInfer and templates
 ------------------------

@@ -27,6 +27,16 @@ if HAS_TRITON:
 logger = init_logger(__name__)
 
 
+def exact_sampled_verify_enabled() -> bool:
+    # vLLM #71701: #66792's top-p reductions can depend on the batch size.
+    return (
+        HAS_TRITON
+        and envs.MERLIN_SAMPLED_VERIFY_EXACT_MASK
+        and not envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_cuda()
+    )
+
+
 def register_top_k_top_p_warmups() -> None:
     """Register every native accelerator sampling kernel used at runtime."""
     if HAS_TRITON and not current_platform.is_cpu():
@@ -35,6 +45,10 @@ def register_top_k_top_p_warmups() -> None:
             _topp_split_stats.register_warmup()
             _topp_split_step.register_warmup()
             _topp_split_mask.register_warmup()
+    if exact_sampled_verify_enabled():
+        from vllm.v1.sample.ops import topk_topp_exact_triton
+
+        topk_topp_exact_triton.register_warmups()
 
 
 def _aiter_temp_gumbel_sample(
@@ -503,11 +517,18 @@ class TopKTopPSampler(nn.Module):
 # reduction order.
 def apply_top_k_top_p(
 
-    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+    logits: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor | None,
+    *,
+    sampled_verify: bool = False,
 ) -> torch.Tensor:
 
     if p is None and k is None:
         return logits
+
+    if sampled_verify and logits.is_cuda and exact_sampled_verify_enabled():
+        return apply_top_k_top_p_triton(logits, k, p, exact=True)
 
     if HAS_TRITON:
 

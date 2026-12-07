@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Additional serial warmup through the serving runner, before its READY audit."""
 
 from contextlib import ExitStack, contextmanager

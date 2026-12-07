@@ -1,6 +1,6 @@
-# Merlin 3.0.2.4 install and release tooling
+# Merlin 3.0.2.5 install and release tooling
 
-Merlin 3.0.2.4 builds this checkout on **vLLM 0.33.0**. All recipes under
+Merlin 3.0.2.5 builds this checkout on **vLLM 0.33.0**. All recipes under
 [`models/`](../models/README.md) share one environment installer and dependency
 lock. Engine bundles and per-model engine patch series are historical artifacts.
 
@@ -15,7 +15,7 @@ wheel's compiled libraries need glibc 2.34, so running Merlin from the wheel nee
 |---|---|
 | [`install-env.sh`](install-env.sh), [`install-0.33.md`](install-0.33.md) | Creates a new Python 3.13 venv with uv, installs the single hash lock, applies the FlashInfer tile patch and installs this checkout editable with no dependency resolution or build isolation, taking the compiled engine from the release wheel (`MERLIN_WHEEL`) or building it for sm_80, sm_86 and sm_89. Verifies the checkout's commit and tree identity, source/import identity, dependency versions and native product hashes. Creates CUDA library links and the launcher build-product markers. `--verify` checks an existing install; `--check` adds live tile selection proof from a server log. |
 | [`requirements-0.33.lock`](requirements-0.33.lock) | Exact serving, CUDA toolkit and build-tool pins, including torch 2.14.0, triton 3.8.0, FlashInfer 0.7.2.post1, humming-kernels 0.1.19, Pillow 13.0.0, Transformers 5.20.2 and instanttensor 0.2.2. Every package carries artifact SHA-256 hashes; the closure resolves on CPython 3.13 / Linux x86_64. Excludes vllm itself and flashinfer-jit-cache. |
-| [`build-wheel.sh`](build-wheel.sh), [`wheel.py`](wheel.py), `merlin-wheel.sha256` | The engine wheel: one native build for sm_80, sm_86 and sm_89 from a clean HEAD against the release lock, with build-host paths mapped out and audited (`wheel.py audit`). The 3.0.2.4 wheel (`vllm-0.33.0+merlin3.0.2.4.a322f0ac20`) is a repack of the native build made at commit a322f0ac20 (glibc 2.34 floor): its compiled CUDA libraries are that build's, byte for byte, no native source (csrc, setup.py, CMake, Rust) differs between that commit and the release commit, and the Python files and `licenses/` are the release commit's. `merlin-wheel.sha256` names the one wheel a checkout accepts; `install-env.sh` refuses any other wheel, and one whose commit's native sources differ from the checkout's. |
+| [`build-wheel.sh`](build-wheel.sh), [`wheel.py`](wheel.py), `merlin-wheel.sha256` | The engine wheel: one native build for sm_80, sm_86 and sm_89 from a clean HEAD against the release lock, with build-host paths mapped out and audited (`wheel.py audit`). The 3.0.2.5 wheel (`vllm-0.33.0+merlin3.0.2.5.ed77c70e36`) is a repack of the native build made at commit ed77c70e36 (glibc 2.34 floor): its compiled CUDA libraries are that build's, byte for byte, no native source (csrc, setup.py, CMake, Rust) differs between that commit and the release commit, and the Python files and `licenses/` are the release commit's. `merlin-wheel.sha256` names the one wheel a checkout accepts; `install-env.sh` refuses any other wheel, and one whose commit's native sources differ from the checkout's. |
 | [`apply-flashinfer-patch.sh`](apply-flashinfer-patch.sh), [`check-tile-proof.sh`](check-tile-proof.sh), [`patches/flashinfer-0.7.2.post1/`](patches/flashinfer-0.7.2.post1/README.md) | Version-specific 0.7.2.post1 small-query FP8 verify tile (a port of the 0.7.0.post1 series, kept under `patches/flashinfer-0.7.0.post1/` for history). Checks pristine/patched hashes, serializes idempotent application and uses JIT suffix `_sm8x_smallq_072_v1`. Installation leaves the knob off; launchers select it with `FLASHINFER_SM8X_FP8_SMALLQ=cta32`. The proof checker requires a current-boot selection line for every TP rank after a completed MTP request; it does not prove numerical correctness. |
 | [`apply-flashinfer-workload-patch.py`](apply-flashinfer-workload-patch.py) | Opt-in, 27B only, default off: with `MERLIN_FLASHINFER_WORKLOAD_TILE=1`, `install-env.sh` applies FlashInfer patch 0002 (workload-aware tile) after 0001; see the [patch notes](patches/flashinfer-0.7.2.post1/README.md) |
 
@@ -37,8 +37,8 @@ The lock is complete: 223 exact pins with SHA-256 hashes, resolved with uv, and
 a dry-run `--require-hashes` install resolves. From the repository root:
 
 ```bash
-curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.4/vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl"   bash release/install-env.sh "$PWD/venv"
+curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.5/vllm-0.33.0+merlin3.0.2.5.ed77c70e36-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.5.ed77c70e36-cp313-cp313-linux_x86_64.whl"   bash release/install-env.sh "$PWD/venv"
 bash release/install-env.sh --verify "$PWD/venv"
 ```
 
@@ -72,7 +72,7 @@ or rebuilding in a usable Git checkout.
 A fresh install from the 3.0.0 release wheel on the 0.32 lock was verified on the reference host and on
 a second host with 4× RTX 4090 (2026-10-20); a fresh install from the 3.0.2.1 release wheel on this lock passed on the reference host (2026-11-12: install, verify and identity checks); a fresh install from the 3.0.2.2 release wheel on this lock passed on a 4× RTX 3090 host (2026-11-21: clean clone of tag `merlin-v3.0.2.2`, setup with no Hugging Face token, ENVIRONMENT VERIFIED, boot and requests OK);
 a fresh install from the 3.0.2.3 release wheel on this lock passed on a CPU-only host (2026-11-28: the release wheel installed on the CPU-only build host, `--verify` printed ENVIRONMENT VERIFIED, and `ldd` and import checks on Ubuntu 22.04 (glibc 2.35) passed; no GPU, no model boot);
-a fresh install from the 3.0.2.4 release wheel on this lock was tested on 2026-12-04 on 4x RTX 3090 (Ubuntu, `env -i`, fresh HOME, no Hugging Face token): Qwen4-35B-A3B on 2x RTX 3090 (setup, verify (92 files), serve (ready in 6 min 22 s, 1M context), chat OK) and Inkling 2 Mini on 4x RTX 3090 (setup, verify (12 files), serve (ready in 3 min 43 s), chat OK), with the models from local copies (`--models-dir`) matching the pinned checksums and the wheel from a local file (`MERLIN_WHEEL`);
+a fresh install from the 3.0.2.5 release wheel passed on 2 x RTX 3090 (2026-12-07: `--verify` passed, `merlin pull` verified the checkpoint and the DFlash2 drafter, a bare `merlin serve` was ready in 676 s with its cold kernel compile, serving 10 seats, a 4,096 chunk, DFlash2 and a 1,596,516-token pool; chat, streaming, tool calls and the `--spec mtp` opt-out OK); a fresh install from the 3.0.2.4 release wheel on this lock was tested on 2026-12-04 on 4x RTX 3090 (Ubuntu, `env -i`, fresh HOME, no Hugging Face token): Qwen4-35B-A3B on 2x RTX 3090 (setup, verify (92 files), serve (ready in 6 min 22 s, 1M context), chat OK) and Inkling 2 Mini on 4x RTX 3090 (setup, verify (12 files), serve (ready in 3 min 43 s), chat OK), with the models from local copies (`--models-dir`) matching the pinned checksums and the wheel from a local file (`MERLIN_WHEEL`);
 the container image is not yet qualified. A tile
 hash check or import check does not replace a successful model request and the
 separate live tile proof. See [install-0.33.md](install-0.33.md) for the full

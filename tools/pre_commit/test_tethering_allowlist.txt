@@ -65,6 +65,9 @@ tests/merlin_cpu/  # tracked by the fork's CPU gate (run from its suite lists, o
 tests/merlin_series27b/  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/triton_utils/  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/v1/ple_offload/  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+# Fork tests added with Inkling2, Hy4 and Qwen4 (3.0.2.5)
+tests/merlin_gpu/  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/inkling2/  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_autotune_cache.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_boot_warmup.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_gdn_prefill_warmup.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
@@ -115,6 +118,19 @@ tests/v1/test_ple_pp_stage_pool.py  # tracked by the fork's CPU gate (run from i
 tests/v1/test_ple_pull_compile_profile.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/v1/test_pp_kv_projection.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/v1/test_qsa_sm80_capacity.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+# Fork tests added with Inkling2, Hy4 and Qwen4 (3.0.2.5)
+tests/models/hy_v4/test_bf16_gemm_captures.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/hy_v4/test_hy4_chain_fuse.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_dense_ffn.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_hc_fused.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_processing_no_remote_code.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_qsa_prefill_ladder_parity_gpu.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_qsa_prefill_smem_ladder.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_qsa_sparse_prefill_grouped.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_qwen4_decode_step.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_qwen4_moe_align.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_qwen4_sm86_kernels.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/v1/e2e/spec_decode/test_inkling2_draft.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 
 # tests/platforms/
 tests/platforms/test_cpu.py  # CPU-only unit test; no job targets tests/platforms/
@@ -223,7 +239,6 @@ tests/test_audio_media_size_precheck.py  # CI jobs disabled pending locked cmake
 tests/test_cmake_utils.py  # CI jobs disabled pending locked cmake installation
 tests/test_connections.py  # CI jobs disabled pending locked cmake installation
 tests/test_embedded_commit.py  # CI jobs disabled pending locked cmake installation
-tests/test_envs.py  # CI jobs disabled pending locked cmake installation
 tests/test_force_first_config.py  # CI jobs disabled pending locked cmake installation
 tests/test_fxgraphcache_pickle_patch.py  # CI jobs disabled pending locked cmake installation
 tests/test_logprobs.py  # CI jobs disabled pending locked cmake installation

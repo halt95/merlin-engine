@@ -250,6 +250,8 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
+        *,
+        sampled_verify: bool = False,
     ) -> torch.Tensor:
 
         guard_capture_only = False
@@ -299,7 +301,10 @@ class Sampler:
 
         # Apply top_k and/or top_p. This might or might not return a new tensor.
         return self.sampling_states.apply_top_k_top_p(
-            logits, expanded_idx_mapping, idx_mapping_np
+            logits,
+            expanded_idx_mapping,
+            idx_mapping_np,
+            sampled_verify=sampled_verify,
         )
 
     def sample(

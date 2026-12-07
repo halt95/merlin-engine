@@ -834,13 +834,25 @@ def symlink_shape_problems(entries: list[str], symlinks: set[str]) -> list[str]:
     return problems
 
 
+# Modules a "dir/" entry covers are kept apart
+class _Allowlist(set):
+    """The allowlist paths; ``dir_covered`` holds the ones only a "dir/" entry
+    names (a fork directory entry stays valid when some job also runs a module
+    under it, so those are not reported as now tethered)."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.dir_covered: set[str] = set()
+
+
 def load_allowlist() -> set[str]:
     """Read the allowlist file into a set of repo-relative paths. Blank lines and
     ``#`` comments (whole-line or trailing) are ignored."""
     if not ALLOWLIST_PATH.exists():
         return set()
 
-    paths = set()
+    paths = _Allowlist()
+    exact: set[str] = set()
     for line in ALLOWLIST_PATH.read_text().splitlines():
         path = line.split("#", 1)[0].strip()
         # "dir/" entry covers its test modules
@@ -878,9 +890,12 @@ def load_allowlist() -> set[str]:
                     )
                     continue
                 paths.add(rel)
+                paths.dir_covered.add(rel)
             continue
         if path:
             paths.add(path)
+            exact.add(path)
+    paths.dir_covered -= exact
     # Refuse the symlink shapes
     lines = ALLOWLIST_PATH.read_text().splitlines()
     entries = [ln.split("#", 1)[0].strip() for ln in lines]
@@ -924,7 +939,13 @@ def run_full_scan(
         for path in all_test_modules()
         if path not in allowlist and not is_tethered(path, selections)
     ]
-    now_tethered = sorted(path for path in allowlist if is_tethered(path, selections))
+
+    dir_covered = getattr(allowlist, "dir_covered", set())
+    now_tethered = sorted(
+        path
+        for path in allowlist
+        if path not in dir_covered and is_tethered(path, selections)
+    )
     deleted = sorted(path for path in allowlist if not (REPO_ROOT / path).exists())
 
     for path in untethered:

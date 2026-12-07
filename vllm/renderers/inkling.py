@@ -63,6 +63,31 @@ def _resolve_reasoning_effort(value: object) -> float | int | None:
     return value
 
 
+def _resolve_inkling_reasoning(kwargs: dict[str, object]) -> float | int | None:
+    """The first-generation Inkling effort, as the Rust renderer resolves it
+    (``ReasoningControl`` + ``resolve_reasoning``): ``thinking`` wins over
+    ``enable_thinking`` and must be a boolean; ``False`` is off (effort 0.0, any
+    ``reasoning_effort`` discarded unchecked); the effort ``"none"`` is off unless
+    the toggle is ``True``, which leaves the default; nothing at all is the
+    default; anything else is the effort. Inkling 2 ignores both toggles (see
+    ``_resolve_inkling2_reasoning_effort``)."""
+    toggle = None
+    for key in ("thinking", "enable_thinking"):
+        if key in kwargs:
+            toggle = kwargs[key]
+            if not isinstance(toggle, bool):
+                raise ValueError(
+                    f"template kwarg `{key}` must be a boolean, got {toggle!r}"
+                )
+            break
+    if toggle is False:
+        return 0.0
+    effort = kwargs.get("reasoning_effort")
+    if effort == "none":
+        effort = None if toggle else 0.0
+    return _resolve_reasoning_effort(effort)
+
+
 def _resolve_inkling2_reasoning_effort(value: object) -> float:
     """Like the reference, also accept numeric strings and reject the rest."""
     if isinstance(value, str) and value not in _NAMED_REASONING_EFFORT:
@@ -178,9 +203,8 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
                 add_generation_prompt=kwargs.get("add_generation_prompt", True),
                 tools=kwargs.get("tools"),
 
-                reasoning_effort=_resolve_reasoning_effort(
-                    kwargs.get("reasoning_effort")
-                ),
+
+                reasoning_effort=_resolve_inkling_reasoning(kwargs),
             )
         except ValueError:
             raise

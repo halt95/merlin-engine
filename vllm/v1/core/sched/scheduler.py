@@ -32,6 +32,7 @@ from vllm.merlin import decode_first
 from vllm.merlin import kv_host_tier
 from vllm.merlin import prefill_runs
 from vllm.merlin import strict_stall_guard
+from vllm.merlin import streaming_idle
 from vllm.merlin.prompt_logprobs import (
     host_score_budget_from_config,
 )
@@ -311,6 +312,10 @@ class Scheduler(SchedulerInterface):
         # Counter for requests waiting for streaming input. Used to calculate
         # number of unfinished requests
         self.num_waiting_for_streaming_input: int = 0
+        # Parked sessions' idle clocks.
+        self.idle_streaming = streaming_idle.IdleStreamingSessions.from_env()
+        # A closed session takes no grace.
+        self.streaming_close_release = streaming_idle.close_release_enabled()
 
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
@@ -362,6 +367,7 @@ class Scheduler(SchedulerInterface):
         speculative_config = vllm_config.speculative_config
         self.use_eagle = False
         self.use_eagle_block_drop = False
+        self.dflash_keep_tail_unit = False
         self.num_spec_tokens = vllm_config.num_speculative_tokens
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
@@ -388,6 +394,10 @@ class Scheduler(SchedulerInterface):
             self.num_lookahead_tokens > 0 and vllm_config.use_v2_model_runner
         )
         self.dynamic_sd_lookup: list[int] | None = None
+        # Picks suffix vs DFlash2 steps.
+        from vllm.merlin import qwen4_suffix_draft
+
+        self.suffix_gate = qwen4_suffix_draft.make_gate(vllm_config)
         if speculative_config is not None:
             if speculative_config.num_speculative_tokens_per_batch_size:
                 self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
@@ -397,6 +407,13 @@ class Scheduler(SchedulerInterface):
                 )
             self.use_eagle = speculative_config.use_eagle()
             self.use_eagle_block_drop = speculative_config.use_eagle_block_drop()
+            self.dflash_keep_tail_unit = speculative_config.dflash_no_block_drop()
+            if self.dflash_keep_tail_unit:
+                logger.info(
+                    "MERLIN_DFLASH_NO_BLOCK_DROP on: DFlash prefix-cache hits keep "
+                    "the trailing hash unit (no EAGLE drop; upstream #54163); "
+                    "prefill splits and Mamba checkpoints keep the EAGLE geometry."
+                )
             if (
                 speculative_config.needs_eagle_block_drop()
                 and speculative_config.disable_eagle_block_drop
@@ -438,6 +455,7 @@ class Scheduler(SchedulerInterface):
             causal_sliding_window_kv=sliding_window_context_kv_is_causal(
                 vllm_config.speculative_config
             ),
+            keep_eagle_tail_unit=self.dflash_keep_tail_unit,
         )
         # The tier's chunk grid (tier on only)
         from vllm.merlin.hy4_kv_tier import configure_chunk_grid
@@ -954,6 +972,7 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        self.idle_streaming.evict_expired(self)
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -985,6 +1004,8 @@ class Scheduler(SchedulerInterface):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+        # (getattr: tests build bare schedulers)
+        suffix_gate = getattr(self, "suffix_gate", None)
         # Whether a request scheduled this step can use the drafts proposed after
         # it. Stays set if that request is preempted later in the step.
         drafts_needed = not self.can_skip_drafts
@@ -1151,6 +1172,17 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
+            # One draft kind per verify batch;
+            # a request whose drafts are of the other kind decodes one token
+            # (its drafts are cleared below only if it is scheduled).
+            if (
+                suffix_gate is not None
+                and request.spec_token_ids
+                and not suffix_gate.admit_drafts(
+                    request, scheduled_spec_decode_tokens, self.requests
+                )
+            ):
+                num_new_tokens -= len(request.spec_token_ids)
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
@@ -1529,6 +1561,9 @@ class Scheduler(SchedulerInterface):
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
+                # A released session's slot
+                # was reset: it owns no seat until its next chunk arrives.
+                num_running -= len(self.idle_streaming.seat_released)
                 # A full running set ends the
                 # scan unless restore copies may start seatless (0: switch off).
                 # A held seat counts as taken.
@@ -2595,6 +2630,30 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+        # The gate keeps a suffix step only
+        # when every drafting request is confident; otherwise DFlash2's K.
+        suffix_step = False
+        if suffix_gate is not None:
+            # The requests that get drafts from this step: no prefill left
+            # after it (the rule _update_after_schedule applies below).
+            suffix_drafting = [
+                r
+                for req_id, n in num_scheduled_tokens.items()
+                if (r := self.requests[req_id]).num_computed_tokens + n
+                >= r.num_tokens + r.num_output_placeholders
+            ]
+            if not drafts_needed:  # the worker proposes none (K=0)
+                suffix_drafting = []
+            num_spec_tokens_to_schedule, suffix_step = suffix_gate.step_kind(
+                num_spec_tokens_to_schedule, len(self.running), suffix_drafting
+            )
+            suffix_gate.end_step(
+                self.current_step,
+                suffix_step,
+                suffix_drafting,
+                scheduled_spec_decode_tokens,
+                self.requests,
+            )
 
         scheduled_encoder_input_stats = None
         if (
@@ -2633,6 +2692,7 @@ class Scheduler(SchedulerInterface):
             skip_drafts=not drafts_needed,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
             scheduler_step=self.current_step,
+            merlin_suffix_step=suffix_step,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -2850,6 +2910,8 @@ class Scheduler(SchedulerInterface):
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
+            # Resumed: it takes a seat again.
+            self.idle_streaming.seat_released.discard(session.request_id)
             if session.resume_needs_rewind:
                 # Parked holding its blocks; after the rewind it holds none.
                 self.kv_holding_waiting.remove_requests([session])
@@ -3232,6 +3294,13 @@ class Scheduler(SchedulerInterface):
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         spec_decoding_stats: SpecDecodingStats | None = None
+        # The kind of the drafts verified here.
+        suffix_gate = getattr(self, "suffix_gate", None)
+        suffix_verify = (
+            suffix_gate.verified_kind(scheduler_output.scheduler_step)
+            if suffix_gate is not None
+            else None
+        )
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and kv_connector_output.failed_recving:
@@ -3298,6 +3367,11 @@ class Scheduler(SchedulerInterface):
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                 num_rejected = num_draft_tokens - num_accepted
+                if suffix_gate is not None:
+                    # The verified draft count
+                    suffix_gate.observe(
+                        request, suffix_verify, num_accepted, num_draft_tokens
+                    )
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
                 # tokens). A stale rejection count predates the preemption
@@ -3816,11 +3890,14 @@ class Scheduler(SchedulerInterface):
             update = request.streaming_queue.popleft()
             if update is None:
                 # Streaming request finished.
+
+                request.stream_closed = self.streaming_close_release
                 return True
             self._update_request_as_session(request, update)
         else:
             request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
             self.num_waiting_for_streaming_input += 1
+            self.idle_streaming.park(request)
 
         return False
 
@@ -4026,6 +4103,8 @@ class Scheduler(SchedulerInterface):
                 self._update_request_as_session(existing, update)
             else:
                 # Streaming-input session finished.
+
+                existing.stream_closed = self.streaming_close_release
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
             if request.resumable:
@@ -4086,6 +4165,8 @@ class Scheduler(SchedulerInterface):
             else:
                 if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
                     self.num_waiting_for_streaming_input -= 1
+
+                    self.idle_streaming.seat_released.discard(req_id)
                 waiting_requests_to_remove.append(request)
 
         # Remove all requests from queues at once for better efficiency
@@ -4109,6 +4190,13 @@ class Scheduler(SchedulerInterface):
                 self.failed_recving_kv_req_ids.discard(request.request_id)
 
             request.status = finished_status
+            # An abort (cancel, client
+            # disconnect, aclose) ends a resumable session for good, as the
+            # end-of-input close does: no next turn to hold a grace pin for.
+            if request.resumable and finished_status == RequestStatus.FINISHED_ABORTED:
+                request.stream_closed = request.stream_closed or (
+                    self.streaming_close_release
+                )
             self._free_request(request, delay_free_blocks=delay_free_blocks)
 
         return valid_requests
@@ -4316,6 +4404,10 @@ class Scheduler(SchedulerInterface):
 
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
+            return True
+        # A released session's runner slot
+        # and the freed-blocks gauge go out with one more (empty) step.
+        if self.reset_preempted_req_ids and not self.has_unfinished_requests():
             return True
         if self.connector is None:
             return False

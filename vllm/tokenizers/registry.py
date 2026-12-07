@@ -202,6 +202,29 @@ def tokenizer_args_from_config(config: "ModelConfig", **kwargs):
     )
 
 
+# A local tokenizer directory without a model config is not an error
+def _is_local_dir_without_model_config(path: str | Path) -> bool:
+    """True when `path` is a local directory with no config.json and no params.json.
+
+    This is the shape of a Qwen 4 checkpoint's `tokenizer-compat/` (tokenizer
+    files and a chat template only). get_config needs one of those two files,
+    so probing such a directory can only fail, and logs ERROR lines on every
+    process; the caller skips the probe. Any directory with a config.json or a
+    params.json (including configs whose type is inferred from
+    `speculators_config` or `architectures`) and every Hub id is probed as
+    before, so real configs still load and real config errors still log.
+    """
+    try:
+        d = Path(path)
+        return (
+            d.is_dir()
+            and not (d / "config.json").exists()
+            and not (d / "params.json").exists()
+        )
+    except (OSError, ValueError):
+        return False
+
+
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
 
 
@@ -247,15 +270,17 @@ def get_tokenizer(
     # that generic config to AutoTokenizer can select the wrong tokenizer class.
     config_format = "hf" if tokenizer_cls_ is CachedHfTokenizer else "auto"
     config = None
-    with contextlib.suppress(ValueError, OSError):
-        config = get_config(
-            tokenizer_name,
-            trust_remote_code=trust_remote_code,
-            revision=revision,
-            code_revision=kwargs.get("code_revision"),
-            config_format=config_format,
-            token=kwargs.get("token"),
-        )
+    # Skip the probe for a tokenizer-only directory
+    if not _is_local_dir_without_model_config(tokenizer_name):
+        with contextlib.suppress(ValueError, OSError):
+            config = get_config(
+                tokenizer_name,
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+                code_revision=kwargs.get("code_revision"),
+                config_format=config_format,
+                token=kwargs.get("token"),
+            )
 
     # Some models have an incorrect tokenizer_class on the hub.
     # For these model types, bypass AutoTokenizer and use TokenizersBackend directly.

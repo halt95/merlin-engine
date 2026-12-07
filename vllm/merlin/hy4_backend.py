@@ -12,11 +12,14 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.merlin.hy4_kernels import (
     DECODE_MAX_ROWS,
+    _sm_count,
     reserve_sparse_output,
     reserve_sparse_workspace,
     sparse_mla,
     sparse_mla_decode,
+    sparse_mla_prefill,
     sparse_split_32_enabled,
+    swa_decode_splits,
 )
 from vllm.merlin.hy4_kvshard import Hy4ReplicatedKVImplMixin
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -199,8 +202,40 @@ def sparse_decode_settings(environ=None) -> tuple[bool, int | None]:
 _SPARSE_DECODE, _SPARSE_DECODE_HEAD_BLOCK = sparse_decode_settings()
 
 
+# (GitHub PR #21 by brandon-nuttall)
+def sparse_decode_graphs_enabled() -> bool:
+    """``MERLIN_HY4_SPARSE_DECODE_GRAPHS`` (strict 0/1, default 0; acts only with
+    ``MERLIN_HY4_SPARSE_DECODE=1``): take the decode kernel on every batch of at
+    most ``sparse_decode_max_rows`` query rows, not only ``is_decode`` ones.
+    Under DCP > 1 the backend sets reorder_batch_threshold = 1, so spec-verify
+    batches and FULL graph captures arrive with is_decode False and missed the
+    decode path. Also forwards the DCP valid counts as ``lengths``, sizes
+    decode splits to one SM wave, and gives dense SWA layers (at most 4 rows
+    on the decode kernel) one-wave ``swa_decode_splits`` on ``sparse_mla``."""
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered("MERLIN_HY4_SPARSE_DECODE_GRAPHS"))
+
+
+# (GitHub PR #21 by brandon-nuttall)
+def sparse_prefill_enabled() -> bool:
+    """``MERLIN_HY4_SPARSE_PREFILL`` (strict 0/1, default 0): tiled SWA prefill and
+    compacted single-pass Sparse prefill (``hy4_kernels.sparse_mla_prefill``) for
+    batches above ``DECODE_MAX_ROWS`` query rows. Not bitwise (BF16 tolerance)."""
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered("MERLIN_HY4_SPARSE_PREFILL"))
+
+
+_SPARSE_DECODE_GRAPHS = sparse_decode_graphs_enabled()
+_SPARSE_PREFILL = sparse_prefill_enabled()
+
+
 class Hy4TritonSparseImpl(SparseMLACommonImpl):
     supports_dcp = True
+    # Read only with the switch on.
+    is_swa_attention = False
+    sparse_decode_max_rows = DECODE_MAX_ROWS
     group_conversion_decode_only = True
     supports_dense_mha_prefill = False
     supports_quant_query_input = False
@@ -301,18 +336,70 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
         # Replicated SWA can have leading -1 holes, so lengths stays None there.
         # Under DCP, triton_filter_and_convert_dcp_index compacts valid slots to
         # [0, valid_counts) (sparse_utils.py), so valid_counts is a prefix length.
+        dcp_lengths = (
+            valid_counts
+            if valid_counts is not None and getattr(self, "dcp_world_size", 1) > 1
+            else None
+        )
+        # With the switch on, gate on the
+        # row count alone: under DCP > 1 verify batches and FULL graph captures
+        # arrive with is_decode False. Both kernels take causality only from each
+        # token's own top-k indices + sink, so a small prefill is also served.
+        if (
+            _SPARSE_DECODE_GRAPHS
+            and _SPARSE_DECODE
+            and q.shape[0] <= self.sparse_decode_max_rows
+        ):
+            output, lse = sparse_mla_decode(
+                q, rows, topk_indices, self.scale, sinks=self.sinks,
+                lengths=dcp_lengths,
+                head_block=_SPARSE_DECODE_HEAD_BLOCK,
+                use_reserved_output=self._use_reserved_output,
+                one_wave=True,
+            )
+            return output, lse if self.need_to_return_lse_for_decode else None
         # Opt-in decode path (same contract)
-        if is_decode and _SPARSE_DECODE and q.shape[0] <= DECODE_MAX_ROWS:
+        if (
+            is_decode
+            and _SPARSE_DECODE
+            and not _SPARSE_DECODE_GRAPHS
+            and q.shape[0] <= DECODE_MAX_ROWS
+        ):
             output, lse = sparse_mla_decode(
                 q, rows, topk_indices, self.scale, sinks=self.sinks,
                 head_block=_SPARSE_DECODE_HEAD_BLOCK,
                 use_reserved_output=self._use_reserved_output,
             )
             return output, lse if self.need_to_return_lse_for_decode else None
+        # Opt-in fused prefill kernels
+        if _SPARSE_PREFILL and q.shape[0] > DECODE_MAX_ROWS:
+            output, lse = sparse_mla_prefill(
+                q, rows, topk_indices, self.scale, sinks=self.sinks,
+                lengths=dcp_lengths,
+                use_reserved_output=self._use_reserved_output,
+                is_swa=self.is_swa_attention,
+            )
+            return output, lse if self.need_to_return_lse_for_decode else None
         sparse_kwargs = {
             "sinks": self.sinks,
             "use_reserved_output": self._use_reserved_output,
         }
+        # Dense SWA rows above the decode
+        # kernel's 4-row cap: one-SM-wave split count on stock sparse_mla.
+        if (
+            _SPARSE_DECODE_GRAPHS
+            and _SPARSE_DECODE
+            and self.sparse_decode_max_rows < DECODE_MAX_ROWS
+            and q.shape[0] <= DECODE_MAX_ROWS
+        ):
+            splits = swa_decode_splits(
+                q.shape[0],
+                (q.shape[1] + 15) // 16,
+                topk_indices.shape[1],
+                _sm_count(q.device),
+            )
+            if splits is not None:
+                sparse_kwargs["num_splits"] = splits
         if valid_counts is not None and getattr(self, "dcp_world_size", 1) > 1:
             sparse_kwargs["lengths"] = valid_counts
         if hasattr(self, "_split_32"):
@@ -342,3 +429,9 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
 
 class Hy4TritonSWAImpl(Hy4ReplicatedKVImplMixin, Hy4TritonSparseImpl):
     """Replicated SWA KV uses local TP heads and a local sink."""
+
+    # Inside CUDA graphs dense SWA
+    # (k=512) beats sparse_mla_decode above 4 rows when paired with one-wave
+    # swa_decode_splits on stock sparse_mla (contributor measurement, sm_86).
+    is_swa_attention = True
+    sparse_decode_max_rows = 4

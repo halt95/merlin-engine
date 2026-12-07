@@ -10,10 +10,12 @@ import torch
 from vllm import envs
 from vllm.config import SpeculativeConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
+from vllm.logger import init_logger
 from vllm.merlin import spec_residual_diag
 from vllm.merlin.spec_verify_fast_paths import spec_verify_batch_flags
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
+from vllm.v1.sample.ops.topk_topp_sampler import exact_sampled_verify_enabled
 from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.worker.gpu.input_batch import (
@@ -32,6 +34,8 @@ from vllm.v1.worker.gpu.spec_decode.step_keyed_rng import (
     check_step_keyed_rng_rejection_support,
     resolve_step_keyed_rng,
 )
+
+logger = init_logger(__name__)
 
 # Cap on the FP32 target-logits buffer materialized by apply_sampling_params.
 # TODO(mgoin): Chunking is a workaround. The rejection kernels already upcast
@@ -157,6 +161,7 @@ class RejectionSampler:
     # __init__; None (both shortcuts off) for a sampler built without them.
     _temperature_np: np.ndarray | None = None
     _may_mask_logits: np.ndarray | None = None
+    _verify_mask_kwargs: dict[str, bool] = {}
     # None unless MERLIN_SPEC_RESIDUAL_DIAG=1.
     residual_diag: spec_residual_diag.ResidualDiag | None = None
 
@@ -185,6 +190,26 @@ class RejectionSampler:
         if watermark_key is not None:
             assert isinstance(sampler, GPUWatermarkSampler)
         self.num_speculative_steps = spec_config.num_speculative_tokens
+        if (
+            exact_sampled_verify_enabled()
+            and device.type == "cuda"
+            and isinstance(sampler, Sampler)
+            and not self.ink_coupled
+        ):
+            from vllm.v1.sample.ops import topk_topp_exact_triton
+
+            states = sampler.sampling_states
+            vocab = states.vocab_size
+            if topk_topp_exact_triton.is_supported(vocab):
+                max_rows = min(
+                    get_max_chunk_logits(vocab),
+                    states.max_num_reqs * (self.num_speculative_steps + 1),
+                )
+                topk_topp_exact_triton.reserve_workspace(device, max_rows, vocab)
+                self._verify_mask_kwargs = {"sampled_verify": True}
+                logger.info_once(
+                    "Enabled exact Triton masking for sampled verification."
+                )
         self.enable_adaptive_verification = spec_config.enable_adaptive_verification
         rejection_sample_method = spec_config.rejection_sample_method
         self.use_block_verification: bool = False
@@ -317,6 +342,7 @@ class RejectionSampler:
             draft_sampled,
             expanded_local_pos,
             seq_lens_upper_bound_np,
+            **self._verify_mask_kwargs,
         )
         # (a guard-forbidden draft is never accepted,
         # even where the empty-support fallback left its row unmasked)

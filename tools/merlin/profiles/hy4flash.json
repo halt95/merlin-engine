@@ -76,7 +76,7 @@
      "host_row_bytes": 251904,
      "status": "untested",
      "capture_cap": 64,
-     "basis": "HY4SWARM24R SW2 passed at 16 seats; the admission fix (the host-tier write-back no longer re-copies the same blocks and holds admission back) is merged, and 24 seats have not run since it. Run at integ a8ba3c508a: SWARM=1, 16 seats, the CUDA-graph capture list capped at 64 (capture_cap): floor 540 MiB (bar 524), repo_fix x16 93.8 tok/s, tool_loop x16 83.5 tok/s, tokcmp 3/3, pool 609,398, 0 eager decode batches at cap 64. The 24-seat arm SW1 failed (floor 506 MiB, and a tool_loop x24 admission stall); the stall was the write-back re-copying the same blocks, now fixed. The cache is 3 GiB per rank, the size SW2 ran at; HY4HT passed at 1 GiB per rank, the restore-unit floor. One 262K restore unit uses 2,048 latent + 512 IndexPool + 3 x 8 SWA host rows per rank. Add the resolved EAGLE proof pages at the accepted boundary. DFly2 aliases target KV; the aligned IndexPool ring is scratch. GPU KV pin and pool allocation are unchanged."
+     "basis": "the 16-seat qualification run passed; the host-tier write-back does not re-copy blocks it has already written (the admission fix), and 24 seats have not run with it. Qualification run: SWARM=1, 16 seats, the CUDA-graph capture list capped at 64 (capture_cap): floor 540 MiB (bar 524), repo_fix x16 93.8 tok/s, tool_loop x16 83.5 tok/s, token comparison 3/3, pool 609,398, 0 eager decode batches at cap 64. The cache is 3 GiB per rank, the size the 16-seat qualification ran at; a separate run passed at 1 GiB per rank, the restore-unit floor. One 262K restore unit uses 2,048 latent + 512 IndexPool + 3 x 8 SWA host rows per rank. Add the resolved EAGLE proof pages at the accepted boundary. DFly2 aliases target KV; the aligned IndexPool ring is scratch. GPU KV pin and pool allocation are unchanged."
     }
    },
    "capacity": {
@@ -95,14 +95,14 @@
     "The pool at the 1,600,000,000 B pin is measured (609,398 tokens); the engine fit is 2 x 262K (4 x 128K), see capacity.",
     "CHUNK default 1024 (every measured run of this row used 1024): forced sparse MQA under DCP gathers the chunk's queries per sparse layer, chunk x 32 heads x 1152 B = 37.7 MB at 1024 (302 MB at 8192, the cap).",
     "DFly2 source layers 25/29/33/37/41 sit on stage 1 of the 21/21 split; PP_PARTITION must keep them on the last stage.",
-    "KV RAM cache and swarm: --swarm serves 16 sessions on this row with the KV RAM cache at 3 GiB per rank and the capture list capped at 64 (untested label: HY4SWARM24R SW2 passed at 16 seats; the admission fix is merged and 24 seats have not run since it).",
+    "KV RAM cache and swarm: --swarm serves 16 sessions on this row with the KV RAM cache at 3 GiB per rank and the capture list capped at 64 (untested label: the 16-seat qualification run passed; the admission fix is merged and 24 seats have not run since it).",
     "3.0.2.3 SE stack (D4K -6.3 % and D128K -6.2 % ms per step vs the 3.0.2.2 stack, n=2, floor 536 MiB; the run set MERLIN_HY4_ROUTER_DOWN_OVERLAP=1, but the overlap stood down on every layer because the BF16 GEMM wrapper was installed first, so the figure is the switches below without it, as shipped): ENGRAM_EARLY, BF16_GEMM, GATE_FP32, SELECT_TOPK_UNSORTED, INDEXER_CAST_REUSE, ENGRAM_QUERY_PACK, MLA_OUTPUT_BUFFER and PAIR_REDUCE on, and DFly2 with use_local_argmax_reduction (serve.dfly_spec). Export NAME=0 to turn one off.",
     "router/down overlap is opt-in: it runs with the BF16 GEMM wrapper since 3.0.2.3 and logs its stand-down; no measured gain on the quad",
     "3.0.2.2 speed defaults: the row's env turns on INDEXER_FAST, SWA_WINDOW_REUSE, LATENT_IPC, DFLY_GRAPHS, INDEXER_SELECT and COLD_EXPERTS_ADAPTIVE (a no-op without a cold-expert profile); K = 3. Export NAME=0 to turn one off. FUSE_IHC stays off.",
     "Cold experts on by default from the row's env: layers 28/30/33 (PP1) at hot 0.375 with the calibrated profile hy4flash-p1-calibrated.json (decode counts over code, chat, zh, tool, math and long segments). Layer 26 stays fully GPU-resident. MERLIN_COLD_EXPERTS=0 turns it off, a profile path replaces it.",
     "FUSED_ROUTER is opt-in (not bit-identical; the release's serial token compare matched without it).",
-    "SPARSE_DECODE is opt-in (MERLIN_HY4_SPARSE_DECODE=1): its ieee and split P modes are under accuracy qualification.",
-    "RoPE on the fly on this row (MERLIN_HY4_ROPE_ON_THE_FLY=1, 3.0.2.4; export =0 to turn it off): the RoPE cos/sin are computed per step instead of read from a table cached for the whole context. Measured by the HY4PAR box kit on this row (4 x RTX 3090): token compare against the cached table 6/6 bitwise MATCH, floor PASS, 72-82 MiB freed per card. This row only; no other Hy4 Flash row was measured.",
+    "SPARSE_DECODE (MERLIN_HY4_SPARSE_DECODE) is default-on on hy4flash-quad-3090 with its decode graphs, sparse prefill and E4M3 fold (GitHub #21); on the other Hy4 rows it is opt-in (=1).",
+    "RoPE on the fly on this row (MERLIN_HY4_ROPE_ON_THE_FLY=1, 3.0.2.4; export =0 to turn it off): the RoPE cos/sin are computed per step instead of read from a table cached for the whole context. Measured on this row (4 x RTX 3090): token compare against the cached table 6/6 bitwise MATCH, floor PASS, 72-82 MiB freed per card. This row only; no other Hy4 Flash row was measured.",
     "Long-prefill workspace on (MERLIN_HY4_PREFILL_WORKSPACE=1) with the 64 MiB launcher logits cap (VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64): IndexPool prefill scoring aliases the boot-reserved 64 MiB sparse MLA workspace and masks in-place (zero extra VRAM, bitwise identical selection), recovering the 16 MiB cap's 4x/8x slicing tax at 131K/262K. To get the earlier behaviour export MERLIN_HY4_PREFILL_WORKSPACE=0 AND VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=16 together: workspace 0 alone leaves the 64 MiB cap with a fresh logits tensor per slice, and cap 16 alone leaves the aliasing on. The workspace needs MERLIN_HY4_INDEXER_SELECT=1 and no DBO: exporting MERLIN_HY4_INDEXER_SELECT=0 or passing --enable-dbo drops the row's workspace (a note says so) and the cap returns to 16 MiB; your own MERLIN_HY4_PREFILL_WORKSPACE=1 with either is refused."
    ],
    "env": {
@@ -132,7 +132,11 @@
     "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
     "MERLIN_HY4_PAIR_REDUCE": "1",
     "MERLIN_HY4_ROPE_ON_THE_FLY": "1",
-    "MERLIN_HY4_PREFILL_WORKSPACE": "1"
+    "MERLIN_HY4_PREFILL_WORKSPACE": "1",
+    "MERLIN_HY4_E4M3_FOLD": "1",
+    "MERLIN_HY4_SPARSE_DECODE": "1",
+    "MERLIN_HY4_SPARSE_DECODE_GRAPHS": "1",
+    "MERLIN_HY4_SPARSE_PREFILL": "1"
    }
   },
  {
@@ -280,12 +284,12 @@
   },
   "evidence": [
    "None for this row: no boot with max_num_seqs 16. The layout, chunk and words are hy4flash-quad-3090's (measured 2026-11-20/21 and on the 3.0.2.4 head); the 8-seat evidence does not carry over to 16 seats.",
-   "Reference for the extra graph memory: FNSWARM24 on Flash-Next read +123 to +164 MiB per worker for a graph pool that reaches 64 against 32 (a different engine path; not a reading of this row)."
+   "Reference for the extra graph memory: the 24-seat swarm run on Flash-Next read +123 to +164 MiB per worker for a graph pool that reaches 64 against 32 (a different engine path; not a reading of this row)."
   ],
   "notes": [
    "Opt-in only: reached with launch.py --profile hy4flash-quad-3090-seats16 (./setup.sh --model hy4flash picks hy4flash-quad-3090, the 8-seat row, which stays the default and the tested-class row).",
    "Differs from hy4flash-quad-3090 in --max-num-seqs 16, the CUDA-graph ladder the launcher derives from the seats (1,2,3,4,6,8,12,16,24,32,40,48,64: 64 = 16 x (K+1) at DFly2 K=3, against 32 at 8 seats), the KV pin (below) and no KV RAM cache cap of its own (serve.kv_tier_seqs is left off, as on fn-quad-3090-seats16). Layout, partition, chunk, cold experts, FP8 ds_mla KV and every speed word are the 8-seat row's: the output of a request does not change with the seat cap.",
-   "KV pin 1,400,000,000 B, lowered from the 8-seat row's 1,600,000,000 B (round: 100,000,000 B) because the 16-seat CUDA-graph ladder (to 64, against 32) costs memory the 8-seat floor cannot spare. The 8-seat row's lowest total minus used is 578 MiB on PP0 (bar 524 MiB), so it has 54 MiB to give; FNSWARM24 on Flash-Next measured +123 to +164 MiB per worker for its graph pool (a different engine path, not a reading of this row), which does not fit in 54 MiB. 200,000,000 B is 190.7 MiB, which covers the top of that range (164 MiB) with a floor of about 605 MiB. Pool cost, engine replay at this pin: 5,557 blocks, 533,211 tokens against 609,398, 2 x 262K kept, 4 x 131K becomes 3 x 131K; the pin that keeps 4 x 131K is 1,500,000,000 B (95 MiB freed, floor 509 to 550 MiB on the same range: a pass only if the graph pool costs under about 149 MiB). Raise the pin only on a box reading.",
+   "KV pin 1,400,000,000 B, lowered from the 8-seat row's 1,600,000,000 B (round: 100,000,000 B) because the 16-seat CUDA-graph ladder (to 64, against 32) costs memory the 8-seat floor cannot spare. The 8-seat row's lowest total minus used is 578 MiB on PP0 (bar 524 MiB), so it has 54 MiB to give; the 24-seat swarm run on Flash-Next measured +123 to +164 MiB per worker for its graph pool (a different engine path, not a reading of this row), which does not fit in 54 MiB. 200,000,000 B is 190.7 MiB, which covers the top of that range (164 MiB) with a floor of about 605 MiB. Pool cost, engine replay at this pin: 5,557 blocks, 533,211 tokens against 609,398, 2 x 262K kept, 4 x 131K becomes 3 x 131K; the pin that keeps 4 x 131K is 1,500,000,000 B (95 MiB freed, floor 509 to 550 MiB on the same range: a pass only if the graph pool costs under about 149 MiB). Raise the pin only on a box reading.",
    "Admission: 16 sequences run at once on the one pool (capacity); a 16-agent workload of long contexts is bounded by the pool, and the scheduler preempts and recomputes when it fills."
   ],
   "env": {
@@ -431,19 +435,19 @@
    "fit_131k": 7,
    "fit_262k": 3,
    "fit_1m": 1,
-   "basis": "Estimate until the first boot: the quad row's measured block arithmetic with the two-pool IndexPool backing (MERLIN_HY4_INDEXPAGE=1). One 1,048,576-token request holds 8,364 main rows of 251,904 B per rank (8,192 sparse latent + 3 sliding-window groups x 57 at chunk 1024 + 1 ring; the sliding-window bound counts 3 in-flight batches, PP2 + async) and 2,048 IndexPool rows of 50,688 B (the engine's pool_demand_blocks). The 2,230,000,000 B pin splits in that ratio into 8,436 + 2,067 rows (2,229,834,240 B): 8,435 usable main rows, 71 over one request, and 2,066 usable index rows. It is the smallest pin on the 10 MB grid with 64 rows of headroom (2,220,000,000 B leaves 33); the first box run refused 2,200,000,000 B at init (8,322 usable main rows against 8,364 needed), the registry having counted 8,232. The engine would report 1,057,477 tokens (1.01x 1M); whole sessions: 1 x 1M, 3 x 262K, 7 x 128K. The one-pool layout needs 10,414 rows, 2,623,328,256 B, for the same 1M request. Per card against the quad row (1,600,000,000 B): KV +630,000,000 B (+601 MiB) on every rank; cold layers 12/16 (PP0) and 22/29 (PP1) at hot 0.375 free about 1,012 MiB per PP0 rank (net of the 48 MiB row buffer) and 1,060 MiB per PP1 rank; the RoPE cache grows from 64 to 256 MiB at 1,048,576 positions unless it is computed on the fly (neon/hy4-rope); unmeasured."
+   "basis": "Estimate until the first boot: the quad row's measured block arithmetic with the two-pool IndexPool backing (MERLIN_HY4_INDEXPAGE=1). One 1,048,576-token request holds 8,364 main rows of 251,904 B per rank (8,192 sparse latent + 3 sliding-window groups x 57 at chunk 1024 + 1 ring; the sliding-window bound counts 3 in-flight batches, PP2 + async) and 2,048 IndexPool rows of 50,688 B (the engine's pool_demand_blocks). The 2,230,000,000 B pin splits in that ratio into 8,436 + 2,067 rows (2,229,834,240 B): 8,435 usable main rows, 71 over one request, and 2,066 usable index rows. It is the smallest pin on the 10 MB grid with 64 rows of headroom (2,220,000,000 B leaves 33); the first box run refused 2,200,000,000 B at init (8,322 usable main rows against 8,364 needed), the registry having counted 8,232. The engine would report 1,057,477 tokens (1.01x 1M); whole sessions: 1 x 1M, 3 x 262K, 7 x 128K. The one-pool layout needs 10,414 rows, 2,623,328,256 B, for the same 1M request. Per card against the quad row (1,600,000,000 B): KV +630,000,000 B (+601 MiB) on every rank; cold layers 12/16 (PP0) and 22/29 (PP1) at hot 0.375 free about 1,012 MiB per PP0 rank (net of the 48 MiB row buffer) and 1,060 MiB per PP1 rank; the RoPE cache grows from 64 to 256 MiB at 1,048,576 positions unless it is computed on the fly (MERLIN_HY4_ROPE_ON_THE_FLY=1); unmeasured."
   },
   "evidence": [],
   "notes": [
    "1M opt-in row (auto_select false, launch.py --profile hy4flash-quad-3090-1m): the installer and the default quad row are unchanged. Untested on hardware: the pool and the memory floor are estimates.",
    "Two KV pools (MERLIN_HY4_INDEXPAGE=1): the IndexPool group gets its own 50,688 B row instead of the shared 251,904 B row (393 B per token less). The engine refuses it with the host-RAM KV tier, a KV connector, HiSparse or Model Runner V1, so this row carries no KV RAM cache or swarm cap.",
-   "Cold experts on both stages (layout.cold_stages): layers 12 and 16 (PP0) and 22, 28, 29, 30 and 33 (PP1) at hot 0.375 with the calibrated profile and the adaptive hot set; the four added layers are the lowest distinct-expert layers of their stage in the HY4FLOOR counters. Estimated decode cost against the quad row: about 6-12 % at one stream, more at 8 streams (cold reads grow with the distinct experts a batch touches); unmeasured.",
+   "Cold experts on both stages (layout.cold_stages): layers 12 and 16 (PP0) and 22, 28, 29, 30 and 33 (PP1) at hot 0.375 with the calibrated profile and the adaptive hot set; the four added layers are the lowest distinct-expert layers of their stage in the measured distinct-expert counters. Estimated decode cost against the quad row: about 6-12 % at one stream, more at 8 streams (cold reads grow with the distinct experts a batch touches); unmeasured.",
    "Long-prefill workspace on (MERLIN_HY4_PREFILL_WORKSPACE=1): the IndexPool prefill scoring writes into the boot-reserved sparse MLA workspace instead of a fresh logits tensor per slice.",
-   "Needs the RoPE cache computed on the fly (neon/hy4-rope) for the full floor margin: without it the cache is about 256 MiB per card at 1,048,576 positions (64 MiB at 262K).",
+   "Needs the RoPE cache computed on the fly (MERLIN_HY4_ROPE_ON_THE_FLY=1) for the full floor margin: without it the cache is about 256 MiB per card at 1,048,576 positions (64 MiB at 262K).",
    "CHUNK default 1024 (the quad row's measured chunk); at CHUNK 2048 the 2,230,000,000 B pin holds no 1M request (8,508 main rows needed), raise KV_BYTES to 2,270,000,000.",
    "DFly2 source layers 25/29/33/37/41 sit on stage 1 of the 21/21 split; PP_PARTITION must keep them on the last stage.",
    "FUSED_ROUTER is opt-in (not bit-identical; the release's serial token compare matched without it).",
-   "SPARSE_DECODE is opt-in (MERLIN_HY4_SPARSE_DECODE=1): its ieee and split P modes are under accuracy qualification."
+   "SPARSE_DECODE (MERLIN_HY4_SPARSE_DECODE) is default-on on hy4flash-quad-3090 with its decode graphs, sparse prefill and E4M3 fold (GitHub #21); on the other Hy4 rows it is opt-in (=1)."
   ],
   "env": {
    "MERLIN_COLD_EXPERTS": "tools/merlin/profiles/expert_hot/hy4flash-p1-calibrated.json",
@@ -542,7 +546,7 @@
     "3.0.2.3 generic decode switches added; not run on this hardware",
     "Untested on hardware (pool is an estimate): max_model_len 1,048,576 (the checkpoint's max_position_embeddings) for 3 sessions at 1M each (the engine's demand is 10,844 blocks per 1M request at chunk 4096; four need a pin of about 1.1e10 B).",
     "FUSED_ROUTER is opt-in (not bit-identical; the release's serial token compare matched without it).",
-    "SPARSE_DECODE is opt-in (MERLIN_HY4_SPARSE_DECODE=1): its ieee and split P modes are under accuracy qualification.",
+    "SPARSE_DECODE (MERLIN_HY4_SPARSE_DECODE) is default-on on hy4flash-quad-3090 with its decode graphs, sparse prefill and E4M3 fold (GitHub #21); on the other Hy4 rows it is opt-in (=1).",
     "Octo profile switches: MERLIN_HY4_DCP_IPC=1 and MERLIN_HY4_DCP_IPC_INDEXER=1 (DCP2 pairs (0,1) (2,3) (4,5) (6,7): the DCP query/LSE/output exchange and the indexer candidate gather on peer buffers, bit-identical to the stock collectives on eligible decode calls; prefill-sized calls, or a host without peer access on a pair, keep the stock NCCL path), MERLIN_HY4_ENGRAM_QUERY_PACK=1 (a copy of the exact BF16 (4,4,3072) case) and MERLIN_HY4_ROPE_ON_THE_FLY=1 (the same FP32 cos/sin computed per step instead of a cached table). All four are bitwise by design and measured on hy4flash-quad-3090 only; they are untested on 8-card hardware, pending an outside tester. Export NAME=0 to turn one off. Not on this row: MERLIN_LATENT_IPC, MERLIN_HY4_BF16_GEMM and MERLIN_HY4_PAIR_REDUCE (lossless candidates at TP4 EP4, not bitwise: each needs its own qualification)."
    ],
    "env": {

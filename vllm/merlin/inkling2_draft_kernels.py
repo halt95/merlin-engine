@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Exact target-coupled verification and committed-history lookup.
 
 For every seed, output is the ordinary target Gumbel trajectory, provided

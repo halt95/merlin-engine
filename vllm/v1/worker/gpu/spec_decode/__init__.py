@@ -41,6 +41,15 @@ def init_speculator(
 
             return LiLiCorrSpeculator(vllm_config, device)
         if {"DFlash2DraftModel", "DFlash2BeamDraftModel"}.intersection(architectures):
+            # Suffix steps beside DFlash2.
+            from vllm.merlin import qwen4_suffix_draft
+
+            if qwen4_suffix_draft.active(vllm_config):
+                from vllm.merlin.qwen4_suffix_speculator import (
+                    Qwen4SuffixDFlash2Speculator,
+                )
+
+                return Qwen4SuffixDFlash2Speculator(vllm_config, device, req_states)
             from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
                 DFlash2Speculator,
             )

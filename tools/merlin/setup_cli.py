@@ -142,9 +142,10 @@ KV_TIER_ENV = L.FN_KV_HOST_TIER
 SPEC_DEFAULT = "mtp"
 DFLASH2_TITLES = {"mtp": "MTP (recommended): bigger pool: 6x131K or 3x262K",
                   "dflash2": "DFlash2: +5-18 % decode, 3x262K only; downloads the drafter"}
-# Qwen4-35B-A3B: an opt-in on its two tested 3090 rows, measured once on the box.
-DFLASH2_TITLES_QWEN4 = {"mtp": "MTP (recommended): the tested default (K=3)",
-                        "dflash2": "DFlash2: RadixArk's block-8 drafter (K=7), opt-in, measured once on the box (+26.7 % decode on two RTX 3090; the four-card gain is not established); downloads the 0.79 GB drafter"}
+# Qwen4-35B-A3B: the drafter's two tested 3090 rows, measured on both in the 3.0.2.5 bench. Both carry
+# serve.default_spec = dflash2: it is the recommended choice there.
+DFLASH2_TITLES_QWEN4 = {"mtp": "MTP: the K=3 head drafter (--spec mtp)",
+                        "dflash2": "DFlash2 (recommended): RadixArk's block-8 drafter (K=7), the default on these rows, measured on both rows (one stream at 4K: +30 % on two RTX 3090, +34 % on four, over MTP); downloads the 0.79 GB drafter"}
 
 
 class SetupError(Exception):
@@ -219,7 +220,7 @@ def release_version(repo: Path = REPO) -> str:
 
     ``MERLIN_RELEASE_VERSION`` overrides. Otherwise the release carried by the wheel this checkout accepts
     (``vllm-0.33.0+merlin<release>.<commit>``, release/merlin-wheel.sha256): the tag must be the one the wheel was
-    uploaded to, and a changelog heading ("## Unreleased (3.0.2.4)" until the cut renames it) can lag behind it.
+    uploaded to, and a changelog heading ("## Unreleased (3.0.2.5)" until the cut renames it) can lag behind it.
     A wheel name without a release (the old ``merlin.<commit>`` form) or no record falls back to the release line
     of docs/CHANGELOG.md (``## Merlin <version>``)."""
     env = os.environ.get("MERLIN_RELEASE_VERSION")
@@ -668,7 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
                     default=argparse.SUPPRESS, help="Inkling: untested 24-session swarm cap")
     ap.add_argument("--spec", choices=S.SPEC_CHOICES, help="Flash-Next: the drafter, mtp (default; bigger pool: 6 x 131K or "
                     f"3 x 262K) or dflash2 ({S.dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; downloads {S.DFLASH2_REPO}; Qwen4-35B-A3B on its two "
-                    f"tested RTX 3090 rows: {S.QWEN4_DFLASH2_REPO}, opt-in, measured on the box; see docs/merlin/qwen4.md)")
+                    f"tested RTX 3090 rows: {S.QWEN4_DFLASH2_REPO}, the default there (--spec mtp keeps the MTP head), measured on the reference host; see docs/merlin/qwen4.md)")
     ap.add_argument("--engram", choices=list(H.ENGRAMS), default=None,
                     help=f"hy4flash: the Engram tables, fp8 (~{H.ENGRAM_FP8_GIB:.0f} GiB pinned in host RAM, the default) or "
                     f"bf16 (~{H.ENGRAM_BF16_GIB:.0f} GiB, ~{H.ram_need_gib(0, 'bf16'):.0f} GiB host RAM available): one pack each")
@@ -740,9 +741,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         if args.kv_ram_cache_gib == 0:
             raise SetupError("--swarm needs the KV RAM cache (it is sized for the swarm cap when --kv-ram-cache is not given); "
                              "--kv-ram-cache 0 turns it off", 2)
-        if args.spec == "dflash2":
+        if args.spec == "dflash2" and not _swarm_dflash2_model(args.model):
             raise SetupError("--swarm with --spec dflash2: the KV RAM cache --swarm needs is qualified with MTP only", 2)
     return args
+
+
+def _swarm_dflash2_model(model: str | None) -> bool:
+    """True when ``model`` is Qwen 4 and a row of it has been qualified for --swarm with
+    --spec dflash2 (the row decides again, once the layout is known)."""
+    if not model or model not in L.QWEN4_CHECKPOINTS:
+        return False
+    return any(L.swarm_dflash2_ok(p) for p in R.load_registry("flash-next")["profiles"] if p.get("checkpoint") == model)
 
 
 def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
@@ -1905,6 +1914,27 @@ def dflash2_row_ids(model: str | None) -> list[str]:
     return L.dflash2_rows(reg)
 
 
+def dflash2_default_row_ids(model: str | None) -> list[str]:
+    """the rows whose default drafter is DFlash2 (serve.default_spec)."""
+    if not qwen4_model(model):
+        return []
+    return [q["id"] for q in R.load_registry("flash-next")["profiles"]
+            if q.get("checkpoint") == model and L.row_default_spec(q) == "dflash2"]
+
+
+def default_spec_for(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> str:
+    """The drafter these answers get when --spec names none: dflash2 when every server row of the layout defaults to it
+    (serve.default_spec; the Qwen4-35B-A3B 2 x 3090 and quad 3090 rows), else mtp. Pure apart from reading the layout."""
+    rows = set(dflash2_default_row_ids(a.model))
+    if not rows:
+        return SPEC_DEFAULT
+    try:
+        plans = serve_plan(a, inv, repo)
+    except (S.CliError, R.ProfileError):
+        return SPEC_DEFAULT
+    return "dflash2" if plans and all(p.profile_id in rows for p in plans) else SPEC_DEFAULT
+
+
 def dflash2_qualified(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> bool:
     """A Flash-Next-family layout whose every server row has a qualified DFlash2 geometry (serve.dflash2; Qwen4: serve.qwen4_dflash2)."""
     if not fn_family(a.model):
@@ -2731,14 +2761,17 @@ def _ask_spec(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespace
     if not fn_family(a.model) or args.spec is not None:
         return a
     qualified = dflash2_qualified(a, inv, repo)
+    # On a row whose default is DFlash2 the default is DFlash2 whatever a
+    # saved answer says (an earlier run saved the then-default mtp); --spec mtp keeps the MTP head
+    default = default_spec_for(a, inv, repo) if qualified else SPEC_DEFAULT
     if ui.yes or not qualified:
-        a.spec = "dflash2" if a.spec == "dflash2" and qualified else SPEC_DEFAULT  # a saved DFlash2 answer stays where it can run
+        a.spec = "dflash2" if qualified and (a.spec == "dflash2" or default == "dflash2") else SPEC_DEFAULT  # a saved DFlash2 answer stays where it can run
         return a
     ui.section("Drafter", "(Enter = recommended)")
     for i, k in enumerate(S.SPEC_CHOICES, 1):
         first = f"  {i}) {k:<8} "
         ui.para((DFLASH2_TITLES_QWEN4 if qwen4_model(a.model) else DFLASH2_TITLES)[k], first, " " * len(first))
-    a.spec = ui.ask("Drafter", a.spec or SPEC_DEFAULT, list(S.SPEC_CHOICES))
+    a.spec = ui.ask("Drafter", default if default == "dflash2" else (a.spec or SPEC_DEFAULT), list(S.SPEC_CHOICES))
     return a
 
 
@@ -2757,15 +2790,17 @@ def swarm_row(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> tuple[dict[st
 
 
 def _ask_swarm(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespace, repo: Path) -> Answers:
-    """The one Swarm question: asked only on rows that have a swarm cap (and not beside DFlash2, whose cache is
-    refused), never under --yes or with --swarm / --no-swarm / an explicit --kv-ram-cache 0; default no. When the questions run
+    """The one Swarm question: asked only on rows that have a swarm cap (beside DFlash2 only where a run covered
+    both: the Qwen 4 rows that carry a tested serve.qwen4_dflash2.swarm), never under --yes or with --swarm / --no-swarm / an explicit --kv-ram-cache 0; default no. When the questions run
     (first run, --reconfigure) a saved swarm answer stays where its row has a cap and is reset to no where it has none; a
     saved set that skips the questions reaches the plan check instead, which refuses a swarm answer on a row without a cap
     (fails closed: nothing starts at a cap the user did not choose)."""
     if not swarm_family(a.model) or args.swarm is not None or args.kv_ram_cache_gib == 0:
         return a  # a flag decided it, or --kv-ram-cache 0 turned the cache (which the swarm cap needs) off on purpose
     row = swarm_row(a, inv, repo)
-    if row is None or a.spec == "dflash2":
+    # DFlash2 is the default drafter on the Qwen 4 rows; a row a qualification run has covered
+    # for --swarm with --spec dflash2 keeps the question, any other row beside DFlash2 stays off
+    if row is None or (a.spec == "dflash2" and not L.swarm_dflash2_ok(row[0])):
         a.swarm = False
         return a
     if ui.yes:
@@ -3105,8 +3140,12 @@ def swarm_problems(a: Answers, plans: list[S.Plan], sizes: list[int], args: argp
             return [Problem("FAIL", "swarm", L.swarm_not_qualified(pr["id"]), "--no-swarm (the default session cap), or a layout whose row has a swarm cap")]
     out = []
     if a.spec == "dflash2":
-        out.append(Problem("FAIL", "swarm", "--swarm with --spec dflash2: the KV RAM cache --swarm needs is qualified with MTP only",
-                           "--no-swarm, or --spec mtp (the default)"))
+        # A Qwen 4 row a qualification run has covered takes both
+        for pr in profs:
+            if not L.swarm_dflash2_ok(pr):
+                out.append(Problem("FAIL", "swarm", L.swarm_dflash2_refusal(pr).replace("--swarm (SWARM=1) with SPEC=dflash2 (--spec dflash2)", "--swarm with --spec dflash2", 1),
+                                   "--no-swarm, or --spec mtp (the default)"))
+                break
     if a.kv_ram_cache_gib and profs and len(set(sizes)) == 1:
         need = int(L.swarm_gate(profs[0])["min_gib_per_rank"])
         if a.kv_ram_cache_gib // sizes[0] < need:
@@ -3736,10 +3775,16 @@ def hy4_pull_main(args: argparse.Namespace, a: Answers, repo: Path, ui: Asker) -
 
 
 def pull_main(args: argparse.Namespace, a: Answers, repo: Path, table: dict[str, Any], ui: Asker) -> int:
-    """``merlin pull <model> [--models-dir D] [--spec dflash2]``: the checkpoint and requested drafter. No GPU,
-    driver or compiler check, no serving choice; the folder is this model's unless --models-dir names another."""
+    """``merlin pull <model> [--models-dir D] [--spec mtp|dflash2]``: the checkpoint and the drafter (Qwen4-35B-A3B: DFlash2,
+    its default, unless --spec mtp; elsewhere only with --spec dflash2). No GPU, driver or compiler check, no serving choice;
+    the folder is this model's unless --models-dir names another."""
     if not a.model:
         raise SetupError("merlin pull needs a model name", 2)
+    # Merlin pull has no hardware to read, and the Qwen4-35B-A3B 2 x 3090 and quad 3090
+    # rows serve DFlash2 by default (merlin serve refuses them without the drafter): it fetches the 0.79 GB drafter beside the
+    # checkpoint unless --spec mtp says the MTP head is wanted (a saved answer of an earlier release does not say so).
+    if qwen4_model(a.model) and args.spec is None and dflash2_default_row_ids(a.model):
+        a.spec = "dflash2"
     ckpt_dir = a.checkpoint_dir()
     ui.say(ui.style(f"Merlin {release_version(repo)} pull") + f": {a.model} -> {ckpt_dir}")
     conflict = folder_conflict(a.base_dir(), a.model, repo, a.ple_table)

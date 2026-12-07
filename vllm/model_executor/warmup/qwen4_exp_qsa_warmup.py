@@ -101,6 +101,11 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             num_query_heads=owner.num_heads,
             selection_width=indexer.output_width,
             **row_bounds,
+            compress_ratio=(
+                indexer.compress_ratio
+                if getattr(owner, "qsa_grouped_prefill_model", False)
+                else None
+            ),
         )
     logger.info(
         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",

@@ -15,6 +15,7 @@ import torch.nn as nn
 import zmq
 from cuda.bindings import driver as cuda_driver
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pp_group, get_tp_group
 from vllm.logger import init_logger
@@ -200,8 +201,13 @@ class PleOffloadConnector:
                     self._d2h_event_pool = queue.Queue(
                         maxsize=vllm_config.max_concurrent_batches
                     )
+                    # VLLM_E2_PLE_BLOCKING_SYNC: the request thread sleeps in
+                    # event.synchronize() instead of spinning a core.
+                    blocking = bool(envs.VLLM_E2_PLE_BLOCKING_SYNC)
                     for _ in range(vllm_config.max_concurrent_batches):
-                        self._d2h_event_pool.put_nowait(torch.cuda.Event())
+                        self._d2h_event_pool.put_nowait(
+                            torch.cuda.Event(blocking=blocking)
+                        )
                 self._start_request_thread(ipc_addr)
         except Exception:
             self.close()

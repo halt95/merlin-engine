@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Pack independent Hy4 sums without commuting a projection with a sum.
 
 MERLIN_HY4_PAIR_REDUCE (default off). On the Hy4
-Flash TP2 + EP row the MoE runs as MoE TP1/EP2; the latent routed output
-(M, 1536) and the shared-expert output (M, 3072) are then two independent TP2
-sums. With the switch on they travel in one all-reduce of a (3*M//2, 3072)
+Flash TP2/TP4 + EP rows the MoE runs as MoE TP1/EP>=2 (EP>=2 from GitHub PR #21
+by brandon-nuttall); the latent routed output (M, 1536) and the shared-expert
+output (M, 3072) are then two independent TP sums. At TP2 the packed sum is
+bitwise (a + b commutes); at TP4 the packed buffer may take another all-reduce
+tactic and summation order, so TP4 output is not bitwise against the
+unpacked path. With the switch on they travel in one all-reduce of a (3*M//2, 3072)
 buffer for even M (e.g. (6, 3072) at M=4, (12, 3072) at M=8, (48, 3072) at
 M=32) or a (3*M, 1536) buffer for odd M, strictly when that packed shape was
 prepared on the PCIe IPC workspace at boot. Any shape boot did not prepare
@@ -153,7 +157,7 @@ def pair_reduce_eligible(
     if max_tokens is None:  # the model build stores the cap on the transform
         max_tokens = getattr(transform, "merlin_pair_reduce_cap", None)
     reason: str | None = None
-    if cfg.tp_size != 1 or cfg.ep_size != 2 or cfg.dp_size != 1 or cfg.pcp_size != 1:
+    if cfg.tp_size != 1 or cfg.ep_size < 2 or cfg.dp_size != 1 or cfg.pcp_size != 1:
         reason = "parallel_topology"
     elif cfg.is_sequence_parallel or cfg.skip_final_all_reduce:
         reason = "parallel_flag"

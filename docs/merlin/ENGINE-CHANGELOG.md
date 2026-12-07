@@ -1,5 +1,25 @@
 # Changelog
 
+## Merlin 3.0.2.5
+
+The engine-side subset; the full list is in the [main changelog](../CHANGELOG.md#merlin-3025). vLLM 0.33.0; no native files change.
+
+The wheel is `vllm-0.33.0+merlin3.0.2.5.ed77c70e36-cp313-cp313-linux_x86_64.whl` (231,651,532 bytes, sha256 `d01f47b5d9294e7e52e00780a947f2be56a6e60013729a66a793935eae647b67`); release tag `merlin-v3.0.2.5`.
+
+- Qwen4-35B-A3B: RadixArk's DFlash2 drafter (K=7) is the default on the two tested RTX 3090 rows; `--spec mtp` restores MTP.
+- Suffix + DFlash2 hybrid drafter (`MERLIN_QWEN4_SUFFIX_DRAFT`, on; `MERLIN_QWEN4_SUFFIX_WIDE`, off).
+- Adaptive DFlash2 verify width (`MERLIN_QWEN4_DFLASH_ADAPTIVE_W`, opt-in; refused above a 2,048 chunk).
+- Qwen4 QSA kernels on: `MERLIN_QWEN4_QSA_SPARSE_PREFILL`, `MERLIN_QWEN4_SM86_QSA_DECODE`, `MERLIN_QWEN4_QSA_PAD_ZERO`.
+- Exact sampled-verify mask (`MERLIN_SAMPLED_VERIFY_EXACT_MASK`): engine default off, on for the two Qwen4 DFlash2 rows.
+- DFlash2 keeps its prefix cache (`MERLIN_DFLASH_NO_BLOCK_DROP`, on) and captures graphs for seats x (K + 1).
+- DFlash drafts near the context limit no longer overwrite earlier draft KV (vLLM #71874).
+- Qwen4 decode-step kernels no longer reach the Flash-Next `qwen4_exp` family.
+- Hy4 Flash sparse decode and prefill (`MERLIN_HY4_SPARSE_DECODE`, `MERLIN_HY4_SPARSE_PREFILL`; #21): on for `hy4flash-quad-3090`, output changes.
+- `--ple-store disk` keeps the BF16 PLE table resident (`MERLIN_PLE_KEEP`); Hy4 Flash boots again under it.
+- Marlin INT4 MoE scales permute by the GEMM K, fixing the opt-in Qwen4 TP4 rows.
+- Idle and closed streaming-input sessions release their KV and seat (`MERLIN_STREAMING_IDLE_EVICT`, `MERLIN_STREAMING_CLOSE_RELEASE`).
+- The KV host-tier lock refuses an unconstrained container without `MERLIN_KV_HOST_TIER_LOCK_PATH`.
+
 ## Merlin 3.0.2.4
 
 The engine-side subset; the full 3.0.2.4 list is in the [main changelog](../CHANGELOG.md#merlin-3024).

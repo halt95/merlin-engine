@@ -279,6 +279,39 @@ def write_source(dump: Path, model: str, max_model_len: int, extra: list[str]) -
 
 
 # -------------------------------------------------------------------- traffic
+DEEPEST_FLOOR = 250000  # the deepest arm must reach this many prompt tokens (merge enforces it)
+REPLY_SLACK = 512  # prompt ceiling = max-model-len minus the reply tokens and the chat/BOS overhead
+
+
+def fit_words(count, render, target, lo, hi, n0, tries=8):
+    """Size a prompt by its real token count, not by a chars-per-token ratio.
+
+    ``render(n)`` returns a prompt of ``n`` words that is a prefix of the same word sequence for every ``n`` (so the
+    token count is non-decreasing in ``n``); ``count(text)`` returns its token count from the served tokenizer.
+    Returns ``(n, tokens)`` with ``lo <= tokens <= hi``, aiming at ``target``; exits if it does not converge, so a
+    traffic arm never lands below its own floor.
+    """
+    if not (0 < lo <= target <= hi):
+        sys.exit(f"bad prompt window: lo={lo} target={target} hi={hi}")
+    n, seen = max(1, int(n0)), {}
+    for _ in range(tries):
+        t = seen[n] = count(render(n))
+        if lo <= t <= hi:
+            return n, t
+        nxt = max(1, round(n * target / max(t, 1)))
+        if nxt == n:
+            nxt = n + 1 if t < lo else n - 1
+        if nxt in seen:  # oscillating between two sizes: step inside the bracket instead
+            below = [k for k, v in seen.items() if v < lo]
+            above = [k for k, v in seen.items() if v > hi]
+            if below and above and max(below) + 1 < min(above):
+                nxt = (max(below) + min(above)) // 2
+            else:
+                break
+        n = nxt
+    sys.exit(f"could not size a prompt into [{lo}, {hi}] tokens (tried {sorted(seen.items())})")
+
+
 def cmd_traffic(a, _extra):
     import base64
     import io
@@ -305,6 +338,15 @@ def cmd_traffic(a, _extra):
     def post(path, body):
         req = urllib.request.Request(
             f"{base}/{path}", data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        t0 = time.perf_counter()
+        d = json.load(urllib.request.urlopen(req, timeout=3600))
+        return d, time.perf_counter() - t0
+
+    def post_root(path, body):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{a.port}/{path}", data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"},
         )
         t0 = time.perf_counter()
@@ -340,22 +382,61 @@ def cmd_traffic(a, _extra):
         })
         print(f"  image: {d['usage']['prompt_tokens']} prompt tok, {dt:.1f}s", flush=True)
 
-    def w(tokens):  # the word list tokenises at ~1.26 tokens/word on this tokenizer
+    def w(tokens):  # first guess only: the word list tokenises at ~1.26 tokens/word on the Qwen4 tokenizer
         return int(tokens / a.ratio)
+
+    ceiling = a.max_model_len - REPLY_SLACK
+
+    def count(prompt):
+        # The served tokenizer's real count (vLLM ``POST /tokenize``, at the server root, not under /v1);
+        # None when the endpoint is not there.
+        nonlocal ceiling
+        try:
+            d, _ = post_root("tokenize", {"model": a.model_name, "prompt": prompt, "return_token_strs": False})
+            n = int(d["count"])
+        except Exception as exc:  # noqa: BLE001 - any failure: fall back to the ratio and judge by usage after
+            print(f"  /tokenize unavailable ({exc!r}): sizing by --ratio {a.ratio}", flush=True)
+            return None
+        if isinstance(d.get("max_model_len"), int):
+            ceiling = min(ceiling, d["max_model_len"] - REPLY_SLACK)
+        return n
+
+    have_tokenizer = count("probe") is not None
+    pool = []
+
+    def render(n):  # the same word sequence for every n, so tokens grow with n
+        while len(pool) < n:
+            pool.append(rng.choice(words))
+        return " ".join(pool[:n])
+
+    def sized(target, lo):
+        if not have_tokenizer:
+            return render(w(target))
+        hi = min(int(target * 1.03), ceiling)
+        def real_count(prompt):
+            n = count(prompt)
+            if n is None:
+                sys.exit("the tokenizer count failed in the middle of sizing a prompt: refusing to guess")
+            return n
+
+        n, t = fit_words(real_count, render, target, lo, hi, w(target))
+        print(f"  sized to {n} words = {t} tokens (window {lo}..{hi})", flush=True)
+        return render(n)
 
     for label, t in (("2k", 2000), ("8k", 8000), ("32k", 32000)):
         print(f"[{label}]", flush=True)
-        completion(text(w(t)))
+        completion(sized(t, int(t * 0.97)))
     if not a.text_only:
         print("[image x2]", flush=True)
         image_chat(w(2000))
         image_chat(w(8000))
     deepest = 0
-    for label, t in (("128k", 128000), ("200k", 200000), ("255k", 255000)):
+    for label, t, lo in (("128k", 128000, 124000), ("200k", 200000, 194000), ("255k", 255000, DEEPEST_FLOOR)):
         print(f"[{label}]", flush=True)
-        deepest = max(deepest, completion(text(w(t))))
-    if deepest < 250000:
-        sys.exit(f"deepest arm reached only {deepest} prompt tokens (< 250000): fix --ratio")
+        deepest = max(deepest, completion(sized(t, lo)))
+    if deepest < DEEPEST_FLOOR:
+        sys.exit(f"deepest arm reached only {deepest} prompt tokens (< {DEEPEST_FLOOR}): "
+                 "the server's tokenizer count and its usage disagree, or /tokenize was unavailable (fix --ratio)")
     # Flush: dumps persist every DUMP_EVERY layer calls, not on a timer. 12 forced
     # 64-token completions cross at least four boundaries. The mark is written BEFORE
     # them (= the deepest request is done), so `merge --after` proves a dump landed
@@ -470,7 +551,10 @@ def main(argv=None):
     t = sub.add_parser("traffic")
     t.add_argument("--port", type=int, default=8171)
     t.add_argument("--model-name", default="qsa-calib")
-    t.add_argument("--ratio", type=float, default=1.26)
+    t.add_argument("--ratio", type=float, default=1.26,
+                   help="first guess of tokens per word only; each arm is then sized by the server's /tokenize count")
+    t.add_argument("--max-model-len", type=int, default=262144,
+                   help="the served context; prompts stay below it minus a reply slack (the server's own value wins if lower)")
     t.add_argument("--mark", help="write the epoch time after the deepest request (before the flush requests) here, for `merge --after`")
     t.add_argument("--text-only", action="store_true", help="omit image requests for a text-only checkpoint")
     t.set_defaults(fn=cmd_traffic)

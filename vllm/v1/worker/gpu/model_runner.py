@@ -179,6 +179,10 @@ from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
+from vllm.merlin.qwen4_suffix_draft import (
+    note_step_kind,
+    verify_draft_logits,
+)
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     maybe_create_adaptive_verification_manager,
@@ -1294,7 +1298,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _dummy_verify(self, logits: torch.Tensor, batch: InputBatch) -> None:
         assert self.rejection_sampler is not None
         assert self.speculator is not None
-        self.rejection_sampler(logits, batch, self.speculator.draft_logits)
+        # Suffix-width dummy verifies skip the
+        # DFlash2 logits.
+        self.rejection_sampler(
+            logits, batch, verify_draft_logits(self.speculator, batch, dummy=True)
+        )
 
     @torch.inference_mode()
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
@@ -2241,7 +2249,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 logits,
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
-                self.speculator.draft_logits,
+                # None for suffix drafts.
+                verify_draft_logits(self.speculator, input_batch),
                 invalid_drafts,
             )
 
@@ -2932,6 +2941,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else scheduler_output.skip_drafts
         )
         step_diag.forward_end()
+        # The step's draft kind, for propose.
+        note_step_kind(self.speculator, scheduler_output)
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
             attn_metadata=attn_metadata,

@@ -120,6 +120,11 @@ def resolved_pool(plan, flags: dict) -> int:
     srv = plan.profile["serve"]
     spec = plan.caller_env.get("SPEC") or "mtp"
     dfl = srv.get("dflash2") if spec == "dflash2" else None
+    q4 = None
+    if spec == "dflash2" and not dfl:
+        # A Qwen4 row's measured DFlash2 pool (its own replay blocks, scaled
+        # to the pin like an MTP row's), not Flash-Next's block formula
+        dfl = q4 = srv.get("qwen4_dflash2")
     if spec == "dflash2" and not dfl:  # the row's pool is the MTP one: no DFlash2 pool is known for this layout
         raise ValueError(f"context: {plan.profile['id']} has no measured DFlash2 pool")
     cap = dfl or plan.profile.get("capacity", {})
@@ -141,13 +146,13 @@ def resolved_pool(plan, flags: dict) -> int:
         if expected is not None and actual is not None and str(expected) != actual:
             raise ValueError(f"context: {flag} changes the pool geometry; use a matching profile")
     partition = plan.caller_env.get("PP_PARTITION")
-    expected_partition = (dfl or plan.profile.get("layout", {})).get("partition")
+    expected_partition = (plan.profile.get("layout", {}) if q4 else dfl or plan.profile.get("layout", {})).get("partition")
     if partition and expected_partition and partition != ",".join(map(str, expected_partition)):
         raise ValueError("context: PP_PARTITION changes the pool geometry; use a matching profile")
     pin = vllm_size(pin)
     # Round down to whole reference blocks where the registry records them.
     blocks = cap.get("kv_blocks")
-    if dfl:
+    if dfl and not q4:
         # The DFlash2 pin is a round byte figure, not whole blocks: the engine keeps pin // block bytes blocks, and
         # its pool follows from the block count (the registry's measured formula, prefill runs on).
         import registry as R

@@ -149,6 +149,7 @@ class FlashInferPcieIpcAllReduce:
         tune_cache: Path,
         extra_widths: Sequence[int] = (),
         tune_fields: dict[str, Any] | None = None,
+        max_tokens: int = 0,
     ) -> None:
         """Allocate, tune, and prepare the exact graph-capture shapes."""
         if self.disabled or self.workspace is not None:
@@ -175,7 +176,10 @@ class FlashInferPcieIpcAllReduce:
         # hidden_dim, then the opt-in extra widths
         self.widths = Latent.widths(self.hidden_dim, extra_widths)
         self.dtype = dtype
-        max_numel = batches[-1] * self.hidden_dim
+        # The workspace holds the largest decode step
+        # (max_num_seqs x (K + 1) rows) even when no graph covers it, so an eager step
+        # keeps the IPC all-reduce; tuning and graph preparation stay on the capture sizes
+        max_numel = max(batches[-1], int(max_tokens)) * self.hidden_dim
         # Inkling opt-in only (the lane's
         # MERLIN_INKLING2_PCIE_IPC_AR): a BAR1 pre-check and a group-wide fallback
         # when the workspace cannot be built. Every other lane keeps the stock
@@ -279,7 +283,7 @@ class FlashInferPcieIpcAllReduce:
             self.world_size,
             self.hidden_dim,
             dtype,
-            batches[-1],
+            max(batches[-1], int(max_tokens)),
         )
         Latent.log(self, batches)
 
@@ -347,6 +351,13 @@ class FlashInferPcieIpcAllReduce:
             self.workspace = None
 
 
+def eager_decode_tokens(vllm_config: Any) -> int:
+    """The most tokens one decode step carries: max_num_seqs x (K + 1) draft-verify rows."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    k = int(getattr(spec, "num_speculative_tokens", 0) or 0) if spec else 0
+    return int(vllm_config.scheduler_config.max_num_seqs) * (k + 1)
+
+
 def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
     """Initialize the TP PCIe IPC backend immediately before graph capture."""
     from vllm.distributed.device_communicators.cuda_communicator import (
@@ -401,5 +412,8 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
             tune_cache=tune_cache,
 
             extra_widths=extra_widths,
+
             tune_fields=pcie_ipc_tune_cache.tune_key_fields(**key_fields),
+
+            max_tokens=eager_decode_tokens(worker.vllm_config),
         )

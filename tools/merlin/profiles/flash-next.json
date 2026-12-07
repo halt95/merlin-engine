@@ -508,7 +508,7 @@
    ],
    "notes": [
     "Opt-in only: reached with --profile fn-quad-3090-seats16 on a 4 x RTX 3090 host with P2P. Automatic selection ranks it after every other row of its class, so fn-quad-3090 (8 seats, tested) stays the default and the tested row; the 8-seat default and its pool are unchanged.",
-    "Differs from fn-quad-3090 in --max-num-seqs 16, the CUDA-graph ladder 1,2,3,4,6,8,12,16,24,32,40,48,64, and the scheduler token budget the launcher derives from the seats (--max-num-batched-tokens 1088 = chunk 1024 + 16 x (K+1), against 1056 at 8 seats). 64 = 16 x (K+1) at K=3, so a full 16-sequence decode step replays a graph instead of falling back to eager (the default row's ladder stops at 32, which covers 8 x 4). Layout, partition 25,23, the 4,100,000,000 B pin, chunk 1024, FP8 KV, BF16 draft head, the four-card draft head words, effort and every kernel word are the reference row's: lossless, the output of a request does not change with the seat cap. The restore-point interval (serve.prefix_cache_retention_interval 16384, FNK45) is the reference row's too, carried so the two rows differ in seats and graphs only; the FNS16 box run measured this row before the key was added.",
+    "Differs from fn-quad-3090 in --max-num-seqs 16, the CUDA-graph ladder 1,2,3,4,6,8,12,16,24,32,40,48,64, and the scheduler token budget the launcher derives from the seats (--max-num-batched-tokens 1088 = chunk 1024 + 16 x (K+1), against 1056 at 8 seats). 64 = 16 x (K+1) at K=3, so a full 16-sequence decode step replays a graph instead of falling back to eager (the default row's ladder stops at 32, which covers 8 x 4). Layout, partition 25,23, the 4,100,000,000 B pin, chunk 1024, FP8 KV, BF16 draft head, the four-card draft head words, effort and every kernel word are the reference row's: lossless, the output of a request does not change with the seat cap. The restore-point interval (serve.prefix_cache_retention_interval 16384, FNK45) is the reference row's too, carried so the two rows differ in seats and graphs only; the box run that measured this row ran before the key was added.",
     "Admission: up to 16 sequences run at once and share the one 924,993-token pool. A running sequence also holds about 6 state blocks (3.53x at 262K = 248 / 70.3 blocks per 262K request), so 16 sequences of up to about 36K tokens each (16 x (9 + 6) = 240 of 248 blocks) are all resident at once; 3 x 262K or 6 x 131K still fit as on the default row. Beyond that the 16 seats still admit, but the scheduler preempts and recomputes when the pool fills, so a 16-agent workload of long contexts belongs on --swarm (24 seats with the KV RAM cache) rather than here.",
     "CUDA graphs: --swarm on fn-quad-3090 (24 seats) captures 1..96 (48, 64, 80, 96 above the default ladder); this row captures 1..64 (40, 48, 64 above it) and carries no KV tier cap of its own, so --swarm is not offered on it. Expected graph memory sits between the default row (ladder to 32) and the qualified swarm boot (ladder to 96) on the same pin; not measured here. The box row reads the lowest total minus used (8 MP image floor, 524 MiB) before it counts."
    ],
@@ -3198,7 +3198,7 @@
     ]
    },
    "evidence": [
-    "None for this row: no boot of the swift1.5 checkpoint with max_num_seqs 16. fn-quad-3090-seats16 (Flash-Next, the same layout, pin, graphs and words) passed FNS16 on the reference host (c16 throughput +35.2 % over cap 8, tokcmp 3/3 MATCH, floor 1000 MiB, pool 924,993); that evidence is the base checkpoint's and does not carry over."
+    "None for this row: no boot of the swift1.5 checkpoint with max_num_seqs 16. fn-quad-3090-seats16 (Flash-Next, the same layout, pin, graphs and words) passed its 16-seat box check on the reference host (c16 throughput +35.2 % over cap 8, tokcmp 3/3 MATCH, floor 1000 MiB, pool 924,993); that evidence is the base checkpoint's and does not carry over."
    ],
    "notes": [
     "Opt-in only: reached with --profile fn-swift1.5-quad-3090-seats16 (merlin serve swift1.5 --profile fn-swift1.5-quad-3090-seats16) on a 4 x RTX 3090 host with P2P. Automatic selection ranks it after fn-swift1.5-quad-3090, which stays the default and the tested row; the 8-seat row and its pool are unchanged.",
@@ -3458,7 +3458,7 @@
     ]
    },
    "evidence": [
-    "None for this row: no boot of the swift1.5-huihui checkpoint with max_num_seqs 16. fn-quad-3090-seats16 (Flash-Next, the same layout, pin, graphs and words) passed FNS16 on the reference host (c16 throughput +35.2 % over cap 8, tokcmp 3/3 MATCH, floor 1000 MiB, pool 924,993); that evidence is the base checkpoint's and does not carry over."
+    "None for this row: no boot of the swift1.5-huihui checkpoint with max_num_seqs 16. fn-quad-3090-seats16 (Flash-Next, the same layout, pin, graphs and words) passed its 16-seat box check on the reference host (c16 throughput +35.2 % over cap 8, tokcmp 3/3 MATCH, floor 1000 MiB, pool 924,993); that evidence is the base checkpoint's and does not carry over."
    ],
    "notes": [
     "Opt-in only: reached with --profile fn-swift1.5-huihui-quad-3090-seats16 (merlin serve swift1.5-huihui --profile fn-swift1.5-huihui-quad-3090-seats16) on a 4 x RTX 3090 host with P2P. Automatic selection ranks it after fn-swift1.5-huihui-quad-3090, which stays the default and the tested row; the 8-seat row and its pool are unchanged.",
@@ -7237,7 +7237,9 @@
      "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "NCCL_ALGO": "Ring", "NCCL_PROTO": "LL128"},
              "unset": ["NCCL_P2P_LEVEL", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
      "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
-            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true}
+            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true},
+     "ipc": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
+            "unset": ["NCCL_P2P_LEVEL", "NCCL_PROTO", "NCCL_ALGO", "NCCL_SHM_DISABLE"], "disable_custom_all_reduce": true}
     }
    },
    "cuda_visible_devices": "0,1,2,3,4,5,6,7", "warm": 0,
@@ -7268,7 +7270,9 @@
      "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "NCCL_ALGO": "Ring", "NCCL_PROTO": "LL128"},
              "unset": ["NCCL_P2P_LEVEL", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
      "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
-            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true}
+            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true},
+     "ipc": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
+            "unset": ["NCCL_P2P_LEVEL", "NCCL_PROTO", "NCCL_ALGO", "NCCL_SHM_DISABLE"], "disable_custom_all_reduce": true}
     }
    },
    "cuda_visible_devices": "0,1,2,3,4,5,6,7", "warm": 0,
@@ -7299,7 +7303,9 @@
      "off": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "NCCL_ALGO": "Ring", "NCCL_PROTO": "LL128"},
              "unset": ["NCCL_P2P_LEVEL", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"], "disable_custom_all_reduce": true},
      "on": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_LEVEL": "SYS", "NCCL_PROTO": "Simple", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
-            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true}
+            "unset": ["NCCL_P2P_DISABLE", "NCCL_ALGO"], "disable_custom_all_reduce": true},
+     "ipc": {"exports": {"VLLM_SKIP_P2P_CHECK": "1", "NCCL_P2P_DISABLE": "1", "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"},
+            "unset": ["NCCL_P2P_LEVEL", "NCCL_PROTO", "NCCL_ALGO", "NCCL_SHM_DISABLE"], "disable_custom_all_reduce": true}
     }
    },
    "cuda_visible_devices": "0,1,2,3,4,5,6,7", "warm": 0,
@@ -7349,6 +7355,9 @@
   },
   {
    "id": "fn-qwen4-35b-quad-3090",
+   "env": {
+    "MERLIN_SAMPLED_VERIFY_EXACT_MASK": "1"
+   },
    "title": "Qwen4-35B-A3B: 4 x RTX 3090 24 GB, P2P, TP2xPP2+EP",
    "status": "tested",
    "rank": 100,
@@ -7381,7 +7390,8 @@
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 16300113920,
-    "qwen4_dflash2": {"draft": "RadixArk/Qwen4-35B-A3B-Dflash2", "draft_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", "num_speculative_tokens": 7, "kv_cache_memory": 15700113920, "kv_blocks": 1247, "pool_tokens": 4930285, "fit_262k": 16, "status": "tested", "basis": "Works (one run on four RTX 3090, 2026-12-04): boot and a smoke with an image passed; its speed gain on four cards is not established (single-stream decode on this row is too noisy to call a gain) and output identity against MTP on four cards is not measured. The pin is the MTP pin less 600,000,000 B for the drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 0.79 GB BF16; about 0.3 GB per TP2 rank on the GPU with the selector codebooks on the host) and its K=7 graphs, no credit for the MTP head it replaces. Blocks, pool and fits are the engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py: the drafter's five BF16 sliding-window layers, 1 KV head per rank, share the FP8 target page at block 4,096; the GDN and PLE states hold K + 1 = 8 rows; the QSA indexer ring takes 16 rows, the next whole-group divisor of the 4,096 block, where 12 refused boot on the box 2026-12-04), the same replay that reproduces the booted Flash-Next DFlash2 row's 256 blocks / 815,203 tokens. The free-memory floor (524 MiB) at this pin was not read."},
+    "default_spec": "dflash2",
+    "qwen4_dflash2": {"draft": "RadixArk/Qwen4-35B-A3B-Dflash2", "draft_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", "num_speculative_tokens": 7, "chunk": 4096, "kv_cache_memory": 15700113920, "kv_blocks": 1247, "pool_tokens": 4893354, "fit_262k": 16, "status": "tested", "basis": "Tested on four RTX 3090 (the 3.0.2.5 bench, 2026-12-06, two boots per arm, 1,024 chunk): one stream at 4K 251.7 against 187.9 tok/s for MTP (+33.9 %), +26 to +45 % over MTP on every measured cell, 8 MP image-window floor 1,444 MiB. Shipped default: 8 seats and 4,096-token prefill chunks under DFlash2 (the MTP lane keeps 1,024; an exported CHUNK still wins; --swarm keeps its own chunk). Against the 1,024 chunk the 4,096 chunk reads +15 % on one stream at 4K, +6 % at 32K, +39 % at eight streams at 4K, +16 % at ten streams at 4K, the ten-agent coding cell +0.9 %, a 32K first token 17 % sooner, prefill +20.5 %, GSM8K equal; 8 MP floor 976 MiB (bar 524 MiB). Ten coding agents: 681.6 tok/s at the shipped 8 seats; 911.2 with SEQS=10 (1,024 chunk). Step budget 4,160 (4,096 + 8 x 8); pin and 1,247 blocks unchanged; pool 4,893,354 tokens read at boot (4,930,285 at the 1,024 chunk); fits 16 x 262K. Output identity against MTP is not measured on four cards. The pin is the MTP pin less 600,000,000 B for the drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 0.79 GB BF16; about 0.3 GB per TP2 rank on the GPU) and its K=7 graphs; blocks and fits from the engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py; QSA indexer ring 16 rows). MERLIN_QWEN4_DFLASH_ADAPTIVE_W=1 (opt-in) is inert on this row (pipeline parallel); keep the 4,096 chunk.", "swarm": {"kv_cache_memory": 14256439296, "status": "tested", "basis": "Tested (one run on 4 x RTX 3090 with P2P, 2026-12-05): --swarm with --spec dflash2, 24 seats for 11 rounds with the KV RAM cache at 48g and a concurrent 1,040,000-token needle (found, TTFT 280.2 s); 1,602 requests, 0 failed; real 8 MP images (4096 x 2048 and 4992 x 1664) sent mid-soak, both served; GPU memory floor at least 2,580 MiB (total minus used, sampled every 20 ms; bar 524 MiB); capture list up to 192 (SEQS x (K + 1)), decode rows 89.5 % FULL graphs, 10.5 % piecewise (mixed prefill), none eager; acceptance 3.25 per draft. The pin is the 8-seat DFlash2 pin less the MTP swarm cut (1,073,741,824 B) less the larger scratch of 192 decode rows against 96 (100,859,904 B) less 268,435,456 B for the larger CUDA graphs (an estimate; the 8-seat DFlash2 capture took 0.35 GiB on two cards), whole MiB. The MTP swarm pin 15,226,372,096 B no longer fits: it leaves 451.8 MiB under the DFlash2 pin, short of the swarm scratch plus the 524 MiB floor. Engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py): 1133 blocks, pool 4,479,200 tokens, fits 26 x 131K / 15 x 262K / 4 x 1M (the MTP swarm pin, which does not fit, would give 4,783,880). The free-memory floor at this pin was not read."}},
     "prefix_cache_retention_interval": 16384,
     "capture_sizes": [
      1,
@@ -7400,7 +7410,7 @@
      "min_gib_per_rank": 12,
      "kv_cache_memory": 15226372096,
      "status": "tested",
-     "basis": "Tested (one run on 4 x RTX 3090, 2026-12-04: 24 seats for 12 rounds plus a concurrent 1,040,000-token session, with the KV RAM cache at 12 GiB per rank = 48g on four ranks; 1,724 requests, 0 failed, 0 preemptions; total throughput 496-827 tok/s per agent round on tool loops and 289-553 on repo-fix rounds; time to first token about 1.1-1.4 s; KV pool 4,298,361 tokens; GPU free-memory floor never below 1,322 MiB against the 524 MiB bar, sampled every 20 ms; prefix-cache hit rate 87.9 %; the 1,040,000-token needle was found, TTFT 233.1 s). The KV RAM cache took no host-tier hits in this run, so host-tier restore was not exercised by it. Experimental, merlin serve --swarm: 24 sequences with the KV RAM cache at >= 12 GiB per rank (48g on four ranks). The cache alone does not raise the cap: the row keeps its cap of 8."
+     "basis": "Tested (one run on 4 x RTX 3090, 2026-12-04: 24 seats for 12 rounds plus a concurrent 1,040,000-token session, with the KV RAM cache at 12 GiB per rank = 48g on four ranks; 1,724 requests, 0 failed, 0 preemptions; total throughput 496-827 tok/s per agent round on tool loops and 289-553 on repo-fix rounds; time to first token about 1.1-1.4 s; KV pool 4,298,361 tokens; GPU free-memory floor never below 1,322 MiB, sampled every 20 ms (text only, no image sent); prefix-cache hit rate 87.9 %; the 1,040,000-token needle was found, TTFT 233.1 s). The KV RAM cache took no host-tier hits in this run, so host-tier restore was not exercised by it. Experimental, merlin serve --swarm: 24 sequences with the KV RAM cache at >= 12 GiB per rank (48g on four ranks). The cache alone does not raise the cap: the row keeps its cap of 8."
     },
     "max_model_len": 1048576
    },
@@ -7459,7 +7469,7 @@
     "Layer partition 21,19: the largest replay pool among the splits within 2 layers per stage of Flash-Next's 25,23 scaled to 40 layers.",
     "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 4 x 1M or 16 x 262K (separate fits: the pool holds either, not a mix of the two).",
     "FP8 KV scales: the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it).",
-    "Swarm cap (serve.kv_tier_seqs) is provisional: --swarm refuses it until a Qwen 4 swarm box run qualifies it (see its basis).",
+    "Swarm cap (serve.kv_tier_seqs, 24 seats): tested on this row (MTP and DFlash2 swarm each ran once).",
     "Four-card draft head and draft-head kernel (VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD / VLLM_MERLIN_DRAFT_HEAD_KERNEL, on the Flash-Next row) are off on Qwen 4 until a box A/B measures them on its weights."
    ],
    "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident (where the replay fits them), and a Qwen 4 smoke (effort high, tools, image) answered.",
@@ -8438,7 +8448,8 @@
     ]
    },
    "evidence": [
-    "None: Qwen4-35B-A3B has not run on this hardware (the Flash-Next row fn-quad-20g-sm86 is untested)."
+    "None: Qwen4-35B-A3B has not run on this hardware (the Flash-Next row fn-quad-20g-sm86 is untested).",
+    "Community-validated 2026-12-05 on 4 x modded RTX 3080 20 GB (GA102 10de:2206, TP2xPP2+EP, P2P on over the dynamic-BAR1 615.71.09 route, 48 GiB KV RAM tier): boot 360 s, the pool read at boot is 3,389,862 tokens (equal to the replay figure), the Qwen 4 smoke passed 7 of 7; bench suite decode 177.4 / 151.6 tok/s (4K / 131K, thinking on) and 146.8 / 109.4 (thinking off), cold prefill 6,802-5,738 tok/s (10K-262K), exact-262K row 154.7 / 123.7 tok/s, needle panel 23/23 at 262K and 10/10 at 131K; a 1,047,025-token request answered and 3 x 261,025 tokens ran resident with 0 preemptions; see models/qwen4-35b-a3b/benchmarks/2026-12-05-quad-3080-20g/BENCH-CARD.md."
    ],
    "notes": [
     "Qwen4-35B-A3B (official Qwen 4 MoE: 40 layers, 256 experts top-8, PLE on one layer with an FP8 n-gram table of ~19.07 GiB host RAM, MTP one layer) on fn-quad-20g-sm86's hardware, layout and interconnect, with its own KV pin; reasoning effort high by default.",
@@ -10021,6 +10032,20 @@
        "NCCL_ALGO"
       ],
       "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
      }
     }
    },
@@ -10056,7 +10081,123 @@
    "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident (where the replay fits them), and a Qwen 4 smoke (effort high, tools, image) answered."
   },
   {
+   "id": "fn-qwen4-35b-4x48g-tp4-sm89",
+   "title": "Qwen4-35B-A3B: 4 x 48 GB sm_89, TP4 x PP1, fp8 KV",
+   "status": "untested",
+   "rank": 101,
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": null
+   },
+   "serve": {
+    "max_num_seqs": 16,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 37343985664,
+    "pin_vram_gib": 44,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32,
+     40,
+     48,
+     64
+    ],
+    "max_model_len": 1048576
+   },
+   "interconnect": {
+    "default": "off",
+    "modes": {
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [],
+      "disable_custom_all_reduce": true
+     },
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
+     }
+    }
+   },
+   "cuda_visible_devices": "0,1,2,3",
+   "warm": 0,
+   "capacity": {
+    "estimate": true,
+    "basis": "Estimate, not measured (re-pinned for Qwen 4's own body with BF16 GDN, not Flash-Next's). Pin = 44 GiB card class - 5.72 GiB Qwen4-35B-A3B weights per rank on TP4 (GPU body ~21.3 GiB: INT4 routed experts, BF16 GDN, BF16 attention / shared expert / lm_head / MTP, vision replicated on the first stage; embeddings and PLE in host RAM) - 3.00 GiB non-weight overhead (the Flash-Next rows' rule, calibrated on fn-quad-3090's measured boot) - 0.5 GiB (the 524 MiB free-memory floor), rounded down to whole MiB; pool from the engine replay (get_kv_cache_configs on Qwen 4's per-stage specs) at that pin, max_model_len 1,048,576. A pool-only boot measures it.",
+    "pin_gib": 34.78,
+    "kv_blocks": 1438,
+    "pool_tokens": 5751159,
+    "fit_262k": 20,
+    "fit_131k": 36,
+    "fit_1m": 5,
+    "bytes_per_block_mib": [
+     24.75
+    ]
+   },
+   "evidence": [
+    "None: Qwen4-35B-A3B has not run on this hardware (the Flash-Next row fn-4x48g-tp4-sm89 is untested)."
+   ],
+   "notes": [
+    "Qwen4-35B-A3B (official Qwen 4 MoE: 40 layers, 256 experts top-8, PLE on one layer with an FP8 n-gram table of ~19.07 GiB host RAM, MTP one layer) on fn-4x48g-tp4-sm89's hardware, layout and interconnect, with its own KV pin; reasoning effort high by default.",
+    "Pool 5,751,159 tokens = 20 x 262K / 36 x 131K / 5 x 1M (1438 blocks) at the estimated pin 37,343,985,664 B per card; a pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
+    "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 5 x 1M or 20 x 262K (separate fits: the pool holds either, not a mix of the two).",
+    "FP8 KV scales: the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it).",
+    "Opt-in layout, named only (`--profile fn-qwen4-35b-4x48g-tp4-sm89` or `--tp 4`; the 4 x 48 GB default stays fn-qwen4-35b-4x48g-tp2pp2-sm89): TP4 x PP1 with expert parallelism off is the layout the TP4 scale-permutation engine fix repaired (qualified on 4 x RTX 3090: GSM8K-300 295 of 300 on both layouts; one stream +4.2 % to +25.2 %, eight streams -14.1 % against TP2 x PP2). This row has not run on its own hardware."
+   ],
+   "checkpoint": "qwen4-35b-a3b",
+   "auto_select": false,
+   "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident (where the replay fits them), and a Qwen 4 smoke (effort high, tools, image) answered."
+  },
+  {
    "id": "fn-qwen4-35b-2x3090",
+   "env": {
+    "MERLIN_SAMPLED_VERIFY_EXACT_MASK": "1"
+   },
    "title": "Qwen4-35B-A3B: 2 x RTX 3090 24 GB, P2P, TP2+EP",
    "status": "tested",
    "rank": 100,
@@ -10086,7 +10227,8 @@
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 10192158720,
-    "qwen4_dflash2": {"draft": "RadixArk/Qwen4-35B-A3B-Dflash2", "draft_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", "num_speculative_tokens": 7, "kv_cache_memory": 9592158720, "kv_blocks": 406, "pool_tokens": 1602540, "fit_262k": 5, "status": "tested", "basis": "Tested, one run on two RTX 3090 (2026-12-04, one stream, 4K, reasoning on): DFlash2 K=7 225.0 tok/s against MTP K=3 177.6 tok/s on the same tree (+26.7 %), output identical to MTP at temperature 0 (3 of 3 prompts, 256 tokens), 1.92 tokens accepted per draft against 1.27, boot 500 s. The pin is the MTP pin less 600,000,000 B for the drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 0.79 GB BF16; about 0.3 GB per TP2 rank on the GPU with the selector codebooks on the host) and its K=7 graphs, no credit for the MTP head it replaces. Blocks, pool and fits are the engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py: the drafter's five BF16 sliding-window layers, 1 KV head per rank, share the FP8 target page at block 4,096; the GDN and PLE states hold K + 1 = 8 rows; the QSA indexer ring takes 16 rows, the next whole-group divisor of the 4,096 block, where 12 refused boot on the box 2026-12-04), the same replay that reproduces the booted Flash-Next DFlash2 row's 256 blocks / 815,203 tokens. The free-memory floor (524 MiB) at this pin was not read."},
+    "default_spec": "dflash2",
+    "qwen4_dflash2": {"draft": "RadixArk/Qwen4-35B-A3B-Dflash2", "draft_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", "num_speculative_tokens": 7, "max_num_seqs": 10, "chunk": 4096, "kv_cache_memory": 9592158720, "kv_blocks": 406, "pool_tokens": 1596516, "fit_262k": 5, "status": "tested", "basis": "Shipped default under DFlash2: 10 seats and 4,096-token prefill chunks (the MTP lane keeps 8 seats and 1,024; an exported SEQS or CHUNK still wins; --swarm keeps its own cap and chunk). Final confirm on two RTX 3090 (2026-12-06, release config): one stream at 4K ~288 tok/s, eight streams ~1,116, ten streams at 4K ~932, ten coding agents ~771; 32K first token 3.6 s; prefill at 32K 9,000 tok/s; GSM8K-100 99/99, equal; 8 MP image-window floor 644 MiB (bar 524 MiB); pool 1,596,516 tokens read at boot. At the old 8 seats / 1,024 chunk ten coding agents read 574. Against the 2,048 chunk the 4,096 chunk adds 25 % at eight streams, 10 % at ten streams at 4K (ten coding agents flat, +1.2 %) and 15 % on one stream, and cuts a 32K first token by 3 %; the 4,096 chunk fits. Step budget 4,176 (4,096 + 10 x 8), capture list to 80; pin and 406 blocks unchanged (1,602,540 tokens at 2,048); fits 5 x 262K. 12-04 on the 3.0.2.4 tree: output identical to MTP at temperature 0 on 3 of 3 short prompts (not measured on the 3.0.2.5 tree). The pin is the MTP pin less 600,000,000 B for the drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 0.79 GB BF16; about 0.3 GB per TP2 rank on the GPU) and its K=7 graphs; blocks and fits from the engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py; QSA indexer ring 16 rows). MERLIN_QWEN4_DFLASH_ADAPTIVE_W=1 (opt-in) is refused above a 2,048 chunk; set CHUNK=2048 with it.", "swarm": {"kv_cache_memory": 7913603072, "status": "tested", "basis": "Tested (one run on 2 x RTX 3090, 2026-12-05): --swarm with --spec dflash2, 16 seats for 12 rounds with the KV RAM cache at 24g and a concurrent 524,288-token needle (found, TTFT 206.7 s, 0 preemptions); 1,148 requests, 0 failed; real 8 MP images (4096 x 2048 and 4992 x 1664) sent mid-soak, both served; GPU memory floor at least 2,488 MiB (total minus used, sampled every 20 ms; bar 524 MiB); capture list up to 128 (SEQS x (K + 1)), FULL graphs. The pin is the 8-seat DFlash2 pin less the MTP swarm cut (1,342,177,280 B) less the larger scratch of 128 decode rows against 64 (67,239,936 B) less 268,435,456 B for the larger CUDA graphs (an estimate; the 8-seat DFlash2 capture took 0.35 GiB on two cards), whole MiB. The MTP swarm pin 8,849,981,440 B no longer fits: it leaves 707.8 MiB under the DFlash2 pin, short of the swarm scratch plus the 524 MiB floor. Engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py): 335 blocks, pool 1,321,601 tokens, fits 7 x 131K / 4 x 262K / 1 x 1M (the MTP swarm pin, which does not fit, would give 1,479,877). The free-memory floor at this pin was not read."}},
     "prefix_cache_retention_interval": 16384,
     "capture_sizes": [
      1,
@@ -10106,7 +10248,7 @@
      "min_gib_per_rank": 12,
      "kv_cache_memory": 8849981440,
      "status": "tested",
-     "basis": "Tested (one run on 2 x RTX 3090, 2026-12-04: 16 seats for 12 rounds plus a concurrent 524,288-token session, with the KV RAM cache at 12 GiB per rank = 24g on two ranks and a swarm KV pin of 8,849,981,440 B per card; 1,137 requests, 0 failed, 0 preemptions; total throughput 563-617 tok/s per agent round on tool loops (one round 286) and 229-384 on repo-fix rounds; time to first token about 1.5-1.8 s; KV pool 1,360,747 tokens; GPU free-memory floor never below 2,006 MiB against the 524 MiB bar, sampled every 20 ms; prefix-cache hit rate 87.8 %; the 524,288-token needle was found, TTFT 164.4 s; the KV RAM cache served 3,328 restores, the first host-tier restores seen on Qwen 4, a small number). Experimental, merlin serve --swarm: 16 sequences with the KV RAM cache at >= 12 GiB per rank (24g on two ranks). A swarm launch takes its own KV pin, 8,849,981,440 B per card (1.25 GiB below the 8-seat pin): the 16-seat step's QSA selection scratch (about 323 MiB: the 256 MiB prefill logits backing, 64 decode rows of full-context logits, the top-k workspace and the block indices) and the 524 MiB free-memory floor fit under that cut. The four-card row's 24 seats are not offered on two cards. The cache alone does not raise the cap: the row keeps its cap of 8."
+     "basis": "Tested (one run on 2 x RTX 3090, 2026-12-04: 16 seats for 12 rounds plus a concurrent 524,288-token session, with the KV RAM cache at 12 GiB per rank = 24g on two ranks and a swarm KV pin of 8,849,981,440 B per card; 1,137 requests, 0 failed, 0 preemptions; total throughput 563-617 tok/s per agent round on tool loops (one round 286) and 229-384 on repo-fix rounds; time to first token about 1.5-1.8 s; KV pool 1,360,747 tokens; GPU free-memory floor never below 2,006 MiB, sampled every 20 ms (text only, no image sent; a second run (2026-12-05: 1,124 requests, 0 failed) with real 8 MP images sent mid-soak at 16 seats held the floor at 1,584 MiB or more); prefix-cache hit rate 87.8 %; the 524,288-token needle was found, TTFT 164.4 s; the KV RAM cache served 3,328 restores, the first host-tier restores seen on Qwen 4, a small number). Experimental, merlin serve --swarm: 16 sequences with the KV RAM cache at >= 12 GiB per rank (24g on two ranks). A swarm launch takes its own KV pin, 8,849,981,440 B per card (1.25 GiB below the 8-seat pin): the 16-seat step's QSA selection scratch (about 323 MiB: the 256 MiB prefill logits backing, 64 decode rows of full-context logits, the top-k workspace and the block indices) and the 524 MiB free-memory floor fit under that cut. The four-card row's 24 seats are not offered on two cards. The cache alone does not raise the cap: the row keeps its cap of 8."
     }
    },
    "interconnect": {
@@ -10160,7 +10302,7 @@
     "New for Qwen4-35B-A3B (the model is smaller than Flash-Next): the Flash-Next words of fn-quad-3090 (MTP K=3, chunk 1024, restore points, QSA / indexer words, host embeddings, PLE in host RAM) on 2 cards; reasoning effort high.",
     "Pool 1,564,859 tokens = 5 x 262K / 10 x 131K / 1 x 1M (392 blocks) at the estimated pin 10,192,158,720 B per card (0.375 GiB below the first pin, 10,594,811,904 B, which left too little free memory for an 8 MP image); a pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
     "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 1 x 1M or 5 x 262K (separate fits: the pool holds either, not a mix of the two).",
-    "The key two-card row: the KV RAM cache (--kv-ram-cache) applies as on the quad; its swarm cap (16 sequences with --swarm, its own lower KV pin) is untested.",
+    "The key two-card row: the KV RAM cache (--kv-ram-cache) applies as on the quad; its swarm cap (16 sequences with --swarm, its own lower KV pin) is tested (MTP and DFlash2 swarm each ran once).",
     "FP8 KV scales: the checkpoint's own qsa_kv_scales.json."
    ],
    "acceptance": "Pool-only boot at the estimated pin (pin adjusted to the 524 MiB free floor), pool equal to the replay figure, then a Qwen 4 smoke (effort high, tools, image) and the row's long-context send.",
@@ -10964,6 +11106,20 @@
        "NCCL_ALGO"
       ],
       "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
      }
     }
    },
@@ -11269,6 +11425,20 @@
       "unset": [
        "NCCL_P2P_DISABLE",
        "NCCL_ALGO"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
       ],
       "disable_custom_all_reduce": true
      }
@@ -11583,6 +11753,20 @@
        "NCCL_ALGO"
       ],
       "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
      }
     }
    },
@@ -11789,6 +11973,20 @@
        "NCCL_ALGO"
       ],
       "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
      }
     }
    },
@@ -11993,6 +12191,20 @@
       "unset": [
        "NCCL_P2P_DISABLE",
        "NCCL_ALGO"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
       ],
       "disable_custom_all_reduce": true
      }
@@ -12410,6 +12622,20 @@
        "NCCL_ALGO"
       ],
       "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
      }
     }
    },
@@ -12696,6 +12922,20 @@
       "unset": [
        "NCCL_P2P_DISABLE",
        "NCCL_ALGO"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
       ],
       "disable_custom_all_reduce": true
      }
@@ -13088,6 +13328,20 @@
        "NCCL_ALGO"
       ],
       "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
      }
     }
    },
@@ -13292,6 +13546,20 @@
       "unset": [
        "NCCL_P2P_DISABLE",
        "NCCL_ALGO"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
       ],
       "disable_custom_all_reduce": true
      }
@@ -13500,6 +13768,20 @@
        "NCCL_ALGO"
       ],
       "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
      }
     }
    },
@@ -13533,6 +13815,330 @@
    ],
    "checkpoint": "qwen4-35b-a3b",
    "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident (where the replay fits them), and a Qwen 4 smoke (effort high, tools, image) answered."
+  },
+  {
+   "id": "fn-qwen4-35b-quad-3090-tp4",
+   "title": "Qwen4-35B-A3B: 4 x 24 GB sm_86 (RTX 3090), TP4 (no PP, expert parallelism off), fp8 KV; opt-in single-stream layout, the quad default stays TP2 x PP2",
+   "status": "tested",
+   "rank": 101,
+   "latency": false,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "on",
+    "tested_gpu_names": [
+     "RTX 3090$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": null
+   },
+   "serve": {
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 16137584640,
+    "prefix_cache_retention_interval": 16384,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32
+    ],
+    "max_model_len": 1048576
+   },
+   "interconnect": {
+    "modes": {
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
+     }
+    },
+    "default": "on"
+   },
+   "cuda_visible_devices": "0,1,2,3",
+   "warm": 1,
+   "capacity": {
+    "estimate": true,
+    "basis": "Estimate, not measured. Pin = 24 GiB card class - 5.72 GiB Qwen4-35B-A3B weights per rank on TP4 (GPU body ~21.3 GiB over four ranks: INT4 routed experts, BF16 GDN, BF16 attention / shared expert / lm_head / MTP, vision replicated on every rank; embeddings and PLE in host RAM) - 2.75 GiB non-weight overhead (the Flash-Next rows' rule, calibrated on fn-quad-3090's measured boot) - 0.5 GiB (the 524 MiB free-memory floor), rounded down to whole MiB; pool from the engine replay (get_kv_cache_configs on Qwen 4's specs, TP4 keeps one KV head per rank with two copies of each head) at that pin, max_model_len 1,048,576. A pool-only boot measures it.",
+    "pin_gib": 15.03,
+    "kv_blocks": 621,
+    "pool_tokens": 2481363,
+    "fit_262k": 8,
+    "fit_131k": 15,
+    "fit_1m": 2,
+    "bytes_per_block_mib": [
+     24.75
+    ]
+   },
+   "evidence": [
+    "Box-qualified for correctness on the reference host (4 x RTX 3090 at 220 W, P2P) on 2026-12-05 with the engine fix (TP4 Marlin scale permutation, expert parallelism off), GSM8K-300 295 of 300 against 295 of 300 for the shipped TP2 x PP2 row fn-qwen4-35b-quad-3090 (McNemar p = 1.00; top-1 agreement 94.17 %, GSM-equal, not token-identical). Speed against that row: one stream +4.2 % to +25.2 % (the reading depends on the nonce), eight streams aggregate -14.1 %. The pool figure is still the registry estimate."
+   ],
+   "notes": [
+    "Opt-in layout (`--profile fn-qwen4-35b-quad-3090-tp4` or `--tp 4`, never the auto-pick; plain `merlin serve` on four RTX 3090 still picks fn-qwen4-35b-quad-3090, TP2 x PP2): pure TP4 with no pipeline stage and no partition, the sibling's interconnect, seats (8) and speed words; reasoning effort high. Choose it for single-stream latency: a check on 4 x RTX 3090 measured one stream +4.2 % to +25.2 % faster than TP2 x PP2 but eight streams -14.1 % slower in aggregate, so keep the default for concurrent serving.",
+    "Pool 2,481,363 tokens = 8 x 262K / 15 x 131K / 2 x 1M (621 blocks) at the estimated pin 16,137,584,640 B per card; smaller than the TP2 x PP2 pool because TP4 keeps two copies of each KV head. A pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
+    "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 2 x 1M or 8 x 262K (separate fits: the pool holds either, not a mix of the two).",
+    "FP8 KV scales: the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it).",
+    "TP4 x PP1 with expert parallelism off is the qualified layout (TP4 scale-permutation engine fix; GSM8K-300 295 of 300 on both layouts, McNemar p = 1.00). The pool (2,481,363 tokens, 8 x 262K) is an engine-replay estimate that no pool-only boot has measured. Before 3.0.2.4 this layout produced garbage tokens; the engine fix is in this release."
+   ],
+   "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident, a Qwen 4 smoke (effort high, tools, image) answered, and decode and prefill against fn-qwen4-35b-quad-3090 at the same seats.",
+   "checkpoint": "qwen4-35b-a3b",
+   "auto_select": false
+  },
+  {
+   "id": "fn-qwen4-35b-quad-24g-sm89-tp4",
+   "title": "Qwen4-35B-A3B: 4 x 24 GB sm_89 (RTX 4090 / L4), TP4 (no PP), fp8 KV; named alternative to the TP2 x PP2 default",
+   "status": "untested",
+   "rank": 101,
+   "latency": false,
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": null
+   },
+   "serve": {
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 16137584640,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32
+    ],
+    "max_model_len": 1048576
+   },
+   "interconnect": {
+    "modes": {
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [],
+      "disable_custom_all_reduce": true
+     },
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
+     }
+    },
+    "default": "off"
+   },
+   "cuda_visible_devices": "0,1,2,3",
+   "warm": 0,
+   "capacity": {
+    "estimate": true,
+    "basis": "Estimate, not measured. Pin = 24 GiB card class - 5.72 GiB Qwen4-35B-A3B weights per rank on TP4 (GPU body ~21.3 GiB over four ranks: INT4 routed experts, BF16 GDN, BF16 attention / shared expert / lm_head / MTP, vision replicated on every rank; embeddings and PLE in host RAM) - 2.75 GiB non-weight overhead (the Flash-Next rows' rule, calibrated on fn-quad-3090's measured boot) - 0.5 GiB (the 524 MiB free-memory floor), rounded down to whole MiB; pool from the engine replay (get_kv_cache_configs on Qwen 4's specs, TP4 keeps one KV head per rank with two copies of each head) at that pin, max_model_len 1,048,576. A pool-only boot measures it.",
+    "pin_gib": 15.03,
+    "kv_blocks": 621,
+    "pool_tokens": 2481363,
+    "fit_262k": 8,
+    "fit_131k": 15,
+    "fit_1m": 2,
+    "bytes_per_block_mib": [
+     24.75
+    ]
+   },
+   "evidence": [
+    "None: never run on this hardware (a named TP4 alternative to the TP2 x PP2 default; its pool is an engine-replay estimate)."
+   ],
+   "notes": [
+    "Named alternative (`--profile fn-qwen4-35b-quad-24g-sm89-tp4`, never the auto-pick) to fn-qwen4-35b-quad-24g-sm89: pure TP4 with no pipeline stage and no partition, the sibling's interconnect, seats (8) and speed words, so a box A/B compares the two layouts directly; reasoning effort high.",
+    "Pool 2,481,363 tokens = 8 x 262K / 15 x 131K / 2 x 1M (621 blocks) at the estimated pin 16,137,584,640 B per card; smaller than the TP2 x PP2 pool because TP4 keeps two copies of each KV head. A pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
+    "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 2 x 1M or 8 x 262K (separate fits: the pool holds either, not a mix of the two).",
+    "FP8 KV scales: the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it).",
+    "TP4 x PP1 with expert parallelism off is the layout the TP4 scale-permutation engine fix repaired (qualified on fn-qwen4-35b-quad-3090: GSM8K-300 295 of 300 on both layouts; one stream +4.2 % to +25.2 %, eight streams -14.1 % against TP2 x PP2). This row has not run on its own hardware; it stays untested and named-only, and the quad default stays TP2 x PP2."
+   ],
+   "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident, a Qwen 4 smoke (effort high, tools, image) answered, and decode and prefill against fn-qwen4-35b-quad-24g-sm89 at the same seats.",
+   "checkpoint": "qwen4-35b-a3b",
+   "auto_select": false
+  },
+  {
+   "id": "fn-qwen4-35b-quad-24g-sm80-tp4",
+   "title": "Qwen4-35B-A3B: 4 x 24 GB sm_80 (A30), TP4 (no PP), fp8 KV; named alternative to the TP2 x PP2 default",
+   "status": "untested",
+   "rank": 101,
+   "latency": false,
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": null
+   },
+   "serve": {
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 16137584640,
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32
+    ],
+    "max_model_len": 1048576
+   },
+   "interconnect": {
+    "modes": {
+     "on": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_LEVEL": "SYS",
+       "NCCL_PROTO": "Simple",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [],
+      "disable_custom_all_reduce": true
+     },
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     },
+     "ipc": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "NCCL_SHM_DISABLE"
+      ],
+      "disable_custom_all_reduce": true
+     }
+    },
+    "default": "off"
+   },
+   "cuda_visible_devices": "0,1,2,3",
+   "warm": 0,
+   "capacity": {
+    "estimate": true,
+    "basis": "Estimate, not measured. Pin = 24 GiB card class - 5.72 GiB Qwen4-35B-A3B weights per rank on TP4 (GPU body ~21.3 GiB over four ranks: INT4 routed experts, BF16 GDN, BF16 attention / shared expert / lm_head / MTP, vision replicated on every rank; embeddings and PLE in host RAM) - 2.75 GiB non-weight overhead (the Flash-Next rows' rule, calibrated on fn-quad-3090's measured boot) - 0.5 GiB (the 524 MiB free-memory floor), rounded down to whole MiB; pool from the engine replay (get_kv_cache_configs on Qwen 4's specs, TP4 keeps one KV head per rank with two copies of each head) at that pin, max_model_len 1,048,576. A pool-only boot measures it.",
+    "pin_gib": 15.03,
+    "kv_blocks": 621,
+    "pool_tokens": 2481363,
+    "fit_262k": 8,
+    "fit_131k": 15,
+    "fit_1m": 2,
+    "bytes_per_block_mib": [
+     24.75
+    ]
+   },
+   "evidence": [
+    "None: never run on this hardware (a named TP4 alternative to the TP2 x PP2 default; its pool is an engine-replay estimate)."
+   ],
+   "notes": [
+    "Named alternative (`--profile fn-qwen4-35b-quad-24g-sm80-tp4`, never the auto-pick) to fn-qwen4-35b-quad-24g-sm80: pure TP4 with no pipeline stage and no partition, the sibling's interconnect, seats (3) and speed words, so a box A/B compares the two layouts directly; reasoning effort high.",
+    "Pool 2,481,363 tokens = 8 x 262K / 15 x 131K / 2 x 1M (621 blocks) at the estimated pin 16,137,584,640 B per card; smaller than the TP2 x PP2 pool because TP4 keeps two copies of each KV head. A pool-only boot sets the real pin (adjust KV_BYTES in 0.25 GiB steps).",
+    "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 2 x 1M or 8 x 262K (separate fits: the pool holds either, not a mix of the two).",
+    "FP8 KV scales: the checkpoint's own qsa_kv_scales.json (calibrate on Qwen 4; Flash-Next's scales are refused for it).",
+    "TP4 x PP1 with expert parallelism off is the layout the TP4 scale-permutation engine fix repaired (qualified on fn-qwen4-35b-quad-3090: GSM8K-300 295 of 300 on both layouts; one stream +4.2 % to +25.2 %, eight streams -14.1 % against TP2 x PP2). This row has not run on its own hardware; it stays untested and named-only, and the quad default stays TP2 x PP2."
+   ],
+   "acceptance": "Boot at the row's KV pin on this hardware with the engine pool equal to the replay figure, a 1M-context request, then separately 3 x 262K resident, a Qwen 4 smoke (effort high, tools, image) answered, and decode and prefill against fn-qwen4-35b-quad-24g-sm80 at the same seats.",
+   "checkpoint": "qwen4-35b-a3b",
+   "auto_select": false
   }
  ],
  "checkpoints": {

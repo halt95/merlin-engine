@@ -192,6 +192,7 @@ def _offload_child_environment() -> dict[str, str]:
     child_env["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
     # See _prepare_cuda_free_process item 1b: no GDN aux stream in the child.
     child_env["VLLM_GDN_BA_AUX_STREAM"] = "0"
+    child_env["MERLIN_QWEN4_GDN_BA_OVERLAP"] = "0"
     child_env.setdefault("CUTLASS_CUDA_DEVICE_ID", "0")
     child_env.pop("VLLM_PP_LAYER_PARTITION", None)
 
@@ -233,6 +234,7 @@ def _prepare_cuda_free_process() -> None:
     """
     os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
     os.environ["VLLM_GDN_BA_AUX_STREAM"] = "0"
+    os.environ["MERLIN_QWEN4_GDN_BA_OVERLAP"] = "0"
     os.environ.setdefault("CUTLASS_CUDA_DEVICE_ID", "0")
     _install_cuda_guard()
 

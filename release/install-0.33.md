@@ -42,7 +42,7 @@ fresh install from the 3.0.2 release wheel was not done; on 3.0.2.1 a fresh inst
 reference host (2026-11-12: install, verify and identity checks); on 3.0.2.2 a fresh install from the release wheel passed
 on a 4× RTX 3090 host (2026-11-21: clean clone of tag `merlin-v3.0.2.2`, setup with no Hugging Face token,
 ENVIRONMENT VERIFIED, boot and requests OK);
-on 3.0.2.3 a fresh install from the release wheel passed on a CPU-only host (2026-11-28: the release wheel installed on the CPU-only build host, `--verify` printed ENVIRONMENT VERIFIED, and `ldd` and import checks on Ubuntu 22.04 (glibc 2.35) passed; no GPU, no model boot). The ReplaySSM `checkpointing_ssu` module does not compile for sm_86 on any toolkit; it needs sm_90.
+on 3.0.2.3 a fresh install from the release wheel passed on a CPU-only host (2026-11-28: the release wheel installed on the CPU-only build host, `--verify` printed ENVIRONMENT VERIFIED, and `ldd` and import checks on Ubuntu 22.04 (glibc 2.35) passed; no GPU, no model boot); on 3.0.2.5 a fresh install from the 3.0.2.5 release wheel passed on 2 x RTX 3090 (2026-12-07: `--verify` passed, `merlin pull` verified the checkpoint and the DFlash2 drafter, a bare `merlin serve` was ready in 676 s with its cold kernel compile, serving 10 seats, a 4,096 chunk, DFlash2 and a 1,596,516-token pool; chat, streaming, tool calls and the `--spec mtp` opt-out OK). The ReplaySSM `checkpointing_ssu` module does not compile for sm_86 on any toolkit; it needs sm_90.
 For the previous route (vLLM 0.32.0, FlashInfer 0.7.0.post1), a CPU-only venv built from its lock with
 `--require-hashes` compiled the served configurations' FlashInfer JIT modules for sm_80, sm_86 and sm_89 (2026-10-17),
 and release-wheel installs were then served on it (2026-10-20).
@@ -62,8 +62,8 @@ The FlashInfer 0.7.2.post1 tile tooling is integrated. From the repository root,
 release wheel (about 1.5 minutes; the installer checks it against `release/merlin-wheel.sha256`):
 
 ```bash
-curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.4/vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.4.a322f0ac20-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
+curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.5/vllm-0.33.0+merlin3.0.2.5.ed77c70e36-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.5.ed77c70e36-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
 ```
 
 Without `MERLIN_WHEEL` the installer compiles the engine instead (about 1.5 hours on 8 cores):
@@ -137,4 +137,4 @@ The proof checker requires one complete planner selection line per device in the
 current boot. This proves tile selection; it is not a numerical correctness test
 or proof that a kernel completed. Capture the log after a successful request.
 
-A fresh install from the 3.0.0 release wheel (vLLM 0.32.0) was verified on the reference host and on a second host with 4× RTX 4090 (2026-10-20); on vLLM 0.33.0, fresh installs from the 3.0.2.1 and 3.0.2.2 release wheels passed (2026-11-12 and 2026-11-21), the 3.0.2.3 wheel installed and verified on a CPU-only host (2026-11-28, no GPU, no model boot), and the 3.0.2 wheel was not fresh-installed; the container image is not yet qualified.
+A fresh install from the 3.0.0 release wheel (vLLM 0.32.0) was verified on the reference host and on a second host with 4× RTX 4090 (2026-10-20); on vLLM 0.33.0, fresh installs from the 3.0.2.1 and 3.0.2.2 release wheels passed (2026-11-12 and 2026-11-21), the 3.0.2.3 wheel installed and verified on a CPU-only host (2026-11-28, no GPU, no model boot), the 3.0.2.5 wheel installed, verified and served on 2 x RTX 3090 (2026-12-06), and the 3.0.2 wheel was not fresh-installed; the container image is not yet qualified.

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Opt-in c1/TP1 DSpark policy. No device-to-host wait in the draft loop."""
 from collections import deque
 

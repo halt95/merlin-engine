@@ -7,6 +7,50 @@
 #: default table.
 QSA_TUNED_CAPABILITIES = (90, 120)
 
+#: Pseudo-capability of the Qwen 4 sm_86 E4M3 decode table
+#: (MERLIN_QWEN4_SM86_QSA_DECODE). QSA dispatch passes it
+#: only on sm_86 in a Qwen 4 process with the switch on. It is deliberately
+#: not a device capability value: a plain 86 keeps meaning "sm_86, default
+#: table" for every other caller.
+QSA_SM86_QWEN4_CAPABILITY = 860
+#: Largest base_programs (rows x KV heads) the sm_86 table covers: the decode
+#: and verify batches (Qwen 4 TP2: 8 query heads and 1 KV head per rank, so
+#: base_programs = rows = batch x tokens per request).
+QSA_SM86_QWEN4_MAX_PROGRAMS = 512
+#: Pipeline stages of every sm_86 table launch (1: the E4M3 byte decode keeps
+#: the register file full; see qsa_launch.py for the 2-stage spill).
+QSA_SM86_QWEN4_NUM_STAGES = 1
+
+# (max base_programs, block_n, target_splits, num_warps). The default table
+# runs 1 warp from 25 to 256 programs (c8 MTP, 32 rows: 173 us per launch and
+# 255 registers on the 2026-12-04 2x3090 profile). Each entry here uses 4 warps
+# and sizes the split count so rows x splits stays >= 128 CTAs (82 SMs).
+# Starting points; a microbenchmark sweep of the neighbourhood picked the
+# entries. BLOCK_N and the split count
+# set the softmax reduction order, so these launches are not bit-identical to
+# the default table.
+_SM86_QWEN4_FP8_DECODE = (
+    (8, 64, 32, 4),
+    (24, 64, 16, 4),
+    (32, 64, 8, 4),
+    (64, 64, 4, 4),
+    (128, 64, 2, 4),
+    (512, 64, 1, 4),
+)
+
+
+def _select_sm86_qwen4_config(base_programs: int) -> tuple[int, int, int]:
+    """(block_n, target_splits, num_warps) of the Qwen 4 sm_86 E4M3 decode table."""
+    for limit, block_n, splits, warps in _SM86_QWEN4_FP8_DECODE:
+        if base_programs <= limit:
+            return block_n, splits, warps
+    raise ValueError("base_programs beyond the sm_86 Qwen 4 decode table")
+
+
+def sm86_qwen4_launches() -> frozenset[tuple[int, int, int]]:
+    """Every (block_n, target_splits, num_warps) the sm_86 table can select."""
+    return frozenset((b, s, w) for _, b, s, w in _SM86_QWEN4_FP8_DECODE)
+
 
 def _select_sm120_config(
     base_programs: int, use_prefill_config: bool, is_fp8: bool
@@ -98,8 +142,11 @@ def select_qsa_sparse_config(
 
     ``capability`` (major * 10 + minor) selects upstream's arch tables: 120
     (sm_120) and 90 (sm_90) dispatch to their own tables, split by ``is_fp8``
-    (any FP8 K/V cache). Every other value, sm_8x included, and None take the
-    default table, which ignores ``is_fp8``.
+    (any FP8 K/V cache). 860 (QSA_SM86_QWEN4_CAPABILITY, passed only for Qwen 4
+    with MERLIN_QWEN4_SM86_QSA_DECODE on) takes the sm_86 table for FP8 decode
+    launches up to QSA_SM86_QWEN4_MAX_PROGRAMS and the default table otherwise.
+    Every other value, sm_8x included, and None take the default table, which
+    ignores ``is_fp8``.
     """
     base_programs = num_rows * num_kv_heads
     if capability == 120:
@@ -110,6 +157,13 @@ def select_qsa_sparse_config(
         BLOCK_N, target_splits, num_warps = _select_sm90_config(
             base_programs, use_prefill_config, is_fp8
         )
+    elif (
+        capability == QSA_SM86_QWEN4_CAPABILITY
+        and is_fp8
+        and not use_prefill_config
+        and base_programs <= QSA_SM86_QWEN4_MAX_PROGRAMS
+    ):
+        BLOCK_N, target_splits, num_warps = _select_sm86_qwen4_config(base_programs)
     elif base_programs > 2048:
         BLOCK_N, target_splits, num_warps = (
             (32, 1, 1) if use_prefill_config else (64, 1, 2)

@@ -45,6 +45,7 @@ from .ops.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from .ops.hc_fused import hc_fused_eligible, hc_fused_pre
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +134,8 @@ class GatedResidual(nn.Module):
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
             return_bias=False,
         )
+        # MERLIN_QWEN4_HC_FUSED, ops/hc_fused.py
+        self._use_hc_fused = hc_fused_eligible(self)
 
     def _down_and_inject(
         self, xn: torch.Tensor
@@ -168,6 +171,10 @@ class GatedResidual(nn.Module):
             self.hc_count,
         )
 
+        # SiLU -> up -> gate mix in one kernel
+        if self._use_hc_fused:
+            block_input, injection = hc_fused_pre(self, xn)
+            return hidden_states, block_input, injection
         lowrank, injection = self._down_and_inject(xn)
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         block_input = hc_gate_mix(xn, gate, self.hc_count)
@@ -196,6 +203,10 @@ class GatedResidual(nn.Module):
             self.hc_count,
         )
 
+        # SiLU -> up -> gate mix in one kernel
+        if self._use_hc_fused:
+            block_input, injection = hc_fused_pre(self, xn)
+            return hidden_states, block_input, injection
         lowrank, injection = self._down_and_inject(xn)
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         block_input = hc_gate_mix(xn, gate, self.hc_count)

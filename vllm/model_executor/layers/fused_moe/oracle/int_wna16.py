@@ -670,7 +670,8 @@ def _process_weights_marlin(
         )
         marlin_w13_scales = moe_repack_chunk.permute_scales(
             w13_scales,
-            size_k=lambda _groups: inter,
+            size_k=lambda groups: groups
+            * (group_size if group_size != -1 else pack_factor),
             group_size=group_size,
             is_a_8bit=is_a_8bit,
             fp8_scale=is_fp8,
@@ -737,14 +738,20 @@ def _process_weights_marlin(
 
 
         # --- Permute scales ---
+
+        # size_k = groups x group size: the GEMM's K (w13: hidden, w2: the
+        # intermediate shard), so the grouped permutation is chosen exactly
+        # when the kernel reads more than one group. The shard width is w2's
+        # K only: at TP4 EP off (128 = one g128 group) it picked the single-
+        # group permutation for w13's 16 groups.
+        group_size_or_pack_factor = group_size if group_size != -1 else pack_factor
         marlin_w13_scales = marlin_moe_permute_scales(
             s=marlin_w13_scales,
-            size_k=layer.intermediate_size_per_partition,
+            size_k=marlin_w13_scales.shape[1] * group_size_or_pack_factor,
             size_n=marlin_w13_scales.shape[2],
             group_size=group_size,
             is_a_8bit=is_a_8bit,
         )
-        group_size_or_pack_factor = group_size if group_size != -1 else pack_factor
         marlin_w2_scales = marlin_moe_permute_scales(
             s=marlin_w2_scales,
             size_k=marlin_w2_scales.shape[1] * group_size_or_pack_factor,
@@ -885,9 +892,12 @@ def _process_awq_weights_marlin(
         is_a_8bit=is_a_8bit,
     )
 
+    # (size_k = groups x group size = the GEMM's K)
+    group_size_or_pack_factor = group_size if group_size != -1 else pack_factor
     marlin_w13_scales = marlin_moe_permute_scales(
         s=w13_scales,
-        size_k=layer.intermediate_size_per_partition,
+
+        size_k=w13_scales.shape[1] * group_size_or_pack_factor,
         size_n=w13_scales.shape[2],
         group_size=group_size,
         is_a_8bit=is_a_8bit,
@@ -899,7 +909,8 @@ def _process_awq_weights_marlin(
 
     marlin_w2_scales = marlin_moe_permute_scales(
         s=w2_scales,
-        size_k=layer.intermediate_size_per_partition,
+
+        size_k=w2_scales.shape[1] * group_size_or_pack_factor,
         size_n=w2_scales.shape[2],
         group_size=group_size,
         is_a_8bit=is_a_8bit,

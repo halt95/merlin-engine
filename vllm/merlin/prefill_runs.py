@@ -84,6 +84,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
+from vllm.merlin import prefill_balance
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
@@ -301,7 +302,8 @@ def state(sched: Scheduler) -> PrefillRuns | None:
         cfg.decode_round_ms,
         cfg.fill_ticks,
     )
-    return PrefillRuns(cfg)
+    balancer = prefill_balance.state(sched, cfg)
+    return PrefillRuns(cfg, balancer=balancer)
 
 
 @dataclass
@@ -317,20 +319,46 @@ class RunsStats:
     _next_log_step: int = 0
 
 
-@dataclass
 class RunsStep:
     """One schedule() call's view: the prefill budget left and the decisions
     taken at the start of the step."""
 
-    prefill_budget: int
-    active: bool = False
-    window: bool = False
-    holder: str | None = None
-    short_running: bool = False
-    short_waiting: frozenset[str] = frozenset()
-    long_scheduled: bool = False
-    short_admitted: bool = False
-    decode_rows: int = 0
+    def __init__(
+        self,
+        prefill_budget: int,
+        active: bool = False,
+        window: bool = False,
+        holder: str | None = None,
+        short_running: bool = False,
+        short_waiting: frozenset[str] = frozenset(),
+        long_scheduled: bool = False,
+        short_admitted: bool = False,
+        decode_rows: int = 0,
+        balance_caps: dict[str, int] | None = None,
+        balance_admit_cap: int = 0,
+    ) -> None:
+        self._remaining_budget = prefill_budget
+        self._req_cap: int | None = None
+        self.active = active
+        self.window = window
+        self.holder = holder
+        self.short_running = short_running
+        self.short_waiting = short_waiting
+        self.long_scheduled = long_scheduled
+        self.short_admitted = short_admitted
+        self.decode_rows = decode_rows
+        self.balance_caps = balance_caps
+        self.balance_admit_cap = balance_admit_cap
+
+    @property
+    def prefill_budget(self) -> int:
+        if self._req_cap is not None:
+            return min(self._remaining_budget, self._req_cap)
+        return self._remaining_budget
+
+    @prefill_budget.setter
+    def prefill_budget(self, value: int) -> None:
+        self._remaining_budget = value
 
     @property
     def short_first(self) -> bool:
@@ -341,9 +369,11 @@ class RunsStep:
     def note(self, request: Request, num_tokens: int, prefill: bool) -> None:
         """A RUNNING row was scheduled (``num_tokens`` > 0) or withdrawn by a
         preemption later in the step (``num_tokens`` < 0)."""
+        if num_tokens > 0:
+            self._req_cap = None
         sign = 1 if num_tokens > 0 else -1
         if prefill:
-            self.prefill_budget -= num_tokens
+            self._remaining_budget -= num_tokens
             if request.request_id == self.holder:
                 self.long_scheduled = sign > 0
         else:
@@ -355,10 +385,11 @@ class RunsStep:
         """An admission was scheduled. One with a single token left (a full
         prefix-cache hit, a landed restore) is a decode row: it takes the
         decode headroom, not the step's prefill cap."""
+        self._req_cap = None
         if num_computed_tokens >= request.num_tokens - 1:
             self.decode_rows += 1
             return
-        self.prefill_budget -= num_tokens
+        self._remaining_budget -= num_tokens
         if request.request_id == self.holder:
             self.long_scheduled = True
         else:
@@ -384,6 +415,7 @@ class PrefillRuns:
     # request finished, was aborted or preempted) may let it fit, so it ends.
     miss_free_blocks: int | None = None
     stats: RunsStats = field(default_factory=RunsStats)
+    balancer: prefill_balance.PrefillBalance | None = None
 
     @staticmethod
     def _free_blocks(sched: Scheduler) -> int | None:
@@ -469,6 +501,8 @@ class PrefillRuns:
         ):
             self.in_window = False
             self.run_done = 0
+            if not num_decoders and self.balancer is not None:
+                self.balancer.apply(sched, cfg, step)
             return step
 
         if self.in_window and self.window_rows >= self.window_target * num_decoders:
@@ -524,6 +558,13 @@ class PrefillRuns:
 
     def defers(self, step: RunsStep, request: Request, token_avail: int) -> bool:
         """Whether the RUNNING prefill chunk of ``request`` waits this step."""
+        if step.balance_caps is not None:
+            cap = step.balance_caps.get(request.request_id, 0)
+            if cap <= 0 or step._remaining_budget <= 0:
+                step._req_cap = None
+                return True
+            step._req_cap = cap
+            return False
         if not step.active or request.request_id not in self.long_ids:
             return False
         holder = request.request_id == step.holder
@@ -548,6 +589,22 @@ class PrefillRuns:
         another holds the runs, in a window, or behind a short prefill; any
         prefill once the step's prefill budget is spent). Never called for an
         async KV load."""
+        if step.balance_caps is not None:
+            if left <= 1:
+                step._req_cap = None
+                return False
+            rem_budget = step._remaining_budget
+            if rem_budget <= 0:
+                step._req_cap = None
+                return True
+            if left <= rem_budget:
+                step._req_cap = rem_budget
+                return False
+            if rem_budget < step.balance_admit_cap:
+                step._req_cap = None
+                return True
+            step._req_cap = step.balance_admit_cap
+            return False
         if not step.active or left <= 1:
             # A single token left is a decode row, admitted on the decode
             # headroom (see RunsStep.note_admitted).
@@ -578,6 +635,11 @@ class PrefillRuns:
         # older miss that changed state here (started a load, was admitted,
         # aborted) ends that miss.
         self._check_miss(sched)
+        step._req_cap = None
+        if step.balance_caps is not None:
+            if self.balancer is not None:
+                self.balancer.end_step(sched, step)
+            return
         if step.short_waiting:
             from vllm.v1.request import RequestStatus
 

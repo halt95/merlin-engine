@@ -15,6 +15,7 @@ import os
 
 import torch
 
+from vllm import flashnext_family
 from vllm.logger import init_logger
 from vllm.merlin.four_card_draft_head_plan import (
     KNOB,
@@ -469,7 +470,7 @@ def attach(head: FourCardDraftHead, speculator, load_format: str) -> None:
         head.verify_pair(None, None, load_dummy)
         return
     model = getattr(speculator, "model", None)
-    if type(model).__name__ != "Qwen4ExpMTP":
+    if type(model).__name__ != flashnext_family.CANONICAL_ARCH["mtp"]:
         raise ValueError(
             f"{KNOB}=1 supports the Flash-Next MTP drafter only, got "
             f"{type(model).__name__}."

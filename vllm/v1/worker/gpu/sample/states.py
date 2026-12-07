@@ -120,12 +120,16 @@ class SamplingStates:
         logits: torch.Tensor,
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
+        *,
+        sampled_verify: bool = False,
     ) -> torch.Tensor:
 
         top_k, top_p = self.get_top_k_top_p(expanded_idx_mapping, idx_mapping_np)
         if top_k is None and top_p is None:
             return logits
 
+        if sampled_verify and not self.any_greedy(idx_mapping_np):
+            return apply_top_k_top_p(logits, top_k, top_p, sampled_verify=True)
         return apply_top_k_top_p(logits, top_k, top_p)
 
     def any_greedy(self, idx_mapping_np: np.ndarray) -> bool:

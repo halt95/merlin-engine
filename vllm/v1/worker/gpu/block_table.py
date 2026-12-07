@@ -404,6 +404,7 @@ class BlockTables:
         )
         return slot_mappings[:, :num_tokens_padded]
 
+
     def slot_pad_end(self, num_tokens_padded: int) -> int:
         """Where the pad of a full rewrite of columns [0, num_tokens_padded)
         must end so every column past num_tokens_padded is PAD afterwards: the

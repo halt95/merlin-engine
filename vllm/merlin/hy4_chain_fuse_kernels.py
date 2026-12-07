@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Device code for the Hy4 chain fusion; imported only by an enabled CUDA operation."""
 import torch
 
@@ -144,11 +145,12 @@ def _imin(a, b):
 def _align(IDS, MAP0, MAP1, COUNTS, S0, E0, N0, S1, E1, N1,
            N: tl.constexpr, BN: tl.constexpr, BLOCK: tl.constexpr,
            CAP: tl.constexpr, BCAP: tl.constexpr,
-           MAP0_ON: tl.constexpr, MAP1_ON: tl.constexpr, COUNT_ON: tl.constexpr):
+           MAP0_ON: tl.constexpr, MAP1_ON: tl.constexpr, COUNT_ON: tl.constexpr,
+           NE: tl.constexpr = 512):
     half = tl.program_id(0)
     i = tl.arange(0, BN)
     ids = tl.load(IDS + i, i < N, -1).to(tl.int32)
-    valid = (i < N) & (ids >= 0) & (ids < 512)
+    valid = (i < N) & (ids >= 0) & (ids < NE)
     mapped = ids
     if half == 0:
         if MAP0_ON:
@@ -158,7 +160,7 @@ def _align(IDS, MAP0, MAP1, COUNTS, S0, E0, N0, S1, E1, N1,
         if MAP1_ON:
             mapped = tl.load(MAP1 + ids, valid, -1)
         sorted_out, experts_out, total_out = S1, E1, N1
-    mapped = tl.where(valid & (mapped >= 0) & (mapped < 512), mapped, 512)
+    mapped = tl.where(valid & (mapped >= 0) & (mapped < NE), mapped, NE)
     # Stable ascending (local expert, original routed row), including repeats.
     key = tl.sort(mapped * BN + i, descending=False)
     local = key // BN
@@ -170,7 +172,7 @@ def _align(IDS, MAP0, MAP1, COUNTS, S0, E0, N0, S1, E1, N1,
     start = tl.associative_scan(tl.where(first, i, 0), 0, _imax)
     end = tl.associative_scan(tl.where(last, i + 1, BN), 0, _imin, reverse=True)
     length = end - start
-    padded = tl.where(first & (local < 512),
+    padded = tl.where(first & (local < NE),
                       ((length + BLOCK - 1) // BLOCK) * BLOCK, 0)
     prefix = tl.cumsum(padded, 0)
     base = tl.associative_scan(tl.where(first, prefix - padded, 0), 0, _imax)
@@ -178,15 +180,15 @@ def _align(IDS, MAP0, MAP1, COUNTS, S0, E0, N0, S1, E1, N1,
     tl.store(sorted_out + d, N, d < CAP)
     tl.store(experts_out + i, -1, i < (CAP + BLOCK - 1) // BLOCK)
     tl.debug_barrier()
-    tl.store(sorted_out + base + i - start, original, local < 512)
+    tl.store(sorted_out + base + i - start, original, local < NE)
     for b in range((BN + BLOCK - 1) // BLOCK):
         tl.store(experts_out + base // BLOCK + b, local,
-                 first & (local < 512) & (b * BLOCK < length))
+                 first & (local < NE) & (b * BLOCK < length))
     tl.store(total_out, tl.sum(padded, 0))
     if COUNT_ON:
         if half == 0:
-            hits = tl.histogram(tl.where(valid, ids, 0), 512)
-            e = tl.arange(0, 512)
+            hits = tl.histogram(tl.where(valid, ids, 0), NE)
+            e = tl.arange(0, NE)
             hits -= tl.where(e == 0, tl.sum((~valid).to(tl.int32), 0), 0)
             count = tl.load(COUNTS + e)
             tl.store(COUNTS + e, count + (hits > 0).to(tl.float32))
@@ -205,3 +207,18 @@ def align(ids, map0, map1, counts, block):
         counts is not None, num_warps=4,
     )
     return result
+
+
+def align_experts(ids, mapping, out, block, experts):
+    """Stock moe_align_block_size routing for ``experts`` routed experts in one
+    launch (Qwen4: 256); ``out`` = (sorted_ids, expert_ids, total) sized as
+    stock. Same kernel as the Hy4 512-expert path."""
+    n = ids.numel()
+    cap = out[0].numel()
+    _align[(1,)](
+        ids, mapping if mapping is not None else ids, ids, ids,
+        *out, *out, n, triton.next_power_of_2(n), block, cap,
+        triton.next_power_of_2(cap), mapping is not None, False, False,
+        experts, num_warps=4,
+    )
+    return out

@@ -2293,7 +2293,37 @@ class SpeculativeConfig:
         # Upstream #54163 is not taken: DFlash and DSpark still drop the
         # trailing block, so this keeps use_eagle() rather than upstream's
         # needs_eagle_block_drop().
+        # MERLIN_DFLASH_NO_BLOCK_DROP
+        # does not change this: it keeps the drop's geometry (scheduler prefill
+        # splits, Mamba checkpoint positions, draft-group flags, worker
+        # checkpoint builder) and only the GPU prefix-cache lookup stops popping
+        # the trailing unit (KVCacheManager(keep_eagle_tail_unit=...)). Turning
+        # this predicate off would move every cold prompt's tail checkpoint split
+        # one hash unit and so change greedy tokens with no cache hit.
         return self.use_eagle() and not self.disable_eagle_block_drop
+
+    def dflash_no_block_drop(self) -> bool:
+        """MERLIN_DFLASH_NO_BLOCK_DROP=1 on a plain DFlash lane (not XPress).
+
+        Its context KV at a position comes from the target hidden state there
+        (precompute_and_store_context_kv), not from the next token, so the
+        lookup may keep the trailing hash unit (upstream #54163). With the drop,
+        the draft group alone proves one unit less than the Mamba state it is
+        paired with, and a Qwen4 sibling sharing a long prefix hits 0 tokens.
+        """
+        if self.method != "dflash" or self.is_xpress():
+            return False
+        # Official Qwen 4 targets only: its
+        # token and acceptance checks ran there; Flash-Next (qwen4_exp) and the
+        # other DFlash lanes keep the 3.0.2.4 lookup drop.
+        target = getattr(self, "target_model_config", None)
+        text = getattr(target, "hf_text_config", None)
+        model_type = str(getattr(text, "model_type", "") or "")
+        if not flashnext_family.is_official_qwen4_model_type(model_type):
+            return False
+        from vllm.merlin.envs import read_registered
+
+        return bool(read_registered("MERLIN_DFLASH_NO_BLOCK_DROP"))
 
     def draft_shares_target_positions(self) -> bool:
         """Whether the draft's max_position_embeddings is raised to the

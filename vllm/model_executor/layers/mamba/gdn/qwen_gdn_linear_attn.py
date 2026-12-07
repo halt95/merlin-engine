@@ -28,6 +28,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
+from vllm.merlin import qwen4_decode_step as _qwen4_step
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 # Importing ba_splitk registers the gdn_ba_splitk custom op.
 from vllm.model_executor.layers.mamba.gdn import ba_splitk as _ba_splitk  # noqa: F401
@@ -740,7 +741,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # layer where both would EFFECTIVELY run is refused,
         # checked inside resolve_ba_aux_stream.
         self._ba_aux_stream: torch.cuda.Stream | None = resolve_ba_aux_stream(
-            requested=bool(envs.VLLM_GDN_BA_AUX_STREAM),
+            # MERLIN_QWEN4_GDN_BA_OVERLAP (Qwen4 on)
+            requested=_qwen4_step.gdn_ba_overlap_requested(config)
+            or bool(envs.VLLM_GDN_BA_AUX_STREAM),
             is_cuda=current_platform.is_cuda(),
             use_ubatching=vllm_config.parallel_config.use_ubatching,
             use_ba_splitk=self.use_ba_splitk,

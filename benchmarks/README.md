@@ -8,6 +8,7 @@ two 2026-10-12 cards.
 
 | date | card | release |
 |---|---|---|
+| 2026-12-06 | [Merlin 3.0.2.5: re-measured lanes](2026-12-06/README.md) | Merlin 3.0.2.5 (vLLM 0.33; Qwen4-35B-A3B re-run on four and two RTX 3090, DFlash2 and MTP, plus the shipped DFlash2 defaults; Hy4 Flash quad kernel A/B for the new sparse defaults; every other lane keeps its 3.0.2.4 or earlier card) |
 | 2026-12-04 | [Merlin 3.0.2.4: re-measured lanes](2026-12-04/README.md) | Merlin 3.0.2.4 (vLLM 0.33; Qwen4-35B-A3B new, on four and two RTX 3090, single runs; Hy4 Flash quad speed changes against the previous row; every other lane keeps its 3.0.2.3 or earlier cards) |
 | 2026-11-27 | [Merlin 3.0.2.3: re-measured lanes](2026-11-27/README.md) | Merlin 3.0.2.3 (vLLM 0.33; Flash-Next and Hy4 Flash re-run, Inkling 2 Mini on one, two and four cards, the rest carried from 3.0.2.2 and 3.0.2.1) |
 | 2026-11-21 | [Merlin 3.0.2.2: re-measured lanes](2026-11-21/README.md) | Merlin 3.0.2.2 (vLLM 0.33; four lanes re-run, the rest carried from 3.0.2.1 after a spot check) |

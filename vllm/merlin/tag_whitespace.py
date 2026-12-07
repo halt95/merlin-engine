@@ -45,13 +45,15 @@ atoms (a plain character, an escape, a character class without negation) with a
 quantifier each, none of which can match whitespace; any other value is left as it is.
 Patterns whose atoms overlap keep their own ambiguity inside V'.
 
-A class pattern ``^[C]*$`` whose class holds whitespace but not ``<`` has a value that
+A class pattern ``^[C]*$`` whose class holds whitespace has a value that
 can itself start and end with whitespace, so the split between padding and value is
 also ambiguous. ``_class_space_star`` writes ``W{0,L} C* W{0,R}`` and the closing tag
 as L + R + 1 states with disjoint first characters (the longest leading padding, then
 the longest value, then the trailing padding after the first whitespace character the
-class lacks). A class with ``<``, and ``^[C]+$``, are left as xgrammar writes them (the
-plus form needs thousands of states to stay exact).
+class lacks). A class with ``<`` is written the same way (the closing tag's first
+character then also starts a value character: a one-character choice, not a run).
+``^[C]+$`` is left as xgrammar writes it (the plus form needs thousands of states to
+stay exact).
 
 A string-or-null union (exactly ``anyOf`` of string and null) is written as the string:
 xgrammar pads a union but not a plain string, whose raw text takes any whitespace
@@ -254,14 +256,16 @@ def _padding_rules(left: int, right: int) -> list[str]:
 
 
 _CLASS_STAR = re.compile(
-    r"\^(?P<atom>\[(?:[ A-Za-z0-9/_:,;@#%&=~.\-]|\\[dwtnr./_\-])+\])\*\$"
+    r"\^(?P<atom>\[(?:[ A-Za-z0-9/_:,;@#%&=~.<\-]|\\[dwtnr./_\-])+\])\*\$"
 )
 
 
 def _class_space_star(pattern: Any, left: int, right: int) -> list[str] | None:
     """Rules for ``W{0,left} C* W{0,right}`` and the closing tag, with one path per
-    prefix, when the class C holds whitespace and not ``<`` (the closing tag then
-    starts with a character no value or padding character has). None otherwise.
+    prefix, when the class C holds whitespace. None otherwise. A class with ``<``
+    shares its first character with the closing tag; that one-character choice (the tag
+    path dies at the next character that is not ``/``) is the only ambiguity left, and
+    it does not grow with the padding: the whitespace splits are what grew.
 
     With A = C minus whitespace and D = whitespace not in C, the machine takes as much
     leading whitespace as the left run allows, then value characters of C; the first D
@@ -287,7 +291,7 @@ def _class_space_star(pattern: Any, left: int, right: int) -> list[str] | None:
         return None
     chars = {chr(i) for i in range(128) if check.fullmatch(chr(i))}
     ws = set(_WHITESPACE)
-    if not chars & ws or "<" in chars:
+    if not chars & ws:
         return None
     ordinary, outside = chars - ws, ws - chars
 

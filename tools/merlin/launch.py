@@ -78,9 +78,12 @@ QWEN4_CHAT_TEMPLATE = "models/flash-next/templates/qwen4-chat.jinja"
 QWEN4_COMPAT_DIR = "tokenizer-compat"  # an official Qwen 4 checkpoint's Hugging Face tokenizer + Jinja template
 QWEN4_REASONING_EFFORT = "high"  # the Qwen 4 lanes' served default
 QWEN4_CHECKPOINTS = frozenset({"qwen4-35b-a3b"})  # flash-next.json checkpoints that are Qwen 4 (rows fn-qwen4-35b-*)
-QWEN4_MAX_TP = 2  # Qwen4-35B-A3B at tensor parallel 4 produced garbage tokens on the box (MTP on or off); TP2 and TP2 x PP2 are right
-QWEN4_TP_REFUSAL = ("Qwen4-35B-A3B with tensor parallel > 2 produces wrong output in this release; "
-                    "use TP2 with pipeline parallel")
+QWEN4_MAX_TP = 4  # TP4 needs the TP4 Marlin scale permutation fix; TP4 with EP off passed GSM8K-300 against TP2 x PP2 on 4 x RTX 3090. Above 4 is not supported.
+QWEN4_TP_REFUSAL = ("Qwen4-35B-A3B with tensor parallel > 4 has never run; "
+                    "use TP4 (expert parallelism off) or TP2 with pipeline parallel")
+QWEN4_EP_TP4_REFUSAL = ("Qwen4-35B-A3B with tensor parallel > 2 and expert parallelism on has never run; "
+                        "use a TP4 row with expert parallelism off (fn-qwen4-35b-quad-3090-tp4 and the other *-tp4 rows: "
+                        "--tp 4 or --profile, with no --enable-expert-parallel), or TP2 with pipeline parallel")
 
 
 def qwen4_tp_refusal(tp: Any) -> str | None:
@@ -123,6 +126,8 @@ FN_PREFILL_JIT_WARMUP = "MERLIN_PREFILL_JIT_WARMUP"  # prefill/serving-shape JIT
 # Host-placement / PLE-warm opt-ins, all off by default; the engine reads them (vllm/merlin/envs.py).
 FN_HOST_SWITCHES = ("MERLIN_PINNED_UVA_EXACT", "MERLIN_HOST_MEM_SUBTRACT_CMA")  # 0 or 1
 FN_PLE_WARM_THREADS = "MERLIN_PLE_WARM_THREADS"  # whole number: 0 = the base warm, N >= 1 = bounded warm done before READY
+# --ple-store disk residency, 0 or 1: MERLIN_PLE_KEEP (unset = on for the BF16 table), MERLIN_PLE_MLOCK (off).
+FN_PLE_KEEP_SWITCHES = ("MERLIN_PLE_KEEP", "MERLIN_PLE_MLOCK")
 FN_LPT_DEFAULT = "512"  # Flash-Next --long-prefill-token-threshold default; LPT=0 = off
 # Flash-Next prefill runs (vllm/merlin/prefill_runs.py), on by default; PREFILL_RUNS=0 = off. The decode share and the
 # per-step cost constants were measured on fn-quad-3090 (A/B runs, 2026-11-11); the other rows use the same values, except
@@ -135,6 +140,10 @@ FN_PREFILL_RUNS_TUNABLES = ("VLLM_MERLIN_PREFILL_RUNS_DECODE_SHARE", "VLLM_MERLI
                             FN_PREFILL_RUNS_TICK_COSTS)  # an exported value passes through, with a note
 # Static cold-expert offload: profile path + optional layer / hot-fraction overrides; vllm/merlin/cold_experts_plan.py
 FN_COLD_EXPERTS = ("MERLIN_COLD_EXPERTS", "MERLIN_COLD_EXPERTS_LAYERS", "MERLIN_COLD_EXPERTS_HOT_FRAC")
+# Expert hot-count counter (diagnostic, off unless MERLIN_EXPERT_HOT_COUNTS names an output path): passed through the
+# MERLIN_ strip verbatim so a skew-capture run boots with the counter on.
+FN_HOT_COUNTS = ("MERLIN_EXPERT_HOT_COUNTS", "MERLIN_EXPERT_HOT_MMAX", "MERLIN_EXPERT_HOT_POLL_S", "MERLIN_EXPERT_HOT_WINDOW_STEPS",
+                 "MERLIN_EXPERT_HOT_WINDOWS")
 # Cold-expert batched promotion + bounded GPU prefill staging (vllm/merlin/cold_stage.py), default OFF. On, it is
 # a deliberate MERLIN_ knob like the offload it rides on: the stage knobs, and on Flash-Next (which strips every other
 # MERLIN_ export) the adaptive-hot tunables the promotion reads, pass through.
@@ -168,6 +177,8 @@ FN_KV_HOST_TIER_FAULTS = ("MERLIN_KV_HOST_TIER_FAIL_LOADS", "MERLIN_KV_HOST_TIER
 # admission flag (kv_host_tier_policy.admission_mode) takes a mode name, default off.
 FN_KV_HOST_TIER_ADMISSION = "MERLIN_KV_HOST_TIER__ADMISSION"
 FN_KV_HOST_TIER_ADMISSION_MODES = ("0", "off", "lru", "slru")
+FN_KV_HOST_TIER_LOCK_PATH = "MERLIN_KV_HOST_TIER_LOCK_PATH"
+FN_KV_HOST_TIER_CONTAINER_OK = "MERLIN_KV_HOST_TIER_CONTAINER_OK"
 FN_KV_HOST_TIER_GATES = ("MERLIN_KV_HOST_TIER__COPY_CREDITS", "MERLIN_KV_HOST_TIER__ESCAPE_STEPS",
                          "MERLIN_KV_HOST_TIER__N_RESTORE", "MERLIN_KV_HOST_TIER__MAX_ASSEMBLING",
                          FN_KV_HOST_TIER_ADMISSION, "MERLIN_KV_HOST_TIER__COPY_CREDITS_D",
@@ -193,7 +204,10 @@ FN_KV_HOST_TIER_GATES = ("MERLIN_KV_HOST_TIER__COPY_CREDITS", "MERLIN_KV_HOST_TI
                          # Restore seat hold: 0 or 1 (unset = off).
                          "MERLIN_KV_HOST_TIER__RESTORE_SEAT_HOLD",
                          # Seconds a rank waits for the host-wide arena lock (positive whole number).
-                         "MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S")
+                         "MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S",
+                         # The host-wide lock file on storage every container shares,
+                         # and the single-container acknowledgement (0 or 1) that keeps the /tmp lock.
+                         FN_KV_HOST_TIER_LOCK_PATH, FN_KV_HOST_TIER_CONTAINER_OK)
 FN_KV_HOST_TIER_CENSUS = "MERLIN_KV_HOST_TIER_CENSUS"
 # Debug diagnosis log lines of the KV tiers (FGPC junctions, first turns, host eviction victims): passed through when 1.
 FN_KV_TIER_DIAG = "MERLIN_KV_TIER_DIAG"
@@ -332,6 +346,16 @@ RETIRED_KNOBS = {  # read by nothing; a value in the environment is a stale shel
     "VLLM_MROPE_CACHE_1X": "the 1x M-RoPE cache is automatic for images",
     "VLLM_SPEC_DRAFT_UNDER_TARGET_TOPK": "removed in Merlin 3.0.1; it was off by default and measured slower",
 }
+# MERLIN_ engine opt-outs that merlin serve / setup must not strip (the engine validates the value itself).
+FN_ENGINE_PASSTHROUGH = (
+    "MERLIN_QWEN4_HC_FUSED", "MERLIN_QWEN4_GDN_BA_OVERLAP", "MERLIN_QWEN4_MOE_ALIGN_FUSED", "MERLIN_QWEN4_QSA_SPARSE_PREFILL", "MERLIN_DFLASH_NO_BLOCK_DROP", "MERLIN_SAMPLED_VERIFY_EXACT_MASK",
+    "MERLIN_QWEN4_SUFFIX_DRAFT", "MERLIN_QWEN4_SUFFIX_WIDE", "MERLIN_QWEN4_DFLASH_ADAPTIVE_W",
+    "MERLIN_QWEN4_QSA_V_HEADROOM",  # qwen4-qsa-v-headroom
+    # q4-sm86-kernels
+    "MERLIN_QWEN4_SM86_GDN_PREFILL", "MERLIN_QWEN4_SM86_QSA_DECODE", "MERLIN_QWEN4_QSA_E4M3_FOLD", "MERLIN_QWEN4_QSA_PAD_ZERO",
+    "MERLIN_STREAMING_IDLE_EVICT", "MERLIN_STREAMING_IDLE_EVICT_S", "MERLIN_STREAMING_CLOSE_RELEASE",
+    "VLLM_MERLIN_PREFILL_BALANCE",  # c2overlap: the prefill runs' cohort balance (default on; 0 = off)
+)
 # Knobs a user's shell may carry that the Flash-Next profile sets itself (or leaves at the engine default):
 # dropped on top of MERLIN_* and FN_UNSET so a stale export cannot change a qualified profile.
 FN_RESET_EXTRA = ("VLLM_DRAFT_BOUNDED_PLAN", "VLLM_MERLIN_VISION_PEAK", "VLLM_GDN_BA_AUX_STREAM", "VLLM_E2_GUARD_TRANSPORT")
@@ -374,7 +398,7 @@ FN_KV_HOST_TIER_GATES_SWITCH = ("MERLIN_KV_HOST_TIER__VERIFY_RESTORE",
                                 "MERLIN_KV_HOST_TIER__GUARD_REQUIRED_KEYS",
                                 "MERLIN_KV_HOST_TIER__RESTORE_START_ANY_STEP",
                                 "MERLIN_KV_HOST_TIER__RESTORE_CREDITS_PER_SLOT",
-                                "MERLIN_KV_HOST_TIER__RESTORE_SEAT_HOLD")
+                                "MERLIN_KV_HOST_TIER__RESTORE_SEAT_HOLD", FN_KV_HOST_TIER_CONTAINER_OK)
 
 
 def _kv_tier_gates(environ_in: dict[str, str], env: dict[str, str]) -> None:
@@ -389,6 +413,10 @@ def _kv_tier_gates(environ_in: dict[str, str], env: dict[str, str]) -> None:
         if name == FN_KV_HOST_TIER_ADMISSION:
             if n.lower() not in FN_KV_HOST_TIER_ADMISSION_MODES:
                 raise LaunchError(f"{name} must be one of {', '.join(FN_KV_HOST_TIER_ADMISSION_MODES)} (got {n!r})", 1)
+        elif name == FN_KV_HOST_TIER_LOCK_PATH:
+            if not (n.startswith("/") and os.path.basename(n)):
+                raise LaunchError(f"{name} must be the absolute path of a lock file on storage shared by every "
+                                  f"container on the host (got {n!r})", 1)
         elif name in FN_KV_HOST_TIER_GATES_SWITCH:
             if n not in ("0", "1"):
                 raise LaunchError(f"{name} must be 0 or 1 (got {n!r})", 1)
@@ -852,6 +880,21 @@ def build(
                                 "row's default set has)")
         if model == "hy4flash":
             _row_hy4_speed_defaults(p, environ, env, ce_notes, extra)
+            # The engine refuses MERLIN_HY4_ENGRAM_EARLY with the disk
+            # store at model init (hy4_engram_early.check_supported), and every production row defaults it to 1: drop
+            # the row's default here, refuse a caller's own =1 up front.
+            if ple_store_of(environ) == "disk":
+                early = "MERLIN_HY4_ENGRAM_EARLY"
+                if (environ.get(early) or "").strip() == "1":
+                    raise LaunchError(
+                        f"{early}=1 does not work with --ple-store disk (the engine refuses it at init): "
+                        f"export {early}=0 or use --ple-store ram", 2)
+                if env.get(early) not in (None, "", "0"):
+                    ce_notes.append(
+                        f"note: {early}={env[early]} from the {p['id']} row is off under --ple-store disk "
+                        "(the engine does not support the early Engram stage with a disk table; "
+                        "about 0.35 ms/step slower)")
+                env[early] = "0"
     if model == "flash-next":
         plan = _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo)
     elif model == "27b":
@@ -1022,7 +1065,7 @@ KNOB_FOR_FLAG = {"--max-model-len": "MAXLEN", "--max-num-seqs": "SEQS", "--max-n
                  "--long-prefill-token-threshold": "LPT"}
 # vLLM's short spellings of flags the recipes set (vllm/engine/arg_utils.py).
 SHORT_FLAGS = {"-tp": "--tensor-parallel-size", "-pp": "--pipeline-parallel-size", "-dp": "--data-parallel-size",
-               "-q": "--quantization"}
+               "-q": "--quantization", "-ep": "--enable-expert-parallel"}
 
 
 def _flag_values(args: list[str]) -> dict[str, str]:
@@ -1141,6 +1184,38 @@ def swarm_tested(p: dict) -> bool:
     return bool(gate) and gate.get("status") == R.LABEL_TESTED
 
 
+def swarm_dflash2_gate(p: dict) -> dict | None:
+    """the swarm launch's own DFlash2 block of a Qwen4-35B-A3B row
+    (``serve.qwen4_dflash2.swarm``: its KV pin, a qualification ``status`` and a basis), or None."""
+    return (((p.get("serve") or {}).get("qwen4_dflash2") or {}).get("swarm")) or None
+
+
+def swarm_dflash2_ok(p: dict) -> bool:
+    """True when a qualification run covered ``--swarm`` with ``--spec dflash2`` on this row (``status`` tested). Until
+    then both stay refused together."""
+    gate = swarm_dflash2_gate(p)
+    return bool(gate) and gate.get("status") == R.LABEL_TESTED and bool(swarm_gate(p))
+
+
+def row_default_spec(p: dict) -> str:
+    """the drafter a row serves when the caller names none: its
+    ``serve.default_spec`` (``dflash2`` on the Qwen4-35B-A3B 2 x 3090 and quad 3090 rows), else ``mtp``. SPEC=mtp
+    (--spec mtp) always selects MTP; only a Qwen4-35B-A3B row can carry the field (the registry check)."""
+    return (p.get("serve") or {}).get("default_spec") or "mtp"
+
+
+def swarm_dflash2_refusal(p: dict) -> str:
+    """The refusal for --swarm with SPEC=dflash2 on a row that has not been qualified for it."""
+    gate = swarm_dflash2_gate(p)
+    if gate:
+        return (f"--swarm (SWARM=1) with SPEC=dflash2 (--spec dflash2): {p['id']} carries a DFlash2 swarm pin "
+                f"({int(gate['kv_cache_memory']):,} B) but no qualification run has covered it yet "
+                f"(serve.qwen4_dflash2.swarm status {gate['status']}). Drop --swarm (or unset SWARM), or use --spec mtp "
+                "(the default)")
+    return ("--swarm (SWARM=1) with SPEC=dflash2 (--spec dflash2): the KV RAM cache the swarm cap needs is qualified "
+            "with MTP only. Drop --swarm (or unset SWARM), or use --spec mtp (the default)")
+
+
 def swarm_gate(p: dict) -> dict | None:
     """The row's swarm cap block (``max_num_seqs``, ``min_gib_per_rank``), or None when the row has no qualified swarm cap
     (none, or a provisional one: unmeasured on its family)."""
@@ -1229,9 +1304,8 @@ def _swarm_prepare(p: dict, env: dict[str, str]) -> str | None:
     gate = swarm_gate(p)
     if not gate:
         raise LaunchError(swarm_not_qualified(p["id"]), 2)
-    if (env.get("SPEC") or "").strip() == "dflash2":
-        raise LaunchError("--swarm (SWARM=1) with SPEC=dflash2 (--spec dflash2): the KV RAM cache the swarm cap needs is qualified "
-                          "with MTP only. Drop --swarm (or unset SWARM), or use --spec mtp (the default)", 2)
+    if (env.get("SPEC") or "").strip() == "dflash2" and not swarm_dflash2_ok(p):
+        raise LaunchError(swarm_dflash2_refusal(p), 2)
     cap, need, ranks = int(gate["max_num_seqs"]), int(gate["min_gib_per_rank"]), int(p["match"]["cards"])
     raw = (env.get(FN_KV_HOST_TIER) or "").strip()
     if not raw:
@@ -1306,10 +1380,16 @@ def _shape_knobs(env: dict[str, str], seqs_row: str, maxlen_row: str, code: int,
     return seqs, maxlen
 
 
-def _seqs_capture(sizes: list[int], seqs: str, seqs_row: str, k: int) -> list[int]:
+def _seqs_capture(sizes: list[int], seqs: str, seqs_row: str, k: int, k_row: int | None = None) -> list[int]:
     """CUDA-graph capture sizes for SEQS: the row's own list at its own SEQS, else the shipped ladder for SEQS x (k + 1)
-    decode tokens (vLLM keeps an explicit list as given, so a row's list off its SEQS has dead or missing sizes)."""
-    return list(sizes) if int(seqs) == int(seqs_row) else R.capture_sizes_for(int(seqs), k)
+    decode tokens (vLLM keeps an explicit list as given, so a row's list off its SEQS has dead or missing sizes).
+    ``k_row`` is the K the row's list was sized for (None: trust it for any k). A step with a larger k (a Qwen 4
+    DFlash2 K=7 at the row's own SEQS: 8 x 8 = 64 tokens against a K=3 list topping at 32) gets the ladder for
+    SEQS x (k + 1): above the top capture size a step runs eager and the PCIe IPC all-reduce workspace, sized from
+    the capture list, falls back to NCCL."""
+    if int(seqs) == int(seqs_row) and (k_row is None or k <= k_row):
+        return list(sizes)
+    return R.capture_sizes_for(int(seqs), k)
 
 
 def _swarm_capture(p: dict, capture: list[int], notes: list[str]) -> list[int]:
@@ -1323,6 +1403,27 @@ def _swarm_capture(p: dict, capture: list[int], notes: list[str]) -> list[int]:
     notes.append(f"note: --swarm: the CUDA-graph capture list stops at {kept[-1]} (the size the {gate['max_num_seqs']}-session cap was "
                  f"qualified with); a decode batch above {kept[-1]} tokens runs eager")
     return kept
+
+
+def _q4_dflash2_seats(p: dict, q4dfl: dict | None, spec_method: str) -> dict:
+    """the profile the session cap is read from: under SPEC=dflash2 a Qwen4-35B-A3B
+    row whose DFlash2 geometry names its own ``max_num_seqs`` (the 2 x 3090 row: 10, the 10-agent coding cell) serves that
+    many sequences by default; the MTP lane, --swarm (its own cap) and an exported SEQS are unchanged. The capture list
+    follows SEQS (SEQS x (K + 1)) and the step budget 1024 + SEQS x (K + 1), as for any SEQS off the row's 8."""
+    seats = (q4dfl or {}).get("max_num_seqs") if spec_method == "dflash2" else None
+    if not seats:
+        return p
+    return {**p, "serve": {**p["serve"], "max_num_seqs": int(seats)}}
+
+
+def _q4_dflash2_chunk(q4dfl: dict | None, spec_method: str, environ_in: dict[str, str]) -> int | None:
+    """the default prefill chunk (CHUNK): under SPEC=dflash2 a Qwen4-35B-A3B row whose
+    DFlash2 geometry names its own ``chunk`` (the 2 x 3090 row: 4096, measured on that row; the quad row: 4096) prefills in that many tokens a step; the MTP lane
+    keeps the row's 1024, --swarm (its own pin, not measured at this chunk) and an exported CHUNK are unchanged. The step
+    budget follows CHUNK (CHUNK + SEQS x (K + 1) with the prefill runs, 4096 + 10 x 8 = 4176 on the 2 x 3090 row, 4096 + 8 x 8 = 4160 on the quad), and the capture list
+    (SEQS x (K + 1) = 80) stays far below it."""
+    chunk = (q4dfl or {}).get("chunk") if spec_method == "dflash2" and not swarm_requested(environ_in) else None
+    return int(chunk) if chunk else None
 
 
 def _int_knob(env: dict[str, str], name: str, assign: bool, default: str | None, code: int) -> str | None:
@@ -1369,7 +1470,8 @@ def _spec_mtp_only(env: dict[str, str], who: str) -> None:
                           "(from the exported SPEC variable: unset it for the default)", 1)
 
 
-def _q4_dflash2_k(env: dict[str, str], geo: dict, draft: str | None, ckpt_cfg: dict | None, notes: list[str]) -> int:
+def _q4_dflash2_k(env: dict[str, str], geo: dict, draft: str | None, ckpt_cfg: dict | None, notes: list[str],
+                  row_default: bool = False) -> int:
     """the draft tokens per step for a Qwen4-35B-A3B DFlash2 row: the geometry's K (block 8
     = anchor + 7) or DFLASH2_K for an A/B arm. A readable drafter config.json is checked against the target: the
     DFlash2 layout, a block that holds K + 1 positions, and tap layers inside the target's layers."""
@@ -1398,11 +1500,42 @@ def _q4_dflash2_k(env: dict[str, str], geo: dict, draft: str | None, ckpt_cfg: d
     if k != default:
         notes.append(f"note: DFLASH2_K={k} overrides the row's K={default} (an A/B arm; the drafter was trained on "
                      f"block {default + 1})")
-    state = ("opt-in; measured once on the box, see docs/merlin/qwen4.md" if geo.get("status") == "tested"
-             else "opt-in and untested on the box")
+    # The 2 x 3090 and quad rows serve it by default
+    lead = "this row's default drafter" if row_default else "opt-in"
+    state = (f"{lead}; measured once on the reference host, see docs/merlin/qwen4.md" if geo.get("status") == "tested"
+             else f"{lead} and untested")
     notes.append(f"note: SPEC=dflash2 on Qwen4-35B-A3B is {state}: {geo['draft']} at "
                  f"{geo['draft_revision'][:12]}; target KV stays {geo.get('target_kv', 'fp8_e4m3')}, the draft KV is BF16")
     return k
+
+
+# The engine's wide-mode suffix draft width (vllm/merlin/qwen4_suffix_draft.py
+# SUFFIX_MAX_DRAFT and SUFFIX_MAX_RUNNING; tests/merlin_cpu/test_qwen4_suffix_draft.py keeps the copies equal) and the
+# switches. The default mode (MERLIN_QWEN4_SUFFIX_DRAFT on, the engine default) drafts the DFlash2 K and changes no plan.
+QWEN4_SUFFIX_SWITCH = "MERLIN_QWEN4_SUFFIX_DRAFT"
+QWEN4_SUFFIX_WIDE_SWITCH = "MERLIN_QWEN4_SUFFIX_WIDE"
+QWEN4_ADAPTIVE_W_SWITCH = "MERLIN_QWEN4_DFLASH_ADAPTIVE_W"
+QWEN4_ADAPTIVE_W_MAX_CHUNK = 2048  # the adaptive verify width's extra graphs run out of memory on a 32K prompt above this chunk
+QWEN4_SUFFIX_MAX_DRAFT = 15
+QWEN4_SUFFIX_MAX_RUNNING = 2
+
+
+def _q4_suffix_k(environ_in: dict[str, str], q4dfl: dict | None, spec_method: str, k: int, notes: list[str]) -> int:
+    """the engine's draft width K of a Qwen4-35B-A3B SPEC=dflash2 plan. The default
+    hybrid (MERLIN_QWEN4_SUFFIX_DRAFT on, the engine default) drafts the DFlash2 K on suffix steps: ``k`` unchanged, so
+    the plan is the plain DFlash2 plan. Only the opt-in wide mode (MERLIN_QWEN4_SUFFIX_WIDE=1 with the hybrid not
+    switched off) raises num_speculative_tokens to 15 (a 16-wide verify), so the step budget, the CUDA-graph capture
+    list and the hybrid-state floor are sized from 15 (the plan's --speculative-config keeps the row's K; the engine
+    widens it). Any other plan returns ``k`` unchanged. The engine reads both switches strictly ("1" is on)."""
+    if (q4dfl is None or spec_method != "dflash2" or environ_in.get(QWEN4_SUFFIX_WIDE_SWITCH) != "1"
+            or environ_in.get(QWEN4_SUFFIX_SWITCH, "1") != "1"):
+        return k
+    if k >= QWEN4_SUFFIX_MAX_DRAFT:
+        return k  # the engine refuses K >= 15 with the switch on; its message names it
+    notes.append(f"note: {QWEN4_SUFFIX_WIDE_SWITCH}=1: the engine verifies {QWEN4_SUFFIX_MAX_DRAFT + 1} tokens per sequence "
+                 f"(suffix drafts at <= {QWEN4_SUFFIX_MAX_RUNNING} running requests, DFlash2 K={k} above): the step budget, "
+                 f"the capture list and the hybrid-state floor are sized for {QWEN4_SUFFIX_MAX_DRAFT + 1} rows")
+    return QWEN4_SUFFIX_MAX_DRAFT
 
 
 def dflash2_rows(reg: dict) -> list[str]:
@@ -2110,6 +2243,13 @@ _COLD_EXPERTS_STATUS = {
 }
 
 
+def _q4_drafter_fix(checkpoint: str, draft_repo: str) -> str:
+    """how to get the drafter a DFlash2-default row needs, and the opt-out."""
+    return (f"fetch {draft_repo} with `merlin pull {checkpoint} --spec dflash2` (or `./setup.sh --model {checkpoint}`) and "
+            f"set DFLASH2_MODEL to its folder, or serve the MTP head with SPEC=mtp (--spec mtp); it is never switched to MTP "
+            f"for you")
+
+
 def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     environ_in = dict(env)
     base = dict(reg["base"])
@@ -2121,6 +2261,14 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     here = f"{root}/models/flash-next"  # the vanilla release assets (scales/, topo_select.py)
     cwd = os.getcwd()
     notes: list[str] = []
+    # A row that carries serve.default_spec = dflash2 (the Qwen4-35B-A3B
+    # 2 x 3090 and quad 3090 rows) serves DFlash2 when the caller names no drafter; SPEC=mtp (--spec mtp) selects MTP.
+    # The drafter is never swapped for MTP behind the caller's back: a missing one fails below, naming the pull command.
+    spec_defaulted = False
+    if not env.get("SPEC") and p.get("checkpoint") in QWEN4_CHECKPOINTS and row_default_spec(p) == "dflash2":
+        env["SPEC"] = environ_in["SPEC"] = "dflash2"
+        spec_defaulted = True
+        notes.append(f"note: {p['id']} serves DFlash2 by default (SPEC=dflash2); SPEC=mtp (--spec mtp) selects the MTP head")
     # SPEC=dflash2 on a profile with a qualified DFlash2 geometry (serve.dflash2: PP split, chunk, KV pin) takes it as
     # its defaults; KV_BYTES / CHUNK / PP_PARTITION still override.
     # A Qwen4-35B-A3B row takes SPEC=dflash2 only from its own serve.qwen4_dflash2
@@ -2140,13 +2288,16 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
                           "Use SPEC=mtp (the default) here", 1)
     # A swarm launch (SWARM=1) of a row whose swarm cap carries its own KV pin
     # (serve.kv_tier_seqs.kv_cache_memory) takes that pin: the 24-seat step's serve-time transients on the last PP stage
-    # (QSA selection logits, sampler and MTP rows) do not fit under the 8-seat pin (Q4SWARM box run 2026-12-04: OOM in
+    # (QSA selection logits, sampler and MTP rows) do not fit under the 8-seat pin (a 24-seat run went OOM in
     # the QSA prefill selection on PP stage 1). KV_BYTES still overrides; a row without the field keeps its pin.
     swarm_pin = ((swarm_gate(p) or {}).get("kv_cache_memory")
                  if swarm_requested(environ_in) and dfl is None and q4dfl is None else None)
+    if swarm_requested(environ_in) and q4dfl is not None and swarm_dflash2_ok(p):
+        # The DFlash2 swarm step (SEQS x 8 rows, the drafter's graphs) has its own pin
+        swarm_pin = swarm_dflash2_gate(p)["kv_cache_memory"]
     kv_bytes = _knob(env, "KV_BYTES", str(swarm_pin or (dfl or q4dfl or srv)["kv_cache_memory"]), assign=False)
     if swarm_pin and not (environ_in.get("KV_BYTES") or "").strip():
-        notes.append(f"note: --swarm: KV pin {swarm_pin} B (the row's swarm pin; {srv['kv_cache_memory']} B without "
+        notes.append(f"note: --swarm: KV pin {swarm_pin} B (the row's swarm pin; {(q4dfl or srv)['kv_cache_memory']} B without "
                      "--swarm)")
     if not _digits(kv_bytes):
         raise LaunchError(f"KV_BYTES must be integer bytes (got {kv_bytes})", 2)
@@ -2181,13 +2332,26 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # dense Qwen 4 builds no MoE layer, so the row's expert parallelism is dropped (the engine refuses EP on it)
     ckpt_cfg = _read_config(ckpt)
     qwen4_kind = official_qwen4_kind(ckpt_cfg)
-    # Qwen4-35B-A3B never runs above TP2 in this release: the row's layout and a --tensor-parallel-size / -tp passed through
-    # to the engine (the last one wins, as in vLLM) are both refused
+    # Qwen4-35B-A3B runs at TP1, TP2 and TP4 (TP4 only with expert parallelism off, the qualified layout): the row's layout and a
+    # --tensor-parallel-size / -tp passed through to the engine (the last one wins, as in vLLM) are refused above TP4, and the
+    # effective layout (the row's TP and EP after the passed-through -tp / --[no-]enable-expert-parallel / -ep) with expert
+    # parallelism on above TP2 is refused (never run)
     if qwen4_kind == "moe" or p.get("checkpoint") in QWEN4_CHECKPOINTS:
-        for tp_value in (lay["tp"], _flag_values(extra).get("--tensor-parallel-size", lay["tp"])):
+        passed = _flag_values(extra)
+        eff_tp = passed.get("--tensor-parallel-size", lay["tp"])
+        for tp_value in (lay["tp"], eff_tp):
             refusal = qwen4_tp_refusal(tp_value)
             if refusal:
                 raise LaunchError(f"{p['id']}: {refusal}", 2)
+        eff_ep = bool(lay["ep"])
+        if "--enable-expert-parallel" in passed:
+            eff_ep = passed["--enable-expert-parallel"].lower() not in ("off", "false", "0", "no")
+        try:
+            eff_tp_n = int(str(eff_tp).strip())
+        except ValueError:
+            eff_tp_n = 0  # not a number: the engine's own argument check refuses it
+        if eff_ep and eff_tp_n > 2:
+            raise LaunchError(f"{p['id']}: {QWEN4_EP_TP4_REFUSAL} (effective TP{eff_tp_n} with expert parallelism on)", 2)
     no_mtp_head = False
     if qwen4_kind is not None or (ckpt_cfg is not None and is_unrecognised_qwen4(ckpt_cfg)):
         mtp_modules, why = checkpoint_mtp_modules(ckpt, ckpt_cfg)
@@ -2209,18 +2373,27 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         dflash2_model = env.get("DFLASH2_MODEL")
         if not dflash2_model:
             draft_repo = q4dfl["draft"] if q4dfl else "incoai/Qwen3.8-Flash-Next-DFlash2"
+            if spec_defaulted:
+                raise LaunchError(f"{p['id']} serves DFlash2 by default and DFLASH2_MODEL is not set: {_q4_drafter_fix(checkpoint, draft_repo)}", 1)
             raise LaunchError(f"SPEC=dflash2 needs DFLASH2_MODEL=<local dir of {draft_repo}>", 1)
         dflash2_model = _abs(dflash2_model, cwd)
     spec_k = R.MTP_K
     if q4dfl is not None and spec_method == "dflash2":
-        spec_k = _q4_dflash2_k(env, q4dfl, dflash2_model, ckpt_cfg, notes)
+        spec_k = _q4_dflash2_k(env, q4dfl, dflash2_model, ckpt_cfg, notes, row_default=row_default_spec(p) == "dflash2")
+    engine_k = _q4_suffix_k(environ_in, q4dfl, spec_method, spec_k, notes)
     warm = env.get("WARM") or str(p["warm"])
     if warm not in ("0", "1"):
         raise LaunchError(f"WARM must be 1 (default) or 0, got '{warm}'", 1)
-    chunk = _int_knob(env, "CHUNK", False, str((dfl or srv)["max_num_batched_tokens"]), 1)
+    chunk = _int_knob(env, "CHUNK", False, str(_q4_dflash2_chunk(q4dfl, spec_method, environ_in)
+                                                                 or (dfl or srv)["max_num_batched_tokens"]), 1)
+    if (q4dfl is not None and spec_method == "dflash2" and q4dfl.get("chunk") and environ_in.get(QWEN4_ADAPTIVE_W_SWITCH) == "1"
+            and chunk is not None and int(chunk) > QWEN4_ADAPTIVE_W_MAX_CHUNK):
+        raise LaunchError(f"{QWEN4_ADAPTIVE_W_SWITCH}=1 is opt-in and not supported together with the {chunk} prefill chunk "
+                          f"(CHUNK={chunk}; out of memory on 32K prompts) on {p['id']}: set CHUNK={QWEN4_ADAPTIVE_W_MAX_CHUNK} "
+                          "when enabling it", 1)
     block = _int_knob(env, "BLOCK_SIZE", False, str(base.get("block_size", 4096)), 1)
     if env.get("BLOCK_SIZE"):
-        minimum = _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else spec_k, ckpt_cfg)
+        minimum = _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else engine_k, ckpt_cfg)
         if int(block) < minimum:
             # The floor comes from hand-copied checkpoint dimensions: a note, never a refusal.
             notes.append(f"note: BLOCK_SIZE={block} is below {minimum}, the estimated hybrid-state floor for Flash-Next "
@@ -2232,9 +2405,9 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     if lpt == "0":
         lpt = None
     runs = _fn_prefill_runs(env, environ_in, extra, chunk, block,
-                            _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else spec_k, ckpt_cfg), notes,
+                            _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else engine_k, ckpt_cfg), notes,
                             lpt)
-    seqs, maxlen = _shape_knobs(env, _session_cap(p, environ_in, notes),
+    seqs, maxlen = _shape_knobs(env, _session_cap(_q4_dflash2_seats(p, q4dfl, spec_method), environ_in, notes),
                                 str(srv.get("max_model_len", base["max_model_len"])), 1, notes)  # (a 1M row)
     # topology mode (the selector itself runs in the host phase)
     auto_topo = env.get("AUTO_TOPO", "0")
@@ -2318,10 +2491,11 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     if tier_gib:
         # the tier is qualified with MTP only: with DFlash2 the host arena fills with draft-window pages and units are
         # lost to missed copies, so it pins host RAM for no restore.
-        if spec_method == "dflash2":
+        # Except the swarm launch of a Qwen 4 row a qualification run has covered
+        if spec_method == "dflash2" and not (swarm_requested(environ_in) and q4dfl is not None and swarm_dflash2_ok(p)):
             raise LaunchError(f"the KV RAM cache ({FN_KV_HOST_TIER}={tier_gib}, from merlin serve --kv-ram-cache, --swarm or an "
                               f"exported {FN_KV_HOST_TIER}) with SPEC=dflash2: the KV RAM cache is qualified with MTP only; "
-                              f"use SPEC=mtp (--spec mtp, the default) or turn the cache off (--kv-ram-cache 0, "
+                              f"use SPEC=mtp (--spec mtp{'' if spec_defaulted else ', the default'}) or turn the cache off (--kv-ram-cache 0, "
                               f"or {FN_KV_HOST_TIER}=0)", 2)
         _restore_unit_gate("flash-next", p, tier_gib)
         env[FN_KV_HOST_TIER] = str(tier_gib)
@@ -2349,6 +2523,14 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     if raw_warm:
         env[FN_PLE_WARM_THREADS] = str(_whole_knob(FN_PLE_WARM_THREADS, raw_warm, _digits(raw_warm),
                                                     "a whole number of warm threads (0 = the base warm)"))
+    # The PLE disk residency switches: 0 or 1 passes through, blank is not exported (the engine default),
+    # anything else fails before the boot.
+    for keep_switch in FN_PLE_KEEP_SWITCHES:
+        raw_switch = (environ_in.get(keep_switch) or "").strip()
+        if raw_switch not in ("", "0", "1"):
+            raise LaunchError(f"{keep_switch}={raw_switch!r}: use 1 (on) or 0 (off)", 2)
+        if raw_switch:
+            env[keep_switch] = raw_switch
     # The Qwen3 parser literal spans (default on) are a deliberate MERLIN_ knob too: 0 or 1 passes through,
     # blank is not exported (the parser default, on), anything else fails before the boot (stripped silently, a
     # user's 0 would serve on).
@@ -2396,6 +2578,11 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         notes.append(census_note)
     # Preserve scoring limits verbatim, including invalid values for the engine's positive-integer validation.
     for name in ("MERLIN_GENERATIVE_SCORING_MAX_ITEMS", "MERLIN_GENERATIVE_SCORING_MAX_TOKENS"):
+        if name in environ_in:
+            env[name] = environ_in[name]
+    # Deliberate engine opt-outs among the MERLIN_ exports stripped above: passed through verbatim when set, so the
+    # engine's own strict 0/1 check sees the value (a launcher-side drop made MERLIN_QWEN4_HC_FUSED=0 a dead opt-out).
+    for name in FN_ENGINE_PASSTHROUGH + FN_HOT_COUNTS:
         if name in environ_in:
             env[name] = environ_in[name]
     for v in FN_RESET_EXTRA:
@@ -2490,7 +2677,9 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     env["VLLM_E2_QSA_LOGITS_GRANULE_MB"] = "256"
     if env.get("COUNTERS", "0") == "1":
         env["MERLIN_TOPK_EXACT_COUNTERS_LOG"] = "30"
-        env["VLLM_QSA_KV_CLIP_COUNT"] = "300"
+        # The caller's read interval wins (the reading lags the counter by up to two intervals, so a short run
+        # sets a short one, e.g. 10); qsa.py refuses a value that is not a finite positive number of seconds.
+        env["VLLM_QSA_KV_CLIP_COUNT"] = (environ_in.get("VLLM_QSA_KV_CLIP_COUNT") or "").strip() or "300"
     # The row's own engine exports (``env``, e.g. the 4 x 20 GB rows' 64 MiB logits caps, NCCL buffer and allocator
     # settings) replace the launcher defaults above; a non-blank value in the caller's environment still wins.
     for k, v in R.row_env(p).items():
@@ -2514,7 +2703,9 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         if not no_mtp_head:
             notes.append("note: SPEC=none, no speculative decoding (identity reference only)")
     elif dflash2_model is not None:
-        files.append((f"{dflash2_model}/config.json", f"DFlash2 draft missing: {dflash2_model} (DFLASH2_MODEL)"))
+        files.append((f"{dflash2_model}/config.json", f"DFlash2 draft missing: {dflash2_model} (DFLASH2_MODEL)"
+                      + (f"; {p['id']} serves DFlash2 by default: {_q4_drafter_fix(checkpoint, q4dfl['draft'])}"
+                         if spec_defaulted and q4dfl else "")))
         spec = json.dumps({
             "method": "dflash", "model": dflash2_model, "num_speculative_tokens": spec_k,
             "draft_sample_method": "probabilistic", "kv_cache_dtype": "auto",
@@ -2522,14 +2713,21 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         notes.append(f"note: SPEC=dflash2, draft {dflash2_model} (block {spec_k + 1}, BF16 draft KV)")
     else:
         spec = f'{{"method":"mtp","num_speculative_tokens":{R.MTP_K},"draft_sample_method":"probabilistic"{draft_spec}}}'
-    capture = _seqs_capture(srv["capture_sizes"], seqs, str(srv["max_num_seqs"]), 0 if spec is None else spec_k)
+    # The row's list is the MTP K=3 ladder (registry rule); a DFlash2 K above it
+    # (Qwen 4's K=7) needs graphs up to SEQS x (K + 1) or c5-8 runs eager
+    capture = _seqs_capture(srv["capture_sizes"], seqs, str(srv["max_num_seqs"]), 0 if spec is None else spec_k, R.MTP_K)
+    if engine_k > spec_k:
+        # The 16-wide suffix verify runs at <= 2 sequences (2 x 16 = 32 tokens, inside
+        # the 8-seat list's top of 64): a list below that (SEQS < 4) gains the sizes up to it, else it is unchanged
+        capture = sorted(set(capture) | set(R.capture_sizes_for(min(int(seqs), QWEN4_SUFFIX_MAX_RUNNING), engine_k)))
     # SPEC=none keeps the MTP lane's budget (the reference boots the same step size); DFlash2 verifies K tokens too
     try:
         # the profile's DFlash2 tick costs are Flash-Next's drafter: a Qwen 4 DFlash2 row keeps the engine default
         spec_ticks = None if q4dfl is not None else R.spec_tick_costs(reg, spec_method)
     except R.ProfileError as e:
         raise LaunchError(str(e), 2) from None
-    budget = _fn_prefill_runs_env(env, environ_in, extra, runs, chunk, seqs, spec_k, notes, spec_ticks)
+    # The budget holds the engine's verify width (1024 + 8 x 16 = 1152 with the switch on)
+    budget = _fn_prefill_runs_env(env, environ_in, extra, runs, chunk, seqs, engine_k, notes, spec_ticks)
     args = [
         "--served-model-name", *names,
         "--host", env.get("HOST") or "127.0.0.1", "--port", env.get("PORT") or str(base.get("port", 8000)),

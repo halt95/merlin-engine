@@ -318,6 +318,10 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # The drafts proposed after this step
+    # come from the suffix (n-gram) lookup, not the DFlash2 drafter.
+    merlin_suffix_step: bool = False
+
     # Identity of this schedule() call (`Scheduler.current_step`). Used to
     # retrieve the matching consumption-time draft-token snapshot.
     scheduler_step: int = 0

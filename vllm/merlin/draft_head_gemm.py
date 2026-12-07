@@ -22,6 +22,7 @@ from functools import cache
 
 import torch
 
+from vllm import flashnext_family
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 
@@ -242,7 +243,7 @@ def build(draft_model, local_argmax: bool = False) -> DraftHeadGemm | None:
             f"{KNOB}=1 is not compatible with use_local_argmax_reduction "
             "(that path never computes the draft logits)."
         )
-    if type(draft_model).__name__ != "Qwen4ExpMTP":
+    if type(draft_model).__name__ != flashnext_family.CANONICAL_ARCH["mtp"]:
         raise ValueError(f"{KNOB}=1 supports the Flash-Next MTP drafter only.")
     if getattr(draft_model, "draft_vocab_ids", None) is not None:
         raise ValueError(f"{KNOB}=1 requires the full draft vocabulary.")

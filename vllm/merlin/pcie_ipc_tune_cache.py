@@ -202,6 +202,7 @@ def prepare(
     identities = gather(identity)
     mixed = is_mixed(identities)
     path = cache_path_for(base, identities)
+
     decision: PinDecision | None = None
     installed = ""
     if pin is not None:

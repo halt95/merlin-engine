@@ -1948,6 +1948,11 @@ class VllmConfig:
                 "optimization level defaults."
             )
 
+        # Widen the engine draft width and
+        # install the two-width batch schedule before the dynamic-SD checks.
+        from vllm.merlin import qwen4_suffix_draft
+
+        qwen4_suffix_draft.apply_engine_width(self)
         self._maybe_disable_dynamic_sd_for_data_parallel()
         self._maybe_disable_dynamic_sd_for_v1()
         self._maybe_override_dynamic_sd_cudagraph_mode()

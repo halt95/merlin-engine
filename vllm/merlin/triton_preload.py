@@ -610,6 +610,8 @@ def warm_hy4_indexer_kernels(runner: Any) -> int:
     participating PP/TP rank."""
     import sys
 
+    # A no-op unless MERLIN_HY4_SPARSE_PREFILL=1.
+    warm_hy4_prefill_kernels(runner)
     # Do not import a model (or evaluate its environment flags) on other lanes.
     module = sys.modules.get("vllm.models.hy_v4_flash.nvidia.compressed_indexer")
     if module is None:
@@ -861,6 +863,137 @@ def warm_hy4_prefill_attn_kernels(runner: Any) -> int:
             "Warmed Hy4 prefill-attention kernels at boot: %d signature(s).",
             len(seen),
         )
+    return len(seen)
+
+
+# (GitHub PR #21 by brandon-nuttall)
+def warm_hy4_prefill_kernels(runner: Any) -> int:
+    """With MERLIN_HY4_SPARSE_PREFILL=1 only: warm the Hy4 prefill kernels (stock
+    ``num_splits=1`` and ``sparse_mla_prefill``) on every participating rank so
+    the first prefill has no runtime JIT compile. Off, it returns 0 at once and
+    allocates nothing (no boot change)."""
+    import sys
+
+    # Only act when the Hy4 backend is actually loaded in this worker process.
+    module = sys.modules.get("vllm.merlin.hy4_backend")
+    if module is None or not getattr(module, "_SPARSE_PREFILL", False):
+        return 0
+    get_model = getattr(runner, "get_model", None)
+    model = get_model() if callable(get_model) else getattr(runner, "model", None)
+    if model is None:
+        return 0
+
+    import torch
+
+    from vllm.merlin import hy4_kernels as hk
+    from vllm.merlin.hy4_reference import window_indices
+
+    impl_cls = module.Hy4TritonSparseImpl
+    seen: set[tuple] = set()
+    failed: dict[str, BaseException] = {}
+    devices_seen: set[torch.device] = set()
+    cfg_dtype = getattr(getattr(runner, "model_config", None), "dtype", None)
+    if cfg_dtype in (torch.float16, torch.bfloat16):
+        default_q_dtype = cfg_dtype
+    else:
+        default_q_dtype = (
+            torch.float16 if torch.get_default_dtype() == torch.float16 else torch.bfloat16
+        )
+
+    for mod in model.modules():
+        impl = getattr(mod, "impl", None)
+        if impl is None or not isinstance(impl, impl_cls):
+            continue
+        sinks = getattr(impl, "sinks", None)
+        topk = getattr(impl, "topk_indices_buffer", None)
+        if sinks is not None:
+            device = sinks.device
+            heads = int(sinks.shape[0])
+            has_sink = True
+        elif topk is not None:
+            device = topk.device
+            heads = int(impl.num_heads) * int(impl.dcp_world_size)
+            has_sink = False
+        else:
+            continue
+        if device.type != "cuda":
+            continue
+        is_swa = bool(getattr(impl, "is_swa_attention", False))
+        dcp_ws = int(getattr(impl, "dcp_world_size", 1))
+        has_lengths = (not is_swa) and (dcp_ws > 1)
+        k_width = int(topk.shape[1]) if topk is not None else (512 if is_swa else 2048)
+        idx_dtype = topk.dtype if topk is not None else torch.int32
+        packed = getattr(impl, "kv_cache_dtype", "fp8_ds_mla") == "fp8_ds_mla"
+        scale = float(impl.scale)
+        use_res = bool(getattr(impl, "_use_reserved_output", False))
+        key = (
+            device, heads, packed, scale, has_sink, is_swa, has_lengths,
+            k_width, idx_dtype, default_q_dtype, use_res,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        devices_seen.add(device)
+
+        t_warm = 65
+        if use_res:
+            out_ws = hk._SPARSE_OUTPUT.get((device.type, device.index))
+            if out_ws is not None:
+                t_warm = min(t_warm, int(out_ws.rows))
+        n_rows = 64
+        kv_shape = (n_rows, 656) if packed else (n_rows, 576)
+        kv_dtype = torch.uint8 if packed else default_q_dtype
+        with torch.inference_mode():
+            kv = torch.zeros(kv_shape, dtype=kv_dtype, device=device)
+            q = torch.zeros((t_warm, heads, 576), dtype=default_q_dtype, device=device)
+            sinks_arg = (
+                torch.zeros((heads,), dtype=torch.float32, device=device)
+                if has_sink else None
+            )
+            lengths_arg = (
+                torch.full((t_warm,), k_width, dtype=torch.int32, device=device)
+                if has_lengths else None
+            )
+            if is_swa:
+                pos = torch.arange(511, 511 + t_warm, device=device)
+                logical = window_indices(pos, min(k_width, 512), k_width)
+                idx = torch.where(logical >= 0, logical % n_rows, -1).to(idx_dtype)
+                if t_warm >= 5:
+                    # Force block 1 into boundary path so _swa_boundary_rows compiles too.
+                    idx[4] = idx[0]
+            else:
+                idx = torch.zeros((t_warm, k_width), dtype=idx_dtype, device=device)
+
+            tag = "swa" if is_swa else "sparse"
+            if f"stock_{tag}" not in failed:
+                try:
+                    hk.sparse_mla(
+                        q, kv, idx, scale, sinks=sinks_arg, lengths=lengths_arg,
+                        num_splits=1, use_reserved_output=use_res,
+                    )
+                except Exception as exc:
+                    failed[f"stock_{tag}"] = exc
+            if module._SPARSE_PREFILL and f"prefill_{tag}" not in failed:
+                try:
+                    hk.sparse_mla_prefill(
+                        q, kv, idx, scale, sinks=sinks_arg, lengths=lengths_arg,
+                        use_reserved_output=use_res, is_swa=is_swa,
+                    )
+                except Exception as exc:
+                    failed[f"prefill_{tag}"] = exc
+
+    for device in devices_seen:
+        try:
+            torch.cuda.synchronize(device)
+        except Exception as exc:
+            failed.setdefault("synchronize", exc)
+    for kernel, exc in failed.items():
+        logger.warning(
+            "Hy4 prefill warm-up of %s failed (%s: %s); it compiles on first use.",
+            kernel, type(exc).__name__, exc,
+        )
+    if seen:
+        logger.info("Warmed Hy4 prefill kernels at boot: %d signature(s).", len(seen))
     return len(seen)
 
 

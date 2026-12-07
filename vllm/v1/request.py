@@ -187,6 +187,9 @@ class Request:
         # ring state possibly past the kept history; the next chunk then
         # re-admits it from a prefix-cache checkpoint (Scheduler._rewind_session).
         self.resume_needs_rewind = False
+        # Set when a streaming-input
+        # session's client ended its input: no next turn, so no grace pin.
+        self.stream_closed = False
         self.cache_salt: str | None = cache_salt
 
         # Multi-modal related

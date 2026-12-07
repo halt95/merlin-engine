@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Inkling2 draft policy; no torch imports or serving-time calibration."""
 import math
 from dataclasses import dataclass, field

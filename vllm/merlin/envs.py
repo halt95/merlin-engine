@@ -17,8 +17,6 @@ import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from vllm.merlin.inkling2_draft_policy import parse_mode
-
 if TYPE_CHECKING:
     # Runtime lookup is outside graphs. Logging adds captured diagnostic ops;
     # its on-only factor is below. Both values are frozen at construction.
@@ -144,6 +142,11 @@ if TYPE_CHECKING:
     # "0"/"1", default off. AOT: no. CAPTURE: no -- scheduler-side step
     # composition only.
     VLLM_MERLIN_PREFILL_RUNS: bool = False
+    # Prefill balance (vllm/merlin/prefill_balance.py): inside the prefill
+    # runs, on a step with no decoder, the chunk is water-filled across
+    # running prefills so a lagging prompt catches up. Strict "0"/"1", default
+    # on. AOT: no. CAPTURE: no -- scheduler-side step composition only.
+    VLLM_MERLIN_PREFILL_BALANCE: bool = True
     VLLM_MERLIN_PREFILL_RUNS_CHUNKS: int = 16
     VLLM_MERLIN_PREFILL_RUNS_CHUNK_TOKENS: int = 1024
     VLLM_MERLIN_PREFILL_RUNS_DECODE_SHARE: float = 0.30
@@ -231,6 +234,24 @@ if TYPE_CHECKING:
     # error naming the lock file; positive integer, unset = the module default
     # (kv_host_tier.ARENA_LOCK_TIMEOUT_S). Runtime-only: boot-time host wait.
     MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S: int | None = None
+    # Shared arena lock file path override (vllm/merlin/kv_host_tier.py);
+    # absolute path on storage shared across containers, unset = default
+    # /tmp/merlin-kv-host-tier.lock. Runtime-only: AOT: no. CAPTURE: no.
+    MERLIN_KV_HOST_TIER_LOCK_PATH: str | None = None
+    # Escape hatch allowing the host tier in an unconstrained container without
+    # MERLIN_KV_HOST_TIER_LOCK_PATH (single-container hosts only); strict 0/1,
+    # default off. Runtime-only: AOT: no. CAPTURE: no.
+    MERLIN_KV_HOST_TIER_CONTAINER_OK: bool = False
+    # Idle streaming-input sessions release their KV blocks after
+    # MERLIN_STREAMING_IDLE_EVICT_S seconds parked (vllm/merlin/streaming_idle.py);
+    # strict 0/1, default on. Runtime-only: AOT: no. CAPTURE: no.
+    MERLIN_STREAMING_IDLE_EVICT: bool = True
+    MERLIN_STREAMING_IDLE_EVICT_S: int = 30
+    # A streaming-input session closed by its client (end of input) takes no
+    # grace pin: its blocks go back to the pool at the close
+    # (vllm/merlin/streaming_idle.py); strict 0/1, default on. Runtime-only:
+    # AOT: no. CAPTURE: no.
+    MERLIN_STREAMING_CLOSE_RELEASE: bool = True
     # DEBUG ONLY: the tier census (unit directory, proofs, histograms and the
     # per-request "tier return" lines a test run reads); 0/unset = off. The
     # per-rank store-copy timings behind the copy-cost metric
@@ -420,6 +441,14 @@ if TYPE_CHECKING:
     # changes. Read once at import by vllm/v1/worker/gpu/model_runner.py.
     # AOT: no. CAPTURE: no. Strict "0"/"1", default off.
     VLLM_E2_PLE_EARLY_REQUEST: bool = False
+    # Stage-0 TP-rank-0 GPU worker: create the PLE D2H-done events with
+    # cudaEventBlockingSync, so the request thread sleeps in its
+    # event.synchronize() instead of spinning a core for most of the step
+    # (a 2 x RTX 3090 profile: 3.5 ms/step of spin on rank0, whose main thread
+    # is host-bound). Same request, same bytes; wake-up adds tens of us.
+    # Read in vllm/v1/ple_offload/connector.py. AOT: no. CAPTURE: no.
+    # Strict "0"/"1", default off.
+    VLLM_E2_PLE_BLOCKING_SYNC: bool = False
     # PLE / Hy4 Engram: "ram" (default) or read-only checkpoint maps ("disk").
     # Hy4 selects a different captured pull op, so disk is a derived compile
     # factor below; ram keeps the existing cache key. WARM and DISK_THREADS
@@ -471,6 +500,11 @@ if TYPE_CHECKING:
     # 0 (unset) = the base PLE warm: one reader after READY. N >= 1 = the bounded
     # reader with N threads (1 = serial), finished before READY.
     MERLIN_PLE_WARM_THREADS: int = 0
+    # --ple-store disk residency: MERLIN_PLE_KEEP unset = keep the BF16 table
+    # resident by a background sweep, 0 = off, 1 = on for any table. MERLIN_PLE_MLOCK=1
+    # locks the table instead. Page-cache placement only; runtime-only (MERLIN_IGNORED).
+    MERLIN_PLE_KEEP: bool | None = None
+    MERLIN_PLE_MLOCK: bool = False
     #
     # --- determinism toggles -----------------------------------------
     # QSA_SORT defaults to the shipped value 1 (SHIPPED_KERNEL_TOGGLE_DEFAULTS
@@ -557,6 +591,94 @@ if TYPE_CHECKING:
     # Inline JSON table (unset = native auto), and strict 0/1 route fusion.
     MERLIN_INKLING2_MARLIN_CFG: str | None = None
     MERLIN_INKLING2_FUSED_ROUTE: bool = False
+    # Qwen4 (NVIDIA) HyperConnection pre chain:
+    # SiLU -> up projection -> gate mix in one kernel, used only at token counts
+    # an on-device probe proves bit-identical to the unfused chain. Strict 0/1,
+    # default on ("0" = the unfused chain).
+    # AOT/CAPTURE: yes -- swaps the captured ops; hashed (not ignored).
+    MERLIN_QWEN4_HC_FUSED: bool = True
+    # Qwen4 GDN layers run in_proj_ba on the
+    # aux stream beside in_proj_qkvz (the VLLM_GDN_BA_AUX_STREAM path; same
+    # kernels, bit-identical). Strict 0/1, default on ("0" = serial).
+    # AOT/CAPTURE: yes -- changes the captured streams; hashed (not ignored).
+    MERLIN_QWEN4_GDN_BA_OVERLAP: bool = True
+    # Qwen4 MoE align (256 experts, <= 8
+    # tokens) in one Triton launch instead of align + count_and_sort; same
+    # expert blocks, bit-identical expert outputs. Strict 0/1, default on.
+    # AOT/CAPTURE: yes -- swaps captured ops; hashed (not ignored).
+    MERLIN_QWEN4_MOE_ALIGN_FUSED: bool = True
+    # Qwen 4 + DFlash2: at <= 2 running
+    # requests, confident self-suffix matches draft the step's K tokens from an
+    # n-gram lookup and skip the DFlash2 query pass
+    # (vllm/merlin/qwen4_suffix_draft.py). Same engine K, verify width and
+    # graphs as plain DFlash2. Strict 0/1, default on; =0 is
+    # plain DFlash2.
+    # AOT/CAPTURE: no -- the default changes no compiled or captured op;
+    # MERLIN_IGNORED, so on and off share the AOT cache (and its autotune).
+    MERLIN_QWEN4_SUFFIX_DRAFT: bool = True
+    # Official Qwen 4 only: each static QSA
+    # V scale of the shipped Qwen4-35B-A3B sidecar is multiplied by its own
+    # power of two (x2 / x4, measured at the 1M needle) after load, giving the
+    # E4M3 V cache finite extra headroom (up to that factor) before it
+    # saturates; dequantized values that are E4M3 normals under both the old
+    # and new scale stay bit-identical, the smallest values move into
+    # subnormals (vllm/merlin/qwen4_qsa_v_headroom.py). K, the
+    # MTP head, other sidecars and Flash-Next keep their scales. Strict 0/1,
+    # default on; 0 = the release's scales.
+    # AOT/CAPTURE: no -- fill_()ed scale buffers, read by tl.load, never a
+    # constexpr (as VLLM_QSA_KV_SCALES); MERLIN_IGNORED.
+    MERLIN_QWEN4_QSA_V_HEADROOM: bool = True
+    # Opt-in wide mode of the above: suffix
+    # steps draft 15 (a 16-wide verify), so the engine K, the step budget and
+    # the captured verify widths grow on every step. Token-changing at T=0 (the
+    # 16-row verify can change reduction order). Strict 0/1, default off.
+    # AOT/CAPTURE: yes -- widens the captured verify widths; an on-only
+    # compile factor (off keeps the switch-off key).
+    MERLIN_QWEN4_SUFFIX_WIDE: bool = False
+    # Qwen 4 + DFlash2 (suffix hybrid, default
+    # width): at 3+ running requests the scheduler picks one uniform verify
+    # width W per step from {4, 6, K+1} by lagged per-request, per-position
+    # acceptance and a step-cost model (vllm/merlin/qwen4_adaptive_w.py); 1-2
+    # running always verify the full K+1. The drafter keeps its native K.
+    # Token-changing at T=0 (narrower verify rows can change reduction order and
+    # what is accepted per step). Strict 0/1, default off.
+    # AOT/CAPTURE: no compiled op changes; the extra FULL decode graphs are
+    # added at boot (runtime-only, MERLIN_IGNORED: on and off share the AOT
+    # cache).
+    MERLIN_QWEN4_DFLASH_ADAPTIVE_W: bool = False
+    # Official Qwen 4 QSA prefill
+    # launches of >= 256 rows that also pass the kernel's eligibility checks
+    # (compress ratio, selection width, page size, group size, head dim, int32
+    # block index; grouped_supported in qsa_grouped.py) run the grouped-row
+    # sparse attention kernel, others the per-row kernel: 8
+    # adjacent rows share each selected K/V block load, exact per-row masks.
+    # Same token set per row; FP32 summation order differs (union order,
+    # split-K). Strict 0/1, default on; =0 is the per-row kernel.
+    # AOT/CAPTURE: yes -- swaps captured ops; hashed (not ignored).
+    MERLIN_QWEN4_QSA_SPARSE_PREFILL: bool = True
+    # Qwen 4 (official model types) kernel
+    # launches, vllm/merlin/qwen4_sm86_kernels.py. Strict 0/1. Default on:
+    # SM86_QSA_DECODE, QSA_PAD_ZERO. Default off: GDN_PREFILL,
+    # QSA_E4M3_FOLD (they cost 10 % prefill on RTX 3090).
+    # GDN_PREFILL: sm_86 chunked-prefill launch configs (same reduction order).
+    # SM86_QSA_DECODE: sm_86 QSA E4M3 decode table (changes reduction order).
+    # QSA_E4M3_FOLD: the E4M3 decode's x256 in the scalar scales (exact).
+    # QSA_PAD_ZERO: QSA zeroes only its padding output rows (exact).
+    # AOT/CAPTURE: yes -- each changes captured kernels; hashed (not ignored).
+    MERLIN_QWEN4_SM86_GDN_PREFILL: bool = False
+    MERLIN_QWEN4_SM86_QSA_DECODE: bool = True
+    MERLIN_QWEN4_QSA_E4M3_FOLD: bool = False
+    MERLIN_QWEN4_QSA_PAD_ZERO: bool = True
+    # Plain DFlash/DFlash2 lanes skip
+    # the EAGLE trailing prefix-cache drop (upstream #54163; the draft context KV
+    # is the target hidden state's, not the next token's). Strict 0/1, default
+    # on (official Qwen 4 targets only; see SpeculativeConfig.dflash_no_block_drop);
+    # =0 restores the drop. AOT/CAPTURE: no --
+    # scheduler/KV-manager hit lengths only.
+    MERLIN_DFLASH_NO_BLOCK_DROP: bool = True
+    # Eager MRV2 verify masking. Strict 0/1, engine default off; the Qwen4 2x and quad rows set it on
+    # in their profile env (box check: greedy identical, c8 +4.5 %, sampled c1 +1.2 %); other lanes are untested.
+    MERLIN_SAMPLED_VERIFY_EXACT_MASK: bool = False
     # NVFP4 TP1 verify routing/initialization. AOT/CAPTURE: yes; restart to change.
     MERLIN_INKLING2_VERIFY: bool = False
     # Exact-shape W8A16 tiles; default OFF.
@@ -673,6 +795,22 @@ if TYPE_CHECKING:
     # identical). Lossless (FP32 accumulation/combine), not bitwise at t == 32.
     # Strict 0/1, in MERLIN_IGNORED and added to compile factors only while on.
     MERLIN_HY4_SPARSE_SPLIT_32: bool = False
+    # (GitHub PR #21) - with
+    # MERLIN_HY4_SPARSE_DECODE=1: the decode kernel on every batch of at most
+    # its row cap (spec-verify / FULL graphs under DCP > 1 included), DCP valid
+    # counts as lengths, one-SM-wave decode splits, one-wave SWA splits on
+    # sparse_mla. Default off; not bitwise vs stock (split count). Strict 0/1,
+    # on-only compile factor.
+    MERLIN_HY4_SPARSE_DECODE_GRAPHS: bool = False
+    # (GitHub PR #21) - 1 = tiled SWA prefill
+    # and compacted single-pass Sparse prefill (hy4_kernels.sparse_mla_prefill)
+    # plus their boot warm-up. Default off; BF16-tolerance, not bitwise. Strict
+    # 0/1, on-only compile factor.
+    MERLIN_HY4_SPARSE_PREFILL: bool = False
+    # (GitHub PR #21) - 1 = the folded E4M3 decode
+    # (bitwise equal on all 256 codes) in every Hy4 Triton kernel. Default off
+    # (on in the hy4flash-quad-3090 profile); strict 0/1, on-only compile factor.
+    MERLIN_HY4_E4M3_FOLD: bool = False
     # 1 = also tune/prepare the LatentMoE latent
     # width on the FlashInfer PCIe IPC all-reduce (the early latent reduce stops
     # falling back to NCCL); unset/blank/0 = stock.
@@ -909,6 +1047,12 @@ def _e2_strict_switch(
     raise ValueError(msg)
 
 
+def _inkling2_draft_mode() -> str:
+    from vllm.merlin.inkling2_draft_policy import parse_mode
+
+    return parse_mode(os.getenv("MERLIN_INKLING2_DRAFT", "off"))
+
+
 def _hy4_pp_lookahead_mode() -> str:
     from vllm.merlin.hy4_pp_lookahead import parse_mode
 
@@ -1006,6 +1150,20 @@ def kv_host_tier_arena_lock_timeout_s() -> int | None:
     if os.environ.get("MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S") is None:
         return None
     return _e2_positive_int("MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S", 1)
+
+
+def kv_host_tier_lock_path() -> str | None:
+    """Shared arena lock file path override; None when unset. A blank or
+    non-absolute path is a boot error."""
+    raw = os.environ.get("MERLIN_KV_HOST_TIER_LOCK_PATH")
+    if raw is None:
+        return None
+    if not raw or raw.strip() != raw or not os.path.isabs(raw):
+        raise ValueError(
+            "MERLIN_KV_HOST_TIER_LOCK_PATH must be an absolute path "
+            f"(or unset), got {raw!r}"
+        )
+    return raw
 
 
 def kv_host_tier_fail_loads() -> int:
@@ -1112,10 +1270,9 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_INKLING2_KV_SCALES": lambda: os.getenv(
         "MERLIN_INKLING2_KV_SCALES", ""
     ).strip(),
+
     "MERLIN_PCIE_IPC_TUNE": _pcie_ipc_tune_mode,
-    "MERLIN_INKLING2_DRAFT": lambda: parse_mode(
-        os.getenv("MERLIN_INKLING2_DRAFT", "off")
-    ),
+    "MERLIN_INKLING2_DRAFT": _inkling2_draft_mode,
     # Per-request scoring limits; zero cannot disable either guard.
     "MERLIN_GENERATIVE_SCORING_MAX_ITEMS": lambda: _e2_positive_int(
         "MERLIN_GENERATIVE_SCORING_MAX_ITEMS", 32
@@ -1316,6 +1473,10 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "VLLM_E2_PLE_EARLY_REQUEST": lambda: _e2_strict_switch(
         "VLLM_E2_PLE_EARLY_REQUEST", default=False
     ),
+    # Stage-0 TP0: PLE D2H-done events with blocking sync (default off).
+    "VLLM_E2_PLE_BLOCKING_SYNC": lambda: _e2_strict_switch(
+        "VLLM_E2_PLE_BLOCKING_SYNC", default=False
+    ),
     # PLE and Hy4 Engram table storage. Strict ram|disk.
     "VLLM_E2_PLE_STORE": lambda: _ple_store_value(),
     "VLLM_E2_PLE_WARM": lambda: _e2_strict_switch("VLLM_E2_PLE_WARM", default=True),
@@ -1348,6 +1509,9 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
         "MERLIN_HOST_MEM_SUBTRACT_CMA", default=False
     ),
     "MERLIN_PLE_WARM_THREADS": lambda: _e2_nonneg_int("MERLIN_PLE_WARM_THREADS", 0),
+    # --ple-store disk residency: unset keep = on for the BF16 table only.
+    "MERLIN_PLE_KEEP": lambda: _e2_strict_switch("MERLIN_PLE_KEEP", none_if_unset=True),
+    "MERLIN_PLE_MLOCK": lambda: _e2_strict_switch("MERLIN_PLE_MLOCK", default=False),
     # Determinism toggle. See the declaration block above for the AOT /
     # capture classification. It is absent from ignored_factors on purpose, so
     # it is hashed into the compile cache key.
@@ -1379,6 +1543,52 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_INKLING2_MARLIN_CFG": lambda: os.getenv("MERLIN_INKLING2_MARLIN_CFG"),
     "MERLIN_INKLING2_FUSED_ROUTE": lambda: _e2_strict_switch(
         "MERLIN_INKLING2_FUSED_ROUTE", default=False
+    ),
+    "MERLIN_QWEN4_HC_FUSED": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_HC_FUSED", default=True
+    ),
+    "MERLIN_QWEN4_GDN_BA_OVERLAP": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_GDN_BA_OVERLAP", default=True
+    ),
+    "MERLIN_QWEN4_MOE_ALIGN_FUSED": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_MOE_ALIGN_FUSED", default=True
+    ),
+
+    "MERLIN_QWEN4_SUFFIX_DRAFT": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_SUFFIX_DRAFT", default=True
+    ),
+
+    "MERLIN_QWEN4_QSA_V_HEADROOM": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_QSA_V_HEADROOM", default=True
+    ),
+    "MERLIN_QWEN4_SUFFIX_WIDE": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_SUFFIX_WIDE", default=False
+    ),
+
+    "MERLIN_QWEN4_DFLASH_ADAPTIVE_W": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_DFLASH_ADAPTIVE_W", default=False
+    ),
+    "MERLIN_QWEN4_QSA_SPARSE_PREFILL": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_QSA_SPARSE_PREFILL", default=True
+    ),
+
+    "MERLIN_QWEN4_SM86_GDN_PREFILL": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_SM86_GDN_PREFILL", default=False
+    ),
+    "MERLIN_QWEN4_SM86_QSA_DECODE": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_SM86_QSA_DECODE", default=True
+    ),
+    "MERLIN_QWEN4_QSA_E4M3_FOLD": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_QSA_E4M3_FOLD", default=False
+    ),
+    "MERLIN_QWEN4_QSA_PAD_ZERO": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_QSA_PAD_ZERO", default=True
+    ),
+    "MERLIN_DFLASH_NO_BLOCK_DROP": lambda: _e2_strict_switch(
+        "MERLIN_DFLASH_NO_BLOCK_DROP", default=True
+    ),
+    "MERLIN_SAMPLED_VERIFY_EXACT_MASK": lambda: _e2_strict_switch(
+        "MERLIN_SAMPLED_VERIFY_EXACT_MASK", default=False
     ),
     "MERLIN_INKLING2_VERIFY": lambda: _e2_strict_switch(
         "MERLIN_INKLING2_VERIFY", default=False
@@ -1465,6 +1675,15 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
 
     "MERLIN_HY4_SPARSE_SPLIT_32": lambda: _e2_strict_switch(
         "MERLIN_HY4_SPARSE_SPLIT_32", default=False
+    ),
+    "MERLIN_HY4_SPARSE_DECODE_GRAPHS": lambda: _e2_strict_switch(
+        "MERLIN_HY4_SPARSE_DECODE_GRAPHS", default=False
+    ),
+    "MERLIN_HY4_SPARSE_PREFILL": lambda: _e2_strict_switch(
+        "MERLIN_HY4_SPARSE_PREFILL", default=False
+    ),
+    "MERLIN_HY4_E4M3_FOLD": lambda: _e2_strict_switch(
+        "MERLIN_HY4_E4M3_FOLD", default=False
     ),
 
     "MERLIN_LATENT_IPC": lambda: os.getenv("MERLIN_LATENT_IPC", None),
@@ -1579,6 +1798,10 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "VLLM_MERLIN_PREFILL_RUNS": lambda: _e2_strict_switch(
         "VLLM_MERLIN_PREFILL_RUNS", default=False
     ),
+    # Prefill balance, default on. Read in vllm/merlin/prefill_balance.py.
+    "VLLM_MERLIN_PREFILL_BALANCE": lambda: _e2_strict_switch(
+        "VLLM_MERLIN_PREFILL_BALANCE", default=True
+    ),
     "VLLM_MERLIN_PREFILL_RUNS_CHUNKS": lambda: _e2_positive_int(
         "VLLM_MERLIN_PREFILL_RUNS_CHUNKS", 16
     ),
@@ -1678,6 +1901,26 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     # Wait for the host-wide arena lock, seconds; None when unset. Read in
     # vllm/merlin/kv_host_tier.py (arena_lock_timeout_s).
     "MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S": kv_host_tier_arena_lock_timeout_s,
+    # Shared arena lock file path override; None when unset. Read in
+    # vllm/merlin/kv_host_tier.py (arena_lock_path).
+    "MERLIN_KV_HOST_TIER_LOCK_PATH": kv_host_tier_lock_path,
+    # Single-container escape for unconstrained containers without a shared
+    # lock path; default off. Read in vllm/merlin/kv_host_tier.py.
+    "MERLIN_KV_HOST_TIER_CONTAINER_OK": lambda: _e2_strict_switch(
+        "MERLIN_KV_HOST_TIER_CONTAINER_OK", default=False
+    ),
+    # Idle streaming-input session release (known limit 19): on by default; the
+    # idle seconds are a positive whole number.
+    "MERLIN_STREAMING_IDLE_EVICT": lambda: _e2_strict_switch(
+        "MERLIN_STREAMING_IDLE_EVICT", default=True
+    ),
+    "MERLIN_STREAMING_IDLE_EVICT_S": lambda: _e2_positive_int(
+        "MERLIN_STREAMING_IDLE_EVICT_S", 30
+    ),
+    # A closed streaming-input session takes no grace pin (known limit 19).
+    "MERLIN_STREAMING_CLOSE_RELEASE": lambda: _e2_strict_switch(
+        "MERLIN_STREAMING_CLOSE_RELEASE", default=True
+    ),
 }
 
 
@@ -1692,6 +1935,24 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_HY4_CHAIN_MOE",
     # Boot-only work on scratch tensors, outside compiled/captured forwards.
     "MERLIN_PREFILL_JIT_WARMUP",
+    # Prefix-cache hit lengths
+    # (scheduler, KV manager, eager Mamba checkpoint metadata); no compiled op.
+    "MERLIN_DFLASH_NO_BLOCK_DROP",
+    # The default mode changes no compiled or
+    # captured op (same K, verify width, graphs and sizing as plain DFlash2), so
+    # on and off share the AOT / inductor cache and its runtime autotune picks
+    # (a hashed switch would compile and autotune the default boot apart from
+    # the switch-off boot: different kernels, different T=0 tokens and speed). The wide mode is an on-only factor, below.
+    "MERLIN_QWEN4_SUFFIX_DRAFT",
+    "MERLIN_QWEN4_SUFFIX_WIDE",
+    # Multiplies the fill_()ed V scale
+    # buffers (per layer) before capture; the kernels tl.load them (as VLLM_QSA_KV_SCALES),
+    # so on and off share the AOT cache and its autotune.
+    "MERLIN_QWEN4_QSA_V_HEADROOM",
+    # Runtime-only: the scheduler picks the
+    # verify width; the extra FULL decode graphs are added at boot, no compiled
+    # op changes, so on and off share the AOT cache.
+    "MERLIN_QWEN4_DFLASH_ADAPTIVE_W",
     # Preserve the flag-off cache key; enabled
     # values are added in add_merlin_compile_factors.
     "MERLIN_HY4_ENGRAM_EPILOGUE",
@@ -1708,6 +1969,8 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # API-server admission limits; no compiled or captured operations.
     "MERLIN_GENERATIVE_SCORING_MAX_ITEMS",
     "MERLIN_GENERATIVE_SCORING_MAX_TOKENS",
+    # Eager MRV2 verify masking runs after model forward.
+    "MERLIN_SAMPLED_VERIFY_EXACT_MASK",
     # Eager prompt scoring after forward; no compiled or captured operations.
     "VLLM_MERLIN_PROMPT_LOGPROBS_CHUNK_SIZE",
     # API-server /health watchdog; no compiled or captured operations.
@@ -1776,6 +2039,9 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP",  # on-only compile factor, below
     "MERLIN_HY4_MLA_OUTPUT_BUFFER",  # on-only compile factor, below
     "MERLIN_HY4_SPARSE_SPLIT_32",  # on-only compile factor, below
+    "MERLIN_HY4_SPARSE_DECODE_GRAPHS",  # on-only compile factor, below
+    "MERLIN_HY4_SPARSE_PREFILL",  # on-only compile factor, below
+    "MERLIN_HY4_E4M3_FOLD",  # on-only compile factor, below
     # AOT: no -- eager tower path only. CAPTURE: no -- encoder graphs keep the plain
     # path.
     "VLLM_MERLIN_VISION_ROTARY_INPLACE",
@@ -1830,6 +2096,7 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # is (never above --max-num-batched-tokens); shapes stay within the
     # configured budget either way.
     "VLLM_MERLIN_PREFILL_RUNS",
+    "VLLM_MERLIN_PREFILL_BALANCE",
     "VLLM_MERLIN_PREFILL_RUNS_CHUNKS",
     "VLLM_MERLIN_PREFILL_RUNS_CHUNK_TOKENS",
     "VLLM_MERLIN_PREFILL_RUNS_DECODE_SHARE",
@@ -1896,6 +2163,15 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # Host-side wait for a lock file at worker start; no compiled or captured
     # operation depends on it.
     "MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S",
+    # Boot-time arena lock path and unconstrained-container policy; no compiled
+    # or captured operation depends on either.
+    "MERLIN_KV_HOST_TIER_LOCK_PATH",
+    "MERLIN_KV_HOST_TIER_CONTAINER_OK",
+    # Scheduler-side release of idle and closed streaming sessions; no
+    # compiled or captured operation depends on any of them.
+    "MERLIN_STREAMING_IDLE_EVICT",
+    "MERLIN_STREAMING_IDLE_EVICT_S",
+    "MERLIN_STREAMING_CLOSE_RELEASE",
     # Placement only: rewrites CUDA_VISIBLE_DEVICES for the PLE offload
     # child, and CUDA_VISIBLE_DEVICES is already ignored above.
     "VLLM_PLE_OFFLOAD_HOME_DEVICE",
@@ -1914,6 +2190,9 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # dummy forwards keep the late issue, so the compiled artifact and
     # every captured graph are the same with it on or off.
     "VLLM_E2_PLE_EARLY_REQUEST",
+    # Host-side wait mode of the PLE request thread's D2H-done events: no
+    # stream, kernel or graph changes.
+    "VLLM_E2_PLE_BLOCKING_SYNC",
     # Raw STORE is replaced by a derived disk-only factor below: Hy4 changes
     # its captured op in disk mode; unset/ram retain the release cache key.
     "VLLM_E2_PLE_STORE",
@@ -2050,6 +2329,9 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_PINNED_UVA_EXACT",
     "MERLIN_HOST_MEM_SUBTRACT_CMA",
     "MERLIN_PLE_WARM_THREADS",
+    # --ple-store disk residency: page-cache placement of the PLE table only.
+    "MERLIN_PLE_KEEP",
+    "MERLIN_PLE_MLOCK",
     # ------------------------------------------------------------------
     }
 )
@@ -2088,6 +2370,13 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
             factors[name] = True
     if MERLIN_ENV["MERLIN_HY4_SPARSE_SPLIT_32"]():
         factors["MERLIN_HY4_SPARSE_SPLIT_32"] = True
+    for name in (
+        "MERLIN_HY4_SPARSE_DECODE_GRAPHS",
+        "MERLIN_HY4_SPARSE_PREFILL",
+        "MERLIN_HY4_E4M3_FOLD",
+    ):
+        if MERLIN_ENV[name]():
+            factors[name] = True
     if MERLIN_ENV["MERLIN_HY4_BF16_GEMM"]():
         factors["MERLIN_HY4_BF16_GEMM"] = True
     # Swaps the captured DCP collectives; only when on.
@@ -2106,6 +2395,10 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
         factors["MERLIN_INKLING2_KV_SCALES"] = MERLIN_ENV["MERLIN_INKLING2_KV_SCALES"]()
     if MERLIN_ENV["VLLM_E2_PLE_STORE"]() == "disk":
         factors["VLLM_E2_PLE_STORE"] = "disk"
+    # The wide mode widens the engine K and the
+    # captured verify widths; only when on (and the hybrid is not switched off).
+    if MERLIN_ENV["MERLIN_QWEN4_SUFFIX_WIDE"]() and MERLIN_ENV["MERLIN_QWEN4_SUFFIX_DRAFT"]():
+        factors["MERLIN_QWEN4_SUFFIX_WIDE"] = True
     # Workload tile: a conservative capture factor only when on.
     if MERLIN_ENV["MERLIN_FLASHINFER_WORKLOAD_TILE"]():
         factors["MERLIN_FLASHINFER_WORKLOAD_TILE"] = True
@@ -2163,6 +2456,7 @@ MERLIN_TOOL_ONLY: frozenset[str] = frozenset({
     # The fork-line budget check's base ref, trial-merge mode and scrub escape (a developer check, not shipped).
     "MERLIN_BUDGET_BASE_IS_REF",
     "MERLIN_BUDGET_BASE_REF",
+    "MERLIN_BUDGET_REQUIRE_CHECK",
     "MERLIN_BUDGET_SCRUB",
     "MERLIN_CHECKPOINT_DIR",
     "MERLIN_EMULATE_VRAM_CLASS",

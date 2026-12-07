@@ -42,6 +42,9 @@ from vllm.merlin.flashinfer_smallq import (
 from vllm.merlin.kv_init_overhead import (
     measure_kv_init_overhead,
 )
+from vllm.merlin.qwen4_suffix_draft import (
+    decode_graph_max_reqs,
+)
 from vllm.model_executor.layers.ple_offload_layer import (
     observe_ple_copy_geometry,
 )
@@ -228,6 +231,8 @@ class CudaGraphManager:
         self.capture_stream: torch.cuda.Stream | None = None
 
         self._graphs_captured = False
+        self._warned_over_capture = False
+        self._max_candidate_tokens = 0
 
         # Profiling hooks, set only by profile_cudagraph_memory() below: cap
         # FULL-mode capture at the N largest descriptors and record each
@@ -367,7 +372,17 @@ class CudaGraphManager:
             #  (i.e. separate decode routine)
             elif separate_decode_routine and decode_mode and not self.varlen_decode:
                 for decode_query_len in decode_query_lens:
-                    rounded_num_tokens = round_up(num_tokens, decode_query_len)
+                    # A width that runs at fewer
+                    # requests stops at its own largest batch.
+                    width_max_reqs = decode_graph_max_reqs(
+                        self.vllm_config, decode_query_len, self.max_num_reqs
+                    )
+                    rounded_num_tokens = round_up(
+                        min(num_tokens, width_max_reqs * decode_query_len)
+                        if width_max_reqs < self.max_num_reqs
+                        else num_tokens,
+                        decode_query_len,
+                    )
                     rounded_num_reqs = rounded_num_tokens // decode_query_len
 
                     if (
@@ -439,6 +454,8 @@ class CudaGraphManager:
                         key = (i, num_active_loras)
                         self._candidates.setdefault(key, []).extend(matching)
                     current_range_start = num_tokens + 1
+        # The largest batch a captured graph can take
+        self._max_candidate_tokens = max((k[0] for k in self._candidates), default=0)
 
     @property
     def dp_size(self) -> int:
@@ -681,6 +698,26 @@ class CudaGraphManager:
                     num_ubatches,
                 ):
                     return desc
+        # Diagnostics only: a uniform-decode batch above the largest captured size
+        # runs eager (and the PCIe IPC all-reduce workspace, sized from the capture list, falls back to NCCL)
+        if (
+            self._graphs_captured
+            and uniform_token_count is not None
+            and num_tokens > self._max_candidate_tokens > 0
+            and not self._warned_over_capture
+        ):
+            self._warned_over_capture = True
+            logger.warning(
+                "A uniform-decode batch of %d tokens (%d requests x %d) is above the "
+                "largest captured CUDA graph size (%d): steps this large run eager "
+                "(no CUDA graph). Raise the capture list to max_num_seqs x "
+                "(num_speculative_tokens + 1) = %d. Logged once.",
+                num_tokens,
+                num_reqs,
+                uniform_token_count,
+                self._max_candidate_tokens,
+                self.max_num_reqs * uniform_token_count,
+            )
         return BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
             num_tokens=num_tokens,
@@ -764,6 +801,14 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
+
+    # FULL graphs for the narrow verify widths
+    # (target model only; no-op unless MERLIN_QWEN4_DFLASH_ADAPTIVE_W is active).
+    def _init_candidates(self) -> None:
+        super()._init_candidates()
+        from vllm.merlin import qwen4_adaptive_w
+
+        qwen4_adaptive_w.extend_decode_graphs(self)
 
     def _prepare_ple_capture(
         self, model: nn.Module, *, initialize_breakable: bool

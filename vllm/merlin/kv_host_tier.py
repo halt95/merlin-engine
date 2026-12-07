@@ -215,6 +215,7 @@ def post_init(vllm_config: "VllmConfig") -> None:
             f"({vllm_config.kv_transfer_config.kv_connector!r}, from "
             "--kv-transfer-config or --kv-offloading-size); use one or the other"
         )
+    arena_lock_path()
     check_knob_fits(gib, vllm_config.parallel_config)
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.logger import init_logger
@@ -616,10 +617,12 @@ def check_arena_fits(arena_bytes: int) -> None:
         )
 
 
-# One lock file per host (per container: each has its own /tmp and its own
-# memory bounds). Held from the arena check until the arena is allocated and
-# locked, so the next rank's check sees it as used.
+# Default lock file per host (overridden by MERLIN_KV_HOST_TIER_LOCK_PATH on
+# multi-container hosts that share host RAM). Held from the arena check until
+# the arena is allocated and locked, so the next rank's check sees it as used.
 ARENA_LOCK_PATH = "/tmp/merlin-kv-host-tier.lock"
+ARENA_LOCK_PATH_ENV = "MERLIN_KV_HOST_TIER_LOCK_PATH"
+CONTAINER_OK_ENV = "MERLIN_KV_HOST_TIER_CONTAINER_OK"
 # Seconds a rank waits for that lock before it stops with an error naming the
 # file (MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S overrides it). One rank holds
 # the lock for its own allocate + mlock only, and the ranks of a boot take it in
@@ -637,11 +640,169 @@ ARENA_LOCK_NOTE_S = 5.0
 # the lock (each time the rank opens the path again) before it gives up.
 ARENA_LOCK_REOPEN_ROUNDS = 8
 
+_CONTAINER_MARKER_FILES = ("/.dockerenv", "/run/.containerenv")
+_OCI_CGROUP_EXACT = frozenset({"docker", "containerd", "kubepods", "crio", "libpod"})
+_OCI_CGROUP_PREFIXES = (
+    "docker-",
+    "containerd-",
+    "kubepods-",
+    "kubepods.",
+    "cri-containerd-",
+    "crio-",
+    "libpod-",
+)
+_container_ok_logged = False
+
 
 def _logger() -> Any:
     from vllm.logger import init_logger
 
     return init_logger(__name__)
+
+
+def _detect_container_signal(
+    *,
+    exists: Callable[[str], bool] | None = None,
+    read: Callable[[str], str | None] = _read_text,
+) -> str | None:
+    """Return a conservative container signal string when running inside an
+    OCI/app container (Docker, Podman, containerd, CRI-O, Kubernetes), or None
+    on bare metal and LXC hosts.
+
+    Signals:
+    1. Container runtime marker files: ``/.dockerenv`` (Docker) and
+       ``/run/.containerenv`` (Podman/CRI-O).
+    2. ``/proc/self/cgroup`` path segments naming OCI/app container runtimes
+       (``docker``, ``containerd``, ``kubepods``, ``cri-containerd``, ``crio``,
+       ``libpod``). LXC cgroup paths are excluded so LXC hosts keep bare-metal
+       behaviour. ``docker.service`` (the daemon's own unit on the host, not a
+       container) does not match.
+    """
+    import os
+
+    path_exists = os.path.exists if exists is None else exists
+    for marker in _CONTAINER_MARKER_FILES:
+        if path_exists(marker):
+            return marker
+    for line in (read("/proc/self/cgroup") or "").splitlines():
+        parts = line.strip().split(":", 2)
+        if len(parts) != 3:
+            continue
+        for seg in parts[2].split("/"):
+            low = seg.lower()
+            if low in _OCI_CGROUP_EXACT or low.startswith(_OCI_CGROUP_PREFIXES):
+                return f"/proc/self/cgroup ({seg})"
+    return None
+
+
+def _mem_total_bytes(read: Callable[[str], str | None] = _read_text) -> int | None:
+    """MemTotal from /proc/meminfo in bytes, or None when it cannot be read."""
+    for line in (read("/proc/meminfo") or "").splitlines():
+        name, _, rest = line.partition(":")
+        if name == "MemTotal":
+            fields = rest.split()
+            if fields and fields[0].isdigit():
+                return int(fields[0]) * 1024
+    return None
+
+
+def _has_cgroup_memory_limit(
+    read: Callable[[str], str | None] = _read_text,
+) -> bool:
+    """True when this process is bound by a finite cgroup memory limit below
+    the host's MemTotal (cgroup v2 memory.max, cgroup v1
+    memory.limit_in_bytes, or a nested cgroup level). A limit at or above
+    MemTotal (``--memory`` larger than the host) bounds nothing, so it counts
+    as no limit."""
+    total = _mem_total_bytes(read=read)
+
+    def binding(limit: int) -> bool:
+        return total is None or limit < total
+
+    for path, is_v2 in (
+        ("/sys/fs/cgroup/memory.max", True),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", False),
+    ):
+        raw = (read(path) or "").strip()
+        if raw and raw != "max" and raw.isdigit():
+            if (is_v2 or int(raw) < (1 << 62)) and binding(int(raw)):
+                return True
+    return any(binding(lim) for lim, _, _ in _nested_cgroup_levels(read=read))
+
+
+def _is_unconstrained_container(
+    *,
+    exists: Callable[[str], bool] | None = None,
+    read: Callable[[str], str | None] = _read_text,
+) -> str | None:
+    """Return the container signal when in an OCI container with no finite
+    cgroup memory limit, else None."""
+    signal = _detect_container_signal(exists=exists, read=read)
+    if signal is None:
+        return None
+    if _has_cgroup_memory_limit(read=read):
+        return None
+    return signal
+
+
+def arena_lock_path() -> str:
+    """Resolve the arena lock file path and enforce the unconstrained-container
+    policy.
+
+    - When ``MERLIN_KV_HOST_TIER_LOCK_PATH`` is set, return it.
+    - Otherwise, if in an unconstrained container (container signal with no
+      finite cgroup memory limit):
+      - with ``MERLIN_KV_HOST_TIER_CONTAINER_OK=1``, log once and keep
+        ``ARENA_LOCK_PATH``;
+      - otherwise refuse with a ValueError naming
+        ``MERLIN_KV_HOST_TIER_LOCK_PATH``.
+    - Outside unconstrained containers (bare metal, LXC hosts, or containers
+      with a finite cgroup memory limit), return ``ARENA_LOCK_PATH``.
+    """
+    global _container_ok_logged
+    import vllm.envs as envs
+
+    override = envs.MERLIN_KV_HOST_TIER_LOCK_PATH
+    if override is not None:
+        import os
+
+        parent = os.path.dirname(override)
+        if not os.path.isdir(parent):
+            # Fail at config time, not in a worker after the weights load.
+            raise ValueError(
+                f"host-RAM KV tier: {ARENA_LOCK_PATH_ENV}={override!r} names a "
+                f"file in {parent!r}, which is not a directory here. Mount the "
+                "shared lock directory into every container on this host (or "
+                "create it) before the server starts."
+            )
+        return override
+    signal = _is_unconstrained_container()
+    if signal is not None:
+        if envs.MERLIN_KV_HOST_TIER_CONTAINER_OK:
+            if not _container_ok_logged:
+                _container_ok_logged = True
+                _logger().warning(
+                    "host-RAM KV tier: unconstrained container detected (%s, "
+                    "no cgroup memory limit) with %s unset; continuing with "
+                    "%s because %s=1 is set (safe for single-container hosts "
+                    "only).",
+                    signal,
+                    ARENA_LOCK_PATH_ENV,
+                    ARENA_LOCK_PATH,
+                    CONTAINER_OK_ENV,
+                )
+            return ARENA_LOCK_PATH
+        raise ValueError(
+            f"host-RAM KV tier ({KNOB}): running in an unconstrained "
+            f"container ({signal}, no cgroup memory limit) without "
+            f"{ARENA_LOCK_PATH_ENV}. The default lock file "
+            f"{ARENA_LOCK_PATH} is not shared across containers, so "
+            "concurrent containers could over-commit host RAM. Set "
+            f"{ARENA_LOCK_PATH_ENV} to a lock file path on storage shared "
+            "by every container on this host, set a container memory limit, "
+            f"or set {CONTAINER_OK_ENV}=1 on a single-container host."
+        )
+    return ARENA_LOCK_PATH
 
 
 def arena_lock_timeout_s() -> float:
@@ -864,6 +1025,7 @@ class arena_reservation:
         import threading
         import time
 
+        path = arena_lock_path()
         try:
             import fcntl
         except ImportError:
@@ -875,7 +1037,7 @@ class arena_reservation:
             # blocking for as long as any holder lives. The setting is read
             # before the file is opened, so a bad value leaves nothing open.
             timeout_s = arena_lock_timeout_s()
-            self._fd = _acquire_arena_lock(fcntl, ARENA_LOCK_PATH, timeout_s)
+            self._fd = _acquire_arena_lock(fcntl, path, timeout_s)
             self._held_since = time.monotonic()
         else:
             if arena_reservation._local is None:

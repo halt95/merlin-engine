@@ -682,7 +682,9 @@ def dflash2_tier_conflicts(model: str | None, env: dict[str, str], saved: dict |
     """A KV RAM cache with DFlash2 on the Flash-Next family, which merlin serve refuses: from the
     environment (SPEC=dflash2 + MERLIN_KV_HOST_TIER_GIB) or from setup's saved answers (.merlin/setup.json)."""
     out = []
-    if model == "flash-next" and (env.get("SPEC") or "").strip() == "dflash2" and kv_host_tier_gib(env) > 0:
+    # A swarm launch is decided by the launcher (refused until a qualification run covers it)
+    if (model == "flash-next" and (env.get("SPEC") or "").strip() == "dflash2" and kv_host_tier_gib(env) > 0
+            and (env.get("SWARM") or "").strip() in ("", "0")):
         out.append(f"SPEC=dflash2 with {KV_HOST_TIER_ENV}={kv_host_tier_gib(env)}: the KV RAM cache is qualified with MTP "
                    "only; merlin serve refuses the pair. Unset SPEC (MTP) or set "
                    f"{KV_HOST_TIER_ENV}=0")
@@ -692,7 +694,7 @@ def dflash2_tier_conflicts(model: str | None, env: dict[str, str], saved: dict |
     block = models.get(name) if isinstance(name, str) else None
     gib = block.get("kv_ram_cache_gib") if isinstance(block, dict) else None
     if (isinstance(block, dict) and block.get("spec") == "dflash2" and isinstance(gib, int)
-            and not isinstance(gib, bool) and gib > 0):
+            and not isinstance(gib, bool) and gib > 0 and not block.get("swarm")):
         out.append(f"saved setup answers for {name} (.merlin/setup.json) pair --spec dflash2 with --kv-ram-cache {gib}g; "
                    "merlin serve refuses the pair. Run ./setup.sh --kv-ram-cache 0 or ./setup.sh --spec mtp")
     return out
@@ -2285,9 +2287,16 @@ def render_matrix(reg: dict[str, Any]) -> str:
         shape = f"TP{lay['tp']}xPP{lay['pp']}" + ("+EP" if lay["ep"] else "")
         est = "" if not cap["estimate"] else "~"
         kv = "fp8" if srv["kv_cache_dtype"] == "fp8_e4m3" else "bf16"
+        pool = f"{est}{cap['pool_tokens']:,}"
+        d2 = srv.get("qwen4_dflash2") or {}
+        if srv.get("default_spec") == "dflash2" and d2.get("pool_tokens"):  # the row serves DFlash2 by default: name both pins
+            pool += f" (MTP; {d2['pool_tokens']:,} with the default DFlash2 pin, at boot)"
+        seqs = str(srv["max_num_seqs"])
+        if srv.get("default_spec") == "dflash2" and d2.get("max_num_seqs") not in (None, srv["max_num_seqs"]):
+            seqs = f"{d2['max_num_seqs']} (DFlash2 default; {srv['max_num_seqs']} with `--spec mtp`)"  # the DFlash2 seat default
         lines.append(
             f"| `{rid}` | {m['cards']} x {m['vram_gib']} GB | {'/'.join(m['arch'])} | {m['p2p']} | "
-            f"{shape} | {srv['max_num_seqs']} | {kv} | {est}{cap['pool_tokens']:,} | {est}{cap['fit_262k']} / {cap['fit_131k']} | "
+            f"{shape} | {seqs} | {kv} | {pool} | {est}{cap['fit_262k']} / {cap['fit_131k']} | "
             f"{R.label_text(reg, p)}{BLOCKED_TAG if R.blocked_reason(p) else ''} |"
         )
     return "\n".join(lines) + "\n"

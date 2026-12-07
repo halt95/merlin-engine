@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Dispose of sweep-only FlashInfer workspaces before normal graph capture."""
 
 import gc

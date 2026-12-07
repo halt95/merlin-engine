@@ -30,6 +30,20 @@ Why it has this shape:
   path. Warm-up is all or nothing: it reads only when the page cache can
   hold the whole table (the larger of the logical table and the spans it will read),
   otherwise it skips; there is no partial warm.
+* **Keeping the table resident.** Reclaim ignores accesses through a
+  ``MADV_RANDOM`` map (``vma_has_recency``, Linux 6.3+), so neither the serving gathers
+  nor the populate protect a page, and a one-pass read leaves the table among the
+  oldest file pages (on the inactive list, or MGLRU's second oldest generation). On a
+  host whose page cache is full of other files the table is reclaimed first. With keep
+  on (``MERLIN_PLE_KEEP``: unset = on for the BF16 table only, 0 = off, 1 = on for any
+  table) each file gets a second read-only map with normal advice; the warm populates
+  it right behind each read, and after the warm a background sweep reads one byte of
+  every table page through it every ``KEEP_SWEEP_INTERVAL_S``, so the pages are young
+  where reclaim looks. The sweep runs in torch (no GIL) and a residency warning is
+  logged when the sampled residency is under ``KEEP_RESIDENCY_WARN``. The table map's
+  populate runs on ``KEEP_POPULATE_THREADS`` threads in this mode.
+  ``MERLIN_PLE_MLOCK=1`` (opt-in) locks the table instead of sweeping it; the boot
+  refuses it when ``RLIMIT_MEMLOCK`` is below the table and CAP_IPC_LOCK is not held.
 
 Failure: a file truncated after boot raises SIGBUS and kills this process. The GPU
 worker's watchdog (``gpu_worker._start_ple_offload_watchdog``) notices at once and
@@ -101,6 +115,21 @@ WARM_THREADS_DEFAULT = 4
 WARM_THREADS_MAX = 8
 WARM_THREADS_ENV = "MERLIN_PLE_WARM_THREADS"
 TELEMETRY_INTERVAL_S = 60.0
+#: Keep the table resident: unset = on for the BF16 table, 0 = off, 1 = on.
+KEEP_ENV = "MERLIN_PLE_KEEP"
+#: Opt-in: lock the table in memory after the warm (needs RLIMIT_MEMLOCK or CAP_IPC_LOCK).
+MLOCK_ENV = "MERLIN_PLE_MLOCK"
+#: Seconds between two sweeps of the keep map (one byte read per table page).
+KEEP_SWEEP_INTERVAL_S = 20.0
+#: Pages read per torch call in a sweep (64 MiB of table); the GIL is free during the call.
+KEEP_SWEEP_CHUNK_PAGES = 16384
+#: Sampled residency under this after the warm logs a warning.
+KEEP_RESIDENCY_WARN = 0.95
+#: The keep thread logs residency and sweep time this often (seconds), and repeats a warning.
+KEEP_NOTE_INTERVAL_S = 300.0
+#: Threads that populate the table map in keep mode (the map step; 1 = serial).
+KEEP_POPULATE_THREADS = 4
+_CAP_IPC_LOCK = 14
 _MADV_POPULATE_READ = 22
 #: Not the storage: no such advice on this kernel, or no memory right now. Warm-up stops; serving goes on.
 _NOT_STORAGE_ERRNOS = (errno.EINVAL, errno.ENOSYS, errno.ENOMEM, errno.EAGAIN, errno.EINTR)
@@ -150,6 +179,66 @@ def warm_threads_from_env(environ: Mapping[str, str] | None = None) -> int:
             f"{WARM_THREADS_ENV} must be a non-negative integer (0 = off), got {raw!r}"
         )
     return int(raw)
+
+
+def _switch_from_env(name: str, environ: Mapping[str, str] | None) -> bool | None:
+    env = os.environ if environ is None else environ
+    raw = env.get(name)
+    if raw is None:
+        return None
+    if raw not in ("0", "1"):
+        raise ValueError(f'{name} must be exactly "0" or "1" (or unset), got {raw!r}')
+    return raw == "1"
+
+
+def keep_from_env(environ: Mapping[str, str] | None = None) -> bool | None:
+    """MERLIN_PLE_KEEP: None when unset (on for the BF16 table only), else the switch."""
+    return _switch_from_env(KEEP_ENV, environ)
+
+
+def mlock_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """MERLIN_PLE_MLOCK: off unless exactly "1"."""
+    return bool(_switch_from_env(MLOCK_ENV, environ))
+
+
+def resolve_keep(keep: bool | None, parts: Sequence[TablePart]) -> bool:
+    """Keep on when asked; unset, on for the BF16 table only (FP8 and INT6 fit as they are)."""
+    if keep is not None:
+        return bool(keep)
+    return any("BF16" in part.dtypes for part in parts)
+
+
+def _has_cap_ipc_lock() -> bool:
+    try:
+        with open("/proc/self/status", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("CapEff:"):
+                    return bool(int(line.split()[1], 16) >> _CAP_IPC_LOCK & 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def mlock_refusal(
+    need_bytes: int,
+    *,
+    limit: int | None = None,
+    cap_ipc_lock: bool | None = None,
+) -> str | None:
+    """Why ``mlock`` of ``need_bytes`` cannot work here, or None when it can."""
+    if cap_ipc_lock is None:
+        cap_ipc_lock = _has_cap_ipc_lock()
+    if cap_ipc_lock:
+        return None
+    if limit is None:
+        limit = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
+    if limit == resource.RLIM_INFINITY or limit >= need_bytes:
+        return None
+    return (
+        f"{MLOCK_ENV}=1 locks the {need_bytes / 2**30:.2f} GiB PLE table, but RLIMIT_MEMLOCK is "
+        f"{limit / 2**30:.2f} GiB and this process has no CAP_IPC_LOCK: raise the limit "
+        f"(ulimit -l / LimitMEMLOCK / the container's lxc.prlimit.memlock) or unset {MLOCK_ENV}"
+    )
 
 
 def resolve_warm_threads(
@@ -314,6 +403,8 @@ class PleFileTable:
         threads: int = 32,
         warm: bool = True,
         warm_threads: int | None = None,
+        keep: bool | None = None,
+        mlock: bool | None = None,
     ) -> None:
         if threads < 1:
             raise PleTableFileError(f"PLE disk threads must be at least 1, got {threads}")
@@ -370,8 +461,27 @@ class PleFileTable:
         self._warm_thread: threading.Thread | None = None
         self._rng = np.random.default_rng(0)
         self._map_bases: list[int] = []
+        # Keep: a second, normally advised map per file that reclaim does see.
+        self.mlock_requested = mlock_from_env() if mlock is None else bool(mlock)
+        wants_keep = resolve_keep(keep_from_env() if keep is None else keep, self.parts)
+        # The keep starts from a warm table: with the warm off it has nothing to hold.
+        self.keep = warm and (wants_keep or self.mlock_requested)
+        self.keep_state = "pending" if self.keep else "off"
+        self.keep_sweeps = 0
+        self.keep_sweep_s = 0.0
+        self.locked = False
+        self._keep_maps: list[mmap.mmap] = []
+        self._keep_views: list[torch.Tensor] = []
+        self._keep_bases: list[int] = []
+        self._keep_populate_ok = True
+        self._keep_stop = threading.Event()
+        self._keep_thread: threading.Thread | None = None
         try:
             self._open(f"layers.{layer_idx}.")
+            if self.keep and self.mlock_requested:
+                refusal = mlock_refusal(self._span_page_bytes())
+                if refusal is not None:
+                    raise PleTableFileError(refusal)
         except BaseException:
             self.close()
             raise
@@ -453,6 +563,15 @@ class PleFileTable:
         self._maps.append(table_map)
         table_map.madvise(mmap.MADV_RANDOM)
         self._paths.append(path)
+        if self.keep:
+            # Normal advice: reclaim counts this map's accessed bits (not the MADV_RANDOM one's).
+            keep_map = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            self._keep_maps.append(keep_map)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=".*not writable.*")
+                keep_view = torch.frombuffer(keep_map, dtype=torch.uint8)
+            self._keep_views.append(keep_view)
+            self._keep_bases.append(keep_view.data_ptr())
         self._stats.append((st.st_size, st.st_mtime_ns, st.st_ctime_ns))
         self._residency_known = self._residency_known and _mincore_is_truthful(path, st)
         lo, hi = st.st_size, 0
@@ -517,9 +636,22 @@ class PleFileTable:
     def proof_line(self) -> str:
         return (
             f"PLE store: disk ({len(self._paths)} files, {len(self._groups)} groups, mmap, "
-            f"{self.threads} threads, warm {self.warm_state}, "
+            f"{self.threads} threads, warm {self.warm_state}, keep {self._keep_word()}, "
             f"table {self.table_bytes() / 2**30:.2f} GiB)"
         )
+
+    def _keep_word(self) -> str:
+        if not self.keep:
+            return "off"
+        return "mlock" if self.mlock_requested else "sweep"
+
+    def _span_page_bytes(self) -> int:
+        """Bytes of the pages the table's spans cover (what a lock or a sweep holds)."""
+        total = 0
+        for _, lo, hi in self._spans:
+            if hi > lo:
+                total += ((hi - 1) // _PAGE - lo // _PAGE + 1) * _PAGE
+        return total
 
     # ------------------------------------------------------------------ gather
 
@@ -644,7 +776,9 @@ class PleFileTable:
 
     # --------------------------------------------------------------- telemetry
 
-    def _page_addresses(self, count: int) -> tuple[list[int], int]:
+    def _page_addresses(
+        self, count: int, rng: np.random.Generator | None = None
+    ) -> tuple[list[int], int]:
         """Random page addresses over the table's bytes, and the page count they stand for."""
         spans = []
         total = 0
@@ -654,7 +788,7 @@ class PleFileTable:
             spans.append((self._map_bases[file_index] + first * _PAGE, pages))
             total += pages
         sizes = np.array([pages for _, pages in spans], dtype=np.int64)
-        picks = self._rng.integers(0, total, count)
+        picks = (self._rng if rng is None else rng).integers(0, total, count)
         edges = np.cumsum(sizes)
         out = []
         for pick in picks.tolist():
@@ -663,7 +797,9 @@ class PleFileTable:
             out.append(spans[index][0] + (pick - before) * _PAGE)
         return out, total
 
-    def residency(self, samples: int = RESIDENCY_SAMPLES) -> float | None:
+    def residency(
+        self, samples: int = RESIDENCY_SAMPLES, rng: np.random.Generator | None = None
+    ) -> float | None:
         """Share of sampled table pages in the page cache (mincore: no IO, no faults); None when unknown.
 
         The kernel reports every page resident to a process that can neither own nor
@@ -674,7 +810,7 @@ class PleFileTable:
         libc = _libc()
         vec = ctypes.create_string_buffer(1)
         hits = 0
-        addresses, _ = self._page_addresses(samples)
+        addresses, _ = self._page_addresses(samples, rng)
         for address in addresses:
             if libc.mincore(ctypes.c_void_p(address), _PAGE, vec) != 0:
                 raise OSError(ctypes.get_errno(), "mincore failed")
@@ -744,6 +880,8 @@ class PleFileTable:
         except Exception as error:  # noqa: BLE001 - no reading, no warm-up; serving goes on
             self.warm_state = "skipped"
             self.warm_mode = "skipped"
+            if self.keep:
+                self.keep_state = "skipped"
             logger.warning("PLE store: warm-up skipped: no host memory reading (%s)", error)
             return
         if self._warm_threads == WARM_THREADS_OFF:
@@ -759,6 +897,8 @@ class PleFileTable:
         if plan.mode == "skip":
             self.warm_state = "skipped"
             self.warm_mode = "skipped"
+            if self.keep:
+                self.keep_state = "skipped"
             logger.info(
                 "PLE store: warm-up skipped: the page cache could hold %.1f GiB (%s, less the "
                 "KV RAM cache and headroom), the table is %.1f GiB; first reads are slower",
@@ -809,7 +949,10 @@ class PleFileTable:
                 return
             read_done = time.monotonic()
             logger.info("PLE store: warm-up read done in %.1f s; mapping the table", read_done - began)
-            populated = self._populate(stop, plan.spans)
+            if self.keep:
+                populated = self._populate(stop, plan.spans, threads=KEEP_POPULATE_THREADS)
+            else:  # FP8 / INT6: the call it always was
+                populated = self._populate(stop, plan.spans)
             if stop.is_set():
                 return
             residency = self.residency()
@@ -834,6 +977,8 @@ class PleFileTable:
                 pop_note,
                 res_text,
             )
+            if self.keep:
+                self._start_keep(stop)
         except OSError as error:
             if stop.is_set():
                 return
@@ -896,6 +1041,7 @@ class PleFileTable:
                             errno.EIO,
                             f"{self._paths[file_index]}: short read at {at}",
                         )
+                    self._keep_populate(file_index, at, at + got)
                     at += got
                     bytes_read += got
                     now = time.monotonic()
@@ -974,6 +1120,7 @@ class PleFileTable:
                                 )
                             at += got
                             local_read += got
+                        self._keep_populate(file_index, lo, hi)
                 except BaseException:
                     abort.set()
                     raise
@@ -1005,6 +1152,7 @@ class PleFileTable:
         self,
         stop: threading.Event,
         spans: Sequence[tuple[int, int, int]] | None = None,
+        threads: int = 1,
     ) -> bool:
         """Map the now-cached table: no IO, and no minor fault per first touch afterwards.
 
@@ -1013,6 +1161,8 @@ class PleFileTable:
         """
         active_spans = self._spans if spans is None else spans
         libc = _libc()  # ctypes releases the GIL; mmap.madvise would not
+        if threads > 1:
+            return self._populate_parallel(stop, active_spans, libc, threads)
         for file_index, lo, hi in active_spans:
             base = self._map_bases[file_index]
             start = base + lo // _PAGE * _PAGE
@@ -1029,7 +1179,186 @@ class PleFileTable:
                 start += size
         return True
 
+    def _populate_parallel(
+        self,
+        stop: threading.Event,
+        spans: Sequence[tuple[int, int, int]],
+        libc: ctypes.CDLL,
+        threads: int,
+    ) -> bool:
+        """The map step on ``threads`` threads (keep mode): same chunks, same errors."""
+        chunks: list[tuple[int, int, int]] = []
+        for file_index, lo, hi in spans:
+            base = self._map_bases[file_index]
+            start = base + lo // _PAGE * _PAGE
+            end = base + hi
+            while start < end:
+                size = min(WARM_POPULATE_BYTES, end - start)
+                chunks.append((file_index, start, size))
+                start += size
+        if not chunks:
+            return True
+        unsupported = threading.Event()
+
+        def one(chunk: tuple[int, int, int]) -> None:
+            file_index, start, size = chunk
+            if stop.is_set() or unsupported.is_set():
+                return
+            if libc.madvise(ctypes.c_void_p(start), size, _MADV_POPULATE_READ) != 0:
+                code = ctypes.get_errno()
+                if code in _NOT_STORAGE_ERRNOS:
+                    unsupported.set()
+                    return
+                raise OSError(code, f"{self._paths[file_index]}: populate failed")
+
+        workers = max(1, min(threads, len(chunks)))
+        with ThreadPoolExecutor(workers, thread_name_prefix="ple-map") as pool:
+            futures = [pool.submit(one, chunk) for chunk in chunks]
+            first_error: BaseException | None = None
+            for future in futures:
+                try:
+                    future.result()
+                except BaseException as error:  # noqa: BLE001 - re-raised below
+                    if first_error is None:
+                        first_error = error
+                        unsupported.set()  # stop the rest early
+            if first_error is not None:
+                raise first_error
+        return not (stop.is_set() or unsupported.is_set())
+
+    # -------------------------------------------------------------------- keep
+
+    def _keep_populate(self, file_index: int, lo: int, hi: int) -> None:
+        """Map just-read bytes through the keep map, so the pages are young before reclaim looks."""
+        if not self.keep or not self._keep_populate_ok or hi <= lo:
+            return
+        base = self._keep_bases[file_index]
+        start = base + lo // _PAGE * _PAGE
+        if _libc().madvise(ctypes.c_void_p(start), base + hi - start, _MADV_POPULATE_READ) != 0:
+            code = ctypes.get_errno()
+            if code in _NOT_STORAGE_ERRNOS:
+                self._keep_populate_ok = False
+                logger.warning(
+                    "PLE store: keep: populate unavailable (%s); the sweep after the warm still runs",
+                    os.strerror(code),
+                )
+                return
+            raise OSError(code, f"{self._paths[file_index]}: keep populate failed")
+
+    def _lock(self) -> bool:
+        """mlock the table's pages (MERLIN_PLE_MLOCK=1). False, with an error logged, when the kernel refuses."""
+        libc = _libc()
+        locked: list[tuple[int, int]] = []
+        for file_index, lo, hi in self._spans:
+            if hi <= lo:
+                continue
+            base = self._keep_bases[file_index]
+            start = base + lo // _PAGE * _PAGE
+            size = base + hi - start
+            if libc.mlock(ctypes.c_void_p(start), size) != 0:
+                code = ctypes.get_errno()
+                for address, length in locked:
+                    libc.munlock(ctypes.c_void_p(address), length)
+                logger.error(
+                    "PLE store: keep: mlock of the table failed (%s; RLIMIT_MEMLOCK %s); "
+                    "keeping it resident by the sweep instead",
+                    os.strerror(code),
+                    resource.getrlimit(resource.RLIMIT_MEMLOCK)[0],
+                )
+                return False
+            locked.append((start, size))
+        return True
+
+    def _start_keep(self, stop: threading.Event) -> None:
+        if self.mlock_requested:
+            self.locked = self._lock()
+        self.keep_state = "locked" if self.locked else "sweeping"
+        logger.info(
+            "PLE store: keep: %s the table (%.1f GiB of pages%s)",
+            "locked" if self.locked else "sweeping",
+            self._span_page_bytes() / 2**30,
+            "" if self.locked else f", one byte a page every {KEEP_SWEEP_INTERVAL_S:.0f} s",
+        )
+        self._keep_thread = threading.Thread(
+            target=self._keep_loop, args=(stop,), name="ple-store-keep", daemon=True
+        )
+        self._keep_thread.start()
+
+    def _stopped(self, stop: threading.Event) -> bool:
+        return stop.is_set() or self._keep_stop.is_set()
+
+    def sweep(self, stop: threading.Event | None = None) -> bool:
+        """Read one byte of every table page through the keep map (marks each page young).
+
+        Each torch call covers KEEP_SWEEP_CHUNK_PAGES pages with the GIL released. A page
+        reclaimed since the last sweep faults back in through the normal map (read-around).
+        False when stopped part way.
+        """
+        stop = stop if stop is not None else self._keep_stop
+        step = KEEP_SWEEP_CHUNK_PAGES * _PAGE
+        began = time.perf_counter()
+        for file_index, lo, hi in self._spans:
+            view = self._keep_views[file_index]
+            at = lo // _PAGE * _PAGE
+            while at < hi:
+                if self._stopped(stop):
+                    return False
+                end = min(hi, at + step)
+                view[at:end:_PAGE].max()
+                at = end
+        self.keep_sweeps += 1
+        self.keep_sweep_s = time.perf_counter() - began
+        return True
+
+    def _keep_loop(self, stop: threading.Event) -> None:
+        """Sweep (unless locked), then sample residency; warn while it is under KEEP_RESIDENCY_WARN."""
+        torch.set_num_threads(1)  # one thread: the gathers keep the cores
+        next_note = time.monotonic() + KEEP_NOTE_INTERVAL_S
+        low = False
+        rng = np.random.default_rng(1)  # not the gather thread's generator
+        try:
+            while not self._stopped(stop):
+                if self._keep_stop.wait(KEEP_SWEEP_INTERVAL_S) or stop.is_set():
+                    return
+                if not self.locked and not self.sweep(stop):
+                    return
+                residency = self.residency(rng=rng)
+                now = time.monotonic()
+                note = now >= next_note
+                if note:
+                    next_note = now + KEEP_NOTE_INTERVAL_S
+                if residency is not None and residency < KEEP_RESIDENCY_WARN:
+                    if not low or note:
+                        logger.warning(
+                            "PLE store: keep: only %.1f %% of the table is in the page cache "
+                            "(%s); decode reads the rest from disk. The host's page cache is "
+                            "short: free memory, or serve the table with --ple-store ram",
+                            100 * residency,
+                            "locked" if self.locked else f"last sweep {1e3 * self.keep_sweep_s:.0f} ms",
+                        )
+                    low = True
+                    continue
+                if low or note:
+                    logger.info(
+                        "PLE store: keep: residency %s, %s",
+                        "unknown" if residency is None else f"{100 * residency:.1f} %",
+                        "locked"
+                        if self.locked
+                        else f"{self.keep_sweeps} sweeps, last {1e3 * self.keep_sweep_s:.0f} ms",
+                    )
+                low = False
+        except Exception as error:  # noqa: BLE001 - the keep is an optimisation; serving goes on
+            # A truncated file raises SIGBUS here as in a gather: that kills the process (watchdog).
+            self.keep_state = "failed"
+            logger.warning("PLE store: keep stopped: %s", error)
+
     def close(self) -> None:
+        keep_stop = getattr(self, "_keep_stop", None)
+        if keep_stop is not None:
+            keep_stop.set()
+        keep_thread = getattr(self, "_keep_thread", None)
+        if keep_thread is not None:
+            keep_thread.join(60)
         pool = getattr(self, "_pool", None)
         if pool is not None:
             pool.shutdown(wait=True)
@@ -1042,6 +1371,13 @@ class PleFileTable:
             except BufferError:
                 pass  # a view still holds it; the process is exiting
         self._maps = []
+        self._keep_views = []
+        for keep_map in getattr(self, "_keep_maps", []):
+            try:
+                keep_map.close()  # unmapping also drops an mlock
+            except BufferError:
+                pass
+        self._keep_maps = []
         for fd in self._fds:
             os.close(fd)
         self._fds = []
@@ -1051,6 +1387,8 @@ def _libc() -> ctypes.CDLL:
     libc = ctypes.CDLL(None, use_errno=True)
     libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.munlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     return libc
 
 
@@ -1069,6 +1407,8 @@ __all__ = [
     "PleFileTable",
     "PleTableFileError",
     "TablePart",
+    "KEEP_ENV",
+    "MLOCK_ENV",
     "WARM_CHUNK_BYTES",
     "WARM_HEADROOM_BYTES",
     "WARM_THREADS_DEFAULT",
@@ -1077,7 +1417,11 @@ __all__ = [
     "WarmPlan",
     "fp8_parts",
     "int6_parts",
+    "keep_from_env",
+    "mlock_from_env",
+    "mlock_refusal",
     "plan_warm_spans",
+    "resolve_keep",
     "resolve_warm_threads",
     "split_warm_chunks",
     "warm_threads_from_env",
