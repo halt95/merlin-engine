@@ -293,6 +293,10 @@ if TYPE_CHECKING:
     VLLM_DRAFT_BOUNDED_PLAN_VERIFY: bool | None = None
     VLLM_TARGET_SEQ_LENS_ASYNC: bool = False
     VLLM_TARGET_SEQ_LENS_ASYNC_VERIFY: bool | None = None
+    # Qwen4Exp MTP residual_linear_shared projections (fc_embedding, fc_hidden):
+    # ReplicatedLinear when TP > 1 and hidden_size <= 4096 to skip 2 AllGathers
+    # per draft step. Not in MERLIN_IGNORED (changes the compiled MTP graph).
+    VLLM_QWEN4_EXP_MTP_REPLICATED_FC: bool = True
     # GDN (RecoverSSM) host metadata trims, decode steps only. Both are
     # host-side only: the staged buffers keep their addresses and receive the
     # same values, so neither AOT nor capture identity depends on them (ignored
@@ -902,6 +906,10 @@ if TYPE_CHECKING:
     # AOT: no. CAPTURE: no -- runs eagerly in ModelRunner.sample() outside
     # compiled regions and CUDA graphs. Runtime-only (MERLIN_IGNORED).
     MERLIN_HY4_TARGET_ARGMAX: bool = False
+    # Target greedy vocab-parallel argmax for Qwen4ExpForCausalLM /
+    # Qwen4ExpForConditionalGeneration (TP > 1). Strict 0/1, default on.
+    # Runtime-only (MERLIN_IGNORED).
+    MERLIN_QWEN4_EXP_TARGET_ARGMAX: bool = True
     # Boot-memory helpers, both around post-load weight processing:
     # MERLIN_REPACK_RELEASE (default on, 0 = stock) empty_caches the allocator
     # after a module's repack (vllm/merlin/repack_release.py);
@@ -1385,6 +1393,9 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "VLLM_RECOVERSSM_PP_SPLIT_RECV": lambda: _e2_strict_switch(
         "VLLM_RECOVERSSM_PP_SPLIT_RECV", default=False
     ),
+    "VLLM_QWEN4_EXP_MTP_REPLICATED_FC": lambda: _e2_strict_switch(
+        "VLLM_QWEN4_EXP_MTP_REPLICATED_FC", default=True, legacy="int"
+    ),
     # --- GDN metadata host trims (see their declaration). Default off. ---
     # VLLM_GDN_SHARED_ALIGN_INDEX=1: the align-mode state-index gather index is
     # computed once per batch and reused by every GDN group (update_block_table)
@@ -1721,6 +1732,9 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_HY4_TARGET_ARGMAX": lambda: _e2_strict_switch(
         "MERLIN_HY4_TARGET_ARGMAX", default=False
     ),
+    "MERLIN_QWEN4_EXP_TARGET_ARGMAX": lambda: _e2_strict_switch(
+        "MERLIN_QWEN4_EXP_TARGET_ARGMAX", default=True
+    ),
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP": lambda: _e2_strict_switch(
         "MERLIN_HY4_ROUTER_DOWN_OVERLAP"
     ),
@@ -2035,6 +2049,7 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # Eager post-forward sampling only,
     # outside compiled regions and CUDA graphs.
     "MERLIN_HY4_TARGET_ARGMAX",
+    "MERLIN_QWEN4_EXP_TARGET_ARGMAX",
     "MERLIN_HY4_DFLY_HEAD_BATCH",  # on-only compile factor, below
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP",  # on-only compile factor, below
     "MERLIN_HY4_MLA_OUTPUT_BUFFER",  # on-only compile factor, below
