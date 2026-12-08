@@ -521,7 +521,7 @@
   {
    "id": "fn-octo-3090-tp2pp4",
    "title": "8 x RTX 3090 24 GB, TP2xPP4+EP, max-num-seqs 32 (octo default; P2P on or off)",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -530,22 +530,29 @@
     ],
     "cards": 8,
     "vram_gib": 24,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "RTX 3090$",
+     "RTX 3090 Ti$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
     "pp": 4,
     "ep": true,
     "partition": [
+     13,
      12,
      12,
-     12,
-     12
+     11
     ]
    },
    "serve": {
     "max_num_seqs": 32,
-    "max_num_batched_tokens": 1024,
+    "max_num_batched_tokens": 2048,
     "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 12079595520,
     "prefix_cache_retention_interval": 16384,
@@ -617,64 +624,41 @@
    "cuda_visible_devices": "0,1,2,3,4,5,6,7",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware.",
+    "estimate": false,
+    "basis": "Measured 2026-12-08 on 7 x RTX 3090 + 1 x RTX 3090 Ti (225 W, P2P=on) running Merlin 3.0.2.5 (upstream 8993711, partition 13,12,12,11, chunk 2048, --kv-cache-memory 12079595520 per rank): pool 4,789,745 tokens (18.27x at 262K; 17 x 262K / 32 x 131K floor, 3 x 262K held with 0 preemptions at 26.04% peak KV, 8 MP min_free=1,137.0 MiB standalone / 1,127.0 MiB opt-in suite).",
     "pin_gib": 11.25,
-    "kv_blocks": 1280,
-    "pool_tokens": 4656696,
+    "pool_tokens": 4789745,
     "fit_262k": 17,
-    "fit_131k": 31,
+    "fit_131k": 32,
     "bytes_per_block_mib": [
      6.8,
      6.8,
      6.8,
      9
-    ],
-    "alternative_pins": [
-     {
-      "pin_gib": 11.55,
-      "kv_blocks": 1314,
-      "pool_tokens": 4780487,
-      "fit_262k": 17,
-      "fit_131k": 32
-     },
-     {
-      "pin_gib": 10.95,
-      "kv_blocks": 1245,
-      "pool_tokens": 4529265,
-      "fit_262k": 17,
-      "fit_131k": 30
-     }
     ]
    },
    "evidence": [
+    "Measured 2026-12-08 on 7 x RTX 3090 + 1 x RTX 3090 Ti (225 W, P2P=on) running Merlin 3.0.2.5 (upstream 8993711): standalone partition [13, 12, 12, 11], chunk 2048, VLLM_MERLIN_PP_DECODE_BALANCE=0, and cuBLAS draft head (VLLM_MERLIN_DRAFT_HEAD_KERNEL unset) measured 4,789,745-token pool (+133,049 tokens over [12, 12, 12, 12]), min_free=1,137.0 MiB (+244 MiB on PP3), c1 174.49 tok/s (16.93 ms/step), and c16 agg/ov 974.1 / 1,250.7 tok/s. With opt-in PR #34/#35 engine knobs (0 post-ready JIT): benchmarks/suite decode 179.5 / 193.6 on (131.8 / 129.6 off), exact262 186.8 on / 141.1 off (21.3s cold TTFT), cold prefill 9,313 / 12,592 / 12,319 tok/s, needles 23/23 at 262K + 10/10 at 131K (0 invalid), 7/7 smoke, 3 x 262K 0 preemptions (26.04% peak KV), 8 MP 1,127.0 MiB free. See models/flash-next/benchmarks/2026-12-08-sm86-untested/BENCH-CARD.md.",
     "Community: brandon-nuttall, halt95/qwen38-flash-next-3090s pull request (2026-10-03, v2.2.0 image): 7x RTX 3090 + 1x 3090 Ti, TP2xPP4, VLLM_PP_LAYER_PARTITION=12,12,12,12, --kv-cache-memory 9e9, gmu 0.93, seqs 8, MTP K=3: 8-way aggregate 268-312 tok/s (325-346 with greedy draft + local argmax).",
     "Community: Jon-Nielsen/Qwen3.8-Flash-Next-Merlin-3090-Serving-Kit v2 (HF, 2026-09-16): 8x RTX 3090 at 180 W, PCIe only, P2P blocked by BAR1 VBIOS, TP4xPP2+EP, MTP-4, BF16 KV, max_num_seqs 32: pool 1,317,519 at 262K, 131.0 tok/s single stream, ~239 tok/s 4-stream aggregate. Older stack (wtdcode vllm-backport v0.13), not this engine."
    ],
    "notes": [
     "Default octo layout and concurrency: TP2xPP4+EP with --max-num-seqs 32; the quad stays at 8.",
-    "Why PP4: the model has 2 KV heads, so TP4 duplicates them (one per rank, as at TP2); splitting by PP halves the layers per card instead. At equal pins TP2xPP4 holds 4.88M tokens against 2.87M for TP4xPP2.",
-    "Partition 12,12,12,12 is the basis of the capacity estimates and of brandon-nuttall's rig. The last stage binds (lm_head + MTP + the extra QSA layer: 9.0 against 6.8 MiB per block); 13/12/12/11 and 13/13/12/10 are candidate alternatives, and the choice stays open.",
-    "KV pin 11.25 GiB: pool 4,656,696 tokens, 17 x 262K, 31 x 131K resident. max-num-seqs stays 32 as the admission cap, so the stated fit is 31 x 131K. The 11.55 GiB sizing estimate (4,780,487 tokens, 32 x 131K) is the paper alternative: the 2.75 GiB overhead line was measured at seqs 8, and 32 seqs add larger graphs and sampler buffers (budget +0.3 to +0.6 GiB, unmeasured). 10.95 GiB gives 4,529,265 tokens / 30 x 131K. If the boot refuses the pin, lower KV_BYTES one step; if it passes with headroom, 11.55 is worth trying. KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs).",
-    "Graph capture sizes extend to 128 decode tokens (32 x (K+1)).",
-    "PP>2 path check: a TP1xPP4 run (seqs 32, MTP K=3) on four 3090s on a pre-release vLLM 0.32 build booted in 227 s with a 506,083-token pool, and the smoke and pipeline-tail checks passed. That exercised the PP>2 code path (MTP and RecoverSSM at pp=4 with 32 sequences) on the quad. It is a four-card stand-in, not an eight-card memory budget: no eight-card run exists, so this TP2xPP4 shape, its 12,12,12,12 partition and its pin are unvalidated.",
-    "Fallback if the first octo boot fails on the last stage: on the quad TP1xPP4 the stock 12,12,12,12 OOMed on stage 3, the last stage (lm_head + MTP + the extra QSA layer, the stage that binds here too), and the measured partition there is 12,13,13,10 at a 2.5e9 pin. Try a 12,13,13,10-style split (13/13/12/10 is already listed above) or a lower pin (10.95 GiB) first, and report which one booted.",
-    "GPU order: with CUDA_VISIBLE_DEVICES=0..7 the TP pairs are (0,1) (2,3) (4,5) (6,7) and the PP edges run pair to pair; list the cards so each TP pair shares the best link. models/flash-next/topo_select.py handles four GPUs only.",
-    "Host RAM: 69 GiB floor / 96 GB qualified were measured with four workers; eight workers add roughly 8 GiB (estimate from ~8 GiB across four workers and the engine).",
-    "P2P=on (default) uses the qualified 4-card settings (brandon-nuttall's report does not say whether his rig had P2P). P2P=off uses Jon-Nielsen's NCCL settings (NCCL_P2P_DISABLE=1, ring algorithm, LL128, --disable-custom-all-reduce), the only 8-card evidence without peer-to-peer (his rig ran TP4xPP2 on an older stack, so TP2xPP4 without P2P is untested on any stack).",
-    "Optional community knob, not in this profile: greedy draft + use_local_argmax_reduction gave +10-20 % 8-way aggregate and -8 to -10 % single-stream at 4K on an outside contributor's rig; it changes the draft sampling mode, so it needs its own qualification.",
-    "Deterministic draft-head kernel on (VLLM_MERLIN_DRAFT_HEAD_KERNEL=1; VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD stays unset: it is a TP2xPP2 split and the engine refuses it on any other layout): runs on stage 3 across the two 124,160-row BF16 shards. Export VLLM_MERLIN_DRAFT_HEAD_KERNEL=0 to turn it off; SPEC=dflash2 and SPEC=none drop it. Switched on from the fn-quad-3090 measurement; untested on 8-card hardware, pending an outside tester.",
-    "Restore points every 16,384 tokens (serve.prefix_cache_retention_interval, launcher word --prefix-cache-retention-interval 16384): retains one GDN/PLE checkpoint per four 4,096-token blocks, 0.00 % static pool cost (measured by FNK45 on fn-quad-3090; untested on 8-card hardware, pending an outside tester). A BLOCK_SIZE that does not divide 16,384 drops the word with a note."
+    "Why PP4: the model has 2 KV heads, so TP4 duplicates them (one per rank, as at TP2); splitting by PP halves the layers per card instead. Measured 4,789,745 tokens against 2,879,943 for TP4xPP2.",
+    "Partition 13,12,12,11 unloads the binding last stage (lm_head + MTP), increasing the KV pool from 4,656,696 to 4,789,745 tokens (17 x 262K / 32 x 131K) and PP3 min_free from 893.0 MiB to 1,127.0-1,137.0 MiB at KV pin 11.25 GiB.",
+    "Chunk 2048 improves 100K/262K cold prefill throughput to 12.6K/12.3K tok/s (~21s 262K TTFT). VLLM_MERLIN_PP_DECODE_BALANCE=0 stays off on PP4 (enabling decode balance on 4 pipeline stages regressed concurrent decode).",
+    "VLLM_MERLIN_DRAFT_HEAD_KERNEL stays unset (cuBLAS draft head outperforms the custom draft-head kernel on this layout); Pure BF16 draft head preserved.",
+    "Tested at 225 W with RTX 3090 / RTX 3090 Ti and P2P=on only (yellow testing label until kernel parity qualification runs); other GPUs or P2P modes stay untested."
    ],
-   "acceptance": "A community 8 x 3090 run on Merlin 3.x reporting pool, decode at 4K/131K/262K, needles and the smoke test. The PP>2 path check (TP1xPP4 on a four-card 3090 host) is done and is not an eight-card result.",
+   "acceptance": "Yellow testing on 7 x RTX 3090 + 1 x RTX 3090 Ti (P2P=on); kernel parity qualification and P2P=off remain pending.",
    "env": {
-    "VLLM_MERLIN_DRAFT_HEAD_KERNEL": "1"
+    "VLLM_MERLIN_PP_DECODE_BALANCE": "0"
    }
   },
   {
    "id": "fn-octo-3090-tp4pp2",
    "title": "8 x RTX 3090 24 GB, TP4xPP2+EP, max-num-seqs 20 (latency alternative; P2P on or off)",
-   "status": "untested",
+   "status": "testing",
    "rank": 2,
    "latency": true,
    "match": {
@@ -683,20 +667,27 @@
     ],
     "cards": 8,
     "vram_gib": 24,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "RTX 3090$",
+     "RTX 3090 Ti$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 4,
     "pp": 2,
     "ep": true,
     "partition": [
-     25,
-     23
+     27,
+     21
     ]
    },
    "serve": {
     "max_num_seqs": 20,
-    "max_num_batched_tokens": 1024,
+    "max_num_batched_tokens": 2048,
     "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 13088912835,
     "prefix_cache_retention_interval": 16384,
@@ -765,49 +756,32 @@
    "cuda_visible_devices": "0,1,2,3,4,5,6,7",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate from the engine's own get_kv_cache_configs evaluated on per-stage specs (v3.0.0 tree); the TP2xPP2 25/23 calibration at 4.1e9 reproduces 924,993 tokens exactly. Pin = card VRAM - binding-stage weights - 2.75 GiB overhead; the weights are derived except TP2xPP2 (measured). An ESTIMATE until a pool-only boot on the hardware.",
+    "estimate": false,
+    "basis": "Measured 2026-12-08 on 7 x RTX 3090 + 1 x RTX 3090 Ti (225 W, P2P=on) running Merlin 3.0.2.5 (upstream 8993711, partition 27,21, chunk 2048, --kv-cache-memory 13088912835 per rank): pool 2,879,943 tokens (10.99x at 262K; 10 x 262K / 19 x 131K floor, 3 x 262K held with 0 preemptions at 44.12% peak KV, 8 MP min_free=827.0 MiB standalone / 843.0 MiB opt-in suite).",
     "pin_gib": 12.19,
-    "kv_blocks": 792,
-    "pool_tokens": 2962227,
-    "fit_262k": 11,
-    "fit_131k": 20,
+    "pool_tokens": 2879943,
+    "fit_262k": 10,
+    "fit_131k": 19,
     "bytes_per_block_mib": [
      14,
      15.8
-    ],
-    "alternative_pins": [
-     {
-      "pin_gib": 11.89,
-      "kv_blocks": 773,
-      "pool_tokens": 2891073,
-      "fit_262k": 10,
-      "fit_131k": 19
-     },
-     {
-      "pin_gib": 11.59,
-      "kv_blocks": 753,
-      "pool_tokens": 2816175,
-      "fit_262k": 10,
-      "fit_131k": 19
-     }
     ]
    },
    "evidence": [
+    "Measured 2026-12-08 on 7 x RTX 3090 + 1 x RTX 3090 Ti (225 W, P2P=on) running Merlin 3.0.2.5 (upstream 8993711): standalone partition [27, 21], chunk 2048, VLLM_MERLIN_PP_DECODE_BALANCE=1, and cuBLAS draft head (VLLM_MERLIN_DRAFT_HEAD_KERNEL unset) measured 2,879,943-token pool, min_free=827.0 MiB post-8MP (+252 MiB over [25, 23] stock), c1 211.25 tok/s (14.05 ms/step), and c8 overlapped 893.4 tok/s (gap 23.58 ms). With opt-in PR #34/#35 engine knobs (0 post-ready JIT): benchmarks/suite decode 207.2 / 226.1 on (158.0 / 157.7 off), exact262 227.9 on / 190.1 off (35.1s cold TTFT), cold prefill 6,813 / 7,745 / 7,452 tok/s, needles 23/23 at 262K + 10/10 at 131K (0 invalid), 7/7 smoke, 3 x 262K 0 preemptions (44.12% peak KV), 8 MP 843.0 MiB free. See models/flash-next/benchmarks/2026-12-08-sm86-untested/BENCH-CARD.md.",
     "Community: Jon-Nielsen/Qwen3.8-Flash-Next-Merlin-3090-Serving-Kit v2 (HF, 2026-09-16): 8x RTX 3090 at 180 W, PCIe only, P2P blocked by BAR1 VBIOS, TP4xPP2+EP, MTP-4, BF16 KV, max_num_seqs 32: pool 1,317,519 at 262K, 131.0 tok/s single stream, ~239 tok/s 4-stream aggregate. Older stack (wtdcode vllm-backport v0.13), not this engine."
    ],
    "notes": [
-    "The single-stream option: one PP hop, and the stage-serial decode cost stays at two stages. Jon-Nielsen measured 131.0 tok/s on this shape against 105.6 on his 4-card TP2xPP2 (older stack, BF16 KV, P2P blocked).",
-    "The pool is smaller than the TP2xPP4 default (2.96M against 4.66M at the chosen pins) because TP4 duplicates the KV heads.",
-    "max-num-seqs 20 and capture sizes up to 80 are the latency-alternative defaults. KV pin 12.19 GiB is the estimate (pool 2,962,227, 11 x 262K, 20 x 131K); the same overhead caveat as TP2xPP4 applies: 11.89 GiB and 11.59 GiB both give 19 x 131K. KV_BYTES is a per-card pin estimate: after a pool-only boot read the logged pool and adjust in 0.25 GiB steps (lower it if the boot OOMs).",
-    "P2P=on uses the 4-card settings. P2P=off copies Jon-Nielsen's recipe: NCCL_P2P_DISABLE=1, ring algorithm, LL128, --disable-custom-all-reduce (his kit calls this the NCCL trio that makes PP work on a BAR1-blocked rig).",
-    "The TP4 all-reduce without P2P is community-validated on the older stack only; on this engine it is untested.",
-    "Deterministic draft-head kernel on (VLLM_MERLIN_DRAFT_HEAD_KERNEL=1; VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD stays unset: it is a TP2xPP2 split and the engine refuses it on any other layout): runs on stage 1 across the four 62,080-row BF16 shards. Export VLLM_MERLIN_DRAFT_HEAD_KERNEL=0 to turn it off; SPEC=dflash2 and SPEC=none drop it. Switched on from the fn-quad-3090 measurement; untested on 8-card hardware, pending an outside tester.",
-    "Restore points every 16,384 tokens (serve.prefix_cache_retention_interval, launcher word --prefix-cache-retention-interval 16384): retains one GDN/PLE checkpoint per four 4,096-token blocks, 0.00 % static pool cost (measured by FNK45 on fn-quad-3090; untested on 8-card hardware, pending an outside tester). A BLOCK_SIZE that does not divide 16,384 drops the word with a note."
+    "The single-stream option: one PP hop, and the stage-serial decode cost stays at two stages.",
+    "The pool is smaller than the TP2xPP4 default (2.88M against 4.79M at the measured pins) because TP4 duplicates the KV heads.",
+    "Partition 27,21 and chunk 2048 balance VRAM across stages on BF16 weights + MTP draft head (raising post-8MP min_free from 575.0 MiB at [25, 23] to 827.0-843.0 MiB) while serving pool 2,879,943 tokens (10 x 262K / 19 x 131K).",
+    "VLLM_MERLIN_PP_DECODE_BALANCE=1 is enabled in the row env. P2P=off mode remains untested on this engine.",
+    "VLLM_MERLIN_DRAFT_HEAD_KERNEL stays unset (cuBLAS draft head outperforms the custom draft-head kernel on this layout across c1 and c8 decode). Pure BF16 draft head preserved.",
+    "Tested at 225 W with RTX 3090 / RTX 3090 Ti and P2P=on only (yellow testing label until kernel parity qualification runs); other GPUs or P2P modes stay untested."
    ],
-   "acceptance": "A community 8 x 3090 run on Merlin 3.x (P2P on and off): pool, decode at 4K/131K/262K, needles, smoke.",
+   "acceptance": "Yellow testing on 7 x RTX 3090 + 1 x RTX 3090 Ti (P2P=on); kernel parity qualification and P2P=off remain pending.",
    "env": {
-    "VLLM_MERLIN_DRAFT_HEAD_KERNEL": "1"
+    "VLLM_MERLIN_PP_DECODE_BALANCE": "1"
    }
   },
   {
@@ -1300,7 +1274,7 @@
   {
    "id": "fn-quad-20g-sm86",
    "title": "4 x 20 GB sm_86 (RTX 3080 20GB, RTX A4500), TP2xPP2+EP, fp8 KV, 1 x 262K pin, static cold-expert offload",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -1309,7 +1283,13 @@
     ],
     "cards": 4,
     "vram_gib": 20,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "RTX 3080$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -1383,8 +1363,8 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "Estimate (untested row): KV pin 1,200,000,000 B per card (sized as 1 x 262K = 2 x 131K = 4 x 65K = 8 x 32K by token count, where the engine replay admits 1 x 262K and 1 x 131K because a 131K request needs 39 blocks with its lookahead block); the engine sized it to a 265,888-token pool (72 blocks, 1.01 x 262K) in the 20 GB emulation on 4 x RTX 3090 (2026-11-06), which served a 262K prefill and the 8 MP image. Not measured on a 20 GB card.",
+    "estimate": false,
+    "basis": "Measured 2026-12-08 on real 4 x RTX 3080 20 GB (PCIe Gen4 x16, P2P=on, 225 W) running Merlin 3.0.2.5 (upstream 8993711, KV pin 1,200,000,000 B per rank, static 5-layer cold-expert offload at hot_frac 0.55): pool 265,888 tokens (72 blocks, 1.01 x 262K, 1 x 262K / 1 x 131K, 8 MP min_free=591.0 MiB standalone / 603.0 MiB opt-in suite).",
     "pin_gib": 1.12,
     "pool_tokens": 265888,
     "fit_262k": 1,
@@ -1395,6 +1375,7 @@
     ]
    },
    "evidence": [
+    "Measured 2026-12-08 on real 4 x NVIDIA GeForce RTX 3080 20 GB (Gen4 x16, P2P=on, 225 W) running Merlin 3.0.2.5 (upstream 8993711): standalone hot_frac=0.55 + VLLM_MERLIN_PP_DECODE_BALANCE=1 measured 265,888-token pool, min_free=591.0 MiB post-8MP (floor 524 MiB), c1 125.99 tok/s (23.38 ms/step), and c8 overlapped 497.05 tok/s (+36.7% over stock 3.0.2.5 363.6 tok/s), 8/8 sanity exact + 131K needle + 8 MP image PASS. With opt-in PR #34/#35 knobs (MERLIN_COLD_STAGE=1, MERLIN_COLD_EXPERTS_ADAPTIVE=1, MERLIN_PREFILL_JIT_WARMUP=1; 0 post-ready JIT): benchmarks/suite decode 140.9 / 147.4 on (110.9 / 109.5 off), exact262 141.2 on / 118.6 off (52.9s cold TTFT), cold prefill 4,655 / 5,058 / 4,949 tok/s, needles 23/23 at 262K + 10/10 at 131K (0 invalid), 7/7 smoke, 8 MP 603.0 MiB free, and kl_ppl_gate 0.000000 KL / 0 flips > 1.0 vs stock 3.0.2.5. See models/flash-next/benchmarks/2026-12-08-sm86-untested/BENCH-CARD.md.",
     "None on a 20 GB card. Emulated (2026-11-06, the six-layer set; the five-layer set re-measured 2026-11-07, below): 4 x RTX 3090 each holding 4,096 MiB of ballast so it looks like a 20 GB card, vLLM started with --gpu-memory-utilization 0.80 on the 24 GB cards (0.80 x 24,576 MiB = 19,661 MiB, the budget the shipped 0.96 gives a 20,480 MiB card), this row's layout, KV pin and env (static cold-expert offload of layers 11, 12, 19, 20 (PP0) and 37 (PP1) at hot_frac 0.5, 64 MiB prefill-logits caps, NCCL 512 KiB buffers on 1 channel, expandable segments; long-prefill threshold 512, repack release on). Fit: no OOM / CUDA / NCCL error; minimum free 363-769 MiB per card over every phase including the boot (50 ms samples; the 8 MP image phase dipped to 443 MiB on GPU 0); engine pool 265,888 tokens.",
     "Speed (emulation, vs the same run's 24 GB stock fn-quad-3090 boot): c1 decode 7.013 ms / output token (6.468 stock, +8.4 %), c8 aggregate decode 61.87 tok/s (176.44 stock: the 1 x 262K pool holds one 262K session, eight 32K sessions share it), 262K prefill TTFT 56.23 s (38.17 stock), 8 MP image 9.29 s. MTP acceptance c1 0.557, c8 0.592.",
     "Identity: T=0 tokens + logprobs + top-k SAME as the 24 GB stock boot on four identity probes and the exact 262K row (prompt 260,989 tokens, 512 tokens out).",
@@ -1402,14 +1383,14 @@
     "Five-layer set (layers 11, 12, 19, 20, 37; 36 back on the GPU), emulated 2026-11-07 on three separate boots: fits every boot with 317-377 MiB minimum free per card including the boot (the second stage sets it, 317 MiB at KV allocation on the first boot), tokens and logprobs identical across the boots and to the six-layer set. Against the six-layer set in the same run: 262K prefill TTFT 55.0 s vs 58.5 s (-6 %), c1 decode 7.11 vs 7.20 ms / output token, c8 aggregate 61.9 vs 61.4 tok/s, ~1.5 GiB less pinned host RAM."
    ],
    "notes": [
-    "Matches RTX 3080 20GB, RTX A4500 (sm_86). The fn-quad-3090 layout (TP2xPP2+EP, partition 25/23, seqs 8, chunk 1024, the same capture sizes) with the KV pin cut to 1 x 262K; no KV variant, DFlash2 geometry or swarm cap, since none fits beside that pool on these cards.",
-    "Static cold-expert offload, on by default from the row's env: for MoE layers 11, 12, 19, 20 (PP0) and 37 (PP1) the hottest half of each rank's experts stay on the GPU and the full master moves to pinned host RAM, read through UVA (placement only: output identical). Profile tools/merlin/profiles/expert_hot/flash-next-quad-20g.json, bound to the published checkpoint's config.json (sha256 64f990cd...). MERLIN_COLD_EXPERTS=0 (or blank) turns it off (the 20 GB fit was measured with it on only); MERLIN_COLD_EXPERTS=<profile.json> replaces it.",
-    "Engine env from the row (a non-blank value in your environment overrides each): VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64 and VLLM_E2_QSA_LOGITS_GRANULE_MB=64 (the other rows use 256), NCCL_BUFFSIZE=524288, NCCL_MAX_NCHANNELS=1, PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
-    "Host RAM: the cold experts pin ~8 GiB of host memory on top of the Flash-Next floor (9.05 GiB measured with six layers, ~1.5 GiB less with five); preflight's RAM check does not count it, so keep ~9 GiB above the qualified figure. It is CUDA-pinned memory, not mlock: the emulation's locked memory stayed at 0.02 GiB (run with memlock unlimited).",
-    "ECC must be off on the RTX A4500 / RTX 4000 Ada (it takes about 6 % of the memory; the RTX 3080 20GB has none); with ECC on, preflight lowers the KV pin by the shortfall.",
-    "Bandwidth (spec sheets, not measured): RTX 3080 20GB ~760 GB/s, RTX A4500 ~640 GB/s, RTX 4000 Ada ~360 GB/s, against 936 GB/s on the RTX 3090, so decode is slower than on the 24 GB rows."
+    "Matches RTX 3080 20GB (testing, P2P=on), RTX A4500 (untested sm_86 20 GB). TP2xPP2+EP, partition 25/23, seqs 8, chunk 1024, KV pin 1,200,000,000 B (265,888-token pool = 1 x 262K / 1 x 131K).",
+    "Static cold-expert offload, on by default from the row's env: for MoE layers 11, 12, 19, 20 (PP0) and 37 (PP1) the hottest 55% (MERLIN_COLD_EXPERTS_HOT_FRAC=0.55) of each rank's experts stay on GPU while the full master sits in CUDA-pinned host RAM via UVA (placement only: kl_ppl_gate 0.000000 KL vs stock). MERLIN_COLD_EXPERTS=0 turns it off.",
+    "Row env exports VLLM_MERLIN_PP_DECODE_BALANCE=1 alongside VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64, VLLM_E2_QSA_LOGITS_GRANULE_MB=64, NCCL_BUFFSIZE=524288, NCCL_MAX_NCHANNELS=1, and PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to preserve >= 524 MiB post-8MP VRAM headroom on physical 20 GB cards.",
+    "Opt-in PR #34/#35 engine knobs (MERLIN_COLD_STAGE=1, MERLIN_COLD_EXPERTS_ADAPTIVE=1, MERLIN_PREFILL_JIT_WARMUP=1) further eliminate all 16-44 runtime JIT compiles and lift c8 overlapped decode to 578.9 tok/s and 262K prefill to 4,949 tok/s (603 MiB min_free).",
+    "Host RAM: cold experts pin ~8 GiB of CUDA-pinned host memory on top of the Flash-Next floor; keep ~9 GiB free host RAM above the standard floor.",
+    "ECC must be off on the RTX A4500 / RTX 4000 Ada; RTX 3080 20GB has no ECC."
    ],
-   "acceptance": "A boot on real 4 x 20 GB cards with this row's env that holds 1 x 262K through warmup, a 262K prefill and the 8 MP image with identity SAME against the 24 GB rows; the row stays untested until such a qualification run.",
+   "acceptance": "Yellow testing on real 4 x RTX 3080 20 GB (P2P=on); RTX A4500, P2P=off, and kernel parity qualification remain pending.",
    "env": {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
     "VLLM_E2_QSA_LOGITS_GRANULE_MB": "64",
@@ -1418,7 +1399,8 @@
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "MERLIN_COLD_EXPERTS": "tools/merlin/profiles/expert_hot/flash-next-quad-20g.json",
     "MERLIN_COLD_EXPERTS_LAYERS": "11,12,19,20,37",
-    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.5"
+    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.55",
+    "VLLM_MERLIN_PP_DECODE_BALANCE": "1"
    }
   },
   {
