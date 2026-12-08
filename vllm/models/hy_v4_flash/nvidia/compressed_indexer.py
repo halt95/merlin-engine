@@ -36,6 +36,7 @@ from vllm.merlin.hy4_group_select import (
     select_fused_requested,
 )
 from vllm.merlin.hy4_kvshard import (
+    _SELECT_FUSED,
     Hy4ShardLayout,
     local_group_slots,
     shard_pool_writes,
@@ -403,6 +404,12 @@ class FlashCompressedIndexer(nn.Module):
                 and tokens
                 > km.seq_lens.numel() * getattr(self, "_decode_tokens_per_req", 4)
             )
+            skip_oob = (
+                _INDEXER_FAST
+                and not _chain_fuse.INDEXER
+                and self.layout.sharded
+                and _SELECT_FUSED
+            )
             logits = paged_mqa_logits(
                 quant_q[begin:end],
                 cache,
@@ -414,6 +421,7 @@ class FlashCompressedIndexer(nn.Module):
                 early_exit=_INDEXER_FAST,
                 out=scratch,
                 tiled=use_tiled,
+                skip_oob=skip_oob,
             )
             if _chain_fuse.INDEXER and self.layout.sharded:
                 _chain_fuse.select_expand(

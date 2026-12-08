@@ -1377,10 +1377,14 @@ def _run_stock_slice(
     dcp_world_size: int,
     dcp_rank: int,
     interleave: int,
+    is_swa: bool = False,
 ) -> None:
     if end <= start:
         return
     _STATS.stock_fallback_calls += 1
+    from vllm.merlin.hy4_backend import DECODE_MAX_ROWS, sparse_prefill_enabled
+    from vllm.merlin.hy4_kernels import sparse_mla_prefill
+
     # Clone req_id slice (<= 4 KiB) so start % 4 != 0 still passes a
     # 16-byte-aligned pointer into sparse_mla_index_remap_kernel (matching
     # boot's req_id[:num_tokens]); guard topk/q alignment the same way.
@@ -1400,7 +1404,7 @@ def _run_stock_slice(
     # tail with -1, so lengths=None is bitwise identical to lengths=valid_counts
     # and reuses the already-warmed specializations.
     if dcp_world_size > 1:
-        phys_idx, _ = triton_filter_and_convert_dcp_index(
+        phys_idx, valid_counts = triton_filter_and_convert_dcp_index(
             req_slice,
             block_table,
             topk_slice,
@@ -1422,14 +1426,27 @@ def _run_stock_slice(
             NUM_TOPK_TOKENS=num_topk_cols,
             return_valid_counts=True,
         )
-    sub_out, sub_lse = sparse_mla(
-        q_slice,
-        rows,
-        phys_idx,
-        scale,
-        sinks=sinks,
-        use_reserved_output=False,
-    )
+        valid_counts = None
+    if sparse_prefill_enabled() and q_slice.shape[0] > DECODE_MAX_ROWS:
+        sub_out, sub_lse = sparse_mla_prefill(
+            q_slice,
+            rows,
+            phys_idx,
+            scale,
+            sinks=sinks,
+            lengths=(valid_counts if (not is_swa and dcp_world_size > 1) else None),
+            use_reserved_output=False,
+            is_swa=is_swa,
+        )
+    else:
+        sub_out, sub_lse = sparse_mla(
+            q_slice,
+            rows,
+            phys_idx,
+            scale,
+            sinks=sinks,
+            use_reserved_output=False,
+        )
     out[start:end].copy_(sub_out)
     if lse is not None:
         lse[start:end].copy_(sub_lse)
@@ -1499,6 +1516,10 @@ def prefill_forward_mqa(
     if is_swa and dcp_world_size > 1:
         return None
 
+    from vllm.merlin.hy4_backend import sparse_prefill_enabled
+
+    use_sparse_prefill = sparse_prefill_enabled()
+
     # Quick check: if NO prefill request meets the fast-path row floor, let stock
     # forward_mqa run without extra split/copy overhead.
     any_fast = False
@@ -1517,7 +1538,9 @@ def prefill_forward_mqa(
                 dense_min_rows=dsa_dense_min_rows,
                 union_min_rows=dsa_union_min_rows,
             )
-            if dense_rng is not None or union_rng is not None:
+            if dense_rng is not None or (
+                not use_sparse_prefill and union_rng is not None
+            ):
                 any_fast = True
                 break
     if not any_fast:
@@ -1556,6 +1579,7 @@ def prefill_forward_mqa(
             dcp_world_size=dcp_world_size,
             dcp_rank=dcp_rank,
             interleave=interleave,
+            is_swa=is_swa,
         )
 
     # 2. Prefill requests.
@@ -1596,6 +1620,7 @@ def prefill_forward_mqa(
                     dcp_world_size=1,
                     dcp_rank=0,
                     interleave=1,
+                    is_swa=True,
                 )
             continue
 
@@ -1625,26 +1650,29 @@ def prefill_forward_mqa(
                 lse=lse[ds:de] if lse is not None else None,
             )
         if union_rng is not None:
-            us, ue = union_rng
-            _, _, union_fb = dsa_prefill_union(
-                q[us:ue],
-                rows,
-                block_table[req],
-                topk_buffer[us:ue],
-                seq_len=seq_len,
-                scale=scale,
-                block_size=block_size,
-                block_stride_rows=block_stride_rows,
-                dcp_size=dcp_world_size,
-                dcp_rank=dcp_rank,
-                interleave=interleave,
-                sinks=sinks,
-                out=out[us:ue],
-                lse=lse[us:ue] if lse is not None else None,
-                max_u=max_u,
-            )
-            for fs, fe in union_fb:
-                fb_ranges.append((us + fs, us + fe))
+            if use_sparse_prefill:
+                fb_ranges.append(union_rng)
+            else:
+                us, ue = union_rng
+                _, _, union_fb = dsa_prefill_union(
+                    q[us:ue],
+                    rows,
+                    block_table[req],
+                    topk_buffer[us:ue],
+                    seq_len=seq_len,
+                    scale=scale,
+                    block_size=block_size,
+                    block_stride_rows=block_stride_rows,
+                    dcp_size=dcp_world_size,
+                    dcp_rank=dcp_rank,
+                    interleave=interleave,
+                    sinks=sinks,
+                    out=out[us:ue],
+                    lse=lse[us:ue] if lse is not None else None,
+                    max_u=max_u,
+                )
+                for fs, fe in union_fb:
+                    fb_ranges.append((us + fs, us + fe))
         for fs, fe in fb_ranges:
             _run_stock_slice(
                 q,
@@ -1663,6 +1691,7 @@ def prefill_forward_mqa(
                 dcp_world_size=dcp_world_size,
                 dcp_rank=dcp_rank,
                 interleave=interleave,
+                is_swa=False,
             )
 
     # 3. Trailing padded rows (match sparse_mla on -1-padded topk rows).
