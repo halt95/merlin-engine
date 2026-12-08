@@ -670,6 +670,7 @@ def warm_hy4_indexer_kernels(runner: Any) -> int:
                     if "_paged_mqa_skip" not in failed:
                         try:
                             paged_mqa_logits(*score, early_exit=True)
+                            paged_mqa_logits(*score, early_exit=True, skip_oob=True)
                         except Exception as exc:
                             failed["_paged_mqa_skip"] = exc
                 # Group selection exactly as the indexer calls it (fused or not,
@@ -876,7 +877,10 @@ def warm_hy4_prefill_kernels(runner: Any) -> int:
 
     # Only act when the Hy4 backend is actually loaded in this worker process.
     module = sys.modules.get("vllm.merlin.hy4_backend")
-    if module is None or not getattr(module, "_SPARSE_PREFILL", False):
+    if module is None or not (
+        getattr(module, "_SPARSE_PREFILL", False)
+        or getattr(module, "_SPARSE_DECODE", False)
+    ):
         return 0
     get_model = getattr(runner, "get_model", None)
     model = get_model() if callable(get_model) else getattr(runner, "model", None)
@@ -965,7 +969,7 @@ def warm_hy4_prefill_kernels(runner: Any) -> int:
                 idx = torch.zeros((t_warm, k_width), dtype=idx_dtype, device=device)
 
             tag = "swa" if is_swa else "sparse"
-            if f"stock_{tag}" not in failed:
+            if module._SPARSE_PREFILL and f"stock_{tag}" not in failed:
                 try:
                     hk.sparse_mla(
                         q, kv, idx, scale, sinks=sinks_arg, lengths=lengths_arg,
@@ -981,6 +985,44 @@ def warm_hy4_prefill_kernels(runner: Any) -> int:
                     )
                 except Exception as exc:
                     failed[f"prefill_{tag}"] = exc
+            if getattr(module, "_SPARSE_DECODE", False) and f"decode_{tag}" not in failed:
+                try:
+                    t4 = min(4, t_warm)
+                    t16 = min(16, t_warm)
+                    t64 = min(64, t_warm)
+                    hb = getattr(module, "_SPARSE_DECODE_HEAD_BLOCK", None)
+                    if is_swa:
+                        for sp in (2, 3, 4, 5, 6, 8):
+                            hk.sparse_mla(
+                                q[:t16], kv, idx[:t16], scale, sinks=sinks_arg,
+                                lengths=None, num_splits=sp, use_reserved_output=use_res,
+                            )
+                        hk.sparse_mla(
+                            q[:t64], kv, idx[:t64], scale, sinks=sinks_arg,
+                            lengths=None, num_splits=2, use_reserved_output=use_res,
+                        )
+                        hk.sparse_mla_decode(
+                            q[:t4], kv, idx[:t4], scale, sinks=sinks_arg,
+                            lengths=None, num_splits=16, head_block=hb,
+                            use_reserved_output=use_res,
+                        )
+                    else:
+                        for sp in (2, 4, 8, 16, 32):
+                            hk.sparse_mla_decode(
+                                q[:t4], kv, idx[:t4], scale, sinks=sinks_arg,
+                                lengths=(lengths_arg[:t4] if lengths_arg is not None else None),
+                                num_splits=sp, head_block=hb,
+                                use_reserved_output=use_res,
+                            )
+                        for sp in (3, 5, 6, 10, 20):
+                            hk.sparse_mla_decode(
+                                q[:t16], kv, idx[:t16], scale, sinks=sinks_arg,
+                                lengths=(lengths_arg[:t16] if lengths_arg is not None else None),
+                                num_splits=sp, head_block=hb,
+                                use_reserved_output=use_res,
+                            )
+                except Exception as exc:
+                    failed[f"decode_{tag}"] = exc
 
     for device in devices_seen:
         try:

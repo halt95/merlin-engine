@@ -194,6 +194,7 @@ def paged_mqa_logits(
     *,
     out=None,
     tiled=False,
+    skip_oob=False,
 ):
     if q.is_cuda:
         from vllm.merlin.hy4_kernels import paged_mqa_logits as kernel
@@ -202,7 +203,7 @@ def paged_mqa_logits(
         # Tiled: opt-in BM=16 BN=64 prefill scorer
         return kernel(
             q, cache, weights, owners, upper, table, max_groups,
-            early_exit=early_exit, out=out, tiled=tiled,
+            early_exit=early_exit, out=out, tiled=tiled, skip_oob=skip_oob,
         )
     result = paged_mqa_logits_torch(q, cache, weights, owners, upper, table, max_groups)
     return result if out is None else out.copy_(result)
