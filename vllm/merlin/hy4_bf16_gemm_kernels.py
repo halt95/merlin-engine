@@ -13,13 +13,13 @@ def _product(X, W, Y, P,
              XH: tl.constexpr, XM: tl.constexpr, XK: tl.constexpr,
              WH: tl.constexpr, WK: tl.constexpr, WN: tl.constexpr,
              YH: tl.constexpr, YM: tl.constexpr, YN: tl.constexpr,
-             S: tl.constexpr, BN: tl.constexpr):
+             S: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
     h, tile, part = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    m = tl.arange(0, 16)
+    m = tl.arange(0, BM)
     n = tile * BN + tl.arange(0, BN)
     r = tl.arange(0, 32)
     chunk: tl.constexpr = triton.cdiv(K, S)
-    acc = tl.zeros((16, BN), tl.float32)
+    acc = tl.zeros((BM, BN), tl.float32)
     for j in range(triton.cdiv(chunk, 32)):
         k = part * chunk + j * 32 + r
         valid_k = (k < K) & (k < (part + 1) * chunk)
@@ -55,6 +55,8 @@ def matmul_out(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor,
                splits: int) -> None:
     h, m, k = x.shape
     n = w.shape[2]
+    assert m <= 32, f"hy4_bf16_gemm supports M <= 32 (got {m})"
+    bm = 16 if m <= 16 else 32
     # Per-call storage belongs to the CUDA graph pool during capture.
     # No shared/global scratch, autotuning, host tensor reads, or synchronization.
     with torch.cuda.device(x.device):
@@ -62,7 +64,7 @@ def matmul_out(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor,
                                dtype=torch.float32) if splits > 1 else out)
         _product[(h, triton.cdiv(n, 32), splits)](
             x, w, out, partial, m, n, k,
-            *x.stride(), *w.stride(), *out.stride(), splits, 32,
+            *x.stride(), *w.stride(), *out.stride(), splits, bm, 32,
             num_warps=4, num_stages=2)
         if splits > 1:
             _finish[(h, triton.cdiv(m * n, 256))](
