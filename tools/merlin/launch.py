@@ -2250,6 +2250,31 @@ def _q4_drafter_fix(checkpoint: str, draft_repo: str) -> str:
             f"for you")
 
 
+def _fn_gpu_selection(environ_in: dict[str, str], default_gpus: str) -> tuple[str, str | None]:
+    """Resolve Flash-Next GPU selection from CUDA_VISIBLE_DEVICES / GPUS."""
+    sel: dict[str, list[str]] = {}
+    for k in ("CUDA_VISIBLE_DEVICES", "GPUS"):
+        raw = (environ_in.get(k) or "").strip()
+        if not raw:
+            continue
+        parts = [x.strip() for x in raw.split(",")]
+        if any(not x for x in parts):
+            raise LaunchError(f"{k}={raw!r}: GPU selector may not contain empty entries", 2)
+        if len(set(parts)) != len(parts):
+            raise LaunchError(f"{k}={raw!r}: a GPU index is given twice", 2)
+        sel[k] = parts
+    if len(sel) == 2 and sel["CUDA_VISIBLE_DEVICES"] != sel["GPUS"]:
+        raise LaunchError(
+            f"CUDA_VISIBLE_DEVICES={environ_in['CUDA_VISIBLE_DEVICES']} and GPUS={environ_in['GPUS']} disagree; set one",
+            2,
+        )
+    chosen = next(iter(sel.values()), None)
+    if chosen is not None:
+        joined = ",".join(chosen)
+        return joined, joined
+    return default_gpus, None
+
+
 def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     environ_in = dict(env)
     base = dict(reg["base"])
@@ -2410,7 +2435,12 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     seqs, maxlen = _shape_knobs(env, _session_cap(_q4_dflash2_seats(p, q4dfl, spec_method), environ_in, notes),
                                 str(srv.get("max_model_len", base["max_model_len"])), 1, notes)  # (a 1M row)
     # topology mode (the selector itself runs in the host phase)
-    auto_topo = env.get("AUTO_TOPO", "0")
+    row_env_map = R.row_env(p)
+    if "AUTO_TOPO" in environ_in:
+        auto_topo = (environ_in.get("AUTO_TOPO") or "").strip() or "0"
+    else:
+        auto_topo = row_env_map.get("AUTO_TOPO", "0")
+    env["AUTO_TOPO"] = auto_topo
     if auto_topo in ("0", ""):
         topo_on = False
     elif auto_topo in ("1", "strict"):
@@ -2440,8 +2470,11 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         notes.append(f"topo: note: AUTO_TOPO applies to four-card P2P-on rows only; ignored for {p['id']} (P2P {p2p_mode or 'n/a'})")
         topo_on = False
 
+    resolved_gpus, _ = _fn_gpu_selection(environ_in, p["cuda_visible_devices"])
+    env["CUDA_VISIBLE_DEVICES"] = resolved_gpus
+
     def platform_env(e: dict[str, str]) -> None:
-        e["CUDA_VISIBLE_DEVICES"] = e.get("CUDA_VISIBLE_DEVICES") or p["cuda_visible_devices"]
+        e["CUDA_VISIBLE_DEVICES"] = e.get("CUDA_VISIBLE_DEVICES") or resolved_gpus
         e["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if p2p_mode:  # the mode's exports below decide the whole set
             _clear_comm_env(e)
@@ -2511,6 +2544,11 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         raise LaunchError(f"{FN_PREFILL_JIT_WARMUP}={jit_warm!r}: use 1 (on) or 0 (off, the default)", 2)
     if jit_warm:
         env[FN_PREFILL_JIT_WARMUP] = jit_warm
+    ta_raw = (environ_in.get("MERLIN_QWEN4_EXP_TARGET_ARGMAX") or "").strip()
+    if ta_raw not in ("", "0", "1"):
+        raise LaunchError(f"MERLIN_QWEN4_EXP_TARGET_ARGMAX={ta_raw!r}: use 1 (on) or 0 (off)", 2)
+    if ta_raw:
+        env["MERLIN_QWEN4_EXP_TARGET_ARGMAX"] = ta_raw
     # The host-placement and PLE-warm opt-ins (default off) are deliberate MERLIN_ knobs too: a set value is
     # checked and passed through, blank is not exported (the engine default, off), anything else fails before the boot.
     for host_switch in FN_HOST_SWITCHES:
@@ -2683,7 +2721,9 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # The row's own engine exports (``env``, e.g. the 4 x 20 GB rows' 64 MiB logits caps, NCCL buffer and allocator
     # settings) replace the launcher defaults above; a non-blank value in the caller's environment still wins.
     for k, v in R.row_env(p).items():
-        if k in FN_COLD_EXPERTS:
+        if k in FN_COLD_EXPERTS or k == "AUTO_TOPO":
+            continue
+        if k in ("MERLIN_COLD_STAGE", "MERLIN_COLD_EXPERTS_ADAPTIVE") and not env.get(FN_COLD_EXPERTS[0]):
             continue
         mine = (environ_in.get(k) or "").strip()
         if mine and mine != v:
@@ -4441,6 +4481,8 @@ def _topology(plan: Plan) -> None:
     for v in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "VLLM_SKIP_P2P_CHECK", "NCCL_P2P_LEVEL", "NCCL_PROTO", "PLE_HOME"):
         # An inherited NCCL setting is not a caller choice the selector honours
         caller = None if v in P2P_COMM_VARS else plan.caller_env.get(v)
+        if v == "CUDA_VISIBLE_DEVICES" and not (caller or "").strip():
+            caller = (plan.caller_env.get("GPUS") or "").strip() or None
         snapshot[v] = caller
         if caller is not None:
             env[f"TOPO_CALLER_SET_{v}"], env[f"TOPO_CALLER_{v}"] = "1", caller
