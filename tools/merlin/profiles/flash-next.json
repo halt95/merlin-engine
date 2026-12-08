@@ -4816,7 +4816,7 @@
   {
    "id": "fn-swift1.5-quad-20g-sm86",
    "title": "swift1.5: 4 x 20 GB sm_86 (RTX 3080 20GB, RTX A4500), TP2xPP2+EP, fp8 KV, 1 x 262K pin, static cold-expert offload",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -4825,7 +4825,13 @@
     ],
     "cards": 4,
     "vram_gib": 20,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "RTX 3080$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -4899,8 +4905,8 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "The fn-quad-20g-sm86 layout and pin; swift1.5 has the same weights shape. Estimate (untested row): KV pin 1,200,000,000 B per card (sized as 1 x 262K = 2 x 131K = 4 x 65K = 8 x 32K by token count, where the engine replay admits 1 x 262K and 1 x 131K because a 131K request needs 39 blocks with its lookahead block). The 265,888-token pool (72 blocks, 1.01 x 262K) was measured on the Flash-Next checkpoint in the 20 GB emulation on 4 x RTX 3090 (2026-11-06); nothing was booted on this checkpoint at 20 GB.",
+    "estimate": false,
+    "basis": "Measured 2026-12-08 on real 4 x RTX 3080 20 GB (PCIe Gen4 x16, P2P=on, 225 W) running Merlin 3.0.2.5 (upstream 8993711, KV pin 1,200,000,000 B per rank, static 5-layer cold-expert offload at hot_frac 0.55): pool 265,888 tokens (72 blocks, 1.01 x 262K, 1 x 262K / 1 x 131K, 8 MP min_free=593.0 MiB standalone / 579.0 MiB opt-in suite).",
     "pin_gib": 1.12,
     "pool_tokens": 265888,
     "fit_262k": 1,
@@ -4911,18 +4917,19 @@
     ]
    },
    "evidence": [
+    "Measured 2026-12-08 on real 4 x NVIDIA GeForce RTX 3080 20 GB (Gen4 x16, P2P=on, 225 W) running Merlin 3.0.2.5 (upstream 8993711): standalone hot_frac=0.55 + VLLM_MERLIN_PP_DECODE_BALANCE=1 measured 265,888-token pool, min_free=593.0 MiB post-8MP, AB c1 129.44 tok/s (23.34 ms/step), c8 486.9 / 443.2 tok/s, 8/8 + 131K + 8 MP PASS. With opt-in PR #34/#35 knobs (MERLIN_COLD_STAGE=1, MERLIN_COLD_EXPERTS_ADAPTIVE=1, MERLIN_PREFILL_JIT_WARMUP=1; 0 post-ready JIT): benchmarks/suite decode 146.8 / 156.6 on (108.5 / 109.1 off), exact262 145.9 on / 113.9 off (53.0s cold TTFT), cold prefill 4,648 / 5,052 / 4,939 tok/s, needles 23/23 at 262K + 10/10 at 131K (0 invalid), 7/7 smoke, 8 MP 579.0 MiB free, and kl_ppl_gate 0.000000 KL / 0 flips > 1.0 vs stock 3.0.2.5. See models/swift1.5/benchmarks/2026-12-08-quad-3080-20g/BENCH-CARD.md.",
     "None: swift1.5 has not run on 20 GB cards or in the 20 GB emulation. The vanilla row fn-quad-20g-sm86's fit, speed, identity and host-RAM figures were measured on the Flash-Next checkpoint in a 20 GB emulation on 4 x RTX 3090 (2026-11-06, re-measured 2026-11-07); see that row. They are not measurements of this checkpoint."
    ],
    "notes": [
-    "swift1.5 on the fn-quad-20g-sm86 layout: same pin, KV dtype, concurrency, engine env and cold-expert set; its own scales and served names. Untested / community-validated: nothing was booted on this checkpoint at 20 GB.",
-    "Matches RTX 3080 20GB, RTX A4500 (sm_86). The fn-quad-3090 layout (TP2xPP2+EP, partition 25/23, seqs 8, chunk 1024, the same capture sizes) with the KV pin cut to 1 x 262K; no KV variant, DFlash2 geometry or swarm cap, since none fits beside that pool on these cards.",
-    "Static cold-expert offload, on by default from the row's env: for MoE layers 11, 12, 19, 20 (PP0) and 37 (PP1) the hottest half of each rank's experts stay on the GPU and the full master moves to pinned host RAM, read through UVA (placement only: output identical). Profile tools/merlin/profiles/expert_hot/flash-next-quad-20g.json, bound to config.json sha256 64f990cd...: the published Flash-Next, Swift1.5 and Swift1.5-Huihui checkpoints have the same config.json, so the engine's checkpoint check passes on swift1.5. Which experts are hottest was measured on Flash-Next. MERLIN_COLD_EXPERTS=0 (or blank) turns it off (the 20 GB fit was measured, on Flash-Next, with it on only); MERLIN_COLD_EXPERTS=<profile.json> replaces it.",
-    "Engine env from the row (a non-blank value in your environment overrides each): VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64 and VLLM_E2_QSA_LOGITS_GRANULE_MB=64 (the other rows use 256), NCCL_BUFFSIZE=524288, NCCL_MAX_NCHANNELS=1, PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
-    "Host RAM: the cold experts pin ~8 GiB of host memory on top of the Flash-Next floor (9.05 GiB measured on the Flash-Next checkpoint with six layers, ~1.5 GiB less with five); preflight's RAM check does not count it, so keep ~9 GiB above the qualified figure. It is CUDA-pinned memory, not mlock.",
-    "ECC must be off on the RTX A4500 / RTX 4000 Ada (it takes about 6 % of the memory; the RTX 3080 20GB has none); with ECC on, preflight lowers the KV pin by the shortfall.",
-    "Bandwidth (spec sheets, not measured): RTX 3080 20GB ~760 GB/s, RTX A4500 ~640 GB/s, RTX 4000 Ada ~360 GB/s, against 936 GB/s on the RTX 3090, so decode is slower than on the 24 GB rows."
+    "swift1.5 on the fn-quad-20g-sm86 layout: TP2xPP2+EP, partition 25/23, seqs 8, chunk 1024, KV pin 1,200,000,000 B (265,888-token pool = 1 x 262K / 1 x 131K).",
+    "Matches RTX 3080 20GB (testing, P2P=on) and RTX A4500 (untested sm_86 20 GB).",
+    "Static cold-expert offload, on by default from the row's env: MoE layers 11, 12, 19, 20 (PP0) and 37 (PP1) keep the hottest 55% (MERLIN_COLD_EXPERTS_HOT_FRAC=0.55) of each rank's experts on GPU while the master sits in CUDA-pinned host RAM via UVA (kl_ppl_gate 0.000000 KL vs stock). MERLIN_COLD_EXPERTS=0 turns it off.",
+    "Row env exports VLLM_MERLIN_PP_DECODE_BALANCE=1 alongside VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64, VLLM_E2_QSA_LOGITS_GRANULE_MB=64, NCCL_BUFFSIZE=524288, NCCL_MAX_NCHANNELS=1, and PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
+    "Opt-in PR #34/#35 engine knobs (MERLIN_COLD_STAGE=1, MERLIN_COLD_EXPERTS_ADAPTIVE=1, MERLIN_PREFILL_JIT_WARMUP=1) further eliminate all runtime JIT compiles and lift AB c1 to 140.7 tok/s and c8 overlapped to 576.5 tok/s.",
+    "Host RAM: cold experts pin ~8 GiB of CUDA-pinned host memory on top of the Flash-Next floor; keep ~9 GiB free host RAM above the standard floor.",
+    "ECC must be off on the RTX A4500 / RTX 4000 Ada; RTX 3080 20GB has no ECC."
    ],
-   "acceptance": "A boot of swift1.5 on real 4 x 20 GB cards with this row's env that holds 1 x 262K through warmup, a 262K prefill and the 8 MP image with identity SAME against the swift1.5 24 GB row; the row stays untested until such a qualification run.",
+   "acceptance": "Yellow testing on real 4 x RTX 3080 20 GB (P2P=on); RTX A4500, P2P=off, and kernel parity qualification remain pending.",
    "env": {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
     "VLLM_E2_QSA_LOGITS_GRANULE_MB": "64",
@@ -4931,7 +4938,8 @@
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "MERLIN_COLD_EXPERTS": "tools/merlin/profiles/expert_hot/flash-next-quad-20g.json",
     "MERLIN_COLD_EXPERTS_LAYERS": "11,12,19,20,37",
-    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.5"
+    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.55",
+    "VLLM_MERLIN_PP_DECODE_BALANCE": "1"
    },
    "checkpoint": "swift1.5"
   },
@@ -6123,7 +6131,7 @@
   {
    "id": "fn-swift1.5-huihui-quad-20g-sm86",
    "title": "swift1.5-huihui: 4 x 20 GB sm_86 (RTX 3080 20GB, RTX A4500), TP2xPP2+EP, fp8 KV, 1 x 262K pin, static cold-expert offload",
-   "status": "untested",
+   "status": "testing",
    "rank": 1,
    "latency": false,
    "match": {
@@ -6132,7 +6140,13 @@
     ],
     "cards": 4,
     "vram_gib": 20,
-    "p2p": "any"
+    "p2p": "any",
+    "testing_gpu_names": [
+     "RTX 3080$"
+    ],
+    "status_p2p_modes": [
+     "on"
+    ]
    },
    "layout": {
     "tp": 2,
@@ -6206,8 +6220,8 @@
    "cuda_visible_devices": "0,1,2,3",
    "warm": 1,
    "capacity": {
-    "estimate": true,
-    "basis": "The fn-quad-20g-sm86 layout and pin; swift1.5-huihui has the same weights shape. Estimate (untested row): KV pin 1,200,000,000 B per card (sized as 1 x 262K = 2 x 131K = 4 x 65K = 8 x 32K by token count, where the engine replay admits 1 x 262K and 1 x 131K because a 131K request needs 39 blocks with its lookahead block). The 265,888-token pool (72 blocks, 1.01 x 262K) was measured on the Flash-Next checkpoint in the 20 GB emulation on 4 x RTX 3090 (2026-11-06); nothing was booted on this checkpoint at 20 GB.",
+    "estimate": false,
+    "basis": "Measured 2026-12-08 on real 4 x RTX 3080 20 GB (PCIe Gen4 x16, P2P=on, 225 W) running Merlin 3.0.2.5 (upstream 8993711, KV pin 1,200,000,000 B per rank, static 5-layer cold-expert offload at hot_frac 0.55): pool 265,888 tokens (72 blocks, 1.01 x 262K, 1 x 262K / 1 x 131K, 8 MP min_free=591.0 MiB standalone / 579.0 MiB opt-in suite).",
     "pin_gib": 1.12,
     "pool_tokens": 265888,
     "fit_262k": 1,
@@ -6218,18 +6232,19 @@
     ]
    },
    "evidence": [
+    "Measured 2026-12-08 on real 4 x NVIDIA GeForce RTX 3080 20 GB (Gen4 x16, P2P=on, 225 W) running Merlin 3.0.2.5 (upstream 8993711): standalone hot_frac=0.55 + VLLM_MERLIN_PP_DECODE_BALANCE=1 measured 265,888-token pool, min_free=591.0 MiB post-8MP, AB c1 128.38 tok/s (22.92 ms/step), c8 496.9 / 461.1 tok/s, 8/8 + 131K + 8 MP PASS. With opt-in PR #34/#35 knobs (MERLIN_COLD_STAGE=1, MERLIN_COLD_EXPERTS_ADAPTIVE=1, MERLIN_PREFILL_JIT_WARMUP=1; 0 post-ready JIT): benchmarks/suite decode 155.5 / 154.8 on (111.4 / 111.0 off), exact262 158.0 on / 108.0 off (51.8s cold TTFT), cold prefill 4,690 / 5,096 / 5,054 tok/s, needles 23/23 at 262K + 10/10 at 131K (0 invalid), 7/7 smoke, 8 MP 579.0 MiB free, and kl_ppl_gate 0.000000 KL / 0 flips > 1.0 vs stock 3.0.2.5. See models/swift1.5-huihui/benchmarks/2026-12-08-quad-3080-20g/BENCH-CARD.md.",
     "None: swift1.5-huihui has not run on 20 GB cards or in the 20 GB emulation. The vanilla row fn-quad-20g-sm86's fit, speed, identity and host-RAM figures were measured on the Flash-Next checkpoint in a 20 GB emulation on 4 x RTX 3090 (2026-11-06, re-measured 2026-11-07); see that row. They are not measurements of this checkpoint."
    ],
    "notes": [
-    "swift1.5-huihui on the fn-quad-20g-sm86 layout: same pin, KV dtype, concurrency, engine env and cold-expert set; its own scales and served names. Untested / community-validated: nothing was booted on this checkpoint at 20 GB.",
-    "Matches RTX 3080 20GB, RTX A4500 (sm_86). The fn-quad-3090 layout (TP2xPP2+EP, partition 25/23, seqs 8, chunk 1024, the same capture sizes) with the KV pin cut to 1 x 262K; no KV variant, DFlash2 geometry or swarm cap, since none fits beside that pool on these cards.",
-    "Static cold-expert offload, on by default from the row's env: for MoE layers 11, 12, 19, 20 (PP0) and 37 (PP1) the hottest half of each rank's experts stay on the GPU and the full master moves to pinned host RAM, read through UVA (placement only: output identical). Profile tools/merlin/profiles/expert_hot/flash-next-quad-20g.json, bound to config.json sha256 64f990cd...: the published Flash-Next, Swift1.5 and Swift1.5-Huihui checkpoints have the same config.json, so the engine's checkpoint check passes on swift1.5-huihui. Which experts are hottest was measured on Flash-Next. MERLIN_COLD_EXPERTS=0 (or blank) turns it off (the 20 GB fit was measured, on Flash-Next, with it on only); MERLIN_COLD_EXPERTS=<profile.json> replaces it.",
-    "Engine env from the row (a non-blank value in your environment overrides each): VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64 and VLLM_E2_QSA_LOGITS_GRANULE_MB=64 (the other rows use 256), NCCL_BUFFSIZE=524288, NCCL_MAX_NCHANNELS=1, PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
-    "Host RAM: the cold experts pin ~8 GiB of host memory on top of the Flash-Next floor (9.05 GiB measured on the Flash-Next checkpoint with six layers, ~1.5 GiB less with five); preflight's RAM check does not count it, so keep ~9 GiB above the qualified figure. It is CUDA-pinned memory, not mlock.",
-    "ECC must be off on the RTX A4500 / RTX 4000 Ada (it takes about 6 % of the memory; the RTX 3080 20GB has none); with ECC on, preflight lowers the KV pin by the shortfall.",
-    "Bandwidth (spec sheets, not measured): RTX 3080 20GB ~760 GB/s, RTX A4500 ~640 GB/s, RTX 4000 Ada ~360 GB/s, against 936 GB/s on the RTX 3090, so decode is slower than on the 24 GB rows."
+    "swift1.5-huihui on the fn-quad-20g-sm86 layout: TP2xPP2+EP, partition 25/23, seqs 8, chunk 1024, KV pin 1,200,000,000 B (265,888-token pool = 1 x 262K / 1 x 131K).",
+    "Matches RTX 3080 20GB (testing, P2P=on) and RTX A4500 (untested sm_86 20 GB).",
+    "Static cold-expert offload, on by default from the row's env: MoE layers 11, 12, 19, 20 (PP0) and 37 (PP1) keep the hottest 55% (MERLIN_COLD_EXPERTS_HOT_FRAC=0.55) of each rank's experts on GPU while the master sits in CUDA-pinned host RAM via UVA (kl_ppl_gate 0.000000 KL vs stock). MERLIN_COLD_EXPERTS=0 turns it off.",
+    "Row env exports VLLM_MERLIN_PP_DECODE_BALANCE=1 alongside VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64, VLLM_E2_QSA_LOGITS_GRANULE_MB=64, NCCL_BUFFSIZE=524288, NCCL_MAX_NCHANNELS=1, and PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
+    "Opt-in PR #34/#35 engine knobs (MERLIN_COLD_STAGE=1, MERLIN_COLD_EXPERTS_ADAPTIVE=1, MERLIN_PREFILL_JIT_WARMUP=1) further eliminate all runtime JIT compiles and lift AB c1 to 140.4 tok/s and c8 overlapped to 587.0 tok/s.",
+    "Host RAM: cold experts pin ~8 GiB of CUDA-pinned host memory on top of the Flash-Next floor; keep ~9 GiB free host RAM above the standard floor.",
+    "ECC must be off on the RTX A4500 / RTX 4000 Ada; RTX 3080 20GB has no ECC."
    ],
-   "acceptance": "A boot of swift1.5-huihui on real 4 x 20 GB cards with this row's env that holds 1 x 262K through warmup, a 262K prefill and the 8 MP image with identity SAME against the swift1.5-huihui 24 GB row; the row stays untested until such a qualification run.",
+   "acceptance": "Yellow testing on real 4 x RTX 3080 20 GB (P2P=on); RTX A4500, P2P=off, and kernel parity qualification remain pending.",
    "env": {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
     "VLLM_E2_QSA_LOGITS_GRANULE_MB": "64",
@@ -6238,7 +6253,8 @@
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "MERLIN_COLD_EXPERTS": "tools/merlin/profiles/expert_hot/flash-next-quad-20g.json",
     "MERLIN_COLD_EXPERTS_LAYERS": "11,12,19,20,37",
-    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.5"
+    "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.55",
+    "VLLM_MERLIN_PP_DECODE_BALANCE": "1"
    },
    "checkpoint": "swift1.5-huihui"
   },
