@@ -638,6 +638,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         if is_full_cudagraph:
             assert self.query_cudagraph_manager is not None
             self.query_cudagraph_manager.run_fullgraph(batch_desc)
+            self._after_full_cudagraph_replay(num_reqs)
         else:
             draft_slot_mappings_by_layer = build_slot_mappings_by_layer(
                 self.block_tables.slot_mappings[:, :num_tokens_padded],
@@ -653,6 +654,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
 
         return self.draft_tokens[:num_reqs]
+
+    def _after_full_cudagraph_replay(self, num_reqs: int) -> None:
+        """Hook invoked after a FULL draft CUDA graph replay completes."""
 
 
 @triton.jit

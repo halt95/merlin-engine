@@ -199,6 +199,55 @@ class DFlash2Speculator(DFlashSpeculator):
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
+        self.four_card_head: Any = None
+        self._four_card_sample_hidden: torch.Tensor | None = None
+
+    def attach_four_card_head(self, head: Any) -> None:
+        self.four_card_head = head
+        self._four_card_sample_hidden = torch.zeros(
+            self.max_num_reqs * self.num_speculative_steps,
+            self.hidden_size,
+            dtype=self.dtype,
+            device=self.device,
+        )
+
+    def _compute_candidates(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self.four_card_head is not None
+            and self.four_card_head.exchange_topk_rows(hidden_states.shape[0])
+            is not None
+        ):
+            return self.four_card_head.last_stage_top_k(
+                self.model.lm_head,
+                self.model.candidate_logits_processor,
+                hidden_states,
+                self.top_k,
+            )
+        return self.model.compute_candidates(hidden_states)
+
+    def propose(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if self.four_card_head is None:
+            return super().propose(*args, **kwargs)
+        input_batch = args[0] if args else kwargs["input_batch"]
+        dummy_run = bool(kwargs.get("dummy_run", False))
+        is_profile = bool(kwargs.get("is_profile", False))
+        num_spec_tokens = kwargs.get("num_speculative_tokens")
+        spec_tokens = (
+            self.num_speculative_steps
+            if num_spec_tokens is None
+            else int(num_spec_tokens)
+        )
+        self.four_card_head.begin_step(
+            input_batch.num_reqs,
+            spec_tokens,
+            real_step=(not dummy_run) and (not is_profile) and (spec_tokens > 0),
+        )
+        try:
+            return super().propose(*args, **kwargs)
+        finally:
+            self.four_card_head.end_step()
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same
@@ -223,10 +272,34 @@ class DFlash2Speculator(DFlashSpeculator):
             cudagraph_runtime_mode,
         )
         num_sample = num_reqs * self.num_speculative_steps
-        hidden_states = last_hidden_states[self.sample_indices[:num_sample]].view(
+        sample_hidden = last_hidden_states[self.sample_indices[:num_sample]]
+        if self.four_card_head is not None:
+            assert self._four_card_sample_hidden is not None
+            self._four_card_sample_hidden[:num_sample].copy_(sample_hidden)
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                return
+            self._finish_draft_sampling(num_reqs)
+            return
+
+        hidden_states = sample_hidden.view(num_reqs, self.num_speculative_steps, -1)
+        self._sample_from_hidden(num_reqs, hidden_states)
+
+    def _after_full_cudagraph_replay(self, num_reqs: int) -> None:
+        if self.four_card_head is not None:
+            self._finish_draft_sampling(num_reqs)
+
+    def _finish_draft_sampling(self, num_reqs: int) -> None:
+        assert self._four_card_sample_hidden is not None
+        num_sample = num_reqs * self.num_speculative_steps
+        hidden_states = self._four_card_sample_hidden[:num_sample].view(
             num_reqs, self.num_speculative_steps, -1
         )
-        candidate_ids, unary_logits = self.model.compute_candidates(
+        self._sample_from_hidden(num_reqs, hidden_states)
+
+    def _sample_from_hidden(
+        self, num_reqs: int, hidden_states: torch.Tensor
+    ) -> None:
+        candidate_ids, unary_logits = self._compute_candidates(
             hidden_states.flatten(0, 1)
         )
         candidate_ids = candidate_ids.view(
@@ -249,8 +322,8 @@ class DFlash2Speculator(DFlashSpeculator):
         if self.enable_adaptive_verification:
             self._maybe_predict_acceptance(
                 self.candidate_sampler.scores[:num_reqs].flatten(0, 1),
-                self.sample_idx_mapping[:num_sample],
-                self.sample_col[:num_sample],
+                self.sample_idx_mapping[: num_reqs * self.num_speculative_steps],
+                self.sample_col[: num_reqs * self.num_speculative_steps],
             )
 
     def _score_candidates(
