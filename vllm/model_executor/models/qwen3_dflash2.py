@@ -9,6 +9,10 @@ from torch import nn
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
+from vllm.merlin.dflash_sm86_linear import (
+    Sm86DraftLMHeadProxy,
+    sm86_draft_linear_enabled,
+)
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -475,8 +479,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        head = (
+            Sm86DraftLMHeadProxy(self.lm_head)
+            if sm86_draft_linear_enabled()
+            else self.lm_head
+        )
         return self.candidate_logits_processor.get_top_k_tokens(
-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+            head, hidden_states, self.model.candidate_selector.top_k
         )
 
 
