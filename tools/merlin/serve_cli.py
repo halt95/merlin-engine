@@ -765,7 +765,7 @@ def resolve(
     ckpt = path or env_in.get("MERLIN_CHECKPOINT_DIR") or PLACEHOLDER
     inv, emulation = _emulate_vram_class(inv, env_in)
     # the RAM gates count the KV host tier this launch asks for and the PLE table this checkpoint carries (INT6 g32)
-    inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), ple_table_gib=pf.ple_table_gib_of(ckpt, inv.ple_table_gib, env_in.get("PLE_STORE")))
+    inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), spec=(env_in.get("SPEC") or "").strip() or None, ple_table_gib=pf.ple_table_gib_of(ckpt, inv.ple_table_gib, env_in.get("PLE_STORE")))
     inv = _with_hy4_tables(reg, inv, env_in, None if ckpt == PLACEHOLDER else ckpt)
     if not (repo / LAUNCHER).is_file():
         raise CliError(f"{LAUNCHER} is not in this tree ({repo}); nothing started.")
@@ -1127,7 +1127,7 @@ def plan_instances(
         raise CliError(str(e)) from None
     inv = _emulate_vram_class(inv, env_in)[0]  # each instance's resolve notes it
     # every instance gets the same KV host tier and PLE table (the checkpoint's: INT6 g32 with --ple int6)
-    inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), ple_table_gib=pf.ple_table_gib_of(path or env_in.get("MERLIN_CHECKPOINT_DIR"), inv.ple_table_gib, env_in.get("PLE_STORE")))
+    inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), spec=(env_in.get("SPEC") or "").strip() or None, ple_table_gib=pf.ple_table_gib_of(path or env_in.get("MERLIN_CHECKPOINT_DIR"), inv.ple_table_gib, env_in.get("PLE_STORE")))
     inv = _with_hy4_tables(reg, inv, env_in, path or env_in.get("MERLIN_CHECKPOINT_DIR"))
     if _gpu_selection(env_in) is not None:
         raise CliError("--instances partitions the host itself; unset GPUS / CUDA_VISIBLE_DEVICES (or start the instances by hand)")
@@ -1265,7 +1265,8 @@ def _check_kv_host_tier_instances(reg: dict, inv: pf.Inventory, env: dict[str, s
     if gib <= 0:
         return
     rank_counts = [len(cards) for _, cards in sets]
-    minimum = max(pf.min_restore_unit_gib_per_rank(ranks, reg["model"], prof) for (prof, _), ranks in zip(sets, rank_counts))
+    spec = (env.get("SPEC") or "").strip() or None
+    minimum = max(pf.min_restore_unit_gib_per_rank(ranks, reg["model"], prof, spec=spec) for (prof, _), ranks in zip(sets, rank_counts))
     if gib < minimum:
         raise CliError(
             f"{KV_HOST_TIER_ENV}={gib} GiB per rank cannot hold one 262K restore unit "
@@ -1622,10 +1623,14 @@ def swarm_cache_set_text(total: int, need: int, ranks: int, cap: int) -> str:
             f"ranks), the size the {cap}-session cap was tested at; --kv-ram-cache SIZE sets another size (at least {total}g)")
 
 
-def _restore_unit_minimum(plans: list[Plan]) -> int:
+def _restore_unit_minimum(plans: list[Plan], spec: str | None = None) -> int:
     """GiB per rank one 262K restore unit needs on every planned server (each row's own host row size)."""
-    return max(pf.min_restore_unit_gib_per_rank(len(p.cards), p.vllm.model if p.vllm else None,
-                                                p.vllm.profile if p.vllm else None) for p in plans)
+    return max(pf.min_restore_unit_gib_per_rank(
+        len(p.cards),
+        p.vllm.model if p.vllm else None,
+        p.vllm.profile if p.vllm else None,
+        spec=spec or ((p.vllm.caller_env.get("SPEC") or "").strip() or None if p.vllm else None),
+    ) for p in plans)
 
 
 def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], total: int | None,
@@ -1642,12 +1647,15 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
     needs_tier = {k: env.pop(k) for k in L.FN_KV_HOST_TIER_NEEDS_ON if k in env}
     plans = plan(env)
     ranks = [len(p.cards) for p in plans]
+    spec_req = ((base or {}).get("SPEC") or os.environ.get("SPEC") or "").strip() or None
     swarm_note = None
     if swarm:
         prof = plans[0].vllm.profile
         gate = L.swarm_gate(prof)
         if not gate:
             raise CliError(L.swarm_not_qualified(plans[0].profile_id) + ". Nothing started.")
+        if spec_req == "dflash2" and not L.swarm_dflash2_ok(prof):
+            raise CliError(L.swarm_dflash2_refusal(prof) + ". Nothing started.")
         sizes = sorted(set(ranks))
         if len(sizes) != 1:
             raise CliError(f"--swarm: these servers have different rank counts ({' / '.join(map(str, sizes))}), so one KV RAM "
@@ -1662,7 +1670,7 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
             raise CliError(L.swarm_cache_refusal(prof, total // sizes[0]) + ". Nothing started.")
         env[L.SWARM_ENV] = "1"
     assert total is not None
-    per = kv_ram_cache_per_rank(total, ranks, _restore_unit_minimum(plans))
+    per = kv_ram_cache_per_rank(total, ranks, _restore_unit_minimum(plans, spec=spec_req))
     env.update(needs_tier)
     if per or needs_tier:  # with --kv-ram-cache 0 those knobs are refused as the launcher refuses them
         env[KV_HOST_TIER_ENV] = str(per)
@@ -1893,7 +1901,7 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
             plans = plan({**os.environ, **launch_env} if launch_env else None)
             inherited_tier = _kv_host_tier_gib({**os.environ, **launch_env})
             if inherited_tier > 0:
-                minimum = _restore_unit_minimum(plans)
+                minimum = _restore_unit_minimum(plans, spec=(launch_env.get("SPEC") or os.environ.get("SPEC") or "").strip() or None)
                 if inherited_tier < minimum:
                     raise CliError(
                         f"{KV_HOST_TIER_ENV}={inherited_tier} GiB per rank cannot hold one "
