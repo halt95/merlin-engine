@@ -458,6 +458,28 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     model_cls = DFlash2Qwen3Model
 
+    def __new__(
+        cls,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+    ) -> "DFlashQwen3ForCausalLM":
+        if cls is DFlash2Qwen3ForCausalLM:
+            spec_config = vllm_config.speculative_config
+            draft_cfg = (
+                getattr(spec_config.draft_model_config, "hf_config", None)
+                if spec_config is not None
+                else None
+            )
+            dflash_cfg = getattr(draft_cfg, "dflash_config", None) or {}
+            if dflash_cfg.get("use_hc"):
+                from .qwen4_dmtp_dflash2 import DFlash2Qwen4HCForCausalLM
+
+                return DFlash2Qwen4HCForCausalLM(
+                    vllm_config=vllm_config, prefix=prefix
+                )
+        return super().__new__(cls)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         draft_config = self.config.dflash_config
