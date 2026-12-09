@@ -125,8 +125,10 @@ def resolved_pool(plan, flags: dict) -> int:
         # A Qwen4 row's measured DFlash2 pool (its own replay blocks, scaled
         # to the pin like an MTP row's), not Flash-Next's block formula
         dfl = q4 = srv.get("qwen4_dflash2")
-    if spec == "dflash2" and not dfl:  # the row's pool is the MTP one: no DFlash2 pool is known for this layout
-        raise ValueError(f"context: {plan.profile['id']} has no measured DFlash2 pool")
+    elif spec == "dmtp":
+        dfl = q4 = srv.get("qwen4_dmtp")
+    if spec in ("dflash2", "dmtp") and not dfl:  # the row's pool is the MTP one: no DFlash2/DMTP pool is known for this layout
+        raise ValueError(f"context: {plan.profile['id']} has no measured {spec.upper()} pool")
     cap = dfl or plan.profile.get("capacity", {})
     reference = (dfl or srv).get("kv_cache_memory")
     pool = cap.get("pool_tokens")

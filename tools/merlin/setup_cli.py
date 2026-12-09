@@ -3,7 +3,7 @@
 """The logic behind ``./setup.sh``: host checks, a few questions, the download plan, install, checkpoint, start.
 
     setup.sh [--yes] [--model M] [--models-dir D] [--host H] [--api-key K] [--port P] [--tp N] [--instances N]
-             [--ple fp8|int6|bf16] [--kv-ram-cache SIZE] [--swarm | --no-swarm] [--spec mtp|dflash2] [--engram fp8|bf16]
+             [--ple fp8|int6|bf16] [--kv-ram-cache SIZE] [--swarm | --no-swarm] [--spec mtp|dflash2|dmtp] [--engram fp8|bf16]
              [--from-source] [--no-start] [--dry-run] [--reconfigure] [--rehash] [--simulate SPEC]
     merlin pull <model> [--models-dir D] [--rehash]        (download + verify only; no GPU needed)
 
@@ -145,7 +145,8 @@ DFLASH2_TITLES = {"mtp": "MTP (recommended): bigger pool: 6x131K or 3x262K",
 # Qwen4-35B-A3B: the drafter's two tested 3090 rows, measured on both in the 3.0.2.5 bench. Both carry
 # serve.default_spec = dflash2: it is the recommended choice there.
 DFLASH2_TITLES_QWEN4 = {"mtp": "MTP: the K=3 head drafter (--spec mtp)",
-                        "dflash2": "DFlash2 (recommended): RadixArk's block-8 drafter (K=7), the default on these rows, measured on both rows (one stream at 4K: +30 % on two RTX 3090, +34 % on four, over MTP); downloads the 0.79 GB drafter"}
+                        "dflash2": "DFlash2 (recommended): RadixArk's block-8 drafter (K=7), the default on these rows, measured on both rows (one stream at 4K: +30 % on two RTX 3090, +34 % on four, over MTP); downloads the 0.79 GB drafter",
+                        "dmtp": "DMTP (opt-in): Piggy12/Qwen4-35B-A3B-dmtp (1-step MTP + 6-slot HC DFlash2, BF16); downloads the 0.72 GB drafter"}
 
 
 class SetupError(Exception):
@@ -725,6 +726,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if args.model and not fn_family(args.model) and args.spec == "dflash2":
         raise SetupError(f"--spec dflash2: DFlash2 is only available for the Flash-Next family ({L.FN_FAMILY_NAMES}); "
                          f"{args.model} uses its MTP head", 2)
+    if args.model and args.spec == "dmtp" and not qwen4_model(args.model):
+        raise SetupError(f"--spec dmtp: DMTP is only available for Qwen4-35B-A3B, not {args.model}", 2)
     if args.model and not fn_family(args.model) and is_variant(args.ple):
         raise SetupError(f"--ple int6 applies to the Flash-Next family only, not {args.model}", 2)
     if args.model and args.ple == "bf16" and not qwen4_model(args.model):
@@ -743,6 +746,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                              "--kv-ram-cache 0 turns it off", 2)
         if args.spec == "dflash2" and not _swarm_dflash2_model(args.model):
             raise SetupError("--swarm with --spec dflash2: the KV RAM cache --swarm needs is qualified with MTP only", 2)
+        if args.spec == "dmtp" and not _swarm_dmtp_model(args.model):
+            raise SetupError("--swarm with --spec dmtp: no DMTP swarm cap is qualified for this model yet", 2)
     return args
 
 
@@ -752,6 +757,13 @@ def _swarm_dflash2_model(model: str | None) -> bool:
     if not model or model not in L.QWEN4_CHECKPOINTS:
         return False
     return any(L.swarm_dflash2_ok(p) for p in R.load_registry("flash-next")["profiles"] if p.get("checkpoint") == model)
+
+
+def _swarm_dmtp_model(model: str | None) -> bool:
+    """True when ``model`` is Qwen 4 and a row of it has been qualified for --swarm with --spec dmtp."""
+    if not model or model not in L.QWEN4_CHECKPOINTS:
+        return False
+    return any(L.swarm_dmtp_ok(p) for p in R.load_registry("flash-next")["profiles"] if p.get("checkpoint") == model)
 
 
 def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
@@ -1328,6 +1340,8 @@ def serve_env(a: Answers) -> dict[str, str]:
         if a.spec == "dflash2":
             # the copy setup downloaded and verified
             env["DFLASH2_MODEL"] = str(drafter_dir(a))
+        elif a.spec == "dmtp":
+            env["DMTP_MODEL"] = str(drafter_dir(a))
     env["MERLIN_HOME"] = str(REPO)
     return env
 
@@ -1370,6 +1384,8 @@ def serve_words(a: Answers, repo: Path = REPO) -> list[str]:
         pre.append(f"KV_BYTES={a.kv_bytes}")
     if fn_family(a.model) and a.spec == "dflash2":
         pre.append(f"DFLASH2_MODEL={shlex.quote(str(drafter_dir(a)))}")
+    elif fn_family(a.model) and a.spec == "dmtp":
+        pre.append(f"DMTP_MODEL={shlex.quote(str(drafter_dir(a)))}")
     if qwen4_model(a.model) and a.ple_table == "bf16":
         pre.append(f"{L.PLE_TABLE_ENV}=bf16")
     return pre + [shlex.quote(x) for x in serve_argv(a, repo)]
@@ -1804,14 +1820,16 @@ def download_plan(a: Answers, repo: Path, state: dict[str, Any] | None, commit: 
             plan.disk.append(DiskNeed(a.pack_dir(), remaining, "the INT6 PLE pack"))
         plan.items.append(Download("INT6 overlay", f"links -> {a.checkpoint_dir()}", 0, "models",
                                    "links to the FP8 checkpoint and the pack + a generated config.json and index; the FP8 files are not changed"))
-    if fn_family(a.model) and a.spec == "dflash2":
-        d, ck = drafter_dir(a), dflash2_entry(table, a.model)
-        if not dflash2_present(d, repo, a.model):
-            plan.items.append(Download("drafter DFlash2", f"hf download {ck['repo']} --revision {ck['revision']} -> {d}", ck["bytes"],
-                                       "models", f"{ck['files']} files; config.json and model.safetensors checked ({dflash2_list(a.model)})"))
-            plan.disk.append(DiskNeed(d, ck["bytes"], "the DFlash2 drafter"))
+    if fn_family(a.model) and a.spec in ("dflash2", "dmtp"):
+        spec = a.spec
+        label = "DMTP" if spec == "dmtp" else "DFlash2"
+        d, ck = drafter_dir(a), dflash2_entry(table, a.model, spec=spec)
+        if not dflash2_present(d, repo, a.model, spec=spec):
+            plan.items.append(Download(f"drafter {label}", f"hf download {ck['repo']} --revision {ck['revision']} -> {d}", ck["bytes"],
+                                       "models", f"{ck['files']} files; config.json and model.safetensors checked ({dflash2_list(a.model, spec=spec)})"))
+            plan.disk.append(DiskNeed(d, ck["bytes"], f"the {label} drafter"))
         else:
-            plan.items.append(Download("drafter DFlash2", str(d), 0, "models", "present; verified before serving"))
+            plan.items.append(Download(f"drafter {label}", str(d), 0, "models", "present; verified before serving"))
     return plan
 
 
@@ -1856,53 +1874,59 @@ def engine_items(
 DFLASH2_LIST = "models/flash-next/dflash2.sha256"
 # Qwen4-35B-A3B's drafter is RadixArk's own repository, pinned in its own list and sizes entry.
 QWEN4_DFLASH2_LIST = "models/qwen4-35b-a3b/dflash2.sha256"
+QWEN4_DMTP_LIST = "models/qwen4-35b-a3b/dmtp.sha256"
 
 
-def dflash2_list(model: str | None = None) -> str:
-    """The checksum list of the model's DFlash2 drafter (repo-relative)."""
+def dflash2_list(model: str | None = None, spec: str = "dflash2") -> str:
+    """The checksum list of the model's drafter (repo-relative)."""
+    if spec == "dmtp":
+        return QWEN4_DMTP_LIST
     return QWEN4_DFLASH2_LIST if qwen4_model(model) else DFLASH2_LIST
 
 
-def dflash2_entry(table: dict[str, Any], model: str | None = None) -> dict[str, Any]:
-    """release/download-sizes.json's pinned DFlash2 drafter (repo, revision, files, bytes) for the model:
-    ``drafters.dflash2`` (Flash-Next family) or ``drafters.dflash2_qwen4`` (Qwen4-35B-A3B)."""
-    key = "dflash2_qwen4" if qwen4_model(model) else "dflash2"
+def dflash2_entry(table: dict[str, Any], model: str | None = None, spec: str = "dflash2") -> dict[str, Any]:
+    """release/download-sizes.json's pinned drafter (repo, revision, files, bytes) for the model."""
+    if spec == "dmtp":
+        key = "dmtp_qwen4"
+    else:
+        key = "dflash2_qwen4" if qwen4_model(model) else "dflash2"
     ck = (table.get("drafters") or {}).get(key)
     if not ck or not ck.get("revision"):
-        raise SetupError(f"release/download-sizes.json has no pinned drafters.{key} entry; --spec dflash2 cannot download it")
+        raise SetupError(f"release/download-sizes.json has no pinned drafters.{key} entry; --spec {spec} cannot download it")
     return ck
 
 
 def drafter_dir(a: Answers) -> Path:
-    """The DFlash2 drafter's folder for these answers: beside the checkpoint folder
-    (--models-dir), after DFLASH2_MODEL and with an existing copy in the old ~/models
-    location still found, as serve_cli.dflash2_location() orders them."""
+    """The drafter's folder for these answers (`dflash2` or `dmtp`)."""
+    if a.spec == "dmtp":
+        return S.dmtp_dir(base=a.base_dir(), model=a.model)
     return S.dflash2_dir(base=a.base_dir(), model=a.model)
 
 
-def dflash2_present(d: Path, repo: Path = REPO, model: str | None = None) -> bool:
-    return d.is_dir() and not checkpoint_missing(d, repo / dflash2_list(model))
+def dflash2_present(d: Path, repo: Path = REPO, model: str | None = None, spec: str = "dflash2") -> bool:
+    return d.is_dir() and not checkpoint_missing(d, repo / dflash2_list(model, spec=spec))
 
 
 def pull_drafter(repo: Path, a: Answers, env: dict[str, str], table: dict[str, Any], rehash: bool = False,
                  runner: Callable[..., int] | None = None) -> None:
-    """--spec dflash2: the drafter at its pinned revision, verified against its checksum list
-    (models/flash-next/dflash2.sha256; Qwen4-35B-A3B: models/qwen4-35b-a3b/dflash2.sha256)."""
-    if not (fn_family(a.model) and a.spec == "dflash2"):
+    """--spec dflash2 / dmtp: the drafter at its pinned revision, verified against its checksum list."""
+    if not (fn_family(a.model) and a.spec in ("dflash2", "dmtp")):
         return
     runner = runner or sh
-    d, ck, lst = drafter_dir(a), dflash2_entry(table, a.model), repo / dflash2_list(a.model)
+    spec = a.spec
+    label = "DMTP" if spec == "dmtp" else "DFlash2"
+    d, ck, lst = drafter_dir(a), dflash2_entry(table, a.model, spec=spec), repo / dflash2_list(a.model, spec=spec)
     if checkpoint_missing(d, lst):
         hf = hf_tool(repo, env, runner)
         d.mkdir(parents=True, exist_ok=True)
         rc = hf_download(hf, ck["repo"], ck["revision"], d, env, runner)
         if rc != 0:
-            raise SetupError(f"hf download of the DFlash2 drafter failed (rc {rc}); run again: finished files stay, partial ones start over")
-    ok, bad = verify_checkpoint(d, lst, model="dflash2-drafter", rehash=rehash)
+            raise SetupError(f"hf download of the {label} drafter failed (rc {rc}); run again: finished files stay, partial ones start over")
+    ok, bad = verify_checkpoint(d, lst, model=f"{spec}-drafter", rehash=rehash)
     if not ok:
-        raise SetupError(f"DFlash2 drafter verification failed in {d}:\n  " + "\n  ".join(bad)
+        raise SetupError(f"{label} drafter verification failed in {d}:\n  " + "\n  ".join(bad)
                          + "\n  delete the listed files and run again (hf download fetches them anew)")
-    print(f"setup: DFlash2 drafter verified in {d}", flush=True)
+    print(f"setup: {label} drafter verified in {d}", flush=True)
 
 
 def dflash2_row_ids(model: str | None) -> list[str]:
@@ -2768,10 +2792,12 @@ def _ask_spec(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespace
         a.spec = "dflash2" if qualified and (a.spec == "dflash2" or default == "dflash2") else SPEC_DEFAULT  # a saved DFlash2 answer stays where it can run
         return a
     ui.section("Drafter", "(Enter = recommended)")
-    for i, k in enumerate(S.SPEC_CHOICES, 1):
+    choices = [k for k in S.SPEC_CHOICES if qwen4_model(a.model) or k != "dmtp"]
+    titles = DFLASH2_TITLES_QWEN4 if qwen4_model(a.model) else DFLASH2_TITLES
+    for i, k in enumerate(choices, 1):
         first = f"  {i}) {k:<8} "
-        ui.para((DFLASH2_TITLES_QWEN4 if qwen4_model(a.model) else DFLASH2_TITLES)[k], first, " " * len(first))
-    a.spec = ui.ask("Drafter", default if default == "dflash2" else (a.spec or SPEC_DEFAULT), list(S.SPEC_CHOICES))
+        ui.para(titles[k], first, " " * len(first))
+    a.spec = ui.ask("Drafter", default if default == "dflash2" else (a.spec or SPEC_DEFAULT), choices)
     return a
 
 
@@ -2800,7 +2826,7 @@ def _ask_swarm(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespac
     row = swarm_row(a, inv, repo)
     # DFlash2 is the default drafter on the Qwen 4 rows; a row a qualification run has covered
     # for --swarm with --spec dflash2 keeps the question, any other row beside DFlash2 stays off
-    if row is None or (a.spec == "dflash2" and not L.swarm_dflash2_ok(row[0])):
+    if row is None or (a.spec == "dflash2" and not L.swarm_dflash2_ok(row[0])) or (a.spec == "dmtp" and not L.swarm_dmtp_ok(row[0])):
         a.swarm = False
         return a
     if ui.yes:
@@ -2826,8 +2852,8 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
                 FAMILY[a.model], "experimental")  # 27B
             rows.append(("KV RAM cache", f"{a.kv_ram_cache_gib}g per server ({label})", "--kv-ram-cache 0 to turn it off"))
         return rows + swarm_rows
-    spec = "DFlash2" if a.spec == "dflash2" else "MTP"
-    if a.spec == "dflash2":
+    spec = "DMTP" if a.spec == "dmtp" else "DFlash2" if a.spec == "dflash2" else "MTP"
+    if a.spec in ("dflash2", "dmtp"):
         spec_hint = "--spec mtp for the bigger pool (6x131K)"
     else:
         spec_hint = "--spec dflash2 for faster decode (3x262K)" if dflash2_qualified(a, inv, repo) else ""
@@ -3026,7 +3052,7 @@ def kv_ram_cache_per_rank(a: Answers, sizes: list[int], rows: list[str] | None =
     if not tier_family(a.model) or not a.kv_ram_cache_gib:
         return 0
     try:
-        return S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes, spec=a.spec))
+        return S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes))
     except S.CliError:
         return 0
 
@@ -3072,7 +3098,7 @@ def ple_tier_problems(a: Answers, args: argparse.Namespace, repo: Path, table: d
             return out
         if a.kv_ram_cache_gib:
             try:
-                S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes))
+                S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes, spec=a.spec))
             except S.CliError as e:
                 out.append(Problem("FAIL", "kv-tier", str(e).removesuffix(" Nothing started."),
                                    "give a larger size, or --kv-ram-cache 0 (off)"))
@@ -3089,6 +3115,9 @@ def ple_tier_problems(a: Answers, args: argparse.Namespace, repo: Path, table: d
     if a.spec == "dflash2" and not all(r in qualified for r in rows or []):
         out.append(Problem("FAIL", "spec", f"--spec dflash2: {', '.join(rows or [])} has no qualified DFlash2 geometry (its KV pin "
                            f"is the MTP one); DFlash2 rows: {', '.join(qualified)}", "--spec mtp (the default) on this hardware"))
+    if a.spec == "dmtp":
+        if not qwen4_model(a.model):
+            out.append(Problem("FAIL", "spec", f"--spec dmtp applies to Qwen4-35B-A3B only, not {a.model}", "--spec mtp (the default)"))
     if a.kv_ram_cache_gib:
         try:
             S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes, spec=a.spec))
@@ -3136,7 +3165,13 @@ def swarm_problems(a: Answers, plans: list[S.Plan], sizes: list[int], args: argp
         if not L.swarm_gate(pr):
             return [Problem("FAIL", "swarm", L.swarm_not_qualified(pr["id"]), "--no-swarm (the default session cap), or a layout whose row has a swarm cap")]
     out = []
-    if a.spec == "dflash2":
+    if a.spec == "dmtp":
+        for pr in profs:
+            if not L.swarm_dmtp_ok(pr):
+                out.append(Problem("FAIL", "swarm", L.swarm_dmtp_refusal(pr).replace("--swarm (SWARM=1) with SPEC=dmtp (--spec dmtp)", "--swarm with --spec dmtp", 1),
+                                   "--no-swarm, or --spec mtp (the default)"))
+                break
+    elif a.spec == "dflash2":
         # A Qwen 4 row a qualification run has covered takes both
         for pr in profs:
             if not L.swarm_dflash2_ok(pr):
@@ -3330,6 +3365,9 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         where = S.dflash2_location(a.base_dir(), model=a.model)[1]
         notes.append(f"--spec dflash2: drafter {S.dflash2_repo(a.model)} -> {drafter_dir(a)} "
                      f"({where}); {S.dflash2_why(model=a.model)}")
+    elif fn_family(a.model) and a.spec == "dmtp":
+        where = S.dmtp_location(a.base_dir(), model=a.model)[1]
+        notes.append(f"--spec dmtp: drafter {S.QWEN4_DMTP_REPO} -> {drafter_dir(a)} ({where})")
     if notes:
         ui.gap()
     for n in notes:

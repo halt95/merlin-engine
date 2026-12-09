@@ -141,7 +141,7 @@ class Inventory:
     hy4_engram: str = "fp8"  # hy4flash only: the Engram pack the server runs (fp8 or bf16): sizes the host-RAM and memlock gates
     hy4_store: str = "ram"  # hy4flash only: where the Engram tables live (ram = pinned, disk = --ple-store disk)
     hy4_dfly_k: int | None = None  # hy4flash only: the DFly2 draft length the launch uses (DFLY / SPEC_K); 0 = off, None = the default
-    spec: str | None = None  # optional drafter mode (e.g. "dflash2") for spec-aware restore-unit sizing
+    spec: str | None = None  # optional drafter mode (e.g. "dmtp", "dflash2") for spec-aware restore-unit sizing
 
     def link(self, a: int, b: int) -> str | None:
         """The PCIe / NVLink relation between two cards as ``nvidia-smi topo -m`` prints it; None when not read."""
@@ -682,7 +682,7 @@ def ram_tier_text(cards: int, tier_gib: int) -> str:
 
 
 def dflash2_tier_conflicts(model: str | None, env: dict[str, str], saved: dict | None) -> list[str]:
-    """Legacy doctor hook: standalone SPEC=dflash2 now supports the KV RAM cache (gated by restore-unit
+    """Legacy doctor hook: standalone SPEC=dflash2 and SPEC=dmtp now support the KV RAM cache (gated by restore-unit
     floor sizing rather than an unconditional spec conflict)."""
     del model, env, saved
     return []

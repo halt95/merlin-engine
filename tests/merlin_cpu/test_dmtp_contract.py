@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU unit tests for Qwen4 DMTP contracts, conditioner norm, and weight maps."""
 
+import json
+import sys
 from dataclasses import MISSING, fields
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -330,14 +333,657 @@ def test_serving_jit_iter_layers_and_kernel_specialization() -> None:
     assert "block_threads = 256" in src
 
 
+def test_registry_check_qwen4_dmtp() -> None:
+    import sys
+    from pathlib import Path
+
+    tools_dir = str(Path(__file__).resolve().parents[2] / "tools" / "merlin")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import copy
+    import registry as R
+
+    reg = R.load_registry("flash-next")
+    prof = copy.deepcopy(
+        next(p for p in reg["profiles"] if p["id"] == "fn-qwen4-35b-quad-20g-sm86")
+    )
+    prof["serve"]["qwen4_dmtp"] = {
+        "draft": "Piggy12/Qwen4-35B-A3B-dmtp",
+        "draft_revision": "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe",
+        "num_speculative_tokens": 7,
+        "kv_cache_memory": 8589934592,
+        "kv_blocks": 584,
+        "pool_tokens": 1827182,
+        "fit_262k": 6,
+        "status": "untested",
+        "basis": "unit test",
+    }
+    assert R._check_qwen4_dmtp(prof) == []
+
+    bad_k = copy.deepcopy(prof)
+    bad_k["serve"]["qwen4_dmtp"]["num_speculative_tokens"] = 3
+    assert any("num_speculative_tokens must be 7" in e for e in R._check_qwen4_dmtp(bad_k))
+
+    prof["serve"]["kv_tier_seqs"] = {
+        "max_num_seqs": 16,
+        "min_gib_per_rank": 8,
+        "kv_cache_memory": 7247757312,
+        "status": "tested",
+        "basis": "unit test",
+    }
+    sw_prof = copy.deepcopy(prof)
+    sw_prof["serve"]["qwen4_dmtp"]["swarm"] = {
+        "kv_cache_memory": 6979321856,
+        "status": "untested",
+        "basis": "unit test",
+    }
+    assert R._check_qwen4_dmtp(sw_prof) == []
+
+    bad_sw_pin = copy.deepcopy(sw_prof)
+    bad_sw_pin["serve"]["qwen4_dmtp"]["swarm"]["kv_cache_memory"] = bad_sw_pin["serve"]["qwen4_dmtp"]["kv_cache_memory"]
+    assert any("below the DMTP pin" in e for e in R._check_qwen4_dmtp(bad_sw_pin))
+
+    no_gate = copy.deepcopy(sw_prof)
+    del no_gate["serve"]["kv_tier_seqs"]
+    assert any("serve.kv_tier_seqs" in e for e in R._check_qwen4_dmtp(no_gate))
+
+    bad_pin = copy.deepcopy(prof)
+    bad_pin["serve"]["qwen4_dmtp"]["kv_cache_memory"] = bad_pin["serve"]["kv_cache_memory"]
+    assert any("must be below the MTP pin" in e for e in R._check_qwen4_dmtp(bad_pin))
 
 
-def test_dmtp_l4_swa_env_and_layer_window(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_launch_and_serve_cli_spec_dmtp(tmp_path) -> None:
+    import json
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    tools_dir = str(repo / "tools" / "merlin")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import launch as L
+    import serve_cli as S
+
+    ckpt_dir = tmp_path / "qwen4-ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5_moe",
+                "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen3_5_moe_text",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 40,
+                    "num_nextn_predict_layers": 1,
+                    "mamba_ssm_dtype": "float32",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dmtp_dir = tmp_path / "Qwen4-35B-A3B-dmtp"
+    dmtp_dir.mkdir()
+    (dmtp_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DFlash2DraftModel"],
+                "hidden_size": 2048,
+                "dflash_config": {
+                    "block_size": 8,
+                    "scored_query_slots": [1, 2, 3, 4, 5, 6],
+                    "target_layer_ids": [0, 10, 20, 30, 39],
+                    "mtp": True,
+                    "mtp_prefix": True,
+                    "mtp_t1_residual": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dmtp_dir / "model.safetensors").write_bytes(b"")
+
+    plain_dir = tmp_path / "plain-dflash2"
+    plain_dir.mkdir()
+    (plain_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DFlash2DraftModel"],
+                "hidden_size": 2048,
+                "dflash_config": {
+                    "block_size": 8,
+                    "target_layer_ids": [0, 10, 20, 30, 38],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    base_env = {
+        "SPEC": "dmtp",
+        "DMTP_MODEL": str(dmtp_dir),
+        "KV_BYTES": "8589934592",
+        "TREE": str(repo),
+        "VENV": str(tmp_path),
+    }
+    for pid in ("fn-qwen4-35b-quad-20g-sm86", "fn-qwen4-35b-2x20g-sm86"):
+        plan = L.build(
+            "flash-next",
+            pid,
+            str(ckpt_dir),
+            dict(base_env),
+            [],
+            None,
+            "qwen4-35b-a3b",
+            repo,
+        )
+        sc_idx = plan.args.index("--speculative-config") + 1
+        sc = json.loads(plan.args[sc_idx])
+        assert sc["method"] == "dflash"
+        assert sc["num_speculative_tokens"] == 7
+        assert sc["model"] == str(dmtp_dir)
+        cg_idx = plan.args.index("--compilation-config") + 1
+        cg = json.loads(plan.args[cg_idx])
+        assert max(cg["cudagraph_capture_sizes"]) == 64
+
+    with pytest.raises(L.LaunchError, match="not a DMTP checkpoint"):
+        L.build(
+            "flash-next",
+            "fn-qwen4-35b-quad-20g-sm86",
+            str(ckpt_dir),
+            {**base_env, "DMTP_MODEL": str(plain_dir)},
+            [],
+            None,
+            "qwen4-35b-a3b",
+            repo,
+        )
+
+    for bad_key, bad_val, pat in (
+        ("DRAFT_HEAD", "int4", "Rule #7"),
+        ("DRAFT_MOE_QUANT", "fp8", "Rule #7"),
+        ("SWARM", "1", "SWARM"),
+        ("MERLIN_KV_HOST_TIER_GIB", "2", "restore unit"),
+    ):
+        env_bad = dict(base_env)
+        env_bad[bad_key] = bad_val
+        with pytest.raises(L.LaunchError, match=pat):
+            L.build(
+                "flash-next",
+                "fn-qwen4-35b-quad-20g-sm86",
+                str(ckpt_dir),
+                env_bad,
+                [],
+                None,
+                "qwen4-35b-a3b",
+                repo,
+            )
+
+    tier_plan = L.build(
+        "flash-next",
+        "fn-qwen4-35b-quad-20g-sm86",
+        str(ckpt_dir),
+        {**base_env, "MERLIN_KV_HOST_TIER_GIB": "16"},
+        [],
+        None,
+        "qwen4-35b-a3b",
+        repo,
+    )
+    assert tier_plan.env["MERLIN_KV_HOST_TIER_GIB"] == "16"
+
+    with pytest.raises(L.LaunchError, match="sequence-parallel"):
+        L.build(
+            "flash-next",
+            "fn-qwen4-35b-quad-20g-sm86",
+            str(ckpt_dir),
+            dict(base_env),
+            ["--sequence-parallel"],
+            None,
+            "qwen4-35b-a3b",
+            repo,
+        )
+
+    no_kv_env = dict(base_env)
+    no_kv_env.pop("KV_BYTES")
+    quad_cal_plan = L.build(
+        "flash-next",
+        "fn-qwen4-35b-quad-20g-sm86",
+        str(ckpt_dir),
+        no_kv_env,
+        [],
+        None,
+        "qwen4-35b-a3b",
+        repo,
+    )
+    kv_idx = quad_cal_plan.args.index("--kv-cache-memory-bytes") + 1
+    assert quad_cal_plan.args[kv_idx] == "9395240960"
+    mb_idx = quad_cal_plan.args.index("--max-num-batched-tokens") + 1
+    assert quad_cal_plan.args[mb_idx] == "4160"
+
+    with pytest.raises(L.LaunchError, match="KV_BYTES"):
+        L.build(
+            "flash-next",
+            "fn-qwen4-35b-2x20g-sm86",
+            str(ckpt_dir),
+            dict(no_kv_env),
+            [],
+            None,
+            "qwen4-35b-a3b",
+            repo,
+        )
+
+    with pytest.raises(L.LaunchError, match="Qwen4-35B-A3B"):
+        L.build(
+            "flash-next",
+            "fn-quad-3090",
+            str(ckpt_dir),
+            dict(base_env),
+            [],
+            None,
+            "flash-next",
+            repo,
+        )
+
+    loc, _why = S.dmtp_location(ckpt_dir, environ={}, model="qwen4-35b-a3b")
+    assert loc == dmtp_dir
+    assert S._spec_env(SimpleNamespace(spec="dmtp"), "qwen4-35b-a3b", str(ckpt_dir)) == {
+        "SPEC": "dmtp",
+        "DMTP_MODEL": str(dmtp_dir),
+    }
+    with pytest.raises(S.CliError, match="Qwen4-35B-A3B"):
+        S._spec_env(SimpleNamespace(spec="dmtp"), "flash-next", str(ckpt_dir))
+
+
+def _make_dmtp_6group_config(hash_block_size: int = 64, num_blocks: int = 64):
+    import torch
+    import vllm.v1.kv_cache_interface as kvi
+    from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
+
+    groups = [
+        kvi.KVCacheGroupSpec(
+            ["layers.0"],
+            kvi.MambaSpec(
+                shapes=((1, 1, 1),),
+                dtypes=(torch.bfloat16,),
+                block_size=4096,
+                mamba_cache_mode="align",
+            ),
+        ),
+        kvi.KVCacheGroupSpec(
+            ["layers.1.ple"],
+            kvi.MambaSpec(
+                shapes=((1, 1, 1),),
+                dtypes=(torch.bfloat16,),
+                block_size=4096,
+                mamba_cache_mode="align",
+            ),
+        ),
+        kvi.KVCacheGroupSpec(
+            ["layers.3", "layers.40"],
+            kvi.FullAttentionSpec(
+                block_size=4096,
+                num_kv_heads=2,
+                head_size=256,
+                dtype=torch.float8_e4m3fn,
+            ),
+            is_eagle_group=True,
+        ),
+        kvi.KVCacheGroupSpec(
+            ["layers.3.idx"],
+            kvi.CircularBufferSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.float8_e4m3fn,
+            ),
+        ),
+        kvi.KVCacheGroupSpec(
+            ["layers.44"],
+            kvi.FullAttentionSpec(
+                block_size=4096,
+                num_kv_heads=2,
+                head_size=256,
+                dtype=torch.bfloat16,
+            ),
+            is_eagle_group=True,
+        ),
+        kvi.KVCacheGroupSpec(
+            ["layers.41"],
+            kvi.SlidingWindowSpec(
+                block_size=2048,
+                num_kv_heads=2,
+                head_size=256,
+                dtype=torch.bfloat16,
+                sliding_window=2048,
+            ),
+            is_eagle_group=True,
+        ),
+    ]
+    cfg = kvi.KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        hash_block_size=hash_block_size,
+    )
+    coord = get_kv_cache_coordinator(
+        kv_cache_config=cfg,
+        max_model_len=1048576,
+        max_in_flight_tokens=2048,
+        use_eagle=True,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        pcp_world_size=1,
+        scheduler_block_size=4096,
+        hash_block_size=hash_block_size,
+        allow_partial_hash_hits=True,
+        num_prefill_lookahead=7,
+        causal_sliding_window_kv=True,
+    )
+    return cfg, coord
+
+
+def test_dmtp_restore_unit_blocks_engine_replay_134() -> None:
+    from vllm.merlin import kv_host_tier
+    from vllm.merlin.kv_restore_dependencies import restore_capacity_blocks
+
+    for hbs in (64, 2048):
+        cfg, coord = _make_dmtp_6group_config(hash_block_size=hbs, num_blocks=256)
+        assert coord.enable_partial_hash_hits is True
+        blocks = kv_host_tier.restore_unit_blocks(cfg, coordinator=coord)
+        assert blocks == 134
+        assert kv_host_tier.restore_unit_blocks(cfg) == 134
+        assert restore_capacity_blocks(blocks) == 135
+
+
+def test_dmtp_unit_table_record_and_union_hit_6_groups() -> None:
+    import hashlib
+    from types import SimpleNamespace
+    from vllm.merlin import kv_host_tier_units
+    from vllm.merlin.kv_restore_dependencies import fine_grained_group_ids
+    from vllm.merlin.kv_tier_lookup import Tier, tier_version
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import (
+        BlockHash,
+        init_none_hash,
+        make_block_hash_with_group_id,
+    )
+
+    init_none_hash(get_hash_fn_by_name("sha256"))
+    hbs = 64
+    cfg, gpu_coord = _make_dmtp_6group_config(hash_block_size=hbs, num_blocks=64)
+    gpu_pool = gpu_coord.block_pool
+    host_pool = BlockPool(
+        num_gpu_blocks=64,
+        enable_caching=True,
+        hash_block_size=hbs,
+        enable_kv_cache_events=False,
+    )
+    units = kv_host_tier_units.mount(
+        gpu_pool,
+        host_pool,
+        cfg,
+        cfg.prefix_cacheable_group_ids,
+        gpu_coord.group_block_sizes,
+        hbs,
+        eagle_group_ids=gpu_coord.eagle_group_ids,
+        fine_group_ids=fine_grained_group_ids(gpu_coord),
+    )
+
+    # Prompt of 8,320 tokens (130 x 64-tok hashes): boundary 8,192 (4K x 2) has +64 proof in chain.
+    n_hashes = 8320 // hbs
+    block_hashes = [
+        BlockHash(hashlib.sha256(f"dmtp-unit-{i}".encode()).digest())
+        for i in range(n_hashes)
+    ]
+    req = SimpleNamespace(
+        request_id="req-dmtp-6g",
+        block_hashes=block_hashes,
+        num_computed_tokens=8320,
+        num_prompt_tokens=8320,
+    )
+
+    gpu_tier = gpu_pool.tier
+    assert gpu_tier is not None
+    gpu_tier.advance_step(1)
+
+    alloc_per_group: dict[int, list] = {}
+    # Publish each prefix-cacheable group on the GPU pool up to 8192 (+ proof blocks for 8320).
+    for gid in cfg.prefix_cacheable_group_ids:
+        bsize = gpu_coord.group_block_sizes[gid]
+        n_full = 8192 // bsize
+        blks = gpu_pool.get_new_blocks(n_full + 1)
+        gpu_pool.cache_full_blocks(
+            request=req,
+            blocks=blks[:n_full],
+            num_cached_blocks=0,
+            num_full_blocks=n_full,
+            block_size=bsize,
+            kv_cache_group_id=gid,
+        )
+        # Register partial proof boundary key at 8192 + 64 = 8256 for fine-grained groups (2, 4, 5).
+        if gid in (2, 4, 5):
+            proof_blk = blks[n_full]
+            proof_key = make_block_hash_with_group_id(block_hashes[8256 // hbs - 1], gid)
+            gpu_pool._insert_block_hash(proof_key, proof_blk, num_tokens=8256)
+            gpu_tier.on_published(proof_blk, req)
+        alloc_per_group[gid] = blks
+
+    # Mamba state also needs partial key at 8192? No, 8192 % 4096 == 0 so unit_key is block 1 already hashed!
+    gpu_tier.set_acked_step(1)
+    unit = units.record_finished(req)
+    assert unit is not None
+    assert unit.boundary == 8192
+
+    # Mirror all published GPU keys onto host_pool (simulating demotion) and evict GPU blocks.
+    for gid in cfg.prefix_cacheable_group_ids:
+        bsize = gpu_coord.group_block_sizes[gid]
+        n_full = 8192 // bsize
+        hblks = host_pool.get_new_blocks(n_full + 1)
+        host_pool.cache_full_blocks(
+            request=req,
+            blocks=hblks[:n_full],
+            num_cached_blocks=0,
+            num_full_blocks=n_full,
+            block_size=bsize,
+            kv_cache_group_id=gid,
+        )
+        if gid in (2, 4, 5):
+            hproof = hblks[n_full]
+            host_pool._insert_block_hash(
+                make_block_hash_with_group_id(block_hashes[8256 // hbs - 1], gid),
+                hproof,
+                num_tokens=8256,
+            )
+        for gblk in alloc_per_group[gid]:
+            gpu_pool.free_blocks([gblk])
+    gpu_pool.reset_prefix_cache()
+
+    plan = gpu_coord.find_longest_union_hit(
+        block_hashes, 8320 - 1, host_pool, version=tier_version, epoch=0
+    )
+    assert plan.boundary == 8192
+    assert plan.gpu_boundary == 0
+    for gid in cfg.prefix_cacheable_group_ids:
+        assert plan.groups[gid], f"group {gid} missing host hit"
+        assert all(s.tier is Tier.HOST for s in plan.groups[gid] if s is not None)
+
+
+def test_dmtp_restore_unit_min_gib_floor_cli(tmp_path) -> None:
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    tools_dir = str(repo / "tools" / "merlin")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import preflight as pf
+    import registry as R
+    import setup_cli as setup
+
+    reg = R.load_registry("flash-next")
+    p4 = R.get_profile(reg, "fn-qwen4-35b-quad-20g-sm86")
+    p2 = R.get_profile(reg, "fn-qwen4-35b-2x20g-sm86")
+
+    assert R.restore_unit_rows("flash-next", p4, spec="dmtp") == 134
+    assert R.restore_unit_min_gib_per_rank("flash-next", p4, 4, spec="dmtp") == 3
+    assert R.restore_unit_min_gib_per_rank("flash-next", p2, 2, spec="dmtp") == 4
+    # MTP floor remains unchanged
+    assert R.restore_unit_rows("flash-next", p4, spec=None) == 68
+    assert R.restore_unit_min_gib_per_rank("flash-next", p4, 4, spec=None) == 1
+
+    # preflight.evaluate honors inv.spec == "dmtp"
+    inv4 = pf.simulate("4x3080-20g:p2p")
+    inv4.spec = "dmtp"
+    inv4.kv_tier_gib = 2
+    rep_bad = pf.evaluate(inv4, reg, model="flash-next", want_profile="fn-qwen4-35b-quad-20g-sm86")
+    assert any(f.level == "FAIL" and f.code == "kv-tier" and "3 GiB per rank" in f.text for f in rep_bad.findings)
+    inv4.kv_tier_gib = 3
+    rep_ok = pf.evaluate(inv4, reg, model="flash-next", want_profile="fn-qwen4-35b-quad-20g-sm86")
+    assert not any(f.level == "FAIL" and f.code == "kv-tier" for f in rep_ok.findings)
+
+    # preflight.dflash2_tier_conflicts allows standalone SPEC=dmtp tier
+    assert pf.dflash2_tier_conflicts("flash-next", {"SPEC": "dmtp", "MERLIN_KV_HOST_TIER_GIB": "8"}, None) == []
+
+    # setup_cli.ple_tier_problems enforces DMTP floor instead of unconditional refusal
+    a_bad = setup.Answers(model="qwen4-35b-a3b", spec="dmtp", kv_ram_cache_gib=8)
+    args_dummy = SimpleNamespace(ple=None, kv_ram_cache_gib=8)
+    probs_bad = setup.ple_tier_problems(a_bad, args_dummy, repo, {"cuda_arch": "8.6"}, [4], rows=["fn-qwen4-35b-quad-20g-sm86"])
+    assert any(p.code == "kv-tier" and "12g" in p.text for p in probs_bad)
+
+    a_ok = setup.Answers(model="qwen4-35b-a3b", spec="dmtp", kv_ram_cache_gib=12)
+    probs_ok = setup.ple_tier_problems(a_ok, SimpleNamespace(ple=None, kv_ram_cache_gib=12), repo, {"cuda_arch": "8.6"}, [4], rows=["fn-qwen4-35b-quad-20g-sm86"])
+    assert not any(p.code == "kv-tier" for p in probs_ok)
+
+
+def test_dmtp_swarm_schema_and_gating(tmp_path) -> None:
+    import copy
+    import json
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    tools_dir = str(repo / "tools" / "merlin")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import launch as L
+    import registry as R
+    import setup_cli as setup
+
+    reg = R.load_registry("flash-next")
+    prof_base = R.get_profile(reg, "fn-qwen4-35b-quad-20g-sm86")
+
+    ckpt_dir = tmp_path / "qwen4-ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5_moe",
+                "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen3_5_moe_text",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 40,
+                    "num_nextn_predict_layers": 1,
+                    "mamba_ssm_dtype": "float32",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    dmtp_dir = tmp_path / "Qwen4-35B-A3B-dmtp"
+    dmtp_dir.mkdir()
+    (dmtp_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DFlash2DraftModel"],
+                "hidden_size": 2048,
+                "dflash_config": {
+                    "block_size": 8,
+                    "scored_query_slots": [1, 2, 3, 4, 5, 6],
+                    "target_layer_ids": [0, 10, 20, 30, 39],
+                    "mtp": True,
+                    "mtp_prefix": True,
+                    "mtp_t1_residual": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dmtp_dir / "model.safetensors").write_bytes(b"")
+
+    def make_prof(sw_status: str):
+        p = copy.deepcopy(prof_base)
+        p["serve"]["kv_tier_seqs"] = {
+            "max_num_seqs": 16,
+            "min_gib_per_rank": 8,
+            "kv_cache_memory": 7516192768,
+            "status": "tested",
+            "basis": "unit test",
+        }
+        p["serve"]["qwen4_dmtp"] = {
+            "draft": "Piggy12/Qwen4-35B-A3B-dmtp",
+            "draft_revision": "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe",
+            "num_speculative_tokens": 7,
+            "kv_cache_memory": 10737418240,
+            "kv_blocks": 584,
+            "pool_tokens": 2387968,
+            "fit_262k": 8,
+            "status": "tested",
+            "basis": "unit test",
+            "swarm": {
+                "kv_cache_memory": 8053063680,
+                "status": sw_status,
+                "basis": "unit test",
+            },
+        }
+        return p
+
+    p_untested = make_prof("untested")
+    p_tested = make_prof("tested")
+    assert L.swarm_dmtp_ok(p_untested) is False
+    assert L.swarm_dmtp_ok(p_tested) is True
+
+    # untested is refused by setup_cli.swarm_problems and launch._swarm_prepare
+    a_sw = setup.Answers(model="qwen4-35b-a3b", spec="dmtp", swarm=True, kv_ram_cache_gib=32)
+    fake_plan = SimpleNamespace(vllm=SimpleNamespace(profile=p_untested))
+    assert any(pr.code == "swarm" and "untested" in pr.text for pr in setup.swarm_problems(a_sw, [fake_plan], [4]))
+    assert setup.swarm_problems(a_sw, [SimpleNamespace(vllm=SimpleNamespace(profile=p_tested))], [4]) == []
+
+    # launch.build accepts SWARM=1 on a tested DMTP swarm profile (mocked via load_registry)
+    import unittest.mock as mock
+
+    mod_reg = copy.deepcopy(reg)
+    mod_reg["profiles"] = [p_tested if p["id"] == "fn-qwen4-35b-quad-20g-sm86" else p for p in mod_reg["profiles"]]
+    with mock.patch.object(L.R, "load_registry", return_value=mod_reg):
+        plan = L.build(
+            "flash-next",
+            "fn-qwen4-35b-quad-20g-sm86",
+            str(ckpt_dir),
+            {"SPEC": "dmtp", "DMTP_MODEL": str(dmtp_dir), "SWARM": "1", "TREE": str(repo), "VENV": str(tmp_path)},
+            [],
+            None,
+            "qwen4-35b-a3b",
+            repo,
+        )
+    kv_idx = plan.args.index("--kv-cache-memory-bytes") + 1
+    assert plan.args[kv_idx] == "8053063680"
+    seqs_idx = plan.args.index("--max-num-seqs") + 1
+    assert plan.args[seqs_idx] == "16"
+    assert plan.env["MERLIN_KV_HOST_TIER_GIB"] == "8"
+    cg_idx = plan.args.index("--compilation-config") + 1
+    assert max(json.loads(plan.args[cg_idx])["cudagraph_capture_sizes"]) == 128
+
+
+def test_dmtp_l4_swa_env_passthrough_and_layer_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tools.merlin.launch as L
     from vllm.merlin import envs as merlin_envs
     from vllm.model_executor.models.qwen4_dmtp_dflash2 import (
         _resolve_dmtp_layer_attention,
     )
 
+    assert "MERLIN_DMTP_L4_SWA" in L.FN_ENGINE_PASSTHROUGH
     assert "MERLIN_DMTP_L4_SWA" in merlin_envs.MERLIN_IGNORED
 
     monkeypatch.delenv("MERLIN_DMTP_L4_SWA", raising=False)
@@ -446,6 +1092,95 @@ def test_dmtp_four_card_draft_head_two_pass_config():
         scheduler_config=SimpleNamespace(max_num_seqs=1),
     )
     assert fcdh.check_config(vllm_cfg) == ()
+
+
+def test_dmtp_rtx3090_profiles_and_swarm_contract(tmp_path: Path) -> None:
+    """Both 2x and 4x RTX 3090 carry qualified opt-in DMTP pins; only 4x offers --swarm."""
+    repo = Path(__file__).resolve().parents[2]
+    tools_dir = str(repo / "tools" / "merlin")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import launch as L
+    import registry as R
+    import setup_cli as setup
+
+    ckpt_dir = tmp_path / "qwen4-ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_5_moe",
+                "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen3_5_moe_text",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 40,
+                    "num_nextn_predict_layers": 1,
+                    "mamba_ssm_dtype": "float32",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    dmtp_dir = tmp_path / "Qwen4-35B-A3B-dmtp"
+    dmtp_dir.mkdir()
+    (dmtp_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DFlash2DraftModel"],
+                "hidden_size": 2048,
+                "dflash_config": {
+                    "block_size": 8,
+                    "scored_query_slots": [1, 2, 3, 4, 5, 6],
+                    "target_layer_ids": [0, 10, 20, 30, 39],
+                    "mtp": True,
+                    "mtp_prefix": True,
+                    "mtp_t1_residual": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dmtp_dir / "model.safetensors").write_bytes(b"")
+
+    reg = R.load_registry("flash-next")
+    p_quad = R.get_profile(reg, "fn-qwen4-35b-quad-3090")
+    p_2x = R.get_profile(reg, "fn-qwen4-35b-2x3090")
+    assert p_quad["serve"]["default_spec"] == "dflash2"
+    assert p_2x["serve"]["default_spec"] == "dflash2"
+    assert L.swarm_dmtp_ok(p_quad) is True
+    assert L.swarm_dmtp_ok(p_2x) is False
+
+    base_env = {"SPEC": "dmtp", "DMTP_MODEL": str(dmtp_dir), "TREE": str(repo), "VENV": str(tmp_path)}
+    for pid, exp_kv, exp_mb in (
+        ("fn-qwen4-35b-quad-3090", "14227079168", "4160"),
+        ("fn-qwen4-35b-2x3090", "8187281408", "2112"),
+    ):
+        plan = L.build("flash-next", pid, str(ckpt_dir), dict(base_env), [], None, "qwen4-35b-a3b", repo)
+        assert plan.args[plan.args.index("--kv-cache-memory-bytes") + 1] == exp_kv
+        assert plan.args[plan.args.index("--max-num-batched-tokens") + 1] == exp_mb
+        assert plan.args[plan.args.index("--max-num-seqs") + 1] == "8"
+
+    sw_quad = L.build(
+        "flash-next",
+        "fn-qwen4-35b-quad-3090",
+        str(ckpt_dir),
+        {**base_env, "SWARM": "1"},
+        [],
+        None,
+        "qwen4-35b-a3b",
+        repo,
+    )
+    assert sw_quad.args[sw_quad.args.index("--kv-cache-memory-bytes") + 1] == "12616466432"
+    assert sw_quad.args[sw_quad.args.index("--max-num-seqs") + 1] == "24"
+    assert sw_quad.env["MERLIN_KV_HOST_TIER_GIB"] == "12"
+    assert max(json.loads(sw_quad.args[sw_quad.args.index("--compilation-config") + 1])["cudagraph_capture_sizes"]) == 192
+
+    with pytest.raises(L.LaunchError, match="SWARM"):
+        L.build("flash-next", "fn-qwen4-35b-2x3090", str(ckpt_dir), {**base_env, "SWARM": "1"}, [], None, "qwen4-35b-a3b", repo)
+    assert setup.swarm_problems(setup.Answers(model="qwen4-35b-a3b", spec="dmtp", swarm=True, kv_ram_cache_gib=48), [SimpleNamespace(vllm=SimpleNamespace(profile=p_quad))], [4]) == []
+    assert any(pr.code == "swarm" for pr in setup.swarm_problems(setup.Answers(model="qwen4-35b-a3b", spec="dmtp", swarm=True, kv_ram_cache_gib=24), [SimpleNamespace(vllm=SimpleNamespace(profile=p_2x))], [2]))
+
 
 
 
