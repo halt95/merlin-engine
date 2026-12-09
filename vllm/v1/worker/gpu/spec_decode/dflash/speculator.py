@@ -90,7 +90,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         dflash_config = (
             getattr(self.draft_model_config.hf_config, "dflash_config", None) or {}
         )
-        if dflash_config.get("sample_from_anchor", False):
+        if dflash_config.get("sample_from_anchor", False) and not (
+            speculative_config.is_dmtp()
+        ):
             raise ValueError(
                 "sample_from_anchor=True is not supported for DFlash. "
                 "DFlash uses a fixed 1+N query layout where the anchor "

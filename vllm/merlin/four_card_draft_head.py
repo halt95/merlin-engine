@@ -57,6 +57,11 @@ def _dflash_topk_config(spec) -> tuple[tuple[int, ...], int] | None:
     num_spec = int(getattr(spec, "num_speculative_tokens", 0) or 0)
     if top_k <= 0 or num_spec <= 0:
         return None
+    is_dmtp_fn = getattr(spec, "is_dmtp", None)
+    if callable(is_dmtp_fn) and is_dmtp_fn():
+        if num_spec < 2:
+            return None
+        return (1, num_spec - 1), top_k
     return (num_spec,), top_k
 
 

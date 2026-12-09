@@ -224,6 +224,112 @@ def test_dmtp_weight_mapper_preserves_hc_mixer_and_stacks_121_keys() -> None:
             assert all(src not in name for src in orig_to_new_stacked)
 
 
+def test_resolve_dflash_tap_post_next_hc_mix() -> None:
+    from vllm.models.qwen4_exp.nvidia.model import resolve_dflash_tap
+
+    spec = _make_spec_config(
+        dflash_overrides={"target_hidden_source": "post_next_hc_mix"},
+        target_model_type="qwen3_5_moe_text",
+    )
+    cfg = SimpleNamespace(
+        speculative_config=spec,
+        model_config=spec.target_model_config,
+    )
+    assert resolve_dflash_tap(cfg) == "block_input"
+
+
+def test_qwen4_cache_aux_pp_layout_bisect_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpModel
+
+    fake_pp = SimpleNamespace(world_size=2, is_first_rank=False, is_last_rank=True)
+    monkeypatch.setattr("vllm.models.qwen4_exp.nvidia.model.get_pp_group", lambda: fake_pp)
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_pp_group", lambda: fake_pp
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: True
+    )
+
+    m = object.__new__(Qwen4ExpModel)
+    m.start_layer = 21
+    m.aux_hidden_state_layers = (1, 11, 21, 31, 40)
+    m.dflash_tap = "block_input"
+    m._aux_slot_base_cached = 0
+    m._aux_upstream_total_cached = 0
+    m._cache_aux_pp_layout()
+    assert m._aux_slot_base_cached == 2
+    assert m._aux_upstream_total_cached == 2
+
+    m.dflash_tap = "streams_mean"
+    m._aux_slot_base_cached = 0
+    m._aux_upstream_total_cached = 0
+    m._cache_aux_pp_layout()
+    assert m._aux_slot_base_cached == 3
+    assert m._aux_upstream_total_cached == 3
+
+
+def test_init_speculator_dispatches_dmtp(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.v1.worker.gpu.spec_decode import init_speculator
+    import vllm.v1.worker.gpu.spec_decode.dmtp.speculator as dmtp_mod
+
+    sentinel = object()
+    called = {}
+
+    def fake_dmtp(vllm_config, device):
+        called["ok"] = (vllm_config, device)
+        return sentinel
+
+    monkeypatch.setattr(dmtp_mod, "DMTPSpeculator", fake_dmtp)
+    spec = _make_spec_config()
+    cfg = SimpleNamespace(speculative_config=spec)
+    out = init_speculator(cfg, torch.device("cpu"), SimpleNamespace())
+    assert out is sentinel
+    assert "ok" in called
+
+
+def test_qwen4_suffix_draft_excludes_dmtp() -> None:
+    from vllm.merlin import qwen4_suffix_draft
+
+    dmtp_spec = _make_spec_config()
+    dmtp_cfg = SimpleNamespace(
+        speculative_config=dmtp_spec,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_moe")),
+    )
+    assert qwen4_suffix_draft.eligible(dmtp_cfg) is False
+
+    plain_dflash2_spec = SimpleNamespace(
+        method="dflash",
+        is_dmtp=lambda: False,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"])
+        ),
+    )
+    plain_cfg = SimpleNamespace(
+        speculative_config=plain_dflash2_spec,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_moe")),
+    )
+    assert qwen4_suffix_draft.eligible(plain_cfg) is True
+
+
+def test_serving_jit_iter_layers_and_kernel_specialization() -> None:
+    import inspect
+    from vllm.merlin.serving_jit import iter_layers
+    from vllm.v1.worker.gpu.spec_decode.dmtp import speculator as dmtp_spec
+
+    leaf = SimpleNamespace(name="mtp_leaf")
+    mtp = SimpleNamespace(modules=lambda: [leaf])
+    spec = SimpleNamespace(mtp_speculator=mtp)
+    runner = SimpleNamespace(speculator=spec)
+    visited = list(iter_layers(runner))
+    assert leaf in visited
+
+    assert "max_num_tokens" in getattr(
+        dmtp_spec._prepare_dmtp_inputs_kernel, "do_not_specialize", ()
+    )
+    src = inspect.getsource(dmtp_spec.prepare_dmtp_inputs)
+    assert "block_threads = 256" in src
+
+
 
 
 def test_dmtp_l4_swa_env_and_layer_window(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -286,3 +392,61 @@ def test_dmtp_l4_swa_env_and_layer_window(monkeypatch: pytest.MonkeyPatch) -> No
         monkeypatch.setenv("MERLIN_DMTP_L4_SWA", bad)
         with pytest.raises(ValueError, match="MERLIN_DMTP_L4_SWA"):
             merlin_envs.read_registered("MERLIN_DMTP_L4_SWA")
+
+
+def test_dmtp_four_card_draft_head_two_pass_config():
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.merlin import four_card_draft_head as fcdh
+    from vllm.merlin.four_card_draft_head_plan import TopKStepPlan, plan_topk_step
+
+    dmtp_spec = SimpleNamespace(
+        method="dflash",
+        num_speculative_tokens=7,
+        rejection_sample_method="standard",
+        use_local_argmax_reduction=False,
+        draft_lm_head_quant=None,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(dflash_config={"selector_top_k": 16})
+        ),
+        is_dmtp=lambda: True,
+        uses_dynamic_speculative_decoding=lambda: False,
+    )
+    cfg = fcdh._dflash_topk_config(dmtp_spec)
+    assert cfg == ((1, 6), 16)
+    multipliers, top_k = cfg
+    assert top_k == 16
+
+    for nr in range(1, 9):
+        assert plan_topk_step(nr, 7, multipliers) == TopKStepPlan(
+            pass_rows=(nr, nr * 6)
+        )
+    assert plan_topk_step(1, 0, multipliers) is None
+    assert plan_topk_step(9, 7, multipliers) is None
+
+    vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=2,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_dbo=False,
+        ),
+        lora_config=None,
+        speculative_config=dmtp_spec,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            head_dtype=torch.bfloat16,
+            get_vocab_size=lambda: 248320,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=[1, 2, 4],
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+    )
+    assert fcdh.check_config(vllm_cfg) == ()
+
+
+
+

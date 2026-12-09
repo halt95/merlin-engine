@@ -4,6 +4,7 @@
 """Inference-only Qwen4Exp model."""
 
 import os
+from bisect import bisect_left
 from collections.abc import Iterable
 from itertools import islice
 
@@ -129,6 +130,12 @@ def resolve_dflash_tap(vllm_config: VllmConfig) -> str:
     draft = getattr(spec, "draft_model_config", None) if spec is not None else None
     dflash_config = getattr(getattr(draft, "hf_config", None), "dflash_config", None)
     mode = dflash_config.get(DFLASH_TAP_KEY) if isinstance(dflash_config, dict) else None
+    if (
+        mode is None
+        and isinstance(dflash_config, dict)
+        and dflash_config.get("target_hidden_source") == "post_next_hc_mix"
+    ):
+        mode = "block_input"
     if mode is None:
         text_type = getattr(vllm_config.model_config.hf_text_config, "model_type", "")
         mode = "block_input" if text_type in _OFFICIAL_QWEN4_TEXT_TYPES else "streams_mean"
@@ -720,7 +727,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         # purely from config (NOT node identity) so P/D nodes stay consistent.
         needs_mtp_hidden = (
             spec_config is not None
-            and getattr(spec_config, "method", None) == "mtp"
+            and (
+                getattr(spec_config, "method", None) == "mtp"
+                or (hasattr(spec_config, "is_dmtp") and spec_config.is_dmtp())
+            )
             and get_pp_group().is_last_rank
         )
         if needs_mtp_hidden:
@@ -905,6 +915,11 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if (
+            tap_block_input
+            and self.config.num_hidden_layers in self.aux_hidden_state_layers
+        ):
+            aux_hidden_states.append(sample_hidden_states)
         if self.aux_hidden_state_layers:
             # Attention inputs are already full rows
             if (
@@ -929,15 +944,35 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 "parallel together with pipeline parallel"
             )
 
-        # An attention-input tap reads layer L itself, so L must be a layer.
+        # An attention-input tap reads layer L itself, or the final mixer at
+        # num_hidden_layers (post_next_hc_mix / block_input for target_layer_ids=39).
         if self.dflash_tap == "block_input" and any(
-            not 0 <= layer < self.config.num_hidden_layers for layer in layers
+            not 0 <= layer <= self.config.num_hidden_layers for layer in layers
         ):
             raise ValueError(
                 f"DFlash attention-input taps {tuple(layers)} need layers in "
-                f"[0, {self.config.num_hidden_layers - 1}]"
+                f"[0, {self.config.num_hidden_layers}]"
             )
         super()._set_aux_hidden_state_layers(layers)
+
+    def _cache_aux_pp_layout(self) -> None:
+        if self.dflash_tap != "block_input":
+            super()._cache_aux_pp_layout()
+            return
+        from vllm.distributed.parallel_state import model_parallel_is_initialized
+
+        if not model_parallel_is_initialized():
+            return
+        pp = get_pp_group()
+        if pp.world_size < 2:
+            return
+        if not pp.is_first_rank:
+            # block_input taps at layer L >= start_layer belong to this/later stages.
+            self._aux_slot_base_cached = bisect_left(
+                self.aux_hidden_state_layers, self.start_layer
+            )
+        if pp.is_last_rank:
+            self._aux_upstream_total_cached = self._aux_slot_base_cached
 
     def _aux_hidden_state(
         self,
