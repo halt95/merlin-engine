@@ -429,11 +429,11 @@ def _kv_tier_gates(environ_in: dict[str, str], env: dict[str, str]) -> None:
         env[name] = n
 
 
-def _restore_unit_gate(model: str, p: dict[str, Any], tier_gib: int) -> None:
+def _restore_unit_gate(model: str, p: dict[str, Any], tier_gib: int, spec: str | None = None) -> None:
     """Refuse a KV RAM cache too small for one 262K restore unit on this row before anything loads (the engine would
     refuse it at init, after the weights are in)."""
     ranks = int(p["match"]["cards"])
-    minimum = R.restore_unit_min_gib_per_rank(model, p, ranks)
+    minimum = R.restore_unit_min_gib_per_rank(model, p, ranks, spec=spec)
     if tier_gib < minimum:
         raise LaunchError(f"{FN_KV_HOST_TIER}={tier_gib} GiB per rank cannot hold one 262K restore unit on {p['id']}; it "
                           f"needs at least {minimum} GiB per rank (merlin serve --kv-ram-cache {minimum * ranks}g). "
@@ -2489,15 +2489,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     tier = (environ_in.get(FN_KV_HOST_TIER) or "").strip()
     tier_gib = _whole_knob(FN_KV_HOST_TIER, tier, tier.isdigit(), "a whole number of GiB per rank (0 = off)")
     if tier_gib:
-        # the tier is qualified with MTP only: with DFlash2 the host arena fills with draft-window pages and units are
-        # lost to missed copies, so it pins host RAM for no restore.
-        # Except the swarm launch of a Qwen 4 row a qualification run has covered
-        if spec_method == "dflash2" and not (swarm_requested(environ_in) and q4dfl is not None and swarm_dflash2_ok(p)):
-            raise LaunchError(f"the KV RAM cache ({FN_KV_HOST_TIER}={tier_gib}, from merlin serve --kv-ram-cache, --swarm or an "
-                              f"exported {FN_KV_HOST_TIER}) with SPEC=dflash2: the KV RAM cache is qualified with MTP only; "
-                              f"use SPEC=mtp (--spec mtp{'' if spec_defaulted else ', the default'}) or turn the cache off (--kv-ram-cache 0, "
-                              f"or {FN_KV_HOST_TIER}=0)", 2)
-        _restore_unit_gate("flash-next", p, tier_gib)
+        _restore_unit_gate("flash-next", p, tier_gib, spec=spec_method)
         env[FN_KV_HOST_TIER] = str(tier_gib)
         notes.append(FN_KV_TIER_EXPERIMENTAL)
     # The Marlin MoE config is another deliberate MERLIN_ knob: passed verbatim when set, the engine validates it.
