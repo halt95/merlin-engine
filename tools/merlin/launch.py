@@ -1184,10 +1184,14 @@ def swarm_tested(p: dict) -> bool:
     return bool(gate) and gate.get("status") == R.LABEL_TESTED
 
 
+def _dflash2_geo_key(p: dict) -> str:
+    return "qwen4_dflash2" if p.get("checkpoint") in QWEN4_CHECKPOINTS else "dflash2"
+
+
 def swarm_dflash2_gate(p: dict) -> dict | None:
-    """the swarm launch's own DFlash2 block of a Qwen4-35B-A3B row
-    (``serve.qwen4_dflash2.swarm``: its KV pin, a qualification ``status`` and a basis), or None."""
-    return (((p.get("serve") or {}).get("qwen4_dflash2") or {}).get("swarm")) or None
+    """The swarm launch's own DFlash2 block of a row
+    (``serve.qwen4_dflash2.swarm`` or ``serve.dflash2.swarm``: its KV pin, qualification ``status`` and basis), or None."""
+    return (((p.get("serve") or {}).get(_dflash2_geo_key(p)) or {}).get("swarm")) or None
 
 
 def swarm_dflash2_ok(p: dict) -> bool:
@@ -1207,10 +1211,11 @@ def row_default_spec(p: dict) -> str:
 def swarm_dflash2_refusal(p: dict) -> str:
     """The refusal for --swarm with SPEC=dflash2 on a row that has not been qualified for it."""
     gate = swarm_dflash2_gate(p)
+    key = _dflash2_geo_key(p)
     if gate:
         return (f"--swarm (SWARM=1) with SPEC=dflash2 (--spec dflash2): {p['id']} carries a DFlash2 swarm pin "
                 f"({int(gate['kv_cache_memory']):,} B) but no qualification run has covered it yet "
-                f"(serve.qwen4_dflash2.swarm status {gate['status']}). Drop --swarm (or unset SWARM), or use --spec mtp "
+                f"(serve.{key}.swarm status {gate['status']}). Drop --swarm (or unset SWARM), or use --spec mtp "
                 "(the default)")
     return ("--swarm (SWARM=1) with SPEC=dflash2 (--spec dflash2): the KV RAM cache the swarm cap needs is qualified "
             "with MTP only. Drop --swarm (or unset SWARM), or use --spec mtp (the default)")
@@ -1548,7 +1553,9 @@ def dflash2_override_warnings(profile: dict, env: dict[str, str]) -> list[str]:
     dfl = profile["serve"].get("dflash2")
     if env.get("SPEC") != "dflash2" or not dfl:
         return []
-    qualified = {"PP_PARTITION": ",".join(map(str, dfl["partition"])), "KV_BYTES": str(dfl["kv_cache_memory"])}
+    kv_pin = (swarm_dflash2_gate(profile)["kv_cache_memory"]
+              if swarm_requested(env) and swarm_dflash2_ok(profile) else dfl["kv_cache_memory"])
+    qualified = {"PP_PARTITION": ",".join(map(str, dfl["partition"])), "KV_BYTES": str(kv_pin)}
     return [
         f"SPEC=dflash2: {key}={env[key]} overrides qualified {key}={value}; untested geometry may fail the "
         "8 MP image floor or change the qualified token pool"
@@ -2292,12 +2299,12 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # the QSA prefill selection on PP stage 1). KV_BYTES still overrides; a row without the field keeps its pin.
     swarm_pin = ((swarm_gate(p) or {}).get("kv_cache_memory")
                  if swarm_requested(environ_in) and dfl is None and q4dfl is None else None)
-    if swarm_requested(environ_in) and q4dfl is not None and swarm_dflash2_ok(p):
-        # The DFlash2 swarm step (SEQS x 8 rows, the drafter's graphs) has its own pin
+    if swarm_requested(environ_in) and (q4dfl is not None or dfl is not None) and swarm_dflash2_ok(p):
+        # The DFlash2 swarm step (SEQS x (K + 1) rows, the drafter's graphs) has its own pin
         swarm_pin = swarm_dflash2_gate(p)["kv_cache_memory"]
     kv_bytes = _knob(env, "KV_BYTES", str(swarm_pin or (dfl or q4dfl or srv)["kv_cache_memory"]), assign=False)
     if swarm_pin and not (environ_in.get("KV_BYTES") or "").strip():
-        notes.append(f"note: --swarm: KV pin {swarm_pin} B (the row's swarm pin; {(q4dfl or srv)['kv_cache_memory']} B without "
+        notes.append(f"note: --swarm: KV pin {swarm_pin} B (the row's swarm pin; {(dfl or q4dfl or srv)['kv_cache_memory']} B without "
                      "--swarm)")
     if not _digits(kv_bytes):
         raise LaunchError(f"KV_BYTES must be integer bytes (got {kv_bytes})", 2)

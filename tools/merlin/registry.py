@@ -830,6 +830,21 @@ def _check_flash_next_profile(
                 errs.append(f"{pid}: serve.dflash2 is qualified with FP8 KV only")
             if not str(dfl["basis"]).strip():
                 errs.append(f"{pid}: serve.dflash2 needs a basis")
+            sw = dfl.get("swarm")
+            if sw is not None:
+                gate = srv.get("kv_tier_seqs") or {}
+                pin = sw.get("kv_cache_memory") if isinstance(sw, dict) else None
+                if (
+                    not isinstance(sw, dict)
+                    or sw.get("status") not in ("untested", "tested")
+                    or not str(sw.get("basis", "")).strip()
+                ):
+                    errs.append(f"{pid}: serve.dflash2.swarm needs kv_cache_memory, a status of untested or tested, and a basis")
+                elif not (isinstance(pin, int) and not isinstance(pin, bool) and 0 < pin < dfl["kv_cache_memory"]):
+                    errs.append(f"{pid}: serve.dflash2.swarm kv_cache_memory must be a positive integer below the DFlash2 pin "
+                                f"{dfl['kv_cache_memory']:,} B")
+                elif not gate or gate.get("status") == SWARM_PROVISIONAL:
+                    errs.append(f"{pid}: serve.dflash2.swarm needs the row's swarm cap (serve.kv_tier_seqs)")
     errs.extend(_check_qwen4_dflash2(p))
     errs.extend(_check_default_spec(p))
     if srv["capture_sizes"] != capture_sizes_for(srv["max_num_seqs"]):
@@ -1175,10 +1190,14 @@ def host_row_bytes(p: dict[str, Any] | None, spec: str | None = None) -> int | N
 
 def restore_unit_rows(model: str | None, p: dict[str, Any] | None, spec: str | None = None) -> int | None:
     """Host rows per rank of one 262K restore unit on ``p``; None for a family without a known page layout."""
-    del spec
     page = (p or {}).get("serve", {}).get("block_size") or RESTORE_UNIT_PAGE_TOKENS.get(model or "")
     if not page:
         return None
+    ckpt = (p or {}).get("checkpoint") or "flash-next"
+    if spec == "dflash2" and model == "flash-next" and ckpt != "qwen4-35b-a3b":
+        # Flash-Next DFlash2's live prefix-cacheable SimpleCPU census groups (24/24 PP):
+        # 4 Mamba groups + 64 Target QSA + 3 DFlash2 SWA-2048 (block_size=1024) = 71 data rows.
+        return 4 + (RESTORE_UNIT_TOKENS // int(page)) + 3
     return RESTORE_UNIT_TOKENS // int(page) + 1 + RESTORE_UNIT_RECURRENT_ROWS
 
 

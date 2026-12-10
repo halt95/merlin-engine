@@ -304,3 +304,62 @@ def test_dflash2_standalone_kv_ram_cache_cli_floor(tmp_path) -> None:
         rows=["fn-qwen4-35b-quad-3090"],
     )
     assert not any(p.code == "kv-tier" for p in probs)
+
+
+def test_fn_dflash2_restore_unit_rows_71_and_swarm(tmp_path) -> None:
+    import copy
+    import json
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    tools_dir = str(repo / "tools" / "merlin")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import launch as L
+    import registry as R
+    import setup_cli as setup
+
+    reg = R.load_registry("flash-next")
+    p_fn = R.get_profile(reg, "fn-quad-3090")
+    assert R.restore_unit_rows("flash-next", p_fn, spec="dflash2") == 71
+    assert R.restore_unit_min_gib_per_rank("flash-next", p_fn, 4, spec="dflash2") == 1
+    assert L.swarm_dflash2_ok(p_fn) is True
+    assert setup._swarm_dflash2_model("flash-next") is True
+
+    ckpt_dir = tmp_path / "flash-next"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_exp_text", "hidden_size": 2560, "num_hidden_layers": 48}),
+        encoding="utf-8",
+    )
+    dfl_dir = tmp_path / "flash-next-dflash2"
+    dfl_dir.mkdir()
+    (dfl_dir / "config.json").write_text("{}", encoding="utf-8")
+    (dfl_dir / "model-00001-of-00001.safetensors").write_bytes(b"")
+
+    plan = L.build(
+        "flash-next",
+        "fn-quad-3090",
+        str(ckpt_dir),
+        {
+            "SPEC": "dflash2",
+            "SWARM": "1",
+            "MERLIN_KV_HOST_TIER_GIB": "12",
+            "DFLASH2_MODEL": str(dfl_dir),
+            "TREE": str(repo),
+            "VENV": str(tmp_path),
+        },
+        [],
+        None,
+        "flash-next",
+        repo,
+    )
+    assert plan.args[plan.args.index("--kv-cache-memory-bytes") + 1] == "3000000000"
+    assert plan.args[plan.args.index("--max-num-seqs") + 1] == "24"
+    assert not any("KV_BYTES=" in n for n in plan.notes)
+
+    reg_bad = copy.deepcopy(reg)
+    row_bad = R.get_profile(reg_bad, "fn-quad-3090")
+    row_bad["serve"]["dflash2"]["swarm"]["kv_cache_memory"] = row_bad["serve"]["dflash2"]["kv_cache_memory"]
+    assert any("serve.dflash2.swarm kv_cache_memory" in e for e in R.validate_registry(reg_bad))

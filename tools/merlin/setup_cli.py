@@ -747,11 +747,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _swarm_dflash2_model(model: str | None) -> bool:
-    """True when ``model`` is Qwen 4 and a row of it has been qualified for --swarm with
-    --spec dflash2 (the row decides again, once the layout is known)."""
-    if not model or model not in L.QWEN4_CHECKPOINTS:
+    """True when a row of ``model`` has been qualified for --swarm with --spec dflash2
+    (the row decides again, once the layout is known)."""
+    if not model or model not in ("flash-next", *L.QWEN4_CHECKPOINTS):
         return False
-    return any(L.swarm_dflash2_ok(p) for p in R.load_registry("flash-next")["profiles"] if p.get("checkpoint") == model)
+    return any(L.swarm_dflash2_ok(p) for p in R.load_registry("flash-next")["profiles"]
+               if (p.get("checkpoint") or "flash-next") == model)
 
 
 def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
