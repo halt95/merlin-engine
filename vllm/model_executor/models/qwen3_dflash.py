@@ -925,6 +925,10 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(model_weights.items(), mapper=mapper)
         self.model._build_fused_kv_buffers()
+        if not self.model.has_separate_mask_embedding:
+            loaded.add("model.mask_embedding")
+        if not includes_draft_id_mapping and self.draft_id_to_target_id is not None:
+            loaded.add("draft_id_to_target_id")
         return loaded
 
     def _read_mask_embedding(self) -> torch.Tensor | None:

@@ -321,13 +321,19 @@ class DMTPSpeculator(DFlash2Speculator):
 
         draft_config = self.draft_model_config.hf_config.dflash_config
         scored_slots = list(draft_config["scored_query_slots"])
-        expected_slots = list(range(1, self.num_speculative_steps))
+        is_t1_fusion = draft_config.get("mtp_t1_fusion") is True
+        expected_slots = (
+            list(range(1, self.num_speculative_steps + 1))
+            if is_t1_fusion
+            else list(range(1, self.num_speculative_steps))
+        )
         if self.num_speculative_steps != 7 or scored_slots != expected_slots:
             raise ValueError(
                 f"DMTPSpeculator expects K=7 and scored_query_slots={expected_slots}, "
                 f"got K={self.num_speculative_steps}, scored_query_slots={scored_slots}."
             )
-        self.num_dflash_steps = len(scored_slots)  # 6 (slots 1..6 -> T2..T7)
+        # Slots [1..6] predict T2..T7 in both 35B and t1_fusion modes.
+        self.num_dflash_steps = self.num_speculative_steps - 1
 
         # Resize DFlash2 sampling buffers and sampler from K=7 down to 6 tail steps.
         max_dflash_sampled = self.max_num_reqs * self.num_dflash_steps

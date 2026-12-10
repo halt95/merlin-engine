@@ -627,7 +627,11 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
             logger.warning("cold experts: %s set but %s is off (unset, blank or 0): ignored",
                            " and ".join(ignored), P.ENV_PROFILE)
         return 0
-    if "MTP" in type(model).__name__:  # the drafter's experts stay resident
+    if (
+        "MTP" in type(model).__name__
+        or "DFlash" in type(model).__name__
+        or getattr(getattr(model, "config", None), "dflash_config", None) is not None
+    ):  # drafter parameters stay resident
         return 0
     status = P.check_checkpoint(st.profile, checkpoint_dir)
     if status != "ok":
