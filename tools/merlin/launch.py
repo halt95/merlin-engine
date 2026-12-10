@@ -349,6 +349,7 @@ RETIRED_KNOBS = {  # read by nothing; a value in the environment is a stale shel
 # MERLIN_ engine opt-outs that merlin serve / setup must not strip (the engine validates the value itself).
 FN_ENGINE_PASSTHROUGH = (
     "MERLIN_QWEN4_HC_FUSED", "MERLIN_QWEN4_GDN_BA_OVERLAP", "MERLIN_QWEN4_MOE_ALIGN_FUSED", "MERLIN_QWEN4_QSA_SPARSE_PREFILL", "MERLIN_DFLASH_NO_BLOCK_DROP", "MERLIN_SAMPLED_VERIFY_EXACT_MASK",
+    "MERLIN_FA2_TRITON_SPLITKV", "MERLIN_DFLASH_SM86_LINEAR",
     "MERLIN_QWEN4_SUFFIX_DRAFT", "MERLIN_QWEN4_SUFFIX_WIDE", "MERLIN_QWEN4_DFLASH_ADAPTIVE_W",
     "MERLIN_QWEN4_QSA_V_HEADROOM",  # qwen4-qsa-v-headroom
     # q4-sm86-kernels

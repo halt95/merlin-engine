@@ -180,7 +180,9 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.merlin.qwen4_suffix_draft import (
+    dflash_k as qwen4_suffix_dflash_k,
     note_step_kind,
+    propose_is_suffix as qwen4_suffix_propose_is_suffix,
     verify_draft_logits,
 )
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -2941,8 +2943,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else scheduler_output.skip_drafts
         )
         step_diag.forward_end()
-        # The step's draft kind, for propose.
+        # The step's draft kind, for propose (and PP stage-0 four-card head).
         note_step_kind(self.speculator, scheduler_output)
+        step_spec_tokens = (
+            0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
+        )
+        dflash_k = qwen4_suffix_dflash_k(self.vllm_config)
+        merlin_suffix_step = (
+            dflash_k is not None
+            and qwen4_suffix_propose_is_suffix(
+                bool(getattr(scheduler_output, "merlin_suffix_step", False)),
+                step_spec_tokens,
+                self.num_speculative_steps,
+                dflash_k,
+                dummy=dummy_run or is_profile,
+            )
+        )
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
             attn_metadata=attn_metadata,
@@ -2956,9 +2972,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ple_serving=ple_serving,
             ple_sequence=ple_sequence,
             ple_transaction=ple_transaction,
-            num_spec_tokens_to_schedule=(
-                0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
-            ),
+            num_spec_tokens_to_schedule=step_spec_tokens,
+            merlin_suffix_step=merlin_suffix_step,
         )
 
         if not self.is_last_pp_rank:
@@ -2995,6 +3010,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ple_sequence = self.execute_model_state.ple_sequence
         ple_transaction = self.execute_model_state.ple_transaction
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        merlin_suffix_step = self.execute_model_state.merlin_suffix_step
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -3028,7 +3044,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Same wire order as PP1:
             # sampled tokens/counts, head round trips, then draft tokens.
             before_drafts = None
-            if getattr(self, "four_card_head", None) is not None:
+            if (
+                getattr(self, "four_card_head", None) is not None
+                and not merlin_suffix_step
+            ):
                 before_drafts = lambda: self.four_card_head.post_stage0(
                     input_batch.num_reqs, num_spec_tokens
                 )
@@ -3417,6 +3436,7 @@ class ExecuteModelState(NamedTuple):
     ple_sequence: int | None
     ple_transaction: str | None
     num_spec_tokens_to_schedule: int
+    merlin_suffix_step: bool = False
 
 
 class BatchReqState(NamedTuple):

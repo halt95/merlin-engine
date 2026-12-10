@@ -337,6 +337,17 @@ if TYPE_CHECKING:
     # MTP drafter reuses the target's FlashInfer float workspace
     # (merlin/draft_workspace.py). Runtime-only (MERLIN_IGNORED).
     MERLIN_SHARE_DRAFT_WORKSPACE: bool = False
+    # Opt-in sliding-window cap for DMTP's full-attention draft layer 4
+    # (0/unset = checkpoint full attention). AOT: yes (added to
+    # compile factors only when > 0); CAPTURE: yes (0 keeps the stock key).
+    MERLIN_DMTP_L4_SWA: int = 0
+    # Route under-filled FA2 decode / short-query calls to window-relative
+    # Triton 3D split-KV (strict 0/1, default ON). Attention runs inside a
+    # splitting op outside compiled regions (MERLIN_IGNORED).
+    MERLIN_FA2_TRITON_SPLITKV: bool = True
+    # Route eligible sm_86 draft BF16 linears and draft lm_head (M<=16) to
+    # det_linear (strict 0/1, default ON). On-only compile factor.
+    MERLIN_DFLASH_SM86_LINEAR: bool = True
     # VISION_PEAK path: rotate Q/K inside the QKV buffer (no QK copy). Runtime-only.
     # Inert unless VLLM_MERLIN_VISION_PEAK=1 runs the eager tower on the flash-attn
     # ViT backend.
@@ -1587,6 +1598,13 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_DFLASH_NO_BLOCK_DROP": lambda: _e2_strict_switch(
         "MERLIN_DFLASH_NO_BLOCK_DROP", default=True
     ),
+    "MERLIN_DMTP_L4_SWA": lambda: _e2_nonneg_int("MERLIN_DMTP_L4_SWA", 0),
+    "MERLIN_FA2_TRITON_SPLITKV": lambda: _e2_strict_switch(
+        "MERLIN_FA2_TRITON_SPLITKV", default=True
+    ),
+    "MERLIN_DFLASH_SM86_LINEAR": lambda: _e2_strict_switch(
+        "MERLIN_DFLASH_SM86_LINEAR", default=True
+    ),
     "MERLIN_SAMPLED_VERIFY_EXACT_MASK": lambda: _e2_strict_switch(
         "MERLIN_SAMPLED_VERIFY_EXACT_MASK", default=False
     ),
@@ -1938,6 +1956,13 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # Prefix-cache hit lengths
     # (scheduler, KV manager, eager Mamba checkpoint metadata); no compiled op.
     "MERLIN_DFLASH_NO_BLOCK_DROP",
+    # Preserve checkpoint full-attention AOT/capture key when 0/unset; positive
+    # window sizes add MERLIN_DMTP_L4_SWA in add_merlin_compile_factors below.
+    "MERLIN_DMTP_L4_SWA",
+    # Attention runs inside a splitting op outside compiled regions.
+    "MERLIN_FA2_TRITON_SPLITKV",
+    # Draft GEMM routing; off preserves the stock key, on adds an on-only factor.
+    "MERLIN_DFLASH_SM86_LINEAR",
     # The default mode changes no compiled or
     # captured op (same K, verify width, graphs and sizing as plain DFlash2), so
     # on and off share the AOT / inductor cache and its runtime autotune picks
@@ -2431,6 +2456,10 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
     # parser raises on an out-of-set value (fail closed).
     if read_registered(DENSE_FFN_FACTOR):
         factors[DENSE_FFN_FACTOR] = True
+    if (dmtp_l4_swa := MERLIN_ENV["MERLIN_DMTP_L4_SWA"]()) > 0:
+        factors["MERLIN_DMTP_L4_SWA"] = dmtp_l4_swa
+    if MERLIN_ENV["MERLIN_DFLASH_SM86_LINEAR"]():
+        factors["MERLIN_DFLASH_SM86_LINEAR"] = True
 
 # Retired MERLIN_* knobs a published release read and this one ignores
 # (name -> reason). ``validate_environ`` names them retired instead of

@@ -14,6 +14,8 @@ KNOB = "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD"
 # BF16 logits (124,160 B per request) over the cross-pair link.
 # The cap must also be a CUDA graph capture size (check_ladder).
 SPLIT_CAP = 8
+TOPK_SPLIT_CAP = 8
+TOPK_DET_MAX_ROWS = 32
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,13 @@ class StepPlan:
 
     rows: int
     passes: int
+
+
+@dataclass(frozen=True)
+class TopKStepPlan:
+    """Row counts exchanged per top-k draft head pass within one step."""
+
+    pass_rows: tuple[int, ...]
 
 
 def split_ladder(capture_sizes: Iterable[int]) -> tuple[int, ...]:
@@ -100,6 +109,22 @@ def plan_step(
     if rows is None:
         return None
     return StepPlan(rows=rows, passes=num_spec_tokens)
+
+
+def plan_topk_step(
+    num_reqs: int,
+    num_spec_tokens: int,
+    pass_multipliers: tuple[int, ...],
+) -> TopKStepPlan | None:
+    """Per-pass row counts for top-k vocabulary exchange (unpadded rows)."""
+    if (
+        num_spec_tokens < 1
+        or num_reqs < 1
+        or num_reqs > TOPK_SPLIT_CAP
+        or not pass_multipliers
+    ):
+        return None
+    return TopKStepPlan(pass_rows=tuple(num_reqs * m for m in pass_multipliers))
 
 
 @dataclass(frozen=True)
