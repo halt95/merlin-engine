@@ -81,6 +81,9 @@ QWEN4_CHECKPOINTS = frozenset({"qwen4-35b-a3b"})  # flash-next.json checkpoints 
 QWEN4_DMTP_REPO = "Piggy12/Qwen4-35B-A3B-dmtp"
 QWEN4_DMTP_REVISION = "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe"
 QWEN4_DMTP_K = 7
+FN_DMTP_REPO = "Piggy12/Qwen3.8-next-120b-dmtp"
+FN_DMTP_REVISION = "99cf86c63a1fc9a7881f45f3c384737c53fb8574"
+FN_DMTP_K = 7
 QWEN4_MAX_TP = 4  # TP4 needs the TP4 Marlin scale permutation fix; TP4 with EP off passed GSM8K-300 against TP2 x PP2 on 4 x RTX 3090. Above 4 is not supported.
 QWEN4_TP_REFUSAL = ("Qwen4-35B-A3B with tensor parallel > 4 has never run; "
                     "use TP4 (expert parallelism off) or TP2 with pipeline parallel")
@@ -1201,9 +1204,13 @@ def swarm_dflash2_ok(p: dict) -> bool:
     return bool(gate) and gate.get("status") == R.LABEL_TESTED and bool(swarm_gate(p))
 
 
+def _dmtp_geo_key(p: dict) -> str:
+    return "qwen4_dmtp" if p.get("checkpoint") in QWEN4_CHECKPOINTS else "dmtp"
+
+
 def swarm_dmtp_gate(p: dict) -> dict | None:
-    """Swarm launch block of a Qwen4-35B-A3B row for DMTP (``serve.qwen4_dmtp.swarm``), or None."""
-    return (((p.get("serve") or {}).get("qwen4_dmtp") or {}).get("swarm")) or None
+    """Swarm launch block of a DMTP row (``serve.qwen4_dmtp.swarm`` or ``serve.dmtp.swarm``), or None."""
+    return (((p.get("serve") or {}).get(_dmtp_geo_key(p)) or {}).get("swarm")) or None
 
 
 def swarm_dmtp_ok(p: dict) -> bool:
@@ -1234,10 +1241,11 @@ def swarm_dflash2_refusal(p: dict) -> str:
 def swarm_dmtp_refusal(p: dict) -> str:
     """The refusal for --swarm with SPEC=dmtp on a row that has not been qualified for it."""
     gate = swarm_dmtp_gate(p)
+    key = _dmtp_geo_key(p)
     if gate:
         return (f"--swarm (SWARM=1) with SPEC=dmtp (--spec dmtp): {p['id']} carries a DMTP swarm pin "
                 f"({int(gate['kv_cache_memory']):,} B) but no qualification run has covered it yet "
-                f"(serve.qwen4_dmtp.swarm status {gate['status']}). Drop --swarm (or unset SWARM), or use --spec mtp")
+                f"(serve.{key}.swarm status {gate['status']}). Drop --swarm (or unset SWARM), or use --spec mtp")
     return ("--swarm (SWARM=1) with SPEC=dmtp (--spec dmtp): no qualified DMTP swarm pin is recorded for this row. "
             "Drop --swarm (or unset SWARM), or use --spec mtp")
 
@@ -1494,33 +1502,52 @@ def _spec_mtp_only(env: dict[str, str], who: str) -> None:
     if spec == "dflash2":
         raise LaunchError(f"DFlash2 is only available for the Flash-Next family ({FN_FAMILY_NAMES}); {who} uses its MTP head", 1)
     if spec == "dmtp":
-        raise LaunchError(f"DMTP is only available for Qwen4-35B-A3B; {who} uses its MTP head", 1)
+        raise LaunchError(f"DMTP is only available for flash-next and Qwen4-35B-A3B; {who} uses its MTP head", 1)
     if spec != "mtp":
         raise LaunchError(f"SPEC must be mtp for {who} (its MTP head is its only drafter), got '{spec}' "
                           "(from the exported SPEC variable: unset it for the default)", 1)
 
 
-def _q4_dmtp_k(env: dict[str, str], geo: dict | None, draft: str | None, ckpt_cfg: dict | None, notes: list[str]) -> int:
+def _q4_dmtp_k(
+    env: dict[str, str],
+    geo: dict | None,
+    draft: str | None,
+    ckpt_cfg: dict | None,
+    notes: list[str],
+    ckpt_name: str = "qwen4-35b-a3b",
+) -> int:
     """Draft tokens per step (K=7: 1 native MTP + 6 DFlash2) and checkpoint validation for SPEC=dmtp."""
-    default = int((geo or {}).get("num_speculative_tokens") or QWEN4_DMTP_K)
+    is_q4 = ckpt_name in QWEN4_CHECKPOINTS
+    repo = QWEN4_DMTP_REPO if is_q4 else FN_DMTP_REPO
+    rev_default = QWEN4_DMTP_REVISION if is_q4 else FN_DMTP_REVISION
+    k_target = QWEN4_DMTP_K if is_q4 else FN_DMTP_K
+    default = int((geo or {}).get("num_speculative_tokens") or k_target)
     k = int(_int_knob(env, "DMTP_K", False, str(default), 1))
-    if k != QWEN4_DMTP_K:
-        raise LaunchError(f"DMTP_K must be {QWEN4_DMTP_K} (1 native MTP + 6 DFlash2), got {k}", 1)
+    if k != k_target:
+        raise LaunchError(f"DMTP_K must be {k_target} (1 native MTP + 6 DFlash2), got {k}", 1)
     dcfg = _read_config(draft) if draft else None
     if dcfg is not None:
         dfl = dcfg.get("dflash_config") or {}
-        if "DFlash2DraftModel" not in (dcfg.get("architectures") or []):
+        archs = set(dcfg.get("architectures") or [])
+        expected_archs = (
+            {"DFlash2DraftModel"}
+            if is_q4
+            else {"Qwen4DMTPT1DraftModel", "DFlashQwen4DMTPT1DraftModel", "DFlash2DraftModel"}
+        )
+        if not (archs & expected_archs):
             raise LaunchError(f"DMTP_MODEL={draft} is not a DMTP DFlash2 drafter (architectures "
-                              f"{dcfg.get('architectures')}); expected {QWEN4_DMTP_REPO}", 1)
-        if not (dfl.get("mtp") or dfl.get("mtp_prefix") or dfl.get("mtp_t1_residual")):
-            raise LaunchError(f"DMTP_MODEL={draft} is not a DMTP checkpoint (lacks dflash_config.mtp/mtp_prefix/mtp_t1_residual); "
-                              f"use SPEC=dflash2 for plain DFlash2 or pass {QWEN4_DMTP_REPO}", 1)
+                              f"{dcfg.get('architectures')}); expected {repo}", 1)
+        if not (dfl.get("mtp") or dfl.get("mtp_prefix") or dfl.get("mtp_t1_residual") or dfl.get("mtp_t1_fusion")):
+            raise LaunchError(f"DMTP_MODEL={draft} is not a DMTP checkpoint (lacks dflash_config.mtp/mtp_prefix/mtp_t1_residual/mtp_t1_fusion); "
+                              f"use SPEC=dflash2 for plain DFlash2 or pass {repo}", 1)
         block = int(dfl.get("block_size") or dcfg.get("block_size") or 0)
-        if block and block != QWEN4_DMTP_K + 1:
-            raise LaunchError(f"DMTP expects block_size={QWEN4_DMTP_K + 1}, got {block} in {draft}", 1)
+        if block and block != k_target + 1:
+            raise LaunchError(f"DMTP expects block_size={k_target + 1}, got {block} in {draft}", 1)
         slots = list(dfl.get("scored_query_slots") or [])
-        if slots and slots != list(range(1, QWEN4_DMTP_K)):
-            raise LaunchError(f"DMTP expects scored_query_slots=[1..6], got {slots} in {draft}", 1)
+        t1_fusion = bool(dfl.get("mtp_t1_fusion"))
+        expected_slots = list(range(1, k_target + 1)) if (not is_q4 and t1_fusion) else list(range(1, k_target))
+        if slots and slots != expected_slots:
+            raise LaunchError(f"DMTP expects scored_query_slots={expected_slots}, got {slots} in {draft}", 1)
         text = (ckpt_cfg or {}).get("text_config") or ckpt_cfg or {}
         layers = text.get("num_hidden_layers")
         ids = dfl.get("target_layer_ids") or []
@@ -1529,10 +1556,12 @@ def _q4_dmtp_k(env: dict[str, str], geo: dict | None, draft: str | None, ckpt_cf
         if text.get("hidden_size") and dcfg.get("hidden_size") != text.get("hidden_size"):
             raise LaunchError(f"DMTP drafter hidden_size {dcfg.get('hidden_size')} does not match target's "
                               f"{text.get('hidden_size')}", 1)
-    rev = ((geo or {}).get("draft_revision") or QWEN4_DMTP_REVISION)[:12]
+    rev = ((geo or {}).get("draft_revision") or rev_default)[:12]
     state = "opt-in; measured once" if (geo or {}).get("status") == "tested" else "opt-in and experimental"
-    notes.append(f"note: SPEC=dmtp on Qwen4-35B-A3B is {state}: {QWEN4_DMTP_REPO} at {rev}; "
-                 f"MTP (BF16) + DFlash2 (BF16 draft + BF16 draft KV), target KV stays {(geo or {}).get('target_kv', 'fp8_e4m3')}")
+    model_label = "Qwen4-35B-A3B" if is_q4 else "Qwen3.8-Flash-Next"
+    kv_label = "BF16 draft + BF16 draft KV" if is_q4 else "BF16 5x SWA draft + BF16 draft KV"
+    notes.append(f"note: SPEC=dmtp on {model_label} is {state}: {repo} at {rev}; "
+                 f"MTP (BF16) + DFlash2 ({kv_label}), target KV stays {(geo or {}).get('target_kv', 'fp8_e4m3')}")
     return k
 
 
@@ -2349,12 +2378,14 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
             raise LaunchError(f"SPEC=dflash2: {p['id']} has no Qwen4-35B-A3B DFlash2 geometry (serve.qwen4_dflash2); "
                               f"rows with one: {', '.join(rows)}. Use SPEC=mtp (the default) here", 1)
     elif req_spec == "dmtp":
-        if p.get("checkpoint") not in QWEN4_CHECKPOINTS:
-            raise LaunchError(f"SPEC=dmtp is only available for Qwen4-35B-A3B, not {p['id']}", 1)
-        q4dmtp = srv.get("qwen4_dmtp")
+        row_ckpt = p.get("checkpoint") or "flash-next"
+        if row_ckpt not in QWEN4_CHECKPOINTS and row_ckpt != "flash-next":
+            raise LaunchError(f"SPEC=dmtp is only available for flash-next and Qwen4-35B-A3B, not {p['id']}", 1)
+        q4dmtp = srv.get("qwen4_dmtp") if row_ckpt in QWEN4_CHECKPOINTS else srv.get("dmtp")
         if q4dmtp is None and not (environ_in.get("KV_BYTES") or "").strip():
+            key_name = "serve.qwen4_dmtp" if row_ckpt in QWEN4_CHECKPOINTS else "serve.dmtp"
             raise LaunchError(
-                f"SPEC=dmtp: {p['id']} has no calibrated Qwen4-35B-A3B DMTP KV pin (serve.qwen4_dmtp) yet; "
+                f"SPEC=dmtp: {p['id']} has no calibrated {row_ckpt} DMTP KV pin ({key_name}) yet; "
                 "pass KV_BYTES=<bytes> explicitly after calibrating free VRAM (>= 524 MiB floor).",
                 1,
             )
@@ -2470,15 +2501,17 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
             raise LaunchError(f"SPEC=dflash2 needs DFLASH2_MODEL=<local dir of {draft_repo}>", 1)
         dflash2_model = _abs(dflash2_model, cwd)
     elif spec_method == "dmtp":
+        row_ckpt = p.get("checkpoint") or "flash-next"
+        dmtp_repo_hint = QWEN4_DMTP_REPO if row_ckpt in QWEN4_CHECKPOINTS else FN_DMTP_REPO
         dmtp_model = env.get("DMTP_MODEL")
         if not dmtp_model:
-            raise LaunchError(f"SPEC=dmtp needs DMTP_MODEL=<local dir of {QWEN4_DMTP_REPO}>", 1)
+            raise LaunchError(f"SPEC=dmtp needs DMTP_MODEL=<local dir of {dmtp_repo_hint}>", 1)
         dmtp_model = _abs(dmtp_model, cwd)
     spec_k = R.MTP_K
     if q4dfl is not None and spec_method == "dflash2":
         spec_k = _q4_dflash2_k(env, q4dfl, dflash2_model, ckpt_cfg, notes, row_default=row_default_spec(p) == "dflash2")
     elif spec_method == "dmtp":
-        spec_k = _q4_dmtp_k(env, q4dmtp, dmtp_model, ckpt_cfg, notes)
+        spec_k = _q4_dmtp_k(env, q4dmtp, dmtp_model, ckpt_cfg, notes, ckpt_name=p.get("checkpoint") or "flash-next")
     engine_k = _q4_suffix_k(environ_in, q4dfl, spec_method, spec_k, notes)
     warm = env.get("WARM") or str(p["warm"])
     if warm not in ("0", "1"):
@@ -2568,7 +2601,9 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
                          f"summing to {ckpt_layers} names another)")
     if lay["pp"] > 1 and not even_split:
         # PP_PARTITION: per-stage layer counts (e.g. 24,24) for a layout A/B; default = the profile's partition.
-        partition = env.get("PP_PARTITION") or ",".join(str(x) for x in (dfl or lay)["partition"])
+        partition = env.get("PP_PARTITION") or ",".join(
+            str(x) for x in ((dfl or {}).get("partition") or (q4dmtp or {}).get("partition") or lay["partition"])
+        )
         parts = partition.split(",")
         if len(parts) != lay["pp"] or not all(_digits(x) and int(x) > 0 for x in parts) or (
                 sum(map(int, parts)) != layers):
@@ -2797,13 +2832,15 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         if not no_mtp_head:
             notes.append("note: SPEC=none, no speculative decoding (identity reference only)")
     elif dmtp_model is not None:
+        row_ckpt = p.get("checkpoint") or "flash-next"
+        dmtp_repo_hint = QWEN4_DMTP_REPO if row_ckpt in QWEN4_CHECKPOINTS else FN_DMTP_REPO
         files.append((f"{dmtp_model}/config.json", f"DMTP draft missing: {dmtp_model} (DMTP_MODEL); "
-                      f"fetch {QWEN4_DMTP_REPO} or set DMTP_MODEL to its folder"))
+                      f"fetch {dmtp_repo_hint} or set DMTP_MODEL to its folder"))
         spec = json.dumps({
             "method": "dflash", "model": dmtp_model, "num_speculative_tokens": spec_k,
             "draft_sample_method": "probabilistic", "kv_cache_dtype": "auto",
         }, separators=(",", ":"))
-        notes.append(f"note: SPEC=dmtp, draft {dmtp_model} (native 1-step MTP + 6-slot HC DFlash2, BF16 draft KV)")
+        notes.append(f"note: SPEC=dmtp, draft {dmtp_model} (native 1-step MTP + 6-slot DFlash2, BF16 draft KV)")
     elif dflash2_model is not None:
         files.append((f"{dflash2_model}/config.json", f"DFlash2 draft missing: {dflash2_model} (DFLASH2_MODEL)"
                       + (f"; {p['id']} serves DFlash2 by default: {_q4_drafter_fix(checkpoint, q4dfl['draft'])}"

@@ -299,3 +299,135 @@ def test_fn_dmtp_start_layer_id_and_model_build(monkeypatch: pytest.MonkeyPatch)
     ret_inp = model.apply_mtp_prefix_conditioner(out_inp, h_mtp, inplace=True)
     assert ret_inp.data_ptr() == out_inp.data_ptr()
     assert torch.equal(out_copy, out_inp)
+
+
+def test_fn_dmtp_cold_experts_exempt() -> None:
+    from vllm.merlin import cold_experts
+
+    dummy_drafter = SimpleNamespace(
+        config=SimpleNamespace(dflash_config={"mtp_t1_fusion": True})
+    )
+    assert cold_experts.attach(dummy_drafter, "/nonexistent/dmtp", environ={"MERLIN_COLD_EXPERTS": "bogus.json"}) == 0
+
+
+def test_fn_dmtp_restore_unit_rows_69_and_host_row_bytes() -> None:
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    tools_dir = str(repo / "tools" / "merlin")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import registry as R
+
+    reg = R.load_registry("flash-next")
+    p_fn = R.get_profile(reg, "fn-quad-3090")
+    p_q4 = R.get_profile(reg, "fn-qwen4-35b-quad-20g-sm86")
+    assert R.restore_unit_rows("flash-next", p_fn, spec="dmtp") == 69
+    assert R.restore_unit_rows("flash-next", p_q4, spec="dmtp") == 134
+    # Flash-Next DMTP has 5x SWA-2048 and zero Layer-4 full-attn host row tax
+    assert R.host_row_bytes(p_fn, spec="dmtp") == R.host_row_bytes(p_fn)
+
+
+def test_fn_dmtp_cli_launch_and_rule7(tmp_path) -> None:
+    import json
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    tools_dir = str(repo / "tools" / "merlin")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import launch as L
+    import serve_cli as S
+    import setup_cli as setup
+
+    ckpt_dir = tmp_path / "flash-next"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_exp_text",
+                "hidden_size": 2560,
+                "num_hidden_layers": 48,
+                "num_nextn_predict_layers": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    dmtp_dir = tmp_path / "Qwen3.8-next-120b-dmtp"
+    dmtp_dir.mkdir()
+    (dmtp_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen4DMTPT1DraftModel"],
+                "model_type": "qwen4_dmtp_draft",
+                "hidden_size": 2560,
+                "dflash_config": {
+                    "block_size": 8,
+                    "scored_query_slots": [1, 2, 3, 4, 5, 6, 7],
+                    "target_layer_ids": [5, 15, 25, 35, 45],
+                    "mtp_t1_fusion": True,
+                    "mtp_prefix": True,
+                    "mtp_t1_residual": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dmtp_dir / "model-00001-of-00001.safetensors").write_bytes(b"")
+    assert S.dmtp_missing(dmtp_dir, model="flash-next") == []
+
+    # setup_cli manifest/entry dispatch for flash-next DMTP
+    table = json.loads((repo / "release" / "download-sizes.json").read_text(encoding="utf-8"))
+    assert setup.dflash2_list("flash-next", spec="dmtp") == "models/flash-next/dmtp.sha256"
+    entry = setup.dflash2_entry(table, "flash-next", spec="dmtp")
+    assert entry["repo"] == "Piggy12/Qwen3.8-next-120b-dmtp"
+    assert (repo / "models" / "flash-next" / "dmtp.sha256").is_file()
+
+    # serve_cli resolves DMTP for flash-next and refuses unrelated checkpoints
+    assert S._spec_env(SimpleNamespace(spec="dmtp"), "flash-next", ckpt=str(ckpt_dir)) == {
+        "SPEC": "dmtp",
+        "DMTP_MODEL": str(dmtp_dir),
+    }
+    with pytest.raises(S.CliError, match="only available for flash-next and Qwen4-35B-A3B"):
+        S._spec_env(SimpleNamespace(spec="dmtp"), "swift1.5", ckpt=str(ckpt_dir))
+
+    # launch.build builds Flash-Next DMTP plan with explicit KV_BYTES and refuses Rule #7 quant
+    plan = L.build(
+        "flash-next",
+        "fn-quad-3090",
+        str(ckpt_dir),
+        {
+            "SPEC": "dmtp",
+            "DMTP_MODEL": str(dmtp_dir),
+            "KV_BYTES": "2500000000",
+            "VENV": sys.executable.rsplit("/bin/", 1)[0],
+        },
+        checkpoint="flash-next",
+        repo=repo,
+    )
+    spec_idx = plan.args.index("--speculative-config")
+    spec_arg = json.loads(plan.args[spec_idx + 1])
+    assert spec_arg == {
+        "method": "dflash",
+        "model": str(dmtp_dir),
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+        "kv_cache_dtype": "auto",
+    }
+    with pytest.raises(L.LaunchError, match="Rule #7"):
+        L.build(
+            "flash-next",
+            "fn-quad-3090",
+            str(ckpt_dir),
+            {
+                "SPEC": "dmtp",
+                "DMTP_MODEL": str(dmtp_dir),
+                "KV_BYTES": "2500000000",
+                "DRAFT_HEAD": "int4",
+                "VENV": sys.executable.rsplit("/bin/", 1)[0],
+            },
+            checkpoint="flash-next",
+            repo=repo,
+        )

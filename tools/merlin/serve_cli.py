@@ -925,7 +925,9 @@ def _plan_from_report(
         spec = (env_in.get("SPEC") or "").strip() or L.row_default_spec(p)
         dfl = p["serve"].get("dflash2") if model == "flash-next" and spec == "dflash2" else None
         q4dfl = p["serve"].get("qwen4_dflash2") if model == "flash-next" and spec == "dflash2" and name in L.QWEN4_CHECKPOINTS else None
-        q4dmtp = p["serve"].get("qwen4_dmtp") if model == "flash-next" and spec == "dmtp" and name in L.QWEN4_CHECKPOINTS else None
+        q4dmtp = (
+            p["serve"].get("qwen4_dmtp") if name in L.QWEN4_CHECKPOINTS else p["serve"].get("dmtp")
+        ) if model == "flash-next" and spec == "dmtp" else None
         if dfl:  # the derivation is from the MTP pin: lower the DFlash2 pin by the same bytes, in its whole blocks
             lowered = p["serve"]["kv_cache_memory"] - pin
             bpb = R.DFLASH2_KV_BLOCK_BYTES  # the pin is a round byte figure, not a whole number of blocks
@@ -1496,6 +1498,9 @@ QWEN4_DFLASH2_DIRNAME = "qwen4-35b-a3b-dflash2"
 QWEN4_DMTP_REPO = L.QWEN4_DMTP_REPO
 QWEN4_DMTP_DIRNAME = "Qwen4-35B-A3B-dmtp"
 QWEN4_DMTP_ALT_DIRNAME = "qwen4-35b-a3b-dmtp"
+FN_DMTP_REPO = L.FN_DMTP_REPO
+FN_DMTP_DIRNAME = "Qwen3.8-next-120b-dmtp"
+FN_DMTP_ALT_DIRNAME = "flash-next-dmtp"
 
 
 def dflash2_repo(model: str | None = None) -> str:
@@ -1569,8 +1574,36 @@ def dflash2_dir(
     return dflash2_location(base, environ, model)[0]
 
 
+DMTP_FILES_ANY_WEIGHT = ("model.safetensors", "model-00001-of-00001.safetensors")
+
+
 def dflash2_missing(d: Path) -> list[str]:
     return [f for f in DFLASH2_FILES if not (d / f).is_file()]
+
+
+def dmtp_missing(d: Path, model: str | None = None) -> list[str]:
+    missing = [] if (d / "config.json").is_file() else ["config.json"]
+    if model == "flash-next":
+        weight_names = ("model-00001-of-00001.safetensors", "model.safetensors")
+    elif model in L.QWEN4_CHECKPOINTS:
+        weight_names = ("model.safetensors",)
+    else:
+        weight_names = DMTP_FILES_ANY_WEIGHT
+    if not any((d / w).is_file() for w in weight_names):
+        missing.append(weight_names[0])
+    return missing
+
+
+def dmtp_repo(model: str | None = None) -> str:
+    return QWEN4_DMTP_REPO if model in L.QWEN4_CHECKPOINTS else FN_DMTP_REPO
+
+
+def _dmtp_dirnames(model: str | None = None) -> tuple[str, ...]:
+    if model in L.QWEN4_CHECKPOINTS:
+        return (QWEN4_DMTP_DIRNAME, QWEN4_DMTP_ALT_DIRNAME)
+    if model == "flash-next":
+        return (FN_DMTP_DIRNAME, FN_DMTP_ALT_DIRNAME)
+    return (FN_DMTP_DIRNAME, FN_DMTP_ALT_DIRNAME, QWEN4_DMTP_DIRNAME, QWEN4_DMTP_ALT_DIRNAME)
 
 
 def dmtp_location(
@@ -1581,16 +1614,17 @@ def dmtp_location(
     if env.get("DMTP_MODEL"):
         return Path(env["DMTP_MODEL"]).expanduser(), "DMTP_MODEL"
     candidates: list[tuple[Path, str]] = []
+    dirnames = _dmtp_dirnames(model)
     if base:
         parent = Path(os.path.abspath(os.path.expanduser(str(base)))).parent
-        candidates.append((parent / QWEN4_DMTP_DIRNAME, "beside the checkpoint folder"))
-        candidates.append((parent / QWEN4_DMTP_ALT_DIRNAME, "beside the checkpoint folder"))
-    for dname in (QWEN4_DMTP_DIRNAME, QWEN4_DMTP_ALT_DIRNAME):
+        for dname in dirnames:
+            candidates.append((parent / dname, "beside the checkpoint folder"))
+    for dname in dirnames:
         p = Path(os.path.abspath(os.path.expanduser(f"~/models/{dname}")))
         if p not in [c[0] for c in candidates]:
             candidates.append((p, "in ~/models"))
     for path, why in candidates:
-        if not dflash2_missing(path):
+        if not dmtp_missing(path, model=model):
             return path, why
     return candidates[0][0], f"{candidates[0][1]} (not there yet)"
 
@@ -1613,13 +1647,13 @@ def _spec_env(
             raise CliError(f"--spec dflash2: DFlash2 is only available for the Flash-Next family ({L.FN_FAMILY_NAMES}); "
                            f"{name} uses its MTP head. Nothing started.")
         if spec == "dmtp":
-            raise CliError(f"--spec dmtp: DMTP is only available for Qwen4-35B-A3B; {name} uses its MTP head. Nothing started.")
+            raise CliError(f"--spec dmtp: DMTP is only available for flash-next and Qwen4-35B-A3B; {name} uses its MTP head. Nothing started.")
         return {"SPEC": "mtp"}  # what it runs anyway
     if spec == "mtp":
         return {"SPEC": "mtp"}
     if spec == "dmtp":
-        if name not in L.QWEN4_CHECKPOINTS:
-            raise CliError(f"--spec dmtp: DMTP is only available for Qwen4-35B-A3B, not {name}. Nothing started.")
+        if name not in ("flash-next", *L.QWEN4_CHECKPOINTS):
+            raise CliError(f"--spec dmtp: DMTP is only available for flash-next and Qwen4-35B-A3B, not {name}. Nothing started.")
         return {"SPEC": "dmtp", "DMTP_MODEL": str(dmtp_dir(base=ckpt, model=name))}
     # Qwen4-35B-A3B takes RadixArk's drafter (its own folder), on the rows with a serve.qwen4_dflash2 geometry
     return {"SPEC": "dflash2", "DFLASH2_MODEL": str(dflash2_dir(base=ckpt, model=name))}
@@ -1981,12 +2015,13 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
         ):
             d = Path(spec_env.get("DMTP_MODEL") or plans[0].vllm.caller_env["DMTP_MODEL"])
             where = dmtp_location(ckpt, model=name)[1]
-            gone = dflash2_missing(d)
+            gone = dmtp_missing(d, model=name)
+            repo_name = dmtp_repo(name)
             fix = (f"the DMTP drafter is not in {d} (missing {', '.join(gone)}): "
-                   f"merlin pull {name} --spec dmtp downloads {QWEN4_DMTP_REPO} there, or set DMTP_MODEL to your copy")
+                   f"merlin pull {name} --spec dmtp downloads {repo_name} there, or set DMTP_MODEL to your copy")
             if gone and not args.dry_run:
                 raise CliError(fix + ". Nothing started.")
-            plans[0].notes.append(f"--spec dmtp: drafter {d} ({where}); {QWEN4_DMTP_REPO} (opt-in BF16 MTP + HC DFlash2)")
+            plans[0].notes.append(f"--spec dmtp: drafter {d} ({where}); {repo_name} (opt-in BF16 MTP + DFlash2)")
             if gone:
                 plans[0].warnings.append("dmtp: " + fix)
     except CliError as e:
@@ -2478,7 +2513,7 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
                    "disk (experimental: read from the checkpoint's own files, on NVMe; frees the table's host RAM, but first reads are much "
                    "slower; see docs/how-to-serve.md). Other storage warns and runs")
     s.add_argument("--spec", choices=SPEC_CHOICES, help="the drafter: mtp (default; dflash2 on the Qwen4-35B-A3B 2 x 3090 and quad 3090 rows), dflash2 (Flash-Next family, rows "
-                   f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}), or dmtp (opt-in Qwen4-35B-A3B 1-step MTP + 6-slot HC DFlash2: {QWEN4_DMTP_REPO})")
+                   f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}), or dmtp (opt-in 1-step MTP + DFlash2 for flash-next [{FN_DMTP_REPO}] and Qwen4-35B-A3B [{QWEN4_DMTP_REPO}])")
     s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only), 27B (experimental) and Ornith 1.5: a host-RAM cache for prefix KV blocks the GPU pool evicts "
                    "(restored instead of recomputed; adds no context and does not change the session cap (--swarm does); RAM only, never disk; ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = host RAM per "
                    f"server (24g, 24gib or 24 = GiB; 0 = off), split over its TP x PP ranks into {KV_HOST_TIER_ENV} (rounded down to whole GiB per rank)")

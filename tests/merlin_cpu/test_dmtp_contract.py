@@ -572,15 +572,15 @@ def test_launch_and_serve_cli_spec_dmtp(tmp_path) -> None:
             repo,
         )
 
-    with pytest.raises(L.LaunchError, match="Qwen4-35B-A3B"):
+    with pytest.raises(L.LaunchError, match="flash-next and Qwen4-35B-A3B"):
         L.build(
             "flash-next",
-            "fn-quad-3090",
+            "fn-swift1.5-quad-3090",
             str(ckpt_dir),
             dict(base_env),
             [],
             None,
-            "flash-next",
+            "swift1.5",
             repo,
         )
 
@@ -590,8 +590,8 @@ def test_launch_and_serve_cli_spec_dmtp(tmp_path) -> None:
         "SPEC": "dmtp",
         "DMTP_MODEL": str(dmtp_dir),
     }
-    with pytest.raises(S.CliError, match="Qwen4-35B-A3B"):
-        S._spec_env(SimpleNamespace(spec="dmtp"), "flash-next", str(ckpt_dir))
+    with pytest.raises(S.CliError, match="flash-next and Qwen4-35B-A3B"):
+        S._spec_env(SimpleNamespace(spec="dmtp"), "swift1.5", str(ckpt_dir))
 
 
 def _make_dmtp_6group_config(hash_block_size: int = 64, num_blocks: int = 64):

@@ -18,6 +18,7 @@
   "drafters": {
     "dflash2": {"repo": "incoai/Qwen3.8-Flash-Next-DFlash2", "files": 6, "bytes": 1206437758, "revision": "a22a1744e85c17364dcc54a6a420af7135d4c7f6"},
     "dflash2_qwen4": {"repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "files": 4, "bytes": 790333844, "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"},
+    "dmtp": {"repo": "Piggy12/Qwen3.8-next-120b-dmtp", "files": 4, "bytes": 1232382136, "revision": "99cf86c63a1fc9a7881f45f3c384737c53fb8574"},
     "dmtp_qwen4": {"repo": "Piggy12/Qwen4-35B-A3B-dmtp", "files": 2, "bytes": 717732994, "revision": "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe"}
   },
   "ple_packs": {

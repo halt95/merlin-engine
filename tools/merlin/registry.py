@@ -614,58 +614,82 @@ def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
     return errs
 
 
-def _check_qwen4_dmtp(p: dict[str, Any]) -> list[str]:
-    """``serve.qwen4_dmtp``, a Qwen4-35B-A3B row's opt-in SPEC=dmtp geometry."""
+def _check_dmtp_geo(
+    p: dict[str, Any], *, key: str, expected_ckpt: str, pin_note: str
+) -> list[str]:
+    """Validate an opt-in SPEC=dmtp geometry (``serve.qwen4_dmtp`` or ``serve.dmtp``)."""
     pid, srv = p["id"], p.get("serve") or {}
-    geo = srv.get("qwen4_dmtp")
+    geo = srv.get(key)
     if geo is None:
         return []
+    label = f"serve.{key}"
     if not isinstance(geo, dict) or any(k not in geo for k in QWEN4_DMTP_KEYS):
-        return [f"{pid}: serve.qwen4_dmtp needs {', '.join(QWEN4_DMTP_KEYS)}"]
+        return [f"{pid}: {label} needs {', '.join(QWEN4_DMTP_KEYS)}"]
     errs = []
-    if p.get("checkpoint") != "qwen4-35b-a3b":
-        errs.append(f"{pid}: serve.qwen4_dmtp is for qwen4-35b-a3b rows only")
+    ckpt = p.get("checkpoint") or "flash-next"
+    if ckpt != expected_ckpt:
+        errs.append(f"{pid}: {label} is for {expected_ckpt} rows only")
     rev = str(geo["draft_revision"])
     if len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
-        errs.append(f"{pid}: serve.qwen4_dmtp draft_revision must be a full 40-hex commit")
+        errs.append(f"{pid}: {label} draft_revision must be a full 40-hex commit")
     sizes = ("num_speculative_tokens", "kv_cache_memory", "kv_blocks", "pool_tokens", "fit_262k")
     if not all(isinstance(geo[k], int) and not isinstance(geo[k], bool) and geo[k] >= 0 for k in sizes):
-        errs.append(f"{pid}: serve.qwen4_dmtp sizes must be non-negative integers")
+        errs.append(f"{pid}: {label} sizes must be non-negative integers")
     elif geo["kv_cache_memory"] >= srv["kv_cache_memory"]:
-        errs.append(f"{pid}: serve.qwen4_dmtp kv_cache_memory must be below the MTP pin {srv['kv_cache_memory']:,} B "
-                    "(the DMTP drafter and Layer-4 full KV come out of it)")
+        errs.append(f"{pid}: {label} kv_cache_memory must be below the MTP pin {srv['kv_cache_memory']:,} B "
+                    f"({pin_note})")
     elif geo["num_speculative_tokens"] != 7:
-        errs.append(f"{pid}: serve.qwen4_dmtp num_speculative_tokens must be 7 (1 MTP + 6 DFlash2)")
+        errs.append(f"{pid}: {label} num_speculative_tokens must be 7 (1 MTP + 6 DFlash2)")
     if srv["kv_cache_dtype"] != "fp8_e4m3":
-        errs.append(f"{pid}: serve.qwen4_dmtp sizes the FP8 target KV only")
+        errs.append(f"{pid}: {label} sizes the FP8 target KV only")
     if geo["status"] not in ("untested", "tested"):
-        errs.append(f"{pid}: serve.qwen4_dmtp status must be untested or tested")
+        errs.append(f"{pid}: {label} status must be untested or tested")
     if not str(geo["basis"]).strip():
-        errs.append(f"{pid}: serve.qwen4_dmtp needs a basis")
+        errs.append(f"{pid}: {label} needs a basis")
     seats = geo.get("max_num_seqs")
     if seats is not None:
         top = int((srv.get("kv_tier_seqs") or {}).get("max_num_seqs") or 64)
         if not (isinstance(seats, int) and not isinstance(seats, bool) and int(srv["max_num_seqs"]) <= seats <= top):
-            errs.append(f"{pid}: serve.qwen4_dmtp max_num_seqs must be a whole number from the row's "
+            errs.append(f"{pid}: {label} max_num_seqs must be a whole number from the row's "
                         f"{srv['max_num_seqs']} to {top}")
     chunk = geo.get("chunk")
     if chunk is not None:
         if not (isinstance(chunk, int) and not isinstance(chunk, bool) and 256 <= chunk <= 8192
                 and (4096 % chunk == 0 or chunk % 4096 == 0)):
-            errs.append(f"{pid}: serve.qwen4_dmtp chunk must be a whole number of tokens from 256 to 8192 that divides "
+            errs.append(f"{pid}: {label} chunk must be a whole number of tokens from 256 to 8192 that divides "
                         "or is a multiple of the 4,096-token block")
     sw = geo.get("swarm")
     if sw is not None:
         gate = srv.get("kv_tier_seqs") or {}
         pin = sw.get("kv_cache_memory") if isinstance(sw, dict) else None
         if not isinstance(sw, dict) or sw.get("status") not in ("untested", "tested") or not str(sw.get("basis", "")).strip():
-            errs.append(f"{pid}: serve.qwen4_dmtp.swarm needs kv_cache_memory, a status of untested or tested, and a basis")
+            errs.append(f"{pid}: {label}.swarm needs kv_cache_memory, a status of untested or tested, and a basis")
         elif not (isinstance(pin, int) and not isinstance(pin, bool) and 0 < pin < geo["kv_cache_memory"]):
-            errs.append(f"{pid}: serve.qwen4_dmtp.swarm kv_cache_memory must be a positive integer below the DMTP pin "
+            errs.append(f"{pid}: {label}.swarm kv_cache_memory must be a positive integer below the DMTP pin "
                         f"{geo['kv_cache_memory']:,} B")
         elif not gate or gate.get("status") == SWARM_PROVISIONAL:
-            errs.append(f"{pid}: serve.qwen4_dmtp.swarm needs the row's swarm cap (serve.kv_tier_seqs)")
+            errs.append(f"{pid}: {label}.swarm needs the row's swarm cap (serve.kv_tier_seqs)")
     return errs
+
+
+def _check_qwen4_dmtp(p: dict[str, Any]) -> list[str]:
+    """``serve.qwen4_dmtp``, a Qwen4-35B-A3B row's opt-in SPEC=dmtp geometry."""
+    return _check_dmtp_geo(
+        p,
+        key="qwen4_dmtp",
+        expected_ckpt="qwen4-35b-a3b",
+        pin_note="the DMTP drafter and Layer-4 full KV come out of it",
+    )
+
+
+def _check_fn_dmtp(p: dict[str, Any]) -> list[str]:
+    """``serve.dmtp``, a Flash-Next row's opt-in SPEC=dmtp geometry."""
+    return _check_dmtp_geo(
+        p,
+        key="dmtp",
+        expected_ckpt="flash-next",
+        pin_note="the DMTP drafter and 5x SWA KV come out of it",
+    )
 
 
 DEFAULT_SPECS = ("mtp", "dflash2")
@@ -887,6 +911,7 @@ def _check_flash_next_profile(
                 errs.append(f"{pid}: serve.dflash2 needs a basis")
     errs.extend(_check_qwen4_dflash2(p))
     errs.extend(_check_qwen4_dmtp(p))
+    errs.extend(_check_fn_dmtp(p))
     errs.extend(_check_default_spec(p))
     if srv["capture_sizes"] != capture_sizes_for(srv["max_num_seqs"]):
         errs.append(
@@ -1163,6 +1188,7 @@ def variant_profile(p: dict[str, Any], dtype: str) -> dict[str, Any]:
     srv.pop("dflash2", None)  # the DFlash2 geometry is qualified for the row's own KV dtype only
     srv.pop("qwen4_dflash2", None)
     srv.pop("qwen4_dmtp", None)
+    srv.pop("dmtp", None)
     srv.pop("kv_tier_seqs", None)  # so is the swarm session cap: the variant keeps its own seqs
     srv["kv_cache_dtype"] = dtype
     srv["max_num_seqs"] = alt["max_num_seqs"]
@@ -1225,7 +1251,7 @@ def host_row_bytes(p: dict[str, Any] | None, spec: str | None = None) -> int | N
             if isinstance(mem, int) and isinstance(blocks, int) and blocks > 0:
                 return mem // blocks
     if spec == "dmtp":
-        dmtp = srv.get("qwen4_dmtp")
+        dmtp = srv.get("qwen4_dmtp") or srv.get("dmtp")
         if isinstance(dmtp, dict):
             mem, blocks = dmtp.get("kv_cache_memory"), dmtp.get("kv_blocks")
             if isinstance(mem, int) and isinstance(blocks, int) and blocks > 0:
@@ -1233,6 +1259,9 @@ def host_row_bytes(p: dict[str, Any] | None, spec: str | None = None) -> int | N
         base_row = host_row_bytes(p)
         if base_row is None:
             return None
+        if p.get("checkpoint") != "qwen4-35b-a3b":
+            # Flash-Next DMTP runs 5x SWA-2048 layers (no Layer-4 full-attn host page row).
+            return base_row
         tp = max(int((p.get("layout") or {}).get("tp") or 2), 1)
         # DMTP Layer-4 BF16 full attention adds 8 MiB / TP per 4,096-token block (>= 4 MiB on TP>=2).
         return base_row + max(4 << 20, (8 << 20) // tp)
@@ -1249,9 +1278,13 @@ def restore_unit_rows(model: str | None, p: dict[str, Any] | None, spec: str | N
     if not page:
         return None
     if spec == "dmtp" and (model == "flash-next" or (p or {}).get("checkpoint") == "qwen4-35b-a3b"):
-        # DMTP's 5 prefix-cacheable groups at <=2048 hash block size:
-        # GDN (1) + PLE (1) + Target/MTP QSA (65) + DMTP Layer-4 Full (65) + DMTP SWA-2048 (2) = 134 data rows.
-        return 2 + 2 * (RESTORE_UNIT_TOKENS // int(page) + 1) + 2
+        if (p or {}).get("checkpoint") == "qwen4-35b-a3b":
+            # Qwen4-35B-A3B DMTP's 5 prefix-cacheable groups at <=2048 hash block size:
+            # GDN (1) + PLE (1) + Target/MTP QSA (65) + DMTP Layer-4 Full (65) + DMTP SWA-2048 (2) = 134 data rows.
+            return 2 + 2 * (RESTORE_UNIT_TOKENS // int(page) + 1) + 2
+        # Flash-Next DMTP's 4 prefix-cacheable groups (5x SWA-2048, zero Layer-4 full-attn tax):
+        # GDN (1) + PLE (1) + Target/MTP QSA (65) + DMTP SWA-2048 (2) = 69 data rows.
+        return 2 + (RESTORE_UNIT_TOKENS // int(page) + 1) + 2
     return RESTORE_UNIT_TOKENS // int(page) + 1 + RESTORE_UNIT_RECURRENT_ROWS
 
 

@@ -726,8 +726,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if args.model and not fn_family(args.model) and args.spec == "dflash2":
         raise SetupError(f"--spec dflash2: DFlash2 is only available for the Flash-Next family ({L.FN_FAMILY_NAMES}); "
                          f"{args.model} uses its MTP head", 2)
-    if args.model and args.spec == "dmtp" and not qwen4_model(args.model):
-        raise SetupError(f"--spec dmtp: DMTP is only available for Qwen4-35B-A3B, not {args.model}", 2)
+    if args.model and args.spec == "dmtp" and args.model not in ("flash-next", *L.QWEN4_CHECKPOINTS):
+        raise SetupError(f"--spec dmtp: DMTP is only available for flash-next and Qwen4-35B-A3B, not {args.model}", 2)
     if args.model and not fn_family(args.model) and is_variant(args.ple):
         raise SetupError(f"--ple int6 applies to the Flash-Next family only, not {args.model}", 2)
     if args.model and args.ple == "bf16" and not qwen4_model(args.model):
@@ -760,10 +760,14 @@ def _swarm_dflash2_model(model: str | None) -> bool:
 
 
 def _swarm_dmtp_model(model: str | None) -> bool:
-    """True when ``model`` is Qwen 4 and a row of it has been qualified for --swarm with --spec dmtp."""
-    if not model or model not in L.QWEN4_CHECKPOINTS:
+    """True when ``model`` is Qwen4-35B-A3B or flash-next and a row of it has been qualified for --swarm with --spec dmtp."""
+    if not model or model not in ("flash-next", *L.QWEN4_CHECKPOINTS):
         return False
-    return any(L.swarm_dmtp_ok(p) for p in R.load_registry("flash-next")["profiles"] if p.get("checkpoint") == model)
+    return any(
+        L.swarm_dmtp_ok(p)
+        for p in R.load_registry("flash-next")["profiles"]
+        if (p.get("checkpoint") or "flash-next") == model
+    )
 
 
 def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
@@ -1872,6 +1876,7 @@ def engine_items(
 
 
 DFLASH2_LIST = "models/flash-next/dflash2.sha256"
+FN_DMTP_LIST = "models/flash-next/dmtp.sha256"
 # Qwen4-35B-A3B's drafter is RadixArk's own repository, pinned in its own list and sizes entry.
 QWEN4_DFLASH2_LIST = "models/qwen4-35b-a3b/dflash2.sha256"
 QWEN4_DMTP_LIST = "models/qwen4-35b-a3b/dmtp.sha256"
@@ -1880,14 +1885,14 @@ QWEN4_DMTP_LIST = "models/qwen4-35b-a3b/dmtp.sha256"
 def dflash2_list(model: str | None = None, spec: str = "dflash2") -> str:
     """The checksum list of the model's drafter (repo-relative)."""
     if spec == "dmtp":
-        return QWEN4_DMTP_LIST
+        return QWEN4_DMTP_LIST if qwen4_model(model) else FN_DMTP_LIST
     return QWEN4_DFLASH2_LIST if qwen4_model(model) else DFLASH2_LIST
 
 
 def dflash2_entry(table: dict[str, Any], model: str | None = None, spec: str = "dflash2") -> dict[str, Any]:
     """release/download-sizes.json's pinned drafter (repo, revision, files, bytes) for the model."""
     if spec == "dmtp":
-        key = "dmtp_qwen4"
+        key = "dmtp_qwen4" if qwen4_model(model) else "dmtp"
     else:
         key = "dflash2_qwen4" if qwen4_model(model) else "dflash2"
     ck = (table.get("drafters") or {}).get(key)
@@ -3367,7 +3372,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
                      f"({where}); {S.dflash2_why(model=a.model)}")
     elif fn_family(a.model) and a.spec == "dmtp":
         where = S.dmtp_location(a.base_dir(), model=a.model)[1]
-        notes.append(f"--spec dmtp: drafter {S.QWEN4_DMTP_REPO} -> {drafter_dir(a)} ({where})")
+        notes.append(f"--spec dmtp: drafter {S.dmtp_repo(a.model)} -> {drafter_dir(a)} ({where})")
     if notes:
         ui.gap()
     for n in notes:
