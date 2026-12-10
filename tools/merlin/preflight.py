@@ -77,10 +77,12 @@ BUSY_MIB = 1024  # the KV pool is pinned in bytes and leaves ~1 GB per card
 KV_MIN_BYTES = 1 << 30  # the 27B / Super VL launcher refuses KV_BYTES under 1 GiB (launch.py); preflight refuses the same pin
 
 
-def min_restore_unit_gib_per_rank(ranks: int, model: str | None = None, profile: dict | None = None) -> int:
+def min_restore_unit_gib_per_rank(
+    ranks: int, model: str | None = None, profile: dict | None = None, spec: str | None = None
+) -> int:
     """Whole GiB per rank needed for one 262K restore unit: from the profile's host row size when it is recorded
     (registry.restore_unit_min_gib_per_rank), else 4 GiB per server."""
-    return R.restore_unit_min_gib_per_rank(model, profile, ranks)
+    return R.restore_unit_min_gib_per_rank(model, profile, ranks, spec=spec)
 
 
 DRIVER_MIN_MAJOR = 580  # CUDA 13.0 driver: the 580 series or later
@@ -139,6 +141,7 @@ class Inventory:
     hy4_engram: str = "fp8"  # hy4flash only: the Engram pack the server runs (fp8 or bf16): sizes the host-RAM and memlock gates
     hy4_store: str = "ram"  # hy4flash only: where the Engram tables live (ram = pinned, disk = --ple-store disk)
     hy4_dfly_k: int | None = None  # hy4flash only: the DFly2 draft length the launch uses (DFLY / SPEC_K); 0 = off, None = the default
+    spec: str | None = None  # optional drafter mode (e.g. "dmtp", "dflash2") for spec-aware restore-unit sizing
 
     def link(self, a: int, b: int) -> str | None:
         """The PCIe / NVLink relation between two cards as ``nvidia-smi topo -m`` prints it; None when not read."""
@@ -679,25 +682,10 @@ def ram_tier_text(cards: int, tier_gib: int) -> str:
 
 
 def dflash2_tier_conflicts(model: str | None, env: dict[str, str], saved: dict | None) -> list[str]:
-    """A KV RAM cache with DFlash2 on the Flash-Next family, which merlin serve refuses: from the
-    environment (SPEC=dflash2 + MERLIN_KV_HOST_TIER_GIB) or from setup's saved answers (.merlin/setup.json)."""
-    out = []
-    # A swarm launch is decided by the launcher (refused until a qualification run covers it)
-    if (model == "flash-next" and (env.get("SPEC") or "").strip() == "dflash2" and kv_host_tier_gib(env) > 0
-            and (env.get("SWARM") or "").strip() in ("", "0")):
-        out.append(f"SPEC=dflash2 with {KV_HOST_TIER_ENV}={kv_host_tier_gib(env)}: the KV RAM cache is qualified with MTP "
-                   "only; merlin serve refuses the pair. Unset SPEC (MTP) or set "
-                   f"{KV_HOST_TIER_ENV}=0")
-    saved = saved if isinstance(saved, dict) else {}
-    models = saved.get("models") if isinstance(saved.get("models"), dict) else {}
-    name = saved.get("model")
-    block = models.get(name) if isinstance(name, str) else None
-    gib = block.get("kv_ram_cache_gib") if isinstance(block, dict) else None
-    if (isinstance(block, dict) and block.get("spec") == "dflash2" and isinstance(gib, int)
-            and not isinstance(gib, bool) and gib > 0 and not block.get("swarm")):
-        out.append(f"saved setup answers for {name} (.merlin/setup.json) pair --spec dflash2 with --kv-ram-cache {gib}g; "
-                   "merlin serve refuses the pair. Run ./setup.sh --kv-ram-cache 0 or ./setup.sh --spec mtp")
-    return out
+    """Legacy doctor hook: standalone SPEC=dflash2 and SPEC=dmtp now support the KV RAM cache (gated by restore-unit
+    floor sizing rather than an unconditional spec conflict)."""
+    del model, env, saved
+    return []
 
 
 def saved_ple_table_gib(model: str | None, saved: dict | None) -> float:
@@ -1943,7 +1931,7 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
     tier = inv.kv_tier_gib
     if tier > 0:
         ranks = int(prof["match"]["cards"]) if prof is not None else max(n, 1)
-        minimum = min_restore_unit_gib_per_rank(ranks, rep.model, prof)
+        minimum = min_restore_unit_gib_per_rank(ranks, rep.model, prof, spec=inv.spec)
         if tier < minimum:
             rep.add(
                 "FAIL",
@@ -2473,6 +2461,7 @@ def inventory_from_args(
     else:
         inv = probe(run, read)
     inv.kv_tier_gib = kv_host_tier_gib()
+    inv.spec = (os.environ.get("SPEC") or "").strip() or None
     inv.ple_table_gib = saved_ple_table_gib(args.model, _saved_setup(Path(__file__).resolve().parents[2]))
     if args.model == "hy4flash":
         inv.hy4_engram, inv.hy4_store = hy4_env()

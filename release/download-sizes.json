@@ -17,7 +17,8 @@
   },
   "drafters": {
     "dflash2": {"repo": "incoai/Qwen3.8-Flash-Next-DFlash2", "files": 6, "bytes": 1206437758, "revision": "a22a1744e85c17364dcc54a6a420af7135d4c7f6"},
-    "dflash2_qwen4": {"repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "files": 4, "bytes": 790333844, "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"}
+    "dflash2_qwen4": {"repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "files": 4, "bytes": 790333844, "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"},
+    "dmtp_qwen4": {"repo": "Piggy12/Qwen4-35B-A3B-dmtp", "files": 2, "bytes": 717732994, "revision": "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe"}
   },
   "ple_packs": {
     "int6": {"_comment": "The Flash-Next family's one INT6 g32 PLE pack (8 shards + ple-int6-pack.json; models/flash-next/ple-int6-pack.sha256), laid over the FP8 checkpoint of each qualified member by setup (tools/merlin/ple_pack.py; flash-next and swift1.5; swift1.5-huihui is not qualified). Public on Hugging Face since 2026-11-02; the pinned revision carries the re-emitted manifest (ple-int6-pack.json, 34,695 bytes; the 8 shards are unchanged). files/bytes: 41,600,199,680 table bytes; 41,600,274,991 with headers and the manifest.", "family": "flash-next", "repo": "halt95/Qwen3.8-Flash-Next-PLE-INT6-Merlin", "files": 9, "bytes": 41600274991, "revision": "2a64e5e457f5dba28d88019fbb7bf687eb2d7410"}

@@ -78,6 +78,9 @@ QWEN4_CHAT_TEMPLATE = "models/flash-next/templates/qwen4-chat.jinja"
 QWEN4_COMPAT_DIR = "tokenizer-compat"  # an official Qwen 4 checkpoint's Hugging Face tokenizer + Jinja template
 QWEN4_REASONING_EFFORT = "high"  # the Qwen 4 lanes' served default
 QWEN4_CHECKPOINTS = frozenset({"qwen4-35b-a3b"})  # flash-next.json checkpoints that are Qwen 4 (rows fn-qwen4-35b-*)
+QWEN4_DMTP_REPO = "Piggy12/Qwen4-35B-A3B-dmtp"
+QWEN4_DMTP_REVISION = "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe"
+QWEN4_DMTP_K = 7
 QWEN4_MAX_TP = 4  # TP4 needs the TP4 Marlin scale permutation fix; TP4 with EP off passed GSM8K-300 against TP2 x PP2 on 4 x RTX 3090. Above 4 is not supported.
 QWEN4_TP_REFUSAL = ("Qwen4-35B-A3B with tensor parallel > 4 has never run; "
                     "use TP4 (expert parallelism off) or TP2 with pipeline parallel")
@@ -348,7 +351,8 @@ RETIRED_KNOBS = {  # read by nothing; a value in the environment is a stale shel
 }
 # MERLIN_ engine opt-outs that merlin serve / setup must not strip (the engine validates the value itself).
 FN_ENGINE_PASSTHROUGH = (
-    "MERLIN_QWEN4_HC_FUSED", "MERLIN_QWEN4_GDN_BA_OVERLAP", "MERLIN_QWEN4_MOE_ALIGN_FUSED", "MERLIN_QWEN4_QSA_SPARSE_PREFILL", "MERLIN_DFLASH_NO_BLOCK_DROP", "MERLIN_SAMPLED_VERIFY_EXACT_MASK",
+    "MERLIN_QWEN4_HC_FUSED", "MERLIN_QWEN4_GDN_BA_OVERLAP", "MERLIN_QWEN4_MOE_ALIGN_FUSED", "MERLIN_QWEN4_QSA_SPARSE_PREFILL", "MERLIN_DFLASH_NO_BLOCK_DROP", "MERLIN_DMTP_L4_SWA", "MERLIN_SAMPLED_VERIFY_EXACT_MASK",
+    "MERLIN_FA2_TRITON_SPLITKV", "MERLIN_DFLASH_SM86_LINEAR",
     "MERLIN_QWEN4_SUFFIX_DRAFT", "MERLIN_QWEN4_SUFFIX_WIDE", "MERLIN_QWEN4_DFLASH_ADAPTIVE_W",
     "MERLIN_QWEN4_QSA_V_HEADROOM",  # qwen4-qsa-v-headroom
     # q4-sm86-kernels
@@ -429,11 +433,11 @@ def _kv_tier_gates(environ_in: dict[str, str], env: dict[str, str]) -> None:
         env[name] = n
 
 
-def _restore_unit_gate(model: str, p: dict[str, Any], tier_gib: int) -> None:
+def _restore_unit_gate(model: str, p: dict[str, Any], tier_gib: int, spec: str | None = None) -> None:
     """Refuse a KV RAM cache too small for one 262K restore unit on this row before anything loads (the engine would
     refuse it at init, after the weights are in)."""
     ranks = int(p["match"]["cards"])
-    minimum = R.restore_unit_min_gib_per_rank(model, p, ranks)
+    minimum = R.restore_unit_min_gib_per_rank(model, p, ranks, spec=spec)
     if tier_gib < minimum:
         raise LaunchError(f"{FN_KV_HOST_TIER}={tier_gib} GiB per rank cannot hold one 262K restore unit on {p['id']}; it "
                           f"needs at least {minimum} GiB per rank (merlin serve --kv-ram-cache {minimum * ranks}g). "
@@ -1197,6 +1201,17 @@ def swarm_dflash2_ok(p: dict) -> bool:
     return bool(gate) and gate.get("status") == R.LABEL_TESTED and bool(swarm_gate(p))
 
 
+def swarm_dmtp_gate(p: dict) -> dict | None:
+    """Swarm launch block of a Qwen4-35B-A3B row for DMTP (``serve.qwen4_dmtp.swarm``), or None."""
+    return (((p.get("serve") or {}).get("qwen4_dmtp") or {}).get("swarm")) or None
+
+
+def swarm_dmtp_ok(p: dict) -> bool:
+    """True when a qualification run covered ``--swarm`` with ``--spec dmtp`` on this row (``status`` tested)."""
+    gate = swarm_dmtp_gate(p)
+    return bool(gate) and gate.get("status") == R.LABEL_TESTED and bool(swarm_gate(p))
+
+
 def row_default_spec(p: dict) -> str:
     """the drafter a row serves when the caller names none: its
     ``serve.default_spec`` (``dflash2`` on the Qwen4-35B-A3B 2 x 3090 and quad 3090 rows), else ``mtp``. SPEC=mtp
@@ -1214,6 +1229,17 @@ def swarm_dflash2_refusal(p: dict) -> str:
                 "(the default)")
     return ("--swarm (SWARM=1) with SPEC=dflash2 (--spec dflash2): the KV RAM cache the swarm cap needs is qualified "
             "with MTP only. Drop --swarm (or unset SWARM), or use --spec mtp (the default)")
+
+
+def swarm_dmtp_refusal(p: dict) -> str:
+    """The refusal for --swarm with SPEC=dmtp on a row that has not been qualified for it."""
+    gate = swarm_dmtp_gate(p)
+    if gate:
+        return (f"--swarm (SWARM=1) with SPEC=dmtp (--spec dmtp): {p['id']} carries a DMTP swarm pin "
+                f"({int(gate['kv_cache_memory']):,} B) but no qualification run has covered it yet "
+                f"(serve.qwen4_dmtp.swarm status {gate['status']}). Drop --swarm (or unset SWARM), or use --spec mtp")
+    return ("--swarm (SWARM=1) with SPEC=dmtp (--spec dmtp): no qualified DMTP swarm pin is recorded for this row. "
+            "Drop --swarm (or unset SWARM), or use --spec mtp")
 
 
 def swarm_gate(p: dict) -> dict | None:
@@ -1306,6 +1332,8 @@ def _swarm_prepare(p: dict, env: dict[str, str]) -> str | None:
         raise LaunchError(swarm_not_qualified(p["id"]), 2)
     if (env.get("SPEC") or "").strip() == "dflash2" and not swarm_dflash2_ok(p):
         raise LaunchError(swarm_dflash2_refusal(p), 2)
+    if (env.get("SPEC") or "").strip() == "dmtp" and not swarm_dmtp_ok(p):
+        raise LaunchError(swarm_dmtp_refusal(p), 2)
     cap, need, ranks = int(gate["max_num_seqs"]), int(gate["min_gib_per_rank"]), int(p["match"]["cards"])
     raw = (env.get(FN_KV_HOST_TIER) or "").strip()
     if not raw:
@@ -1410,7 +1438,7 @@ def _q4_dflash2_seats(p: dict, q4dfl: dict | None, spec_method: str) -> dict:
     row whose DFlash2 geometry names its own ``max_num_seqs`` (the 2 x 3090 row: 10, the 10-agent coding cell) serves that
     many sequences by default; the MTP lane, --swarm (its own cap) and an exported SEQS are unchanged. The capture list
     follows SEQS (SEQS x (K + 1)) and the step budget 1024 + SEQS x (K + 1), as for any SEQS off the row's 8."""
-    seats = (q4dfl or {}).get("max_num_seqs") if spec_method == "dflash2" else None
+    seats = (q4dfl or {}).get("max_num_seqs") if spec_method in ("dflash2", "dmtp") else None
     if not seats:
         return p
     return {**p, "serve": {**p["serve"], "max_num_seqs": int(seats)}}
@@ -1422,7 +1450,7 @@ def _q4_dflash2_chunk(q4dfl: dict | None, spec_method: str, environ_in: dict[str
     keeps the row's 1024, --swarm (its own pin, not measured at this chunk) and an exported CHUNK are unchanged. The step
     budget follows CHUNK (CHUNK + SEQS x (K + 1) with the prefill runs, 4096 + 10 x 8 = 4176 on the 2 x 3090 row, 4096 + 8 x 8 = 4160 on the quad), and the capture list
     (SEQS x (K + 1) = 80) stays far below it."""
-    chunk = (q4dfl or {}).get("chunk") if spec_method == "dflash2" and not swarm_requested(environ_in) else None
+    chunk = (q4dfl or {}).get("chunk") if spec_method in ("dflash2", "dmtp") and not swarm_requested(environ_in) else None
     return int(chunk) if chunk else None
 
 
@@ -1465,9 +1493,47 @@ def _spec_mtp_only(env: dict[str, str], who: str) -> None:
     spec = env.get("SPEC") or "mtp"
     if spec == "dflash2":
         raise LaunchError(f"DFlash2 is only available for the Flash-Next family ({FN_FAMILY_NAMES}); {who} uses its MTP head", 1)
+    if spec == "dmtp":
+        raise LaunchError(f"DMTP is only available for Qwen4-35B-A3B; {who} uses its MTP head", 1)
     if spec != "mtp":
         raise LaunchError(f"SPEC must be mtp for {who} (its MTP head is its only drafter), got '{spec}' "
                           "(from the exported SPEC variable: unset it for the default)", 1)
+
+
+def _q4_dmtp_k(env: dict[str, str], geo: dict | None, draft: str | None, ckpt_cfg: dict | None, notes: list[str]) -> int:
+    """Draft tokens per step (K=7: 1 native MTP + 6 DFlash2) and checkpoint validation for SPEC=dmtp."""
+    default = int((geo or {}).get("num_speculative_tokens") or QWEN4_DMTP_K)
+    k = int(_int_knob(env, "DMTP_K", False, str(default), 1))
+    if k != QWEN4_DMTP_K:
+        raise LaunchError(f"DMTP_K must be {QWEN4_DMTP_K} (1 native MTP + 6 DFlash2), got {k}", 1)
+    dcfg = _read_config(draft) if draft else None
+    if dcfg is not None:
+        dfl = dcfg.get("dflash_config") or {}
+        if "DFlash2DraftModel" not in (dcfg.get("architectures") or []):
+            raise LaunchError(f"DMTP_MODEL={draft} is not a DMTP DFlash2 drafter (architectures "
+                              f"{dcfg.get('architectures')}); expected {QWEN4_DMTP_REPO}", 1)
+        if not (dfl.get("mtp") or dfl.get("mtp_prefix") or dfl.get("mtp_t1_residual")):
+            raise LaunchError(f"DMTP_MODEL={draft} is not a DMTP checkpoint (lacks dflash_config.mtp/mtp_prefix/mtp_t1_residual); "
+                              f"use SPEC=dflash2 for plain DFlash2 or pass {QWEN4_DMTP_REPO}", 1)
+        block = int(dfl.get("block_size") or dcfg.get("block_size") or 0)
+        if block and block != QWEN4_DMTP_K + 1:
+            raise LaunchError(f"DMTP expects block_size={QWEN4_DMTP_K + 1}, got {block} in {draft}", 1)
+        slots = list(dfl.get("scored_query_slots") or [])
+        if slots and slots != list(range(1, QWEN4_DMTP_K)):
+            raise LaunchError(f"DMTP expects scored_query_slots=[1..6], got {slots} in {draft}", 1)
+        text = (ckpt_cfg or {}).get("text_config") or ckpt_cfg or {}
+        layers = text.get("num_hidden_layers")
+        ids = dfl.get("target_layer_ids") or []
+        if layers and ids and max(ids) + 1 > layers:
+            raise LaunchError(f"DMTP drafter taps layer ids {ids} (+1={max(ids) + 1}) past target's {layers} layers", 1)
+        if text.get("hidden_size") and dcfg.get("hidden_size") != text.get("hidden_size"):
+            raise LaunchError(f"DMTP drafter hidden_size {dcfg.get('hidden_size')} does not match target's "
+                              f"{text.get('hidden_size')}", 1)
+    rev = ((geo or {}).get("draft_revision") or QWEN4_DMTP_REVISION)[:12]
+    state = "opt-in; measured once" if (geo or {}).get("status") == "tested" else "opt-in and experimental"
+    notes.append(f"note: SPEC=dmtp on Qwen4-35B-A3B is {state}: {QWEN4_DMTP_REPO} at {rev}; "
+                 f"MTP (BF16) + DFlash2 (BF16 draft + BF16 draft KV), target KV stays {(geo or {}).get('target_kv', 'fp8_e4m3')}")
+    return k
 
 
 def _q4_dflash2_k(env: dict[str, str], geo: dict, draft: str | None, ckpt_cfg: dict | None, notes: list[str],
@@ -2274,14 +2340,26 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # A Qwen4-35B-A3B row takes SPEC=dflash2 only from its own serve.qwen4_dflash2
     # geometry (RadixArk's block-8 drafter, an opt-in box A/B setting); the Flash-Next serve.dflash2 rules never apply.
     q4dfl = None
-    if (env.get("SPEC") or "mtp") == "dflash2" and p.get("checkpoint") in QWEN4_CHECKPOINTS:
+    q4dmtp = None
+    req_spec = env.get("SPEC") or "mtp"
+    if req_spec == "dflash2" and p.get("checkpoint") in QWEN4_CHECKPOINTS:
         q4dfl = srv.get("qwen4_dflash2")
         if q4dfl is None:
             rows = [q["id"] for q in reg["profiles"] if (q.get("serve") or {}).get("qwen4_dflash2")]
             raise LaunchError(f"SPEC=dflash2: {p['id']} has no Qwen4-35B-A3B DFlash2 geometry (serve.qwen4_dflash2); "
                               f"rows with one: {', '.join(rows)}. Use SPEC=mtp (the default) here", 1)
-    dfl = (srv.get("dflash2") or None) if (env.get("SPEC") or "mtp") == "dflash2" and q4dfl is None else None
-    if (env.get("SPEC") or "mtp") == "dflash2" and dfl is None and q4dfl is None:
+    elif req_spec == "dmtp":
+        if p.get("checkpoint") not in QWEN4_CHECKPOINTS:
+            raise LaunchError(f"SPEC=dmtp is only available for Qwen4-35B-A3B, not {p['id']}", 1)
+        q4dmtp = srv.get("qwen4_dmtp")
+        if q4dmtp is None and not (environ_in.get("KV_BYTES") or "").strip():
+            raise LaunchError(
+                f"SPEC=dmtp: {p['id']} has no calibrated Qwen4-35B-A3B DMTP KV pin (serve.qwen4_dmtp) yet; "
+                "pass KV_BYTES=<bytes> explicitly after calibrating free VRAM (>= 524 MiB floor).",
+                1,
+            )
+    dfl = (srv.get("dflash2") or None) if req_spec == "dflash2" and q4dfl is None else None
+    if req_spec == "dflash2" and dfl is None and q4dfl is None:
         # the MTP pin is too high for the DFlash2 drafter (3.63e9 vs 4.1e9 B on 4 x 3090): no boot on the MTP geometry
         raise LaunchError(f"SPEC=dflash2: {p['id']} ({srv['kv_cache_dtype']} KV) has no "
                           f"qualified DFlash2 geometry (its KV pin is the MTP one); DFlash2 rows: {', '.join(dflash2_rows(reg))}. "
@@ -2291,13 +2369,15 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # (QSA selection logits, sampler and MTP rows) do not fit under the 8-seat pin (a 24-seat run went OOM in
     # the QSA prefill selection on PP stage 1). KV_BYTES still overrides; a row without the field keeps its pin.
     swarm_pin = ((swarm_gate(p) or {}).get("kv_cache_memory")
-                 if swarm_requested(environ_in) and dfl is None and q4dfl is None else None)
+                 if swarm_requested(environ_in) and dfl is None and q4dfl is None and req_spec != "dmtp" else None)
     if swarm_requested(environ_in) and q4dfl is not None and swarm_dflash2_ok(p):
         # The DFlash2 swarm step (SEQS x 8 rows, the drafter's graphs) has its own pin
         swarm_pin = swarm_dflash2_gate(p)["kv_cache_memory"]
-    kv_bytes = _knob(env, "KV_BYTES", str(swarm_pin or (dfl or q4dfl or srv)["kv_cache_memory"]), assign=False)
+    elif swarm_requested(environ_in) and q4dmtp is not None and swarm_dmtp_ok(p):
+        swarm_pin = swarm_dmtp_gate(p)["kv_cache_memory"]
+    kv_bytes = _knob(env, "KV_BYTES", str(swarm_pin or (dfl or q4dfl or q4dmtp or srv)["kv_cache_memory"]), assign=False)
     if swarm_pin and not (environ_in.get("KV_BYTES") or "").strip():
-        notes.append(f"note: --swarm: KV pin {swarm_pin} B (the row's swarm pin; {(q4dfl or srv)['kv_cache_memory']} B without "
+        notes.append(f"note: --swarm: KV pin {swarm_pin} B (the row's swarm pin; {(q4dfl or q4dmtp or srv)['kv_cache_memory']} B without "
                      "--swarm)")
     if not _digits(kv_bytes):
         raise LaunchError(f"KV_BYTES must be integer bytes (got {kv_bytes})", 2)
@@ -2325,9 +2405,18 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # draft KV (an FP8 draft KV crashes on GDN hybrids). Opt-in; MTP stays the default.
     # SPEC=none: no drafter at all, a greedy reference for comparing drafters (never for serving).
     spec_method = env.get("SPEC") or "mtp"
-    if spec_method not in ("mtp", "dflash2", "none"):
-        raise LaunchError(f"SPEC must be mtp (default), dflash2 or none, got '{spec_method}' "
+    if spec_method not in ("mtp", "dflash2", "dmtp", "none"):
+        raise LaunchError(f"SPEC must be mtp (default), dflash2, dmtp or none, got '{spec_method}' "
                           "(from the exported SPEC variable: unset it for the default)", 1)
+    if spec_method == "dmtp":
+        if env.get("DRAFT_HEAD") or environ_in.get("DRAFT_HEAD") or env.get("DRAFT_MOE_QUANT") or environ_in.get("DRAFT_MOE_QUANT"):
+            raise LaunchError("Rule #7 (BF16 only): DRAFT_HEAD and DRAFT_MOE_QUANT are not allowed with SPEC=dmtp", 1)
+        if swarm_requested(environ_in) and not swarm_dmtp_ok(p):
+            raise LaunchError(swarm_dmtp_refusal(p), 2)
+        if lay["pp"] > 1 and any(
+            a.split("=", 1)[0].replace("_", "-") == "--sequence-parallel" for a in extra
+        ):
+            raise LaunchError(f"SPEC=dmtp: --sequence-parallel (HC-SP) is not supported with PP{lay['pp']} on {p['id']}", 1)
     # A Qwen 4 checkpoint gets MTP only when it has an MTP head (config count + mtp.* weights);
     # dense Qwen 4 builds no MoE layer, so the row's expert parallelism is dropped (the engine refuses EP on it)
     ckpt_cfg = _read_config(ckpt)
@@ -2355,6 +2444,8 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     no_mtp_head = False
     if qwen4_kind is not None or (ckpt_cfg is not None and is_unrecognised_qwen4(ckpt_cfg)):
         mtp_modules, why = checkpoint_mtp_modules(ckpt, ckpt_cfg)
+        if mtp_modules == 0 and spec_method == "dmtp":
+            raise LaunchError(f"SPEC=dmtp: {ckpt} has no native MTP head ({why}), which DMTP requires", 1)
         if mtp_modules == 0 and spec_method == "mtp":
             if env.get("SPEC"):
                 raise LaunchError(f"SPEC=mtp: {ckpt} has no MTP head ({why}); unset SPEC (no speculative decoding is "
@@ -2367,6 +2458,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         notes.append(f"note: dense Qwen 4 builds no MoE layer: the {p['id']} row's expert parallelism is left out "
                      f"(TP{lay['tp']} x PP{lay['pp']} without --enable-expert-parallel)")
     dflash2_model = None
+    dmtp_model = None
     if spec_method == "dflash2":
         if env.get("DRAFT_HEAD"):
             raise LaunchError("DRAFT_HEAD applies to the MTP head only, not SPEC=dflash2", 1)
@@ -2377,14 +2469,21 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
                 raise LaunchError(f"{p['id']} serves DFlash2 by default and DFLASH2_MODEL is not set: {_q4_drafter_fix(checkpoint, draft_repo)}", 1)
             raise LaunchError(f"SPEC=dflash2 needs DFLASH2_MODEL=<local dir of {draft_repo}>", 1)
         dflash2_model = _abs(dflash2_model, cwd)
+    elif spec_method == "dmtp":
+        dmtp_model = env.get("DMTP_MODEL")
+        if not dmtp_model:
+            raise LaunchError(f"SPEC=dmtp needs DMTP_MODEL=<local dir of {QWEN4_DMTP_REPO}>", 1)
+        dmtp_model = _abs(dmtp_model, cwd)
     spec_k = R.MTP_K
     if q4dfl is not None and spec_method == "dflash2":
         spec_k = _q4_dflash2_k(env, q4dfl, dflash2_model, ckpt_cfg, notes, row_default=row_default_spec(p) == "dflash2")
+    elif spec_method == "dmtp":
+        spec_k = _q4_dmtp_k(env, q4dmtp, dmtp_model, ckpt_cfg, notes)
     engine_k = _q4_suffix_k(environ_in, q4dfl, spec_method, spec_k, notes)
     warm = env.get("WARM") or str(p["warm"])
     if warm not in ("0", "1"):
         raise LaunchError(f"WARM must be 1 (default) or 0, got '{warm}'", 1)
-    chunk = _int_knob(env, "CHUNK", False, str(_q4_dflash2_chunk(q4dfl, spec_method, environ_in)
+    chunk = _int_knob(env, "CHUNK", False, str(_q4_dflash2_chunk(q4dfl or q4dmtp, spec_method, environ_in)
                                                                  or (dfl or srv)["max_num_batched_tokens"]), 1)
     if (q4dfl is not None and spec_method == "dflash2" and q4dfl.get("chunk") and environ_in.get(QWEN4_ADAPTIVE_W_SWITCH) == "1"
             and chunk is not None and int(chunk) > QWEN4_ADAPTIVE_W_MAX_CHUNK):
@@ -2407,7 +2506,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     runs = _fn_prefill_runs(env, environ_in, extra, chunk, block,
                             _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else engine_k, ckpt_cfg), notes,
                             lpt)
-    seqs, maxlen = _shape_knobs(env, _session_cap(_q4_dflash2_seats(p, q4dfl, spec_method), environ_in, notes),
+    seqs, maxlen = _shape_knobs(env, _session_cap(_q4_dflash2_seats(p, q4dfl or q4dmtp, spec_method), environ_in, notes),
                                 str(srv.get("max_model_len", base["max_model_len"])), 1, notes)  # (a 1M row)
     # topology mode (the selector itself runs in the host phase)
     auto_topo = env.get("AUTO_TOPO", "0")
@@ -2492,12 +2591,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         # the tier is qualified with MTP only: with DFlash2 the host arena fills with draft-window pages and units are
         # lost to missed copies, so it pins host RAM for no restore.
         # Except the swarm launch of a Qwen 4 row a qualification run has covered
-        if spec_method == "dflash2" and not (swarm_requested(environ_in) and q4dfl is not None and swarm_dflash2_ok(p)):
-            raise LaunchError(f"the KV RAM cache ({FN_KV_HOST_TIER}={tier_gib}, from merlin serve --kv-ram-cache, --swarm or an "
-                              f"exported {FN_KV_HOST_TIER}) with SPEC=dflash2: the KV RAM cache is qualified with MTP only; "
-                              f"use SPEC=mtp (--spec mtp{'' if spec_defaulted else ', the default'}) or turn the cache off (--kv-ram-cache 0, "
-                              f"or {FN_KV_HOST_TIER}=0)", 2)
-        _restore_unit_gate("flash-next", p, tier_gib)
+        _restore_unit_gate("flash-next", p, tier_gib, spec=spec_method)
         env[FN_KV_HOST_TIER] = str(tier_gib)
         notes.append(FN_KV_TIER_EXPERIMENTAL)
     # The Marlin MoE config is another deliberate MERLIN_ knob: passed verbatim when set, the engine validates it.
@@ -2702,6 +2796,14 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         spec = None
         if not no_mtp_head:
             notes.append("note: SPEC=none, no speculative decoding (identity reference only)")
+    elif dmtp_model is not None:
+        files.append((f"{dmtp_model}/config.json", f"DMTP draft missing: {dmtp_model} (DMTP_MODEL); "
+                      f"fetch {QWEN4_DMTP_REPO} or set DMTP_MODEL to its folder"))
+        spec = json.dumps({
+            "method": "dflash", "model": dmtp_model, "num_speculative_tokens": spec_k,
+            "draft_sample_method": "probabilistic", "kv_cache_dtype": "auto",
+        }, separators=(",", ":"))
+        notes.append(f"note: SPEC=dmtp, draft {dmtp_model} (native 1-step MTP + 6-slot HC DFlash2, BF16 draft KV)")
     elif dflash2_model is not None:
         files.append((f"{dflash2_model}/config.json", f"DFlash2 draft missing: {dflash2_model} (DFLASH2_MODEL)"
                       + (f"; {p['id']} serves DFlash2 by default: {_q4_drafter_fix(checkpoint, q4dfl['draft'])}"
@@ -2722,8 +2824,8 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         capture = sorted(set(capture) | set(R.capture_sizes_for(min(int(seqs), QWEN4_SUFFIX_MAX_RUNNING), engine_k)))
     # SPEC=none keeps the MTP lane's budget (the reference boots the same step size); DFlash2 verifies K tokens too
     try:
-        # the profile's DFlash2 tick costs are Flash-Next's drafter: a Qwen 4 DFlash2 row keeps the engine default
-        spec_ticks = None if q4dfl is not None else R.spec_tick_costs(reg, spec_method)
+        # the profile's DFlash2 tick costs are Flash-Next's drafter: a Qwen 4 DFlash2/DMTP row keeps the engine default
+        spec_ticks = None if (q4dfl is not None or spec_method == "dmtp") else R.spec_tick_costs(reg, spec_method)
     except R.ProfileError as e:
         raise LaunchError(str(e), 2) from None
     # The budget holds the engine's verify width (1024 + 8 x 16 = 1152 with the switch on)
