@@ -166,6 +166,7 @@ def compute_tile_loop_bounds(
     MAX_MM_RANGES: tl.constexpr = 0,
     mm_prefix_range_ptr=None,
     seq_idx=0,
+    act_num_segments_or_0=0,
 ):
     """Compute the tile-loop bounds ``(loop_lo, loop_hi)`` and the
     derived ``max_seq_prefix_len`` used for per-tile masking.
@@ -273,8 +274,14 @@ def compute_tile_loop_bounds(
         tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
 
     if IS_3D:
-        loop_lo = max(segm_idx_or_0 * tiles_per_segment_or_0, tile_start)
-        loop_hi = min((segm_idx_or_0 + 1) * tiles_per_segment_or_0, tile_end)
+        if SLIDING_WINDOW > 0 and can_prune_sliding and act_num_segments_or_0 > 0:
+            active_tiles = tl.maximum(tile_end - tile_start, 0)
+            seg_tiles = cdiv_fn(active_tiles, act_num_segments_or_0)
+            loop_lo = tile_start + segm_idx_or_0 * seg_tiles
+            loop_hi = tl.minimum(loop_lo + seg_tiles, tile_end)
+        else:
+            loop_lo = max(segm_idx_or_0 * tiles_per_segment_or_0, tile_start)
+            loop_hi = min((segm_idx_or_0 + 1) * tiles_per_segment_or_0, tile_end)
     else:
         loop_lo = tile_start
         loop_hi = tile_end

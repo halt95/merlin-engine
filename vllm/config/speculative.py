@@ -729,6 +729,9 @@ class SpeculativeConfig:
         if self.draft_lm_head_quant is not None:
             factors.append(("draft_lm_head_quant", self.draft_lm_head_quant))
 
+        if self.is_dmtp():
+            factors.append(("is_dmtp", True))
+
         hash_str = safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()
         return hash_str
 
@@ -1508,6 +1511,8 @@ class SpeculativeConfig:
                     "dflash" in self.draft_model_config.model.lower()
                     or "MuseGlimmerAssistantModel"
                     in self.draft_model_config.architectures
+                    or "DFlash2DraftModel"
+                    in self.draft_model_config.architectures
                 ):
                     self.method = "dflash"
                 elif (
@@ -1713,6 +1718,17 @@ class SpeculativeConfig:
                             f"num_speculative_tokens:{self.num_speculative_tokens}"
                             f" must be divisible by {n_predict=}"
                         )
+                elif self.is_dmtp() and self.num_speculative_tokens is None:
+                    dflash_config = getattr(
+                        self.draft_model_config.hf_config, "dflash_config", None
+                    )
+                    block_size = (
+                        dflash_config.get("block_size")
+                        if isinstance(dflash_config, Mapping)
+                        else None
+                    )
+                    if isinstance(block_size, int) and block_size > 1:
+                        self.num_speculative_tokens = block_size - 1
 
                 if self.num_speculative_tokens is None:
                     raise ValueError(
@@ -2171,6 +2187,8 @@ class SpeculativeConfig:
                 "may degrade model outputs."
             )
 
+        self._validate_dmtp_contract()
+
         if not self.use_heterogeneous_vocab:
             self.verify_equal_vocab_size_if_draft_model()
         return self
@@ -2259,14 +2277,101 @@ class SpeculativeConfig:
         # DFly2 drafts from the target's hidden states
         return self.method in ("eagle", "eagle3", "mtp", "dflash", "dspark", "dfly")
 
+    def is_dmtp(self) -> bool:
+        """Whether spec decode uses DMTP (1-step native MTP prefix + 6-slot DFlash2)."""
+        if self.method != "dflash" or self.draft_model_config is None:
+            return False
+        archs = getattr(self.draft_model_config, "architectures", None) or ()
+        if "DFlash2DraftModel" not in archs:
+            return False
+        hf_config = getattr(self.draft_model_config, "hf_config", None)
+        dflash_config = getattr(hf_config, "dflash_config", None)
+        if not isinstance(dflash_config, Mapping):
+            return False
+        return bool(
+            dflash_config.get("mtp")
+            or dflash_config.get("mtp_prefix")
+            or dflash_config.get("mtp_t1_residual")
+        )
+
+    def _validate_dmtp_contract(self) -> None:
+        if not self.is_dmtp():
+            return
+        if (
+            self.draft_lm_head_quant is not None
+            or self.draft_lm_head_quantization is not None
+        ):
+            raise ValueError(
+                "DMTP requires shipped BF16 heads and does not allow "
+                "draft_lm_head_quant or draft_lm_head_quantization."
+            )
+        assert self.draft_model_config is not None
+        dc = getattr(self.draft_model_config.hf_config, "dflash_config", None)
+        if not isinstance(dc, Mapping):
+            raise ValueError("DMTP requires dflash_config mapping on draft hf_config.")
+        block_size = dc.get("block_size")
+        if block_size != 8:
+            raise ValueError(f"DMTP expects block_size=8, got {block_size!r}.")
+        if self.num_speculative_tokens != block_size - 1:
+            raise ValueError(
+                f"DMTP requires num_speculative_tokens={block_size - 1} "
+                f"(block_size - 1), got {self.num_speculative_tokens!r}."
+            )
+        if dc.get("known_prefix_tokens") != 2:
+            raise ValueError(
+                "DMTP requires known_prefix_tokens=2, got "
+                f"{dc.get('known_prefix_tokens')!r}."
+            )
+        if dc.get("sample_from_anchor") is not True:
+            raise ValueError(
+                "DMTP requires sample_from_anchor=True, got "
+                f"{dc.get('sample_from_anchor')!r}."
+            )
+        if dc.get("mtp_t1_input_slot") != 1:
+            raise ValueError(
+                "DMTP requires mtp_t1_input_slot=1, got "
+                f"{dc.get('mtp_t1_input_slot')!r}."
+            )
+        scored_slots = dc.get("scored_query_slots")
+        if list(scored_slots or ()) != [1, 2, 3, 4, 5, 6]:
+            raise ValueError(
+                "DMTP requires scored_query_slots=[1, 2, 3, 4, 5, 6], "
+                f"got {scored_slots!r}."
+            )
+        if dc.get("mtp_t1_residual_norm_zero_centered_gamma") is not False:
+            raise ValueError(
+                "DMTP requires mtp_t1_residual_norm_zero_centered_gamma=False, got "
+                f"{dc.get('mtp_t1_residual_norm_zero_centered_gamma')!r}."
+            )
+        if not isinstance(dc.get("mask_token_id"), int):
+            raise ValueError(
+                f"DMTP requires integer mask_token_id, got {dc.get('mask_token_id')!r}."
+            )
+        if not dc.get("target_layer_ids"):
+            raise ValueError("DMTP requires non-empty dflash_config.target_layer_ids.")
+        if not dc.get("use_hc"):
+            raise ValueError("DMTP DFlash2 draft requires use_hc=True.")
+        target = getattr(self, "target_model_config", None)
+        if target is not None:
+            text_cfg = getattr(target, "hf_text_config", None)
+            num_mtp = getattr(text_cfg, "num_nextn_predict_layers", None)
+            if num_mtp is not None and int(num_mtp) < 1:
+                raise ValueError(
+                    "DMTP requires target model with native MTP layers "
+                    f"(num_nextn_predict_layers >= 1, got {num_mtp!r})."
+                )
+
     def needs_eagle_block_drop(self) -> bool:
         """Whether draft KV at a position depends on the next token.
 
         EAGLE-style drafters build a position's draft KV from its hidden state
-        and the next token. DFlash/DSpark build it from the target hidden state
-        alone, so only EAGLE/EAGLE3/MTP require the trailing-block drop.
+        and the next token. Plain DFlash/DSpark build it from the target hidden
+        state alone, so EAGLE/EAGLE3/MTP and DMTP (whose MTP QSA KV depends on
+        the next token) require the trailing-block drop.
         """
         # DFly2's query KV is overwritten by verification
+        if self.is_dmtp():
+            return self.use_eagle()
         return self.use_eagle() and not (
             self.use_dflash() or self.use_dspark() or self.use_dfly()
         )
@@ -2303,15 +2408,15 @@ class SpeculativeConfig:
         return self.use_eagle() and not self.disable_eagle_block_drop
 
     def dflash_no_block_drop(self) -> bool:
-        """MERLIN_DFLASH_NO_BLOCK_DROP=1 on a plain DFlash lane (not XPress).
+        """MERLIN_DFLASH_NO_BLOCK_DROP=1 on a plain DFlash lane (not XPress/DMTP).
 
         Its context KV at a position comes from the target hidden state there
         (precompute_and_store_context_kv), not from the next token, so the
-        lookup may keep the trailing hash unit (upstream #54163). With the drop,
-        the draft group alone proves one unit less than the Mamba state it is
-        paired with, and a Qwen4 sibling sharing a long prefix hits 0 tokens.
+        lookup may keep the trailing hash unit (upstream #54163). DMTP embeds
+        a causal MTP QSA layer that depends on the next token, so DMTP must
+        keep the trailing-block drop.
         """
-        if self.method != "dflash" or self.is_xpress():
+        if self.method != "dflash" or self.is_xpress() or self.is_dmtp():
             return False
         # Official Qwen 4 targets only: its
         # token and acceptance checks ran there; Flash-Next (qwen4_exp) and the
