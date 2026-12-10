@@ -98,7 +98,11 @@ _ALIGN_TRIES = 8
 
 #: Official Qwen 4 model types (Flash-Next's qwen4_exp is not in scope).
 QWEN4_MODEL_TYPES = frozenset({"qwen4", "qwen4_moe"})
-DFLASH2_ARCHS = frozenset({"DFlash2DraftModel", "DFlash2BeamDraftModel"})
+DFLASH2_ARCHS = frozenset({
+    "DFlash2DraftModel",
+    "Qwen4DMTPT1DraftModel",
+    "DFlash2BeamDraftModel",
+})
 
 # Attribute names on SpeculativeConfig / Request (Merlin-private).
 _K_ATTR = "merlin_suffix_dflash_k"
@@ -139,6 +143,7 @@ def eligible(vllm_config: VllmConfig) -> bool:
     return (
         spec is not None
         and spec.method == "dflash"
+        and not (hasattr(spec, "is_dmtp") and spec.is_dmtp())
         and _model_type(vllm_config) in QWEN4_MODEL_TYPES
         and bool(_draft_archs(spec) & DFLASH2_ARCHS)
     )

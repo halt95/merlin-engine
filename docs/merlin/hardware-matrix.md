@@ -195,7 +195,7 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-swift1.5-8x48g-tp2pp4-sm89` | 8 x 48 GB | sm_89 | any | TP2xPP4+EP | 32 | fp8 | ~12,939,719 | ~48 / 86 | untested / community-validated |
 | `fn-swift1.5-huihui-8x48g-tp2pp4-sm89` | 8 x 48 GB | sm_89 | any | TP2xPP4+EP | 32 | fp8 | ~12,939,719 | ~48 / 86 | untested / community-validated |
 | `fn-4x48g-tp4-sm89` | 4 x 48 GB | sm_89 | any | TP4xPP1 | 16 | fp8 | ~3,074,574 | ~11 / 21 | untested / community-validated |
-| `fn-qwen4-35b-quad-3090` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 8 | fp8 | ~4,602,528 (MTP; 4,893,354 with the default DFlash2 pin, at boot) | ~16 / 29 | tested on the reference host |
+| `fn-qwen4-35b-quad-3090` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 8 (24 with `--swarm`) | fp8 | ~4,602,528 (MTP; 4,893,354 DFlash2 default; 2,994,825 opt-in `--spec dmtp` / 2,684,041 DMTP `--swarm`) | ~16 / 29 (`11` DMTP) | tested on the reference host (opt-in DMTP: [2026-12-09 3090 DMTP card](../../models/qwen4-35b-a3b/benchmarks/2026-12-09-3090-24g-dmtp/BENCH-CARD.md)) |
 | `fn-qwen4-35b-quad-3090-nop2p` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 8 | fp8 | ~4,602,528 | ~16 / 29 | untested / community-validated |
 | `fn-qwen4-35b-quad-3090-nop2p-pp4` | 4 x 24 GB | sm_86 | off | TP1xPP4 | 32 | fp8 | ~4,590,521 | ~16 / 29 | untested / community-validated |
 | `fn-qwen4-35b-quad-3090-seats16` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 16 | fp8 | ~4,235,498 | ~16 / 28 | untested / community-validated |
@@ -204,7 +204,7 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-qwen4-35b-4x48g-tp2pp2-sm86` | 4 x 48 GB | sm_86 | any | TP2xPP2+EP | 32 | fp8 | ~11,798,481 | ~41 / 75 | untested / community-validated |
 | `fn-qwen4-35b-quad-24g-sm89` | 4 x 24 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~4,602,528 | ~16 / 29 | untested / community-validated |
 | `fn-qwen4-35b-quad-24g-sm89-pp4` | 4 x 24 GB | sm_89 | off | TP1xPP4 | 32 | fp8 | ~4,590,521 | ~16 / 29 | untested / community-validated |
-| `fn-qwen4-35b-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~3,389,862 | ~11 / 21 | untested / community-validated |
+| `fn-qwen4-35b-quad-20g-sm86` | 4 x 20 GB | sm_86 | any | TP2xPP2+EP | 8 | fp8 | ~3,389,862 (`1,999,337`–`2,452,852` with opt-in `--spec dmtp`) | ~11 / 21 (`7` with DMTP) | untested / community-validated (opt-in DMTP: [2026-12-09 DMTP card](../../models/qwen4-35b-a3b/benchmarks/2026-12-09-quad-3080-20g-dmtp/BENCH-CARD.md)) |
 | `fn-qwen4-35b-quad-20g-sm89` | 4 x 20 GB | sm_89 | any | TP2xPP2+EP | 8 | fp8 | ~3,389,862 | ~11 / 21 | untested / community-validated |
 | `fn-qwen4-35b-quad-24g-sm80` | 4 x 24 GB | sm_80 | any | TP2xPP2+EP | 8 | fp8 | ~4,602,528 | ~16 / 29 | untested / community-validated |
 | `fn-qwen4-35b-2x48g-pp2-sm89` | 2 x 48 GB | sm_89 | any | TP1xPP2 | 9 | fp8 | ~5,354,941 | ~18 / 34 | untested / community-validated |
@@ -221,7 +221,7 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-qwen4-35b-sm80-64g-x4-pp4` | 4 x 64 GB | sm_80 | any | TP1xPP4 | 8 | fp8 | ~17,541,635 | ~61 / 112 | untested / community-validated |
 | `fn-qwen4-35b-8x48g-tp2pp4-sm89` | 8 x 48 GB | sm_89 | any | TP2xPP4+EP | 32 | fp8 | ~22,684,460 | ~79 / 145 | untested / community-validated |
 | `fn-qwen4-35b-4x48g-tp4-sm89` | 4 x 48 GB | sm_89 | any | TP4xPP1 | 16 | fp8 | ~5,751,159 | ~20 / 36 | untested / community-validated |
-| `fn-qwen4-35b-2x3090` | 2 x 24 GB | sm_86 | on | TP2xPP1+EP | 10 (DFlash2 default; 8 with `--spec mtp`) | fp8 | ~1,564,859 (MTP; 1,596,516 with the default DFlash2 pin, at boot) | ~5 / 10 | tested on the reference host |
+| `fn-qwen4-35b-2x3090` | 2 x 24 GB | sm_86 | on | TP2xPP1+EP | 10 (DFlash2 default; 8 with `--spec mtp` or `--spec dmtp`) | fp8 | ~1,564,859 (MTP; 1,596,516 DFlash2 default; 1,060,357 opt-in `--spec dmtp`) | ~5 / 10 (`4` DMTP) | tested on the reference host (opt-in DMTP: [2026-12-09 3090 DMTP card](../../models/qwen4-35b-a3b/benchmarks/2026-12-09-3090-24g-dmtp/BENCH-CARD.md)) |
 | `fn-qwen4-35b-2x24g-sm89` | 2 x 24 GB | sm_89 | any | TP2xPP1+EP | 8 | fp8 | ~1,564,859 | ~5 / 10 | untested / community-validated |
 | `fn-qwen4-35b-2x32g-sm89` | 2 x 32 GB | sm_89 | any | TP2xPP1+EP | 8 | fp8 | ~2,953,622 | ~10 / 18 | untested / community-validated |
 | `fn-qwen4-35b-1x32g-sm89` | 1 x 32 GB | sm_89 | any | TP1xPP1 | 8 | fp8 | ~614,165 | ~2 / 4 | untested / community-validated |

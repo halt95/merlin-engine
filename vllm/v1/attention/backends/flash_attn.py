@@ -64,8 +64,13 @@ from vllm.distributed.parallel_state import (
     get_dcp_world_size_and_rank,
 )
 from vllm.logger import init_logger
+from vllm.merlin.envs import read_registered
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.attention.ops.triton_unified_attention import (
+    MAX_3D_QUERY_LEN,
+    unified_attention,
+)
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionMetadataBuilder,
@@ -87,6 +92,47 @@ from vllm.v1.worker.cp_utils import (
 )
 
 logger = init_logger(__name__)
+
+_FA2_TRITON_SPLITKV_SCRATCH: dict[
+    tuple[torch.device, int, int, int],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+] = {}
+
+
+def _get_fa2_triton_splitkv_scratch(
+    device: torch.device,
+    num_heads: int,
+    segs: int,
+    head_size: int,
+    num_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    head_size_padded = 1 << (head_size - 1).bit_length()
+    key = (device, num_heads, segs, head_size_padded)
+    entry = _FA2_TRITON_SPLITKV_SCRATCH.get(key)
+    if entry is not None and entry[0].shape[0] >= num_rows:
+        return entry
+    # Pre-size at least the split-KV max rows so CUDA graph capture never reallocates.
+    sm_count = current_platform.num_compute_units(device.index or 0)
+    sm_cap = max(1, sm_count // 2 // max(1, num_heads))
+    capturing = torch.cuda.is_current_stream_capturing()
+    alloc_rows = (
+        num_rows if capturing else max(num_rows, sm_cap * MAX_3D_QUERY_LEN, 32)
+    )
+    segm_output = torch.empty(
+        (alloc_rows, num_heads, segs, head_size_padded),
+        dtype=torch.float32,
+        device=device,
+    )
+    segm_max = torch.empty(
+        (alloc_rows, num_heads, segs), dtype=torch.float32, device=device
+    )
+    segm_expsum = torch.empty(
+        (alloc_rows, num_heads, segs), dtype=torch.float32, device=device
+    )
+    entry = (segm_output, segm_max, segm_expsum)
+    if not capturing:
+        _FA2_TRITON_SPLITKV_SCRATCH[key] = entry
+    return entry
 
 FA4_DENSE_FLOAT_DTYPES = (torch.bfloat16, torch.float16)
 FA4_DENSE_Q_TILE = 128
@@ -1125,6 +1171,7 @@ class FlashAttentionImpl(AttentionImpl):
         )
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
+        self._fa2_triton_sm_count: int | None = None
 
         if is_quantized_kv_cache(
             self.kv_cache_dtype
@@ -1391,6 +1438,80 @@ class FlashAttentionImpl(AttentionImpl):
                     sliding_window_size is not None and sliding_window_size[1] >= 0
                 )
                 causal = not has_window
+
+            if self._fa2_triton_sm_count is None and query.is_cuda:
+                self._fa2_triton_sm_count = current_platform.num_compute_units(
+                    query.device.index or 0
+                )
+            if (
+                read_registered("MERLIN_FA2_TRITON_SPLITKV")
+                and self.vllm_flash_attn_version == 2
+                and not envs.VLLM_BATCH_INVARIANT
+                and not is_quantized_kv_cache(self.kv_cache_dtype)
+                and not is_dynamic_causal
+                and self.alibi_slopes is None
+                and self.sinks is None
+                and mm_mask_mod is None
+                and rswa_mask_mod_fn is None
+                and key_cache.shape[-1] == value_cache.shape[-1]
+                and self.head_size in (64, 128, 256)
+                and 1 <= max_seqlen_q <= MAX_3D_QUERY_LEN
+                and num_actual_tokens >= 1
+                and max_seqlen_k >= 1
+                and (self.num_heads // self.num_kv_heads) <= 16
+                and query.is_cuda
+                and key_cache.is_cuda
+                and (cu_seqlens_q.shape[0] - 1) >= 1
+                and (cu_seqlens_q.shape[0] - 1) * self.num_heads
+                <= ((self._fa2_triton_sm_count or 0) // 2)
+            ):
+                num_reqs = cu_seqlens_q.shape[0] - 1
+                segs = 16 if self.head_size <= 128 else 32
+                segm_out, segm_max, segm_exp = _get_fa2_triton_splitkv_scratch(
+                    query.device,
+                    self.num_heads,
+                    segs,
+                    self.head_size,
+                    num_actual_tokens,
+                )
+                win = (
+                    tuple(sliding_window_size)
+                    if sliding_window_size is not None
+                    else (-1, -1)
+                )
+                logger.info_once(
+                    "MERLIN_FA2_TRITON_SPLITKV active: routing under-filled FA2 "
+                    "(heads=%d head_dim=%d segs=%d) to Triton 3D split-KV",
+                    self.num_heads,
+                    self.head_size,
+                    segs,
+                    scope="process",
+                )
+                unified_attention(
+                    q=query[:num_actual_tokens],
+                    k=key_cache,
+                    v=value_cache,
+                    out=output[:num_actual_tokens],
+                    cu_seqlens_q=cu_seqlens_q,
+                    max_seqlen_q=max_seqlen_q,
+                    seqused_k=seqused_k,
+                    max_seqlen_k=max_seqlen_k,
+                    softmax_scale=self.scale,
+                    causal=causal,
+                    window_size=win,
+                    block_table=block_table,
+                    softcap=self.logits_soft_cap or 0.0,
+                    q_descale=None,
+                    k_descale=None,
+                    v_descale=None,
+                    seq_threshold_3D=max(64, num_reqs * max_seqlen_q),
+                    num_par_softmax_segments=segs,
+                    softmax_segm_output=segm_out,
+                    softmax_segm_max=segm_max,
+                    softmax_segm_expsum=segm_exp,
+                    tile_size_decode_override=32,
+                )
+                return output
 
             num_splits = attn_metadata.max_num_splits
             if self.fa4_hd256:

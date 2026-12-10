@@ -131,6 +131,23 @@
      "min_gib_per_rank": 12,
      "status": "tested",
      "basis": "Experimental, merlin serve --swarm: 24 sequences with the KV RAM cache at >= 12 GiB per rank (48g on four ranks), the size qualified on the reference host (4 x RTX 3090, P2P on); 2 x L_max = 6.3 GiB per rank is the floor below it. The cache alone does not raise the cap: the row keeps its 3.0.0 cap of 8."
+    },
+    "dmtp": {
+     "draft": "Piggy12/Qwen3.8-next-120b-dmtp",
+     "draft_revision": "99cf86c63a1fc9a7881f45f3c384737c53fb8574",
+     "num_speculative_tokens": 7,
+     "chunk": 2048,
+     "kv_cache_memory": 3100000000,
+     "kv_blocks": 187,
+     "pool_tokens": 609484,
+     "fit_262k": 2,
+     "status": "tested",
+     "basis": "Tested opt-in on 4 x RTX 3090 24 GB (225 W cap, P2P on; shipped BF16 draft weights + 5x SWA-2048, shared target.embed_tokens and target.lm_head, host-UVA selector codebooks, MERLIN_FA2_TRITON_SPLITKV=1 + MERLIN_DFLASH_SM86_LINEAR=1 + VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1). Pin 3,100,000,000 B (PP 25/23, chunk 2,048): GPU KV 609,484 tokens (187 blocks, 2.33x 262K), 2x 262K concurrent 0 preemptions; benchmarks/suite --all --effort high passes (221.2/224.7/216.3 tok/s ON at 4K/131K/262K, 129.1/126.5/130.3 OFF, 23/23 @ 262K + 10/10 @ 131K, 0 invalid; +24.93% accept_ab composite vs MTP & +2.71% vs DFlash2), 8 MP 20 ms floor 699.0-701.0 MiB (>= 524 MiB), kl_ppl_gate moe-nonbitwise PASS vs MTP (dPPL=-0.1037%, ar_kl=0.000677, 7/8 exact, 0 high-conf flips), acc 5.938 (T=0.0) / 5.773 (T=0.6), 32K/100K multi-turn 99.46-99.87%, 168/168 --kv-ram-cache 12g verify equal=True (899.0 MiB 8 MP), and 0 DMTP/model runtime Triton JITs. MTP stays default.",
+     "swarm": {
+      "kv_cache_memory": 2500000000,
+      "status": "tested",
+      "basis": "Tested on 4 x RTX 3090 24 GB (P2P on, PP 25/23, chunk 2048, --swarm SEQS=24, --kv-ram-cache 12g = 48g): KV pin 2,500,000,000 B allocates 491,520 GPU KV tokens (1.88x 262K); 8 MP 20 ms VRAM floor 869.0 MiB (GPU 7 >= 524 MiB), 24/24 wave-1 (47.42 s) & wave-2 (3.86 s, 333,824 cached) swarm restore after 4/4 overflow fillers, 264,064 host tokens hit, 0 load failures, 0 census losses, 744/744 KV verify equal=True, max_rep_4gram=0.0, and 0 runtime Triton JITs."
+     }
     }
    },
    "interconnect": {
@@ -7392,6 +7409,23 @@
     "kv_cache_memory": 16300113920,
     "default_spec": "dflash2",
     "qwen4_dflash2": {"draft": "RadixArk/Qwen4-35B-A3B-Dflash2", "draft_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", "num_speculative_tokens": 7, "chunk": 4096, "kv_cache_memory": 15700113920, "kv_blocks": 1247, "pool_tokens": 4893354, "fit_262k": 16, "status": "tested", "basis": "Tested on four RTX 3090 (the 3.0.2.5 bench, 2026-12-06, two boots per arm, 1,024 chunk): one stream at 4K 251.7 against 187.9 tok/s for MTP (+33.9 %), +26 to +45 % over MTP on every measured cell, 8 MP image-window floor 1,444 MiB. Shipped default: 8 seats and 4,096-token prefill chunks under DFlash2 (the MTP lane keeps 1,024; an exported CHUNK still wins; --swarm keeps its own chunk). Against the 1,024 chunk the 4,096 chunk reads +15 % on one stream at 4K, +6 % at 32K, +39 % at eight streams at 4K, +16 % at ten streams at 4K, the ten-agent coding cell +0.9 %, a 32K first token 17 % sooner, prefill +20.5 %, GSM8K equal; 8 MP floor 976 MiB (bar 524 MiB). Ten coding agents: 681.6 tok/s at the shipped 8 seats; 911.2 with SEQS=10 (1,024 chunk). Step budget 4,160 (4,096 + 8 x 8); pin and 1,247 blocks unchanged; pool 4,893,354 tokens read at boot (4,930,285 at the 1,024 chunk); fits 16 x 262K. Output identity against MTP is not measured on four cards. The pin is the MTP pin less 600,000,000 B for the drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 0.79 GB BF16; about 0.3 GB per TP2 rank on the GPU) and its K=7 graphs; blocks and fits from the engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py; QSA indexer ring 16 rows). MERLIN_QWEN4_DFLASH_ADAPTIVE_W=1 (opt-in) is inert on this row (pipeline parallel); keep the 4,096 chunk.", "swarm": {"kv_cache_memory": 14256439296, "status": "tested", "basis": "Tested (one run on 4 x RTX 3090 with P2P, 2026-12-05): --swarm with --spec dflash2, 24 seats for 11 rounds with the KV RAM cache at 48g and a concurrent 1,040,000-token needle (found, TTFT 280.2 s); 1,602 requests, 0 failed; real 8 MP images (4096 x 2048 and 4992 x 1664) sent mid-soak, both served; GPU memory floor at least 2,580 MiB (total minus used, sampled every 20 ms; bar 524 MiB); capture list up to 192 (SEQS x (K + 1)), decode rows 89.5 % FULL graphs, 10.5 % piecewise (mixed prefill), none eager; acceptance 3.25 per draft. The pin is the 8-seat DFlash2 pin less the MTP swarm cut (1,073,741,824 B) less the larger scratch of 192 decode rows against 96 (100,859,904 B) less 268,435,456 B for the larger CUDA graphs (an estimate; the 8-seat DFlash2 capture took 0.35 GiB on two cards), whole MiB. The MTP swarm pin 15,226,372,096 B no longer fits: it leaves 451.8 MiB under the DFlash2 pin, short of the swarm scratch plus the 524 MiB floor. Engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py): 1133 blocks, pool 4,479,200 tokens, fits 26 x 131K / 15 x 262K / 4 x 1M (the MTP swarm pin, which does not fit, would give 4,783,880). The free-memory floor at this pin was not read."}},
+    "qwen4_dmtp": {
+     "draft": "Piggy12/Qwen4-35B-A3B-dmtp",
+     "draft_revision": "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe",
+     "num_speculative_tokens": 7,
+     "chunk": 4096,
+     "kv_cache_memory": 14227079168,
+     "kv_blocks": 775,
+     "pool_tokens": 2994825,
+     "fit_262k": 11,
+     "status": "tested",
+     "basis": "Tested opt-in on 4 x RTX 3090 24 GB (225 W cap, PCIe Gen4 x8, all-pairs P2P on; shipped BF16 draft weights, shared target.embed_tokens and target.lm_head, host-UVA selector codebooks, MERLIN_DMTP_L4_SWA=0 default + MERLIN_FA2_TRITON_SPLITKV=1 + MERLIN_DFLASH_SM86_LINEAR=1 + VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1). Pin 14,227,079,168 B (13.25 GiB): GPU KV 2,994,825 tokens (775 blocks x 18,350,080 B on tight PP1 stage, 2.86x 1M), passes benchmarks/suite --all --effort high (287.0/323.0/403.5 tok/s thinking ON at 4K/130K/262K, 183.8/195.2/198.2 OFF, 23/23 @ 262K + 10/10 @ 131K, 0 invalid), 4/4 acceptance (7/7 smoke, 3x262K 0 preemptions, 1M needle 122.073 s, 8 MP min free 737.0 MiB on PP1 / 5,983.0 MiB on PP0 >= 524 MiB), 22/22 greedy exact vs DFlash2 golden, T=0.6/1.0 stochastic/rollback, kl_ppl_gate Part A <= 32K & Part C 8/8 exact (ar_kl=0.0, 0 flips), 32K/100K multi-turn 99.66-99.91%, 44/44 --kv-ram-cache KV verify equal=True at 12 GiB/rank, and 0 DMTP/model runtime Triton JITs. DFlash2 stays default.",
+     "swarm": {
+      "kv_cache_memory": 12616466432,
+      "status": "tested",
+      "basis": "Tested on 4 x RTX 3090 24 GB (all-pairs P2P on, MERLIN_DMTP_L4_SWA=0, CHUNK=2048 qualification covering the 1,024 shipped --swarm chunk, 24 seats, --kv-ram-cache 12g = 12 GiB/rank): 12,616,466,432 B (11.75 GiB) yields 2,684,041 KV tokens (2.56x 1M), passes 8 MP 20 ms VRAM floor at 2,285.0 MiB (PP1; 6,983.0 MiB PP0 >= 524 MiB), 24/24 wave-1 (38.21 s) & wave-2 (32.30 s) swarm restore after 4/4 concurrent overflow fillers, 85,312 host-tier tokens hit, 0 load failures, 0 census losses, 176/176 KV verify equal=True, max_rep_4gram=0.0, and 0 runtime Triton JITs."
+     }
+    },
     "prefix_cache_retention_interval": 16384,
     "capture_sizes": [
      1,
@@ -8375,6 +8409,18 @@
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 12005146624,
+    "qwen4_dmtp": {
+     "draft": "Piggy12/Qwen4-35B-A3B-dmtp",
+     "draft_revision": "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe",
+     "num_speculative_tokens": 7,
+     "chunk": 4096,
+     "kv_cache_memory": 9395240960,
+     "kv_blocks": 512,
+     "pool_tokens": 1999337,
+     "fit_262k": 7,
+     "status": "tested",
+     "basis": "Community-tested opt-in on 4 x RTX 3080 20 GB (225 W cap, PCIe Gen4 x16, all-pairs P2P on; shipped BF16 draft weights, shared target.embed_tokens and target.lm_head, host-UVA selector codebooks). Pin 9,395,240,960 B (8.75 GiB): exact MERLIN_DMTP_L4_SWA=0 boots at 1,999,337 tokens (512 blocks, 1.91x 1M, 700/700 KV verify equal=True with --kv-ram-cache). Opt-in MERLIN_DMTP_L4_SWA=8192 + MERLIN_FA2_TRITON_SPLITKV=1 + MERLIN_DFLASH_SM86_LINEAR=1 + VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1 expands pool to 2,452,852 tokens (2.34x 1M), passes benchmarks/suite --all --effort high (293.7/261.9/254.6 tok/s thinking ON at 4K/130K/262K, 168.0/166.8/180.6 OFF, 23/23 @ 262K + 10/10 @ 131K, 0 invalid), 4/4 acceptance (7/7 smoke, 3x262K 0 preemptions, 1M 149.77 s, 8 MP min free 1,003-1,037 MiB >= 524 MiB), matched kl_ppl_gate 7/7 PASS (ar_kl=0.0 8/8 exact, dec_kl=0.0189), T=0.6/1.0 stochastic/rollback, 32K/100K multi-turn 99.17-99.77%, 292/292 --kv-ram-cache KV verify equal=True, and 0 serving Triton JITs. DFlash2 remains faster on c=2..8 multi-agent throughput and stays default."
+    },
     "capture_sizes": [
      1,
      2,
@@ -10229,6 +10275,18 @@
     "kv_cache_memory": 10192158720,
     "default_spec": "dflash2",
     "qwen4_dflash2": {"draft": "RadixArk/Qwen4-35B-A3B-Dflash2", "draft_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", "num_speculative_tokens": 7, "max_num_seqs": 10, "chunk": 4096, "kv_cache_memory": 9592158720, "kv_blocks": 406, "pool_tokens": 1596516, "fit_262k": 5, "status": "tested", "basis": "Shipped default under DFlash2: 10 seats and 4,096-token prefill chunks (the MTP lane keeps 8 seats and 1,024; an exported SEQS or CHUNK still wins; --swarm keeps its own cap and chunk). Final confirm on two RTX 3090 (2026-12-06, release config): one stream at 4K ~288 tok/s, eight streams ~1,116, ten streams at 4K ~932, ten coding agents ~771; 32K first token 3.6 s; prefill at 32K 9,000 tok/s; GSM8K-100 99/99, equal; 8 MP image-window floor 644 MiB (bar 524 MiB); pool 1,596,516 tokens read at boot. At the old 8 seats / 1,024 chunk ten coding agents read 574. Against the 2,048 chunk the 4,096 chunk adds 25 % at eight streams, 10 % at ten streams at 4K (ten coding agents flat, +1.2 %) and 15 % on one stream, and cuts a 32K first token by 3 %; the 4,096 chunk fits. Step budget 4,176 (4,096 + 10 x 8), capture list to 80; pin and 406 blocks unchanged (1,602,540 tokens at 2,048); fits 5 x 262K. 12-04 on the 3.0.2.4 tree: output identical to MTP at temperature 0 on 3 of 3 short prompts (not measured on the 3.0.2.5 tree). The pin is the MTP pin less 600,000,000 B for the drafter (RadixArk/Qwen4-35B-A3B-Dflash2, 0.79 GB BF16; about 0.3 GB per TP2 rank on the GPU) and its K=7 graphs; blocks and fits from the engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py; QSA indexer ring 16 rows). MERLIN_QWEN4_DFLASH_ADAPTIVE_W=1 (opt-in) is refused above a 2,048 chunk; set CHUNK=2048 with it.", "swarm": {"kv_cache_memory": 7913603072, "status": "tested", "basis": "Tested (one run on 2 x RTX 3090, 2026-12-05): --swarm with --spec dflash2, 16 seats for 12 rounds with the KV RAM cache at 24g and a concurrent 524,288-token needle (found, TTFT 206.7 s, 0 preemptions); 1,148 requests, 0 failed; real 8 MP images (4096 x 2048 and 4992 x 1664) sent mid-soak, both served; GPU memory floor at least 2,488 MiB (total minus used, sampled every 20 ms; bar 524 MiB); capture list up to 128 (SEQS x (K + 1)), FULL graphs. The pin is the 8-seat DFlash2 pin less the MTP swarm cut (1,342,177,280 B) less the larger scratch of 128 decode rows against 64 (67,239,936 B) less 268,435,456 B for the larger CUDA graphs (an estimate; the 8-seat DFlash2 capture took 0.35 GiB on two cards), whole MiB. The MTP swarm pin 8,849,981,440 B no longer fits: it leaves 707.8 MiB under the DFlash2 pin, short of the swarm scratch plus the 524 MiB floor. Engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py): 335 blocks, pool 1,321,601 tokens, fits 7 x 131K / 4 x 262K / 1 x 1M (the MTP swarm pin, which does not fit, would give 1,479,877). The free-memory floor at this pin was not read."}},
+    "qwen4_dmtp": {
+     "draft": "Piggy12/Qwen4-35B-A3B-dmtp",
+     "draft_revision": "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe",
+     "num_speculative_tokens": 7,
+     "chunk": 2048,
+     "kv_cache_memory": 8187281408,
+     "kv_blocks": 271,
+     "pool_tokens": 1060357,
+     "fit_262k": 4,
+     "status": "tested",
+     "basis": "Tested opt-in on 2 x RTX 3090 24 GB (225 W cap, PCIe Gen4 x8, all-pairs P2P on; shipped BF16 draft weights, shared target.embed_tokens and target.lm_head, host-UVA selector codebooks). Exact MERLIN_DMTP_L4_SWA=0 default pin 8,187,281,408 B (7.625 GiB, 2,048 chunk, 8 seats) boots at 1,060,357 tokens (271 blocks x 30,146,560 B, 1.01x 1M), passes 8 MP (min free 639.0 MiB >= 524 MiB), 76/76 --kv-ram-cache KV verify equal=True at 12 GiB/rank (4/4 exact, max_rep_4gram=0.0, 0 load errors, 0 runtime JITs). Opt-in MERLIN_DMTP_L4_SWA=8192 (4,096 chunk) at 7,784,628,224 B (7.25 GiB) yields 1,119,984 tokens (1.07x 1M), passes benchmarks/suite --all --effort high (290.5/248.2/300.3 tok/s ON at 4K/130K/262K, 168.2/161.7/191.8 OFF, 23/23 @ 262K + 10/10 @ 131K, 0 invalid), 4/4 acceptance (7/7 smoke, 3x262K 0 preemptions, 1M 219.778 s, 8 MP min free 769.0 MiB), kl_ppl_gate 7/7 PASS (dPPL=+0.0019%, ar_kl=0.0 8/8 exact), T=0.6/1.0 stochastic/rollback, and 32K/100K multi-turn 99.65-99.91%. No serve.qwen4_dmtp.swarm sub-profile is offered on 2 x 3090 under L4_SWA=0 (7.58 GiB minimum 1M KV leaves too little headroom for 16-seat scratch plus 524 MiB; use DFlash2 --swarm)."
+    },
     "prefix_cache_retention_interval": 16384,
     "capture_sizes": [
      1,

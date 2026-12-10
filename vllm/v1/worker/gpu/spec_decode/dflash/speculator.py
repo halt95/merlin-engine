@@ -90,7 +90,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         dflash_config = (
             getattr(self.draft_model_config.hf_config, "dflash_config", None) or {}
         )
-        if dflash_config.get("sample_from_anchor", False):
+        if dflash_config.get("sample_from_anchor", False) and not (
+            speculative_config.is_dmtp()
+        ):
             raise ValueError(
                 "sample_from_anchor=True is not supported for DFlash. "
                 "DFlash uses a fixed 1+N query layout where the anchor "
@@ -638,6 +640,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         if is_full_cudagraph:
             assert self.query_cudagraph_manager is not None
             self.query_cudagraph_manager.run_fullgraph(batch_desc)
+            self._after_full_cudagraph_replay(num_reqs)
         else:
             draft_slot_mappings_by_layer = build_slot_mappings_by_layer(
                 self.block_tables.slot_mappings[:, :num_tokens_padded],
@@ -653,6 +656,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
 
         return self.draft_tokens[:num_reqs]
+
+    def _after_full_cudagraph_replay(self, num_reqs: int) -> None:
+        """Hook invoked after a FULL draft CUDA graph replay completes."""
 
 
 @triton.jit
@@ -907,7 +913,7 @@ def prepare_dflash_inputs(
     # per-request query length, not the total token count across the batch.
     max_target_query_len = int(input_batch.num_scheduled_tokens[:num_reqs].max())
     max_tokens_per_req = max_target_query_len + num_query_per_req
-    BLOCK_SIZE = min(256, triton.next_power_of_2(max(1, max_tokens_per_req)))
+    BLOCK_SIZE = 256
     num_blocks = triton.cdiv(max_tokens_per_req, BLOCK_SIZE)
     _prepare_dflash_inputs_kernel[(num_reqs, num_blocks)](
         input_buffers.input_ids,

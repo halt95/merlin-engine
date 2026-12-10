@@ -6,9 +6,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm import _custom_ops as ops, envs
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
+from vllm.merlin.dflash_sm86_linear import (
+    Sm86DraftLMHeadProxy,
+    sm86_draft_linear_enabled,
+)
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -417,6 +423,52 @@ class CandidateSelector(nn.Module):
         )
 
 
+class T1Conditioner(nn.Module):
+    """Fuse slot-1 T1 embedding and native-MTP hidden state onto DMTP slot 1."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        eps: float,
+        params_dtype: torch.dtype,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(hidden_size, eps=eps, dtype=params_dtype)
+        self.norm2 = RMSNorm(hidden_size, eps=eps, dtype=params_dtype)
+        self.linear_fc = ReplicatedLinear(
+            2 * hidden_size,
+            hidden_size,
+            bias=False,
+            params_dtype=params_dtype,
+            quant_config=None,
+            prefix=maybe_prefix(prefix, "linear_fc"),
+            return_bias=False,
+        )
+
+    def _rms_norm(self, x: torch.Tensor, layer: RMSNorm) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and x.is_contiguous()
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and layer.weight.dtype == x.dtype
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            out = torch.empty_like(x)
+            ops.rms_norm(out, x, layer.weight, layer.variance_epsilon)
+            return out
+        return layer(x)
+
+    def forward(
+        self,
+        t1_embeds: torch.Tensor,
+        mtp_hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        n1 = self._rms_norm(t1_embeds, self.norm1)
+        n2 = self._rms_norm(mtp_hidden_states, self.norm2)
+        return self.linear_fc(torch.cat((n1, n2), dim=-1))
+
+
 class DFlash2Qwen3Model(DFlashQwen3Model):
     decoder_layer_cls = DFlash2Qwen3DecoderLayer
 
@@ -436,6 +488,21 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
         self.input_embedding_scale = float(
             draft_config.get("input_embedding_scale", 1.0)
         )
+        spec_config = vllm_config.speculative_config
+        self.block_size = int(draft_config.get("block_size", 8))
+        self.mtp_prefix_conditioner: T1Conditioner | None = None
+        if (
+            spec_config is not None
+            and hasattr(spec_config, "is_dmtp")
+            and spec_config.is_dmtp()
+            and draft_config.get("mtp_t1_fusion") is True
+        ):
+            self.mtp_prefix_conditioner = T1Conditioner(
+                hidden_size=self.config.hidden_size,
+                eps=float(getattr(self.config, "rms_norm_eps", 1e-6)),
+                params_dtype=vllm_config.model_config.dtype,
+                prefix=maybe_prefix(prefix, "mtp_prefix_conditioner"),
+            )
         # Without its own tag the selector shares the draft head's compile cache.
         with set_model_tag("dflash2_candidate_selector"):
             self.candidate_selector = CandidateSelector(
@@ -450,9 +517,54 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return super().embed_input_ids(input_ids) * self.input_embedding_scale
 
+    def apply_mtp_prefix_conditioner(
+        self,
+        embeds: torch.Tensor,
+        mtp_hidden_states: torch.Tensor,
+        *,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        if self.mtp_prefix_conditioner is None:
+            return embeds
+        num_blocks = mtp_hidden_states.shape[0]
+        if embeds.shape[0] != num_blocks * self.block_size:
+            raise ValueError(
+                f"Expected {num_blocks * self.block_size} query rows for "
+                f"{num_blocks} DMTP blocks, got {embeds.shape[0]}."
+            )
+        blocks = (embeds if inplace else embeds.clone()).view(
+            num_blocks, self.block_size, -1
+        )
+        t1_embeds = blocks[:, 1].contiguous()
+        delta = self.mtp_prefix_conditioner(t1_embeds, mtp_hidden_states)
+        blocks[:, 1].add_(delta)
+        return blocks.view_as(embeds)
+
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     model_cls = DFlash2Qwen3Model
+
+    def __new__(
+        cls,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+    ) -> "DFlashQwen3ForCausalLM":
+        if cls is DFlash2Qwen3ForCausalLM:
+            spec_config = vllm_config.speculative_config
+            draft_cfg = (
+                getattr(spec_config.draft_model_config, "hf_config", None)
+                if spec_config is not None
+                else None
+            )
+            dflash_cfg = getattr(draft_cfg, "dflash_config", None) or {}
+            if dflash_cfg.get("use_hc"):
+                from .qwen4_dmtp_dflash2 import DFlash2Qwen4HCForCausalLM
+
+                return DFlash2Qwen4HCForCausalLM(
+                    vllm_config=vllm_config, prefix=prefix
+                )
+        return super().__new__(cls)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -464,8 +576,39 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             soft_cap=softcap if softcap > 0 else None,
         )
 
+    def apply_mtp_prefix_conditioner(
+        self,
+        embeds: torch.Tensor,
+        mtp_hidden_states: torch.Tensor,
+        *,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        return self.model.apply_mtp_prefix_conditioner(
+            embeds, mtp_hidden_states, inplace=inplace
+        )
+
     def load_weights(self, weights):
         loaded = super().load_weights(weights)
+        if self.model.mtp_prefix_conditioner is not None:
+            expected_params = {
+                k
+                for k, _ in self.named_parameters()
+                if not (
+                    (not self.model.loaded_embed_tokens and k.startswith("model.embed_tokens."))
+                    or k.startswith("lm_head.")
+                    or k == "model.mask_embedding"
+                    or (
+                        self.draft_id_to_target_id is None
+                        and k == "draft_id_to_target_id"
+                    )
+                )
+            }
+            missing = expected_params - (loaded or set())
+            if missing:
+                raise RuntimeError(
+                    f"DMTP t1_fusion draft weight load incomplete; missing {len(missing)} "
+                    f"parameters: {sorted(missing)[:8]}"
+                )
         selector = self.model.candidate_selector
         if selector.host_codebooks:
             # Views of the loaded pinned storage (the loader copies in place).
@@ -475,8 +618,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        head = (
+            Sm86DraftLMHeadProxy(self.lm_head)
+            if sm86_draft_linear_enabled()
+            else self.lm_head
+        )
         return self.candidate_logits_processor.get_top_k_tokens(
-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+            head, hidden_states, self.model.candidate_selector.top_k
         )
 
 

@@ -18,6 +18,11 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
+from vllm.merlin.dflash_sm86_linear import (
+    install_sm86_draft_linear,
+    sm86_draft_linear,
+    sm86_draft_linear_enabled,
+)
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -65,7 +70,10 @@ def _dflash_layer_causal(config: Qwen3Config, layer_idx: int) -> bool:
     is_causal = getattr(config, "is_causal", None)
     if is_causal is not None:
         return bool(is_causal)
-    override = (getattr(config, "dflash_config", None) or {}).get("causal")
+    dflash_cfg = getattr(config, "dflash_config", None) or {}
+    override = dflash_cfg.get("causal")
+    if override is None:
+        override = dflash_cfg.get("is_causal")
     if override is not None:
         return bool(override)
     layer_types = getattr(config, "layer_types", None)
@@ -596,9 +604,19 @@ class DFlashQwen3Model(nn.Module):
             self._rms_norm_eps,
         )
         if self._fused_kv_weight is not None:
-            all_kv_flat = F.linear(
-                normed_context_states, self._fused_kv_weight, self._fused_kv_bias
-            )
+            if (
+                sm86_draft_linear_enabled()
+                and self._fused_kv_bias is None
+                and self._fused_kv_weight.shape[0] >= 1024
+                and (self._fused_kv_weight.shape[1] % 128) == 0
+            ):
+                all_kv_flat = sm86_draft_linear(
+                    normed_context_states, self._fused_kv_weight
+                )
+            else:
+                all_kv_flat = F.linear(
+                    normed_context_states, self._fused_kv_weight, self._fused_kv_bias
+                )
             all_kv = all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
         else:
             layer_kv = []
@@ -746,11 +764,19 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         if getattr(self.config, "draft_vocab_size", None) is None:
             self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
+        # Shift DMTP DFlash2 layer indices past target layers (0..N-1) and MTP (N).
+        start_layer_id = (
+            target_layer_num + 1
+            if hasattr(speculative_config, "is_dmtp")
+            and speculative_config.is_dmtp()
+            else target_layer_num
+        )
         self.model = self.model_cls(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
-            start_layer_id=target_layer_num,
+            start_layer_id=start_layer_id,
         )
+        install_sm86_draft_linear(self.model)
 
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.lm_head = ParallelLMHead(
@@ -897,8 +923,13 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             orig_to_new_substr["mask_embedding"] = None
         mapper = WeightsMapper(orig_to_new_substr=orig_to_new_substr)
         loader = AutoWeightsLoader(self)
-        loader.load_weights(model_weights.items(), mapper=mapper)
+        loaded = loader.load_weights(model_weights.items(), mapper=mapper)
         self.model._build_fused_kv_buffers()
+        if not self.model.has_separate_mask_embedding:
+            loaded.add("model.mask_embedding")
+        if not includes_draft_id_mapping and self.draft_id_to_target_id is not None:
+            loaded.add("draft_id_to_target_id")
+        return loaded
 
     def _read_mask_embedding(self) -> torch.Tensor | None:
         """Checks for an override mask embedding in `mask_embedding.pt` and returns it.

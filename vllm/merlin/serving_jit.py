@@ -58,6 +58,7 @@ def iter_layers(runner):
                     yield layer
         pending.extend(getattr(owner, name, None) for name in (
             "model", "draft_model", "model_runner", "drafter", "speculator",
+            "mtp_speculator",
         ))
 
 

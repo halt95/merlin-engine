@@ -823,6 +823,7 @@ class VllmConfig:
         return bool(
             {
                 "DFlash2DraftModel",
+                "Qwen4DMTPT1DraftModel",
                 "DFlash2BeamDraftModel",
                 "LiLiCorrDraftModel",
             }.intersection(draft_config.architectures or [])

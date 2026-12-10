@@ -297,6 +297,9 @@ class SimpleCPUOffloadScheduler:
             causal_sliding_window_kv=sliding_window_context_kv_is_causal(
                 vllm_config.speculative_config
             ),
+            keep_eagle_tail_unit=(
+                spec_config is not None and spec_config.dflash_no_block_drop()
+            ),
         )
         # The tier uses resolved lookup dependencies.
         if kv_host_tier.is_active(vllm_config):
@@ -566,8 +569,8 @@ class SimpleCPUOffloadScheduler:
                 self.prefix_cacheable_group_ids,
                 self.group_block_sizes,
                 self.hash_block_size,
-                # The lookup's EAGLE groups.
-                self.cpu_coordinator.eagle_group_ids,
+                # The lookup's active EAGLE groups (empty when keep_eagle_tail_unit).
+                self.cpu_coordinator.drop_eagle_group_ids,
                 # Its resolved fine lookup.
                 kv_restore_dependencies.fine_grained_group_ids(
                     self.cpu_coordinator

@@ -323,10 +323,12 @@ def kernel_unified_attention(
 
     if IS_3D:
         tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
-        if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
+        act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
+        if segm_idx >= act_num_segments:
             return
     else:
         tiles_per_segment = 0
+        act_num_segments = 0
 
     # Number of valid query rows in this block (used by TD descriptor
     # shapes, but always computed so the variable stays in scope).
@@ -421,6 +423,7 @@ def kernel_unified_attention(
         MAX_MM_RANGES,
         mm_prefix_range_ptr,
         seq_idx,
+        act_num_segments,
     )
 
     # iterate through tiles (now limited to the sliding window range)
@@ -873,6 +876,7 @@ def unified_attention(
     # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window.
     # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
+    tile_size_decode_override: int | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1007,6 +1011,8 @@ def unified_attention(
     TILE_SIZE_DECODE = _get_tile_size(
         head_size, sliding_window_val, q.element_size(), is_prefill=False
     )
+    if tile_size_decode_override is not None:
+        TILE_SIZE_DECODE = tile_size_decode_override
 
     # Wider KV tile for the tuned large-head path (see above). Only the 2D
     # path (used when max_seqlen_q > 1) reads TILE_SIZE_PREFILL.
@@ -1077,7 +1083,6 @@ def unified_attention(
             max_seqlen_q > 1
             and (
                 max_seqlen_q > MAX_3D_QUERY_LEN
-                or not use_causal
                 or use_per_seq_causal
                 or use_mm_prefix
                 or tuned_large_head

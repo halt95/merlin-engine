@@ -284,7 +284,7 @@ class TierCensus:
             spec = group.kv_cache_spec
             if not spec.prefix_cacheable:
                 continue  # Ring slot ids are never indexed.
-            eagle = gid in co.eagle_group_ids
+            eagle = gid in co.drop_eagle_group_ids
             fine = (co.enable_partial_hash_hits
                     and manager.supports_fine_grained_hash_lookup)
             alignment = (self.scheduler.hash_block_size if co.enable_partial_hash_hits
@@ -334,12 +334,13 @@ class TierCensus:
         co = self.scheduler.cpu_coordinator
         alignment = (self.scheduler.hash_block_size if co.enable_partial_hash_hits
                      else co.scheduler_block_size)
+        drop_eagle = bool(co.drop_eagle_group_ids)
         prompt = request.num_prompt_tokens
         positions = replay_boundaries(
-            prompt, co.scheduler_block_size, bool(co.eagle_group_ids)
+            prompt, co.scheduler_block_size, drop_eagle
         )
         replay = positions[0] // alignment * alignment
-        tail = (positions[-1] if co.eagle_group_ids else prompt)
+        tail = (positions[-1] if drop_eagle else prompt)
         tail = tail // alignment * alignment
         table = getattr(self.rt, "units", None)
         if table is not None:
@@ -357,7 +358,7 @@ class TierCensus:
                 # registers (one unit lower with EAGLE); any other boundary
                 # (a decode-time state, a lower fallback) is "unknown".
                 prompt_tail = get_mamba_prefill_checkpoint_position(
-                    prompt, alignment, bool(co.eagle_group_ids)
+                    prompt, alignment, drop_eagle
                 )
                 b = found.boundary
                 position = ("both" if b == replay == prompt_tail else
