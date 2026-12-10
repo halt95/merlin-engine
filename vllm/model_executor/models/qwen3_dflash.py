@@ -70,7 +70,10 @@ def _dflash_layer_causal(config: Qwen3Config, layer_idx: int) -> bool:
     is_causal = getattr(config, "is_causal", None)
     if is_causal is not None:
         return bool(is_causal)
-    override = (getattr(config, "dflash_config", None) or {}).get("causal")
+    dflash_cfg = getattr(config, "dflash_config", None) or {}
+    override = dflash_cfg.get("causal")
+    if override is None:
+        override = dflash_cfg.get("is_causal")
     if override is not None:
         return bool(override)
     layer_types = getattr(config, "layer_types", None)
@@ -761,10 +764,17 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         if getattr(self.config, "draft_vocab_size", None) is None:
             self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
+        # Shift DMTP DFlash2 layer indices past target layers (0..N-1) and MTP (N).
+        start_layer_id = (
+            target_layer_num + 1
+            if hasattr(speculative_config, "is_dmtp")
+            and speculative_config.is_dmtp()
+            else target_layer_num
+        )
         self.model = self.model_cls(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
-            start_layer_id=target_layer_num,
+            start_layer_id=start_layer_id,
         )
         install_sm86_draft_linear(self.model)
 
@@ -913,8 +923,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             orig_to_new_substr["mask_embedding"] = None
         mapper = WeightsMapper(orig_to_new_substr=orig_to_new_substr)
         loader = AutoWeightsLoader(self)
-        loader.load_weights(model_weights.items(), mapper=mapper)
+        loaded = loader.load_weights(model_weights.items(), mapper=mapper)
         self.model._build_fused_kv_buffers()
+        return loaded
 
     def _read_mask_embedding(self) -> torch.Tensor | None:
         """Checks for an override mask embedding in `mask_embedding.pt` and returns it.

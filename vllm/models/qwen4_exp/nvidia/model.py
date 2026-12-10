@@ -136,6 +136,13 @@ def resolve_dflash_tap(vllm_config: VllmConfig) -> str:
         and dflash_config.get("target_hidden_source") == "post_next_hc_mix"
     ):
         mode = "block_input"
+    elif (
+        mode is None
+        and isinstance(dflash_config, dict)
+        and dflash_config.get("target_hidden_source")
+        in ("layer_output_mean", "post_layer_hc_mean")
+    ):
+        mode = "streams_mean"
     if mode is None:
         text_type = getattr(vllm_config.model_config.hf_text_config, "model_type", "")
         mode = "block_input" if text_type in _OFFICIAL_QWEN4_TEXT_TYPES else "streams_mean"

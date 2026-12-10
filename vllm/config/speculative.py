@@ -1513,6 +1513,8 @@ class SpeculativeConfig:
                     in self.draft_model_config.architectures
                     or "DFlash2DraftModel"
                     in self.draft_model_config.architectures
+                    or "Qwen4DMTPT1DraftModel"
+                    in self.draft_model_config.architectures
                 ):
                     self.method = "dflash"
                 elif (
@@ -2282,7 +2284,7 @@ class SpeculativeConfig:
         if self.method != "dflash" or self.draft_model_config is None:
             return False
         archs = getattr(self.draft_model_config, "architectures", None) or ()
-        if "DFlash2DraftModel" not in archs:
+        if not ({"DFlash2DraftModel", "Qwen4DMTPT1DraftModel"}.intersection(archs)):
             return False
         hf_config = getattr(self.draft_model_config, "hf_config", None)
         dflash_config = getattr(hf_config, "dflash_config", None)
@@ -2332,33 +2334,86 @@ class SpeculativeConfig:
                 "DMTP requires mtp_t1_input_slot=1, got "
                 f"{dc.get('mtp_t1_input_slot')!r}."
             )
-        scored_slots = dc.get("scored_query_slots")
-        if list(scored_slots or ()) != [1, 2, 3, 4, 5, 6]:
-            raise ValueError(
-                "DMTP requires scored_query_slots=[1, 2, 3, 4, 5, 6], "
-                f"got {scored_slots!r}."
-            )
-        if dc.get("mtp_t1_residual_norm_zero_centered_gamma") is not False:
-            raise ValueError(
-                "DMTP requires mtp_t1_residual_norm_zero_centered_gamma=False, got "
-                f"{dc.get('mtp_t1_residual_norm_zero_centered_gamma')!r}."
-            )
+        if dc.get("mtp_drop_anchor", False):
+            raise ValueError("DMTP requires dual-anchor layout (mtp_drop_anchor=False).")
         if not isinstance(dc.get("mask_token_id"), int):
             raise ValueError(
                 f"DMTP requires integer mask_token_id, got {dc.get('mask_token_id')!r}."
             )
         if not dc.get("target_layer_ids"):
             raise ValueError("DMTP requires non-empty dflash_config.target_layer_ids.")
-        if not dc.get("use_hc"):
-            raise ValueError("DMTP DFlash2 draft requires use_hc=True.")
+
+        scored_slots = dc.get("scored_query_slots")
+        if dc.get("mtp_t1_fusion") is True:
+            if dc.get("mtp_t1_residual") is not True:
+                raise ValueError("DMTP t1_fusion requires mtp_t1_residual=True.")
+            if dc.get("mtp_fusion_norm_zero_centered_gamma") is not False:
+                raise ValueError(
+                    "DMTP t1_fusion requires mtp_fusion_norm_zero_centered_gamma=False, "
+                    f"got {dc.get('mtp_fusion_norm_zero_centered_gamma')!r}."
+                )
+            if list(scored_slots or ()) != [1, 2, 3, 4, 5, 6, 7]:
+                raise ValueError(
+                    "DMTP t1_fusion requires scored_query_slots=[1, 2, 3, 4, 5, 6, 7], "
+                    f"got {scored_slots!r}."
+                )
+            if dc.get("total_proposal_token_count") != 8:
+                raise ValueError(
+                    "DMTP t1_fusion requires total_proposal_token_count=8, "
+                    f"got {dc.get('total_proposal_token_count')!r}."
+                )
+            concat_order = dc.get(
+                "mtp_prefix_concat_order", ["T1_embedding", "mtp_t1_hidden"]
+            )
+            if list(concat_order) != ["T1_embedding", "mtp_t1_hidden"]:
+                raise ValueError(
+                    "DMTP t1_fusion requires mtp_prefix_concat_order="
+                    f"['T1_embedding', 'mtp_t1_hidden'], got {concat_order!r}."
+                )
+            if dc.get("target_hidden_source") not in (
+                "layer_output_mean",
+                "post_layer_hc_mean",
+            ):
+                raise ValueError(
+                    "DMTP t1_fusion requires target_hidden_source in "
+                    "('layer_output_mean', 'post_layer_hc_mean'), "
+                    f"got {dc.get('target_hidden_source')!r}."
+                )
+            if list(dc.get("target_layer_ids") or ()) != [5, 15, 25, 35, 45]:
+                raise ValueError(
+                    "DMTP t1_fusion requires target_layer_ids=[5, 15, 25, 35, 45], "
+                    f"got {dc.get('target_layer_ids')!r}."
+                )
+            if dc.get("use_hc"):
+                raise ValueError("DMTP t1_fusion dense draft requires use_hc=False.")
+            if dc.get("mask_mode") != "shared":
+                raise ValueError(
+                    f"DMTP t1_fusion requires mask_mode='shared', got {dc.get('mask_mode')!r}."
+                )
+        else:
+            if list(scored_slots or ()) != [1, 2, 3, 4, 5, 6]:
+                raise ValueError(
+                    "DMTP requires scored_query_slots=[1, 2, 3, 4, 5, 6], "
+                    f"got {scored_slots!r}."
+                )
+            if dc.get("mtp_t1_residual_norm_zero_centered_gamma") is not False:
+                raise ValueError(
+                    "DMTP requires mtp_t1_residual_norm_zero_centered_gamma=False, got "
+                    f"{dc.get('mtp_t1_residual_norm_zero_centered_gamma')!r}."
+                )
+            if not dc.get("use_hc"):
+                raise ValueError("DMTP DFlash2 draft requires use_hc=True.")
+
         target = getattr(self, "target_model_config", None)
         if target is not None:
             text_cfg = getattr(target, "hf_text_config", None)
             num_mtp = getattr(text_cfg, "num_nextn_predict_layers", None)
+            if num_mtp is None:
+                num_mtp = getattr(text_cfg, "mtp_num_hidden_layers", None)
             if num_mtp is not None and int(num_mtp) < 1:
                 raise ValueError(
                     "DMTP requires target model with native MTP layers "
-                    f"(num_nextn_predict_layers >= 1, got {num_mtp!r})."
+                    f"(num_nextn_predict_layers/mtp_num_hidden_layers >= 1, got {num_mtp!r})."
                 )
 
     def needs_eagle_block_drop(self) -> bool:
