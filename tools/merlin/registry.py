@@ -830,6 +830,21 @@ def _check_flash_next_profile(
                 errs.append(f"{pid}: serve.dflash2 is qualified with FP8 KV only")
             if not str(dfl["basis"]).strip():
                 errs.append(f"{pid}: serve.dflash2 needs a basis")
+            sw = dfl.get("swarm")
+            if sw is not None:
+                gate = srv.get("kv_tier_seqs") or {}
+                pin = sw.get("kv_cache_memory") if isinstance(sw, dict) else None
+                if (
+                    not isinstance(sw, dict)
+                    or sw.get("status") not in ("untested", "tested")
+                    or not str(sw.get("basis", "")).strip()
+                ):
+                    errs.append(f"{pid}: serve.dflash2.swarm needs kv_cache_memory, a status of untested or tested, and a basis")
+                elif not (isinstance(pin, int) and not isinstance(pin, bool) and 0 < pin < dfl["kv_cache_memory"]):
+                    errs.append(f"{pid}: serve.dflash2.swarm kv_cache_memory must be a positive integer below the DFlash2 pin "
+                                f"{dfl['kv_cache_memory']:,} B")
+                elif not gate or gate.get("status") == SWARM_PROVISIONAL:
+                    errs.append(f"{pid}: serve.dflash2.swarm needs the row's swarm cap (serve.kv_tier_seqs)")
     errs.extend(_check_qwen4_dflash2(p))
     errs.extend(_check_default_spec(p))
     if srv["capture_sizes"] != capture_sizes_for(srv["max_num_seqs"]):
@@ -1155,26 +1170,40 @@ def safe_stdio() -> None:
             pass  # not a text stream that can be reconfigured (a test's StringIO, a closed stream)
 
 
-def host_row_bytes(p: dict[str, Any] | None) -> int | None:
+def host_row_bytes(p: dict[str, Any] | None, spec: str | None = None) -> int | None:
     """Bytes of one host-tier row on one rank of ``p`` (pinned KV bytes over KV blocks), None when not recorded."""
     if not p:
         return None
-    mem = p.get("serve", {}).get("kv_cache_memory")
+    srv = p.get("serve") or {}
+    if spec == "dflash2":
+        dfl = srv.get("qwen4_dflash2") or srv.get("dflash2")
+        if isinstance(dfl, dict):
+            mem, blocks = dfl.get("kv_cache_memory"), dfl.get("kv_blocks")
+            if isinstance(mem, int) and isinstance(blocks, int) and blocks > 0:
+                return mem // blocks
+    mem = srv.get("kv_cache_memory")
     blocks = (p.get("capacity") or {}).get("kv_blocks")
     if not isinstance(mem, int) or not isinstance(blocks, int) or blocks <= 0:
         return None
     return mem // blocks
 
 
-def restore_unit_rows(model: str | None, p: dict[str, Any] | None) -> int | None:
+def restore_unit_rows(model: str | None, p: dict[str, Any] | None, spec: str | None = None) -> int | None:
     """Host rows per rank of one 262K restore unit on ``p``; None for a family without a known page layout."""
     page = (p or {}).get("serve", {}).get("block_size") or RESTORE_UNIT_PAGE_TOKENS.get(model or "")
     if not page:
         return None
+    ckpt = (p or {}).get("checkpoint") or "flash-next"
+    if spec == "dflash2" and model == "flash-next" and ckpt != "qwen4-35b-a3b":
+        # Flash-Next DFlash2's live prefix-cacheable SimpleCPU census groups (24/24 PP):
+        # 4 Mamba groups + 64 Target QSA + 3 DFlash2 SWA-2048 (block_size=1024) = 71 data rows.
+        return 4 + (RESTORE_UNIT_TOKENS // int(page)) + 3
     return RESTORE_UNIT_TOKENS // int(page) + 1 + RESTORE_UNIT_RECURRENT_ROWS
 
 
-def restore_unit_min_gib_per_rank(model: str | None, p: dict[str, Any] | None, ranks: int) -> int:
+def restore_unit_min_gib_per_rank(
+    model: str | None, p: dict[str, Any] | None, ranks: int, spec: str | None = None
+) -> int:
     """Whole GiB per rank the engine needs for one 262K restore unit on ``p``: the unit's rows plus the arena's null
     row, at the row's size. Rows without a recorded block count fall back to 4 GiB per server."""
     # Never apply the GDN restore-row formula to Inkling.
@@ -1188,8 +1217,8 @@ def restore_unit_min_gib_per_rank(model: str | None, p: dict[str, Any] | None, r
         hy4_rows, hy4_row_bytes = gate.get("restore_unit_rows"), gate.get("host_row_bytes")
         if isinstance(hy4_rows, int) and isinstance(hy4_row_bytes, int) and hy4_rows > 0 and hy4_row_bytes > 0:
             return max(1, -(-(hy4_rows + 1) * hy4_row_bytes // (1 << 30)))
-    rows = restore_unit_rows(model, p) if model in RESTORE_UNIT_PAGE_TOKENS else None
-    row = host_row_bytes(p)
+    rows = restore_unit_rows(model, p, spec=spec) if model in RESTORE_UNIT_PAGE_TOKENS else None
+    row = host_row_bytes(p, spec=spec)
     if rows and row:
         return max(1, -(-(rows + 1) * row // (1 << 30)))
     return -(-RESTORE_UNIT_FALLBACK_GIB // max(ranks, 1))

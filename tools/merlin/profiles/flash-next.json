@@ -124,7 +124,12 @@
      "kv_blocks": 256,
      "basis": "Measured 2026-11-12 UTC on the reference host: DFlash2 drafter, PP split 24/24, chunk 2048, prefill runs on (budget 2080), KV pin 3,630,000,000 B (256 whole blocks of 14,155,776 B), engine pool 815,203 tokens (3.11x at 262,144), engine fit 3 x 262K / 5 x 131K; boot, an 8 MP image alone and during a cold 131K prefill (both answered) and a cold 262K send (passed), lowest free memory over the boot 846 MiB on the tighter cards (total minus used; floor 524). With PREFILL_RUNS=0 the same pin gives 825,268 (derived, 81 blocks per request; not booted). History: qualified 2026-10-22 at 3,468,165,120 B (pool 789,668); the pin moved because the prefill runs' step budget costs the drafter's sliding-window layers one block per request (780,038 at the old pin with the runs on).",
      "pool_tokens": 815203,
-     "fit_262k": 3
+     "fit_262k": 3,
+     "swarm": {
+      "kv_cache_memory": 3000000000,
+      "status": "tested",
+      "basis": "Tested on 4 x RTX 3090 24 GB (P2P on, PP 24/24, --swarm SEQS=24, --kv-ram-cache 12g = 48g): KV pin 3,000,000,000 B allocates 211 blocks x 14,155,776 B = 671,344 GPU KV tokens (2.56x 262K); 8 MP 20 ms VRAM floor 1,181.0 MiB (>= 524 MiB), 24/24 wave-1 (47.46 s) & wave-2 (4.59 s, 336,704 cached) swarm restore after 4/4 overflow fillers, 252,608 host tokens hit, 192 load blocks, 0 load failures, 0 census losses, 768/768 KV verify equal=True, max_rep_4gram=0.0, and 0 runtime Triton JITs. Standalone --kv-ram-cache 12g at the 3,630,000,000 B pin also passed: 52/52 KV verify equal=True, 4/4 exact, 8 MP 613.0 MiB (>= 524 MiB), 0 JIT."
+     }
     },
     "kv_tier_seqs": {
      "max_num_seqs": 24,

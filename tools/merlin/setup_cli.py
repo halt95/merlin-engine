@@ -747,11 +747,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _swarm_dflash2_model(model: str | None) -> bool:
-    """True when ``model`` is Qwen 4 and a row of it has been qualified for --swarm with
-    --spec dflash2 (the row decides again, once the layout is known)."""
-    if not model or model not in L.QWEN4_CHECKPOINTS:
+    """True when a row of ``model`` has been qualified for --swarm with --spec dflash2
+    (the row decides again, once the layout is known)."""
+    if not model or model not in ("flash-next", *L.QWEN4_CHECKPOINTS):
         return False
-    return any(L.swarm_dflash2_ok(p) for p in R.load_registry("flash-next")["profiles"] if p.get("checkpoint") == model)
+    return any(L.swarm_dflash2_ok(p) for p in R.load_registry("flash-next")["profiles"]
+               if (p.get("checkpoint") or "flash-next") == model)
 
 
 def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
@@ -2838,8 +2839,7 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
     elif a.swarm:
         cache, cache_hint = "sized by --swarm", "--kv-ram-cache SIZE to set another size"
     else:
-        # The cache is qualified with MTP only: no hint to turn it on beside DFlash2.
-        cache, cache_hint = "off", "" if a.spec == "dflash2" else "--kv-ram-cache 24g to keep evicted prefixes in RAM"
+        cache, cache_hint = "off", "--kv-ram-cache 24g to keep evicted prefixes in RAM"
     ple = "INT6 g32" if is_variant(a.ple_table) else "BF16" if a.ple_table == "bf16" else "FP8"
     store = ("NVMe (experimental)", "--ple-store ram") if a.ple_store == "disk" else ("RAM", "--ple-store disk")
     return [("Drafter", spec, spec_hint), ("KV RAM cache", cache, cache_hint), *swarm_rows,
@@ -3027,12 +3027,12 @@ def kv_ram_cache_per_rank(a: Answers, sizes: list[int], rows: list[str] | None =
     if not tier_family(a.model) or not a.kv_ram_cache_gib:
         return 0
     try:
-        return S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes))
+        return S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes, spec=a.spec))
     except S.CliError:
         return 0
 
 
-def restore_unit_minimum(model: str | None, rows: list[str] | None, sizes: list[int]) -> int | None:
+def restore_unit_minimum(model: str | None, rows: list[str] | None, sizes: list[int], spec: str | None = None) -> int | None:
     """GiB per rank one 262K restore unit needs on every row (profile id) the layout starts, on the KV dtype serve will
     use (an exported KV_DTYPE=fp8 swaps in the row's FP8 capacity, as serve_plan does); None (serve's 4 GiB per server
     rule) when the rows are not known."""
@@ -3041,7 +3041,7 @@ def restore_unit_minimum(model: str | None, rows: list[str] | None, sizes: list[
         return None
     try:
         reg = R.with_kv_dtype(R.load_registry(family), os.environ.get("KV_DTYPE"))
-        return max(R.restore_unit_min_gib_per_rank(family, R.get_profile(reg, pid), n) for pid, n in zip(rows, sizes))
+        return max(R.restore_unit_min_gib_per_rank(family, R.get_profile(reg, pid), n, spec=spec) for pid, n in zip(rows, sizes))
     except (R.ProfileError, OSError, ValueError):
         return None
 
@@ -3090,11 +3090,9 @@ def ple_tier_problems(a: Answers, args: argparse.Namespace, repo: Path, table: d
     if a.spec == "dflash2" and not all(r in qualified for r in rows or []):
         out.append(Problem("FAIL", "spec", f"--spec dflash2: {', '.join(rows or [])} has no qualified DFlash2 geometry (its KV pin "
                            f"is the MTP one); DFlash2 rows: {', '.join(qualified)}", "--spec mtp (the default) on this hardware"))
-    if a.spec == "dflash2" and a.kv_ram_cache_gib:
-        out.append(Problem("FAIL", "kv-tier", dflash2_tier_text(a, args), DFLASH2_TIER_FIX))
     if a.kv_ram_cache_gib:
         try:
-            S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes))
+            S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes, spec=a.spec))
         except S.CliError as e:
             out.append(Problem("FAIL", "kv-tier", str(e).removesuffix(" Nothing started."),
                                "give a larger size, or --kv-ram-cache 0 (off)"))
