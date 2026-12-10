@@ -310,7 +310,7 @@ def test_fn_dmtp_cold_experts_exempt() -> None:
     assert cold_experts.attach(dummy_drafter, "/nonexistent/dmtp", environ={"MERLIN_COLD_EXPERTS": "bogus.json"}) == 0
 
 
-def test_fn_dmtp_restore_unit_rows_69_and_host_row_bytes() -> None:
+def test_fn_dmtp_restore_unit_rows_71_and_host_row_bytes() -> None:
     import sys
     from pathlib import Path
 
@@ -322,11 +322,13 @@ def test_fn_dmtp_restore_unit_rows_69_and_host_row_bytes() -> None:
 
     reg = R.load_registry("flash-next")
     p_fn = R.get_profile(reg, "fn-quad-3090")
+    p_20g = R.get_profile(reg, "fn-quad-20g-sm86")
     p_q4 = R.get_profile(reg, "fn-qwen4-35b-quad-20g-sm86")
-    assert R.restore_unit_rows("flash-next", p_fn, spec="dmtp") == 69
+    assert R.restore_unit_rows("flash-next", p_fn, spec="dmtp") == 71
     assert R.restore_unit_rows("flash-next", p_q4, spec="dmtp") == 134
-    # Flash-Next DMTP has 5x SWA-2048 and zero Layer-4 full-attn host row tax
-    assert R.host_row_bytes(p_fn, spec="dmtp") == R.host_row_bytes(p_fn)
+    assert R.host_row_bytes(p_fn, spec="dmtp") == 3100000000 // 187
+    assert R.host_row_bytes(p_20g, spec="dmtp") == R.host_row_bytes(p_20g)
+    assert R.restore_unit_min_gib_per_rank("flash-next", p_fn, 4, spec="dmtp") == 2
 
 
 def test_fn_dmtp_cli_launch_and_rule7(tmp_path) -> None:
@@ -392,6 +394,39 @@ def test_fn_dmtp_cli_launch_and_rule7(tmp_path) -> None:
     }
     with pytest.raises(S.CliError, match="only available for flash-next and Qwen4-35B-A3B"):
         S._spec_env(SimpleNamespace(spec="dmtp"), "swift1.5", ckpt=str(ckpt_dir))
+
+    # launch.build resolves zero-override Flash-Next DMTP and --swarm pins cleanly on fn-quad-3090
+    plan_pin = L.build(
+        "flash-next",
+        "fn-quad-3090",
+        str(ckpt_dir),
+        {
+            "SPEC": "dmtp",
+            "DMTP_MODEL": str(dmtp_dir),
+            "VENV": sys.executable.rsplit("/bin/", 1)[0],
+        },
+        checkpoint="flash-next",
+        repo=repo,
+    )
+    assert plan_pin.args[plan_pin.args.index("--kv-cache-memory-bytes") + 1] == "3100000000"
+    assert plan_pin.args[plan_pin.args.index("--max-num-batched-tokens") + 1] == "2112"
+
+    plan_dmtp_swarm = L.build(
+        "flash-next",
+        "fn-quad-3090",
+        str(ckpt_dir),
+        {
+            "SPEC": "dmtp",
+            "SWARM": "1",
+            "MERLIN_KV_HOST_TIER_GIB": "12",
+            "DMTP_MODEL": str(dmtp_dir),
+            "VENV": sys.executable.rsplit("/bin/", 1)[0],
+        },
+        checkpoint="flash-next",
+        repo=repo,
+    )
+    assert plan_dmtp_swarm.args[plan_dmtp_swarm.args.index("--kv-cache-memory-bytes") + 1] == "2500000000"
+    assert plan_dmtp_swarm.args[plan_dmtp_swarm.args.index("--max-num-seqs") + 1] == "24"
 
     # launch.build builds Flash-Next DMTP plan with explicit KV_BYTES and refuses Rule #7 quant
     plan = L.build(

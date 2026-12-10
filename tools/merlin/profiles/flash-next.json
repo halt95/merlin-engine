@@ -131,6 +131,23 @@
      "min_gib_per_rank": 12,
      "status": "tested",
      "basis": "Experimental, merlin serve --swarm: 24 sequences with the KV RAM cache at >= 12 GiB per rank (48g on four ranks), the size qualified on the reference host (4 x RTX 3090, P2P on); 2 x L_max = 6.3 GiB per rank is the floor below it. The cache alone does not raise the cap: the row keeps its 3.0.0 cap of 8."
+    },
+    "dmtp": {
+     "draft": "Piggy12/Qwen3.8-next-120b-dmtp",
+     "draft_revision": "99cf86c63a1fc9a7881f45f3c384737c53fb8574",
+     "num_speculative_tokens": 7,
+     "chunk": 2048,
+     "kv_cache_memory": 3100000000,
+     "kv_blocks": 187,
+     "pool_tokens": 609484,
+     "fit_262k": 2,
+     "status": "tested",
+     "basis": "Tested opt-in on 4 x RTX 3090 24 GB (225 W cap, P2P on; shipped BF16 draft weights + 5x SWA-2048, shared target.embed_tokens and target.lm_head, host-UVA selector codebooks, MERLIN_FA2_TRITON_SPLITKV=1 + MERLIN_DFLASH_SM86_LINEAR=1 + VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1). Pin 3,100,000,000 B (PP 25/23, chunk 2,048): GPU KV 609,484 tokens (187 blocks, 2.33x 262K), 2x 262K concurrent 0 preemptions; benchmarks/suite --all --effort high passes (221.2/224.7/216.3 tok/s ON at 4K/131K/262K, 129.1/126.5/130.3 OFF, 23/23 @ 262K + 10/10 @ 131K, 0 invalid; +24.93% accept_ab composite vs MTP & +2.71% vs DFlash2), 8 MP 20 ms floor 699.0-701.0 MiB (>= 524 MiB), kl_ppl_gate moe-nonbitwise PASS vs MTP (dPPL=-0.1037%, ar_kl=0.000677, 7/8 exact, 0 high-conf flips), acc 5.938 (T=0.0) / 5.773 (T=0.6), 32K/100K multi-turn 99.46-99.87%, 168/168 --kv-ram-cache 12g verify equal=True (899.0 MiB 8 MP), and 0 DMTP/model runtime Triton JITs. MTP stays default.",
+     "swarm": {
+      "kv_cache_memory": 2500000000,
+      "status": "tested",
+      "basis": "Tested on 4 x RTX 3090 24 GB (P2P on, PP 25/23, chunk 2048, --swarm SEQS=24, --kv-ram-cache 12g = 48g): KV pin 2,500,000,000 B allocates 491,520 GPU KV tokens (1.88x 262K); 8 MP 20 ms VRAM floor 869.0 MiB (GPU 7 >= 524 MiB), 24/24 wave-1 (47.42 s) & wave-2 (3.86 s, 333,824 cached) swarm restore after 4/4 overflow fillers, 264,064 host tokens hit, 0 load failures, 0 census losses, 744/744 KV verify equal=True, max_rep_4gram=0.0, and 0 runtime Triton JITs."
+     }
     }
    },
    "interconnect": {

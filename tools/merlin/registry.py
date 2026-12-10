@@ -1282,9 +1282,9 @@ def restore_unit_rows(model: str | None, p: dict[str, Any] | None, spec: str | N
             # Qwen4-35B-A3B DMTP's 5 prefix-cacheable groups at <=2048 hash block size:
             # GDN (1) + PLE (1) + Target/MTP QSA (65) + DMTP Layer-4 Full (65) + DMTP SWA-2048 (2) = 134 data rows.
             return 2 + 2 * (RESTORE_UNIT_TOKENS // int(page) + 1) + 2
-        # Flash-Next DMTP's 4 prefix-cacheable groups (5x SWA-2048, zero Layer-4 full-attn tax):
-        # GDN (1) + PLE (1) + Target/MTP QSA (65) + DMTP SWA-2048 (2) = 69 data rows.
-        return 2 + (RESTORE_UNIT_TOKENS // int(page) + 1) + 2
+        # Flash-Next DMTP's live prefix-cacheable SimpleCPU census groups (25/23 PP):
+        # 3 Mamba groups (PLE folded) + 65 Target/MTP QSA + 3 DMTP SWA-2048 (block_size=1024) = 71 data rows.
+        return 3 + (RESTORE_UNIT_TOKENS // int(page) + 1) + 3
     return RESTORE_UNIT_TOKENS // int(page) + 1 + RESTORE_UNIT_RECURRENT_ROWS
 
 
