@@ -53,7 +53,7 @@ Commands run from the checkout as `venv/bin/merlin`.
 | `--kv-ram-cache SIZE` | experimental: keep evicted prefixes in host RAM (for example `24g`) |
 | `--kv-disk-cache SIZE --kv-disk-dir PATH` | experimental, untested until gated: a third level on local NVMe under the RAM cache ([NVMe KV cache](merlin/kv-disk-cache.md)) |
 | `--ple fp8\|int6` | Flash-Next and Swift1.5 embedding table; `int6` saves about 9 GiB of host RAM |
-| `--ple-store ram\|disk` | experimental: keep the Flash-Next table on NVMe ([below](#the-ple-table-on-nvme-experimental)) |
+| `--ple-store ram\|disk` | experimental: keep the Flash-Next, Qwen4 or Hy4 Flash table on NVMe ([below](#the-ple-table-on-nvme-experimental)) |
 | `-- <vLLM args>` | pass anything after `--` straight to vLLM |
 
 Setup takes `--tp`, `--instances`, `--context`, `--spec`, `--swarm`, `--kv-ram-cache`, `--ple` and `--ple-store` like `merlin serve` (plus `--model`, `--models-dir`, `--host`, `--api-key`, `--port`, `--yes`, `--reconfigure`); it has no `--profile`, `--wait-ready` or `-- <vLLM args>`: use `merlin serve` for those.
@@ -76,7 +76,7 @@ On a host where more than one NUMA node holds memory (a two-socket board, or car
 
 #### The PLE table on NVMe (experimental)
 
-`--ple-store disk` reads the Flash-Next embedding table from NVMe instead of RAM (about 2 % slower). Default is `ram`.
+`--ple-store disk` reads the Flash-Next (also Qwen4 and Hy4 Flash) embedding table from NVMe instead of RAM (about 2 % slower). Default is `ram`.
 
 - Use it only if RAM is tight and the checkpoint is on local NVMe.
 - Do not modify the checkpoint files while serving.
@@ -93,7 +93,7 @@ venv/bin/merlin serve ~/models/flash-next -- --max-model-len 393216 --hf-overrid
 |---|---|---|---|---|
 | 393K | 1.5 | 393216 | 393216 | 🟢 MTP and DFlash2 |
 | 524K | 2.0 | 524288 | 524288 | 🟢 MTP |
-| 917K | 4.0 | 1048576 | 917504 | 🟢 MTP |
+| 917K | 4.0 | 1048576 | 917504 | historical (3.0.2.x recipe evidence; not available on 3.0.3.0: the launcher refuses a context above the 886,980-token pool) |
 
 The drafter keeps its native RoPE, so acceptance can drop past 262K.
 
@@ -141,9 +141,13 @@ Since 3.0.3.0 (vLLM 0.35): a chat request with no tools keeps tool-call markup a
 | Model | Turn thinking off per request |
 |---|---|
 | Qwen3.8 checkpoints | `"chat_template_kwargs": {"enable_thinking": false}` |
-| Qwen4-35B-A3B | `"reasoning_effort": "off"` |
+| Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated | `"reasoning_effort": "off"` |
 | Hy4 Flash | `"chat_template_kwargs": {"reasoning_effort": "no_think"}` |
 | Inkling 2 Mini | always reasons |
+
+### Script guard (multilingual use)
+
+The script guard is on by default on every model: it masks CJK, Hiragana, Katakana and Hangul tokens in thinking and in answers, so a server that must answer in those scripts needs it off. `MERLIN_SCRIPT_GUARD=off` turns it off for the server (export it before `merlin serve`); `"vllm_xargs": {"merlin_script": "off"}` turns it off for one request. Details: the [options table](CHANGELOG.md#3030-new-flags-and-environment-variables).
 
 ## 4. Serve on your network
 
@@ -163,9 +167,9 @@ Merlin is meant for your own network: put a reverse proxy with TLS in front befo
 Setup's Layout question covers the common cases. By hand:
 
 ```bash
-GPUS=5,6 venv/bin/merlin serve ~/models/qwen38-27b                  # 27B on GPUs 5 and 6 (TP=2)
-GPUS=9,10,11,12 PORT=8101 venv/bin/merlin serve ~/models/qwen38-27b # 27B on GPUs 9-12, its own port
-venv/bin/merlin serve ~/models/qwen38-27b --tp 1 --instances 4      # four one-GPU servers, ports 8100-8103
+GPUS=5,6 venv/bin/merlin serve ~/models/27b                  # 27B on GPUs 5 and 6 (TP=2)
+GPUS=9,10,11,12 PORT=8101 venv/bin/merlin serve ~/models/27b # 27B on GPUs 9-12, its own port
+venv/bin/merlin serve ~/models/27b --tp 1 --instances 4      # four one-GPU servers, ports 8100-8103
 venv/bin/merlin serve ~/models/flash-next --dry-run                 # print the plan, start nothing
 ```
 

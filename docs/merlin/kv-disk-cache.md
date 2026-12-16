@@ -35,7 +35,7 @@ merlin kv-disk check /mnt/nvme/kv --size 400g --ranks 4 --probe  # plus a burst 
 `./setup.sh` takes the same `--kv-disk-*` flags (they apply to that run and are not saved in the answers, and setup never asks
 about them). It runs the same checks before it downloads anything.
 
-Which models: the families that run `--kv-ram-cache` (Flash-Next, the 27B, Ornith 1.5, Hy4 Flash, Inkling 2 Mini). Super VL has no
+Which models: the families that run `--kv-ram-cache` (Qwen4-35B-A3B and its abliterated lane, Flash-Next, the 27B, Ornith 1.5, Hy4 Flash, Inkling 2 Mini). Super VL has no
 RAM cache for the disk cache to sit under, so `--kv-disk-cache` is refused there.
 
 ## Flags

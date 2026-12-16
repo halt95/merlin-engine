@@ -1867,7 +1867,13 @@ def _guard_mode(env: dict[str, str]) -> None:
             raise ConfigRefusal(f"VLLM_E2_GUARD_INTERVAL must be a finite number > 0, got {interval!r}")
 
 
-FN_FAMILY_NAMES = "flash-next, swift1.5, swift1.5-huihui"
+FN_FAMILY_NAMES = "flash-next, swift1.5, swift1.5-huihui, qwen4-35b-a3b, qwen4-35b-a3b-abliterated"
+# the drafter a model outside that family runs instead (the refusals name it; MTP head unless listed)
+OWN_DRAFTER = {"inkling2-mini": "its DSpark drafter", "hy4flash": "its DFly2 drafter"}
+
+
+def own_drafter(name: str | None) -> str:
+    return OWN_DRAFTER.get(name or "", "its MTP head")
 
 
 def _spec_mtp_only(env: dict[str, str], who: str) -> None:
@@ -2923,7 +2929,8 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
             raise ConfigRefusal(dflash2_tier_refusal(p, tier_gib))
         _restore_unit_gate("flash-next", p, tier_gib, spec=spec_method)
         env[FN_KV_HOST_TIER] = str(tier_gib)
-        notes.append(FN_KV_TIER_EXPERIMENTAL)
+        notes.append(FN_KV_TIER_EXPERIMENTAL if checkpoint not in QWEN4_CHECKPOINTS
+                     else FN_KV_TIER_EXPERIMENTAL.replace("on Flash-Next", "on Qwen4-35B-A3B"))
     # The Marlin MoE config is another deliberate MERLIN_ knob: passed verbatim when set, the engine validates it.
     moe_cfg = (environ_in.get(FN_MARLIN_MOE_CFG) or "").strip()
     if moe_cfg:
@@ -3065,7 +3072,14 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         env["VLLM_QSA_KV_SCALES"] = scales
         # the recipe's scales were calibrated on its own weights: host_phase checks the directory is that checkpoint
         scales_recipe = None if env.get("SCALES") or own.is_file() else checkpoint
-        files.append((scales, f"scales sidecar missing: {scales} (without it FP8 KV runs at scale 1.0)"))
+        if not env.get("SCALES") and not Path(ckpt).is_dir() and (checkpoint in QWEN4_CHECKPOINTS
+                                                                   or p.get("checkpoint") in QWEN4_CHECKPOINTS):
+            # no checkpoint folder yet (a dry run): the Qwen4 packs ship qsa_kv_scales.json inside the checkpoint
+            # (checkpoint.sha256 lists it), so there is no repo sidecar to report missing
+            scales = env["VLLM_QSA_KV_SCALES"] = own.as_posix()
+            notes.append(f"note: FP8 KV scales from the checkpoint's {CKPT_SCALES} (shipped inside the Qwen4 pack)")
+        else:
+            files.append((scales, f"scales sidecar missing: {scales} (without it FP8 KV runs at scale 1.0)"))
     env["VLLM_CACHE_ROOT"] = cache_root
     warm_args: list[str] = []
     if warm == "1":

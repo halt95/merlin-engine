@@ -80,7 +80,7 @@ Every Qwen4 flag and environment variable, with defaults and measurements, is on
 - `--kv-ram-cache SIZE` (experimental): at least 48g on 2×, 64g on 4× with DFlash2.
 - `--ple-store disk` (experimental): PLE table on local NVMe, less host RAM.
 
-The DFlash2 drafter is RadixArk's (`RadixArk/Qwen4-35B-A3B-Dflash2`, 0.79 GB, Apache-2.0); setup and `merlin pull` download it beside the checkpoint, and Merlin does not redistribute it.
+The DFlash2 drafter is RadixArk's (`RadixArk/Qwen4-35B-A3B-Dflash2`, 0.79 GB on the Hub, Apache-2.0); setup and `merlin pull` download it beside the checkpoint, and Merlin does not redistribute it.
 
 ## Reasoning effort
 

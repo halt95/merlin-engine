@@ -5,8 +5,8 @@
     merlin serve [checkpoint] [path] [--profile ID | --tp N] [--instances N] [--kv-ram-cache SIZE] [--swarm]
                  [--kv-disk-cache SIZE --kv-disk-dir PATH [--kv-disk-persist on|off] [--kv-disk-mode rw|ro] [--kv-disk-write-budget SIZE]
                   [--kv-disk-write-rate-max SIZE/s] [--kv-disk-cache-prune] [--kv-disk-probe] [--kv-disk-assume-nvme]]
-                 [--ple fp8|int6] [--ple-store ram|disk] [--spec mtp|dflash2] [--dry-run] [-- extra vllm args]
-    merlin verify <dir> [--checkpoint NAME] [--ple fp8|int6]
+                 [--ple fp8|int6|bf16] [--ple-store ram|disk] [--spec mtp|dflash2] [--dry-run] [-- extra vllm args]
+    merlin verify <dir> [--checkpoint NAME] [--ple fp8|int6|bf16]
     merlin list
     merlin kv-disk check DIR [--size SIZE] [--ranks N] [--probe [MIB]] [--assume-nvme]
     merlin doctor [preflight.py args]
@@ -1543,7 +1543,7 @@ def _identify(args: argparse.Namespace) -> tuple[str, str | None, list[str]]:
 
 
 # --spec: the drafter. mtp (the default everywhere) or dflash2, incoai's DFlash2 block-diffusion drafter for the
-# Flash-Next family on the rows with a qualified DFlash2 geometry (+5-18 % decode vs MTP on 4 x 3090; its pool, see
+# Flash-Next family on the rows with a qualified DFlash2 geometry (one stream -4.5 %, eight streams +33.8 % decode vs MTP on fn-quad-3090; its pool, see
 # dflash2_why(): fewer, longer sessions than MTP's pool). The launcher's SPEC=none (no drafter, a reference setting) is not offered here.
 SPEC_CHOICES = ("mtp", "dflash2")
 DFLASH2_REPO = "incoai/Qwen3.8-Flash-Next-DFlash2"
@@ -1572,8 +1572,8 @@ def dflash2_why(strict: bool = True, model: str | None = None) -> str:
     (never at import, so a broken Flash-Next profile cannot stop the other models). strict=False (help text only)
     leaves the figure out when the profiles cannot give it; the notes printed for a DFlash2 launch use strict."""
     if model in L.QWEN4_CHECKPOINTS:  # measured, no pool figure here
-        return ("RadixArk's block-8 drafter (K=7), measured on the reference host (see docs/merlin/qwen4.md): the default on the 2 x 3090 and "
-                "quad 3090 rows (--spec mtp selects the MTP head, K=3), an opt-in elsewhere")
+        return ("RadixArk's block-8 drafter (K=7), measured on the reference host (see docs/merlin/qwen4.md): the default on every "
+                "Qwen4-35B-A3B row (--spec mtp selects the MTP head, K=3)")
     try:
         pool = f"{R.dflash2_pool_tokens():,}-token "
         sessions = R.dflash2_fit_262k()
@@ -1583,7 +1583,7 @@ def dflash2_why(strict: bool = True, model: str | None = None) -> str:
             raise
         pool = ""
         holds = "holds fewer sessions than the MTP pool"
-    return f"+5-18 % decode vs MTP on 4 x 3090; its {pool}pool {holds}"
+    return f"one stream -4.5 %, eight streams +33.8 % decode vs MTP on fn-quad-3090; its {pool}pool {holds}"
 
 
 def dflash2_location(
@@ -1646,7 +1646,7 @@ def _spec_env(
     if CHECKPOINTS[name] != KV_TIER_FAMILY:
         if spec == "dflash2":
             raise CliError(f"--spec dflash2: DFlash2 is only available for the Flash-Next family ({L.FN_FAMILY_NAMES}); "
-                           f"{name} uses its MTP head. Nothing started.")
+                           f"{name} uses {L.own_drafter(name)}. Nothing started.")
         return {"SPEC": "mtp"}  # what it runs anyway
     if spec == "mtp":
         return {"SPEC": "mtp"}
@@ -1659,6 +1659,9 @@ def _serve_flags(args: argparse.Namespace, name: str, path: str | None) -> int |
     cannot take them. Returns the tier's GiB per server (0 = off), or None without ``--kv-ram-cache``."""
     if getattr(args, "ple_store", None) == "disk" and CHECKPOINTS.get(name) not in (KV_TIER_FAMILY, HY4):
         raise CliError(f"--ple-store disk: {name} has no PLE table; it applies to the Flash-Next family and the Hy4 Flash Engram tables only. "
+                       "Nothing started.")
+    if getattr(args, "ple", "fp8") == "bf16" and name not in L.QWEN4_CHECKPOINTS:
+        raise CliError(f"--ple bf16 applies to the Qwen 4 checkpoints ({', '.join(sorted(L.QWEN4_CHECKPOINTS))}), not {name}. "
                        "Nothing started.")
     if getattr(args, "ple", "fp8") == "int6":
         import setup_cli
@@ -1737,7 +1740,8 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
             total = need * sizes[0]
             swarm_note = swarm_cache_set_text(total, need, sizes[0], cap)
             if plans[0].vllm.model == "inkling2-mini":
-                swarm_note = f"Inkling swarm: provisional {total}g host cache; cap {cap}, untested"
+                swarm_note = (f"Inkling swarm: {total}g host cache; cap {cap}, "
+                              f"{'tested' if L.swarm_tested(prof) else 'untested'}")
         elif total // sizes[0] < need:
             raise CliError(L.swarm_cache_refusal(prof, total // sizes[0]) + ". Nothing started.")
         env[L.SWARM_ENV] = "1"
@@ -2026,6 +2030,8 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
         launch_env = {**spec_env, **swarm_env}  # what the launcher is told (SPEC, SWARM); the plan env gets it at exec
         if args.ple_store:
             launch_env["PLE_STORE"] = args.ple_store
+        if args.ple == "bf16":  # Qwen 4 BF16-PLE pack: the launcher reads PLE_TABLE (the flag wins over an export)
+            launch_env[L.PLE_TABLE_ENV] = "bf16"
         if not swarm_env and L.SWARM_ENV in os.environ:
             launch_env[L.SWARM_ENV] = "0"  # decided off: the plan and the launcher read the same 0 whatever the export spelt
         inv = pf.simulate(args.simulate) if args.simulate else pf.probe(pf.default_runner)
@@ -2575,14 +2581,15 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
     s.add_argument("--wait-ready", type=float, default=0.0, metavar="SECONDS",
                    help="with --instances: wait up to SECONDS for every /health; on a dead or late instance stop all of them and exit 1")
     s.add_argument("--served-suffix", action="store_true", help="with --instances: append -<i> to the served model name(s)")
-    s.add_argument("--ple", choices=("fp8", "int6"), default="fp8", help="Flash-Next: the PLE table, fp8 (default) or int6 (INT6 "
-                   "g32, 38.74 GiB: give the INT6 overlay folder that setup or merlin pull --ple int6 built, <checkpoint>-int6)")
+    s.add_argument("--ple", choices=("fp8", "int6", "bf16"), default="fp8", help="the PLE table: fp8 (default); Flash-Next: int6 (INT6 "
+                   "g32, 38.74 GiB: give the INT6 overlay folder that setup or merlin pull --ple int6 built, <checkpoint>-int6); "
+                   "Qwen4-35B-A3B: bf16 serves the BF16-PLE pack that setup or merlin pull --ple bf16 fetched (the same as PLE_TABLE=bf16)")
     s.add_argument("--ple-store", choices=("ram", "disk"), default=None, help="Flash-Next: where the PLE table lives, ram (the default) or "
                    "disk (experimental: read from the checkpoint's own files, on NVMe; frees the table's host RAM, but first reads are much "
                    "slower; see docs/how-to-serve.md). Other storage warns and runs")
     s.add_argument("--spec", choices=SPEC_CHOICES, help="the drafter: mtp (default; dflash2 on every Qwen4-35B-A3B row) or dflash2 (Flash-Next family, rows "
                    f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}, the default on every one of its rows, where --spec mtp selects the MTP head)")
-    s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only; with --spec dflash2 only on a Qwen 4 row qualified for it, at its qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini and Hy4 Flash: a host-RAM cache for prefix KV blocks the GPU pool evicts "
+    s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental; with --spec dflash2 only on a Qwen 4 row qualified for it or on fn-quad-3090, at the qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini and Hy4 Flash: a host-RAM cache for prefix KV blocks the GPU pool evicts "
                    "(restored instead of recomputed; adds no context and does not change the session cap (--swarm does); host RAM; an optional NVMe level can sit under it (--kv-disk-cache); ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = host RAM per "
                    f"server (24g, 24gib or 24 = GiB; 0 = off), split over its TP x PP ranks into {KV_HOST_TIER_ENV} (rounded down to whole GiB per rank)")
     KD.add_flags(s)  # (KVD-5)

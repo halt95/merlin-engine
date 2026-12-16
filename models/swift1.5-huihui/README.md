@@ -8,7 +8,7 @@ The abliterated Swift 1.5 W4A16 checkpoint on the Merlin engine (vLLM 0.35.0), i
 
 ## Numbers
 
-Merlin 3.0.2.1 ([bench card, 2026-11-12](benchmarks/2026-11-12/BENCH-CARD.md)), still the current figures (not re-measured on 3.0.2.4), 4× RTX 3090, thinking on at medium:
+Merlin 3.0.2.1 ([bench card, 2026-11-12](benchmarks/2026-11-12/BENCH-CARD.md)), still the current figures (not re-measured on 3.0.3.0), 4× RTX 3090, thinking on at medium:
 
 | Measurement | Result |
 |---|---|

@@ -116,10 +116,10 @@
    },
    "capacity": {
     "estimate": false,
-    "pool_tokens": 826689,
+    "pool_tokens": 817926,
     "fit_262k": 3,
     "fit_131k": 6,
-    "basis": "Launcher header (883 whole blocks per card): three 262K or six 131K sessions resident, at K=4.",
+    "basis": "Launcher header (883 whole blocks per card): three 262K or six 131K sessions resident, at K=4. 3.0.3.0 (vLLM 0.35.0): the release boot on 27b-tp2-3090 read a 817,926-token pool at the same 883-block pin (826,689 on 3.0.2.x, the figure quoted above and in the evidence); the 3 x 262K / 6 x 131K fits are unchanged.",
     "kv_blocks": 883
    },
    "p2p": "Required for the tested numbers: P2P=on (this row's default) sets VLLM_SKIP_P2P_CHECK=1 NCCL_P2P_LEVEL=SYS. Without peer-to-peer, merlin serve picks 27b-tp2-3090-nop2p, or run this row with P2P=off. Bench numbers are measured with the Zagitta gpu-unlock kernel module plus P2P. RTX 3090s without P2P have no run on this release; the no-P2P passes were on cloud-hosted machines (see this row's evidence and 27b-tp2-3090-nop2p).",
@@ -183,10 +183,10 @@
    },
    "capacity": {
     "estimate": true,
-    "pool_tokens": 826689,
+    "pool_tokens": 817926,
     "fit_262k": 3,
     "fit_131k": 6,
-    "basis": "Same layout and per-card KV pin as 27b-tp2-3090, so the pool is that row's by construction: P2P changes how the cards talk, not the KV pool. Not measured on RTX 3090s without P2P.",
+    "basis": "Same layout and per-card KV pin as 27b-tp2-3090, so the pool is that row's by construction: P2P changes how the cards talk, not the KV pool. Not measured on RTX 3090s without P2P. 3.0.3.0 (vLLM 0.35.0): the release boot on 27b-tp2-3090 read a 817,926-token pool at the same 883-block pin (826,689 on 3.0.2.x, the figure quoted above and in the evidence); the 3 x 262K / 6 x 131K fits are unchanged.",
     "kv_blocks": 883
    },
    "p2p": "For hosts without peer-to-peer: the launcher runs P2P=off (NCCL through host memory, NCCL_P2P_DISABLE=1). For many users at once, one-card servers (--tp 1 --instances N) measured faster without P2P.",
@@ -721,10 +721,10 @@
    },
    "capacity": {
     "estimate": true,
-    "pool_tokens": 826689,
+    "pool_tokens": 817926,
     "fit_262k": 3,
     "fit_131k": 6,
-    "basis": "Same KV pin as 27b-tp2-3090 (per-card bytes unchanged), so the pool is that row's by construction; cards with more VRAM than 24 GiB leave the extra as headroom (image peak, transients), not as a larger pool. Pool 826,689 measured on cloud-hosted 4 x RTX 4090 (2026-10-18). Launcher header (883 whole blocks per card): three 262K or six 131K sessions resident, at K=4.",
+    "basis": "Same KV pin as 27b-tp2-3090 (per-card bytes unchanged), so the pool is that row's by construction; cards with more VRAM than 24 GiB leave the extra as headroom (image peak, transients), not as a larger pool. Pool 826,689 measured on cloud-hosted 4 x RTX 4090 (2026-10-18). Launcher header (883 whole blocks per card): three 262K or six 131K sessions resident, at K=4. 3.0.3.0 (vLLM 0.35.0): the release boot on 27b-tp2-3090 read a 817,926-token pool at the same 883-block pin (826,689 on 3.0.2.x, the figure quoted above and in the evidence); the 3 x 262K / 6 x 131K fits are unchanged.",
     "kv_blocks": 883
    },
    "p2p": "Not required: the launcher takes P2P=on|off; consumer Ada has no peer access by default, so preflight and merlin serve pass P2P=off (NCCL through host memory, custom all-reduce already off).",
@@ -911,10 +911,10 @@
    },
    "capacity": {
     "estimate": true,
-    "pool_tokens": 826689,
+    "pool_tokens": 817926,
     "fit_262k": 3,
     "fit_131k": 6,
-    "basis": "Same KV pin as 27b-tp2-3090 (per-card bytes unchanged), so the pool is that row's by construction; cards with more VRAM than 24 GiB leave the extra as headroom (image peak, transients), not as a larger pool. Not measured on sm_89. Launcher header (883 whole blocks per card): three 262K or six 131K sessions resident, at K=4.",
+    "basis": "Same KV pin as 27b-tp2-3090 (per-card bytes unchanged), so the pool is that row's by construction; cards with more VRAM than 24 GiB leave the extra as headroom (image peak, transients), not as a larger pool. Not measured on sm_89. Launcher header (883 whole blocks per card): three 262K or six 131K sessions resident, at K=4. 3.0.3.0 (vLLM 0.35.0): the release boot on 27b-tp2-3090 read a 817,926-token pool at the same 883-block pin (826,689 on 3.0.2.x, the figure quoted above and in the evidence); the 3 x 262K / 6 x 131K fits are unchanged.",
     "kv_blocks": 883
    },
    "p2p": "Not required: the launcher takes P2P=on|off; consumer Ada has no peer access by default, so preflight and merlin serve pass P2P=off (NCCL through host memory, custom all-reduce already off).",
@@ -1097,10 +1097,10 @@
    },
    "capacity": {
     "estimate": true,
-    "pool_tokens": 826689,
+    "pool_tokens": 817926,
     "fit_262k": 3,
     "fit_131k": 6,
-    "basis": "Same KV pin as 27b-tp2-3090 (per-card bytes unchanged), so the pool is that row's by construction; cards with more VRAM than 24 GiB leave the extra as headroom (image peak, transients), not as a larger pool. Not measured on sm_89. Launcher header (883 whole blocks per card): three 262K or six 131K sessions resident, at K=4.",
+    "basis": "Same KV pin as 27b-tp2-3090 (per-card bytes unchanged), so the pool is that row's by construction; cards with more VRAM than 24 GiB leave the extra as headroom (image peak, transients), not as a larger pool. Not measured on sm_89. Launcher header (883 whole blocks per card): three 262K or six 131K sessions resident, at K=4. 3.0.3.0 (vLLM 0.35.0): the release boot on 27b-tp2-3090 read a 817,926-token pool at the same 883-block pin (826,689 on 3.0.2.x, the figure quoted above and in the evidence); the 3 x 262K / 6 x 131K fits are unchanged.",
     "kv_blocks": 883
    },
    "p2p": "Not required: the launcher takes P2P=on|off; consumer Ada has no peer access by default, so preflight and merlin serve pass P2P=off (NCCL through host memory, custom all-reduce already off).",
@@ -1470,11 +1470,11 @@
    },
    "capacity": {
     "estimate": true,
-    "pool_tokens": 826689,
+    "pool_tokens": 817926,
     "fit_262k": 3,
     "fit_131k": 6,
     "kv_blocks": 883,
-    "basis": "Estimate: usable 23.04 GiB = 24 GiB x 0.96; weights + overhead per card 9.30 GiB (what the 27b-tp2-3090 pin leaves out of 23.04 GiB); 883 whole blocks of 16,711,680 B (960 tokens, fp8_e4m3 KV) = 14,756,413,440 B; pool = floor(883 x 262,144 / 280) = 826,689 tokens = 3 x 262K or 6 x 131K resident (D = 280 / 143 blocks per session + 1 null). Not measured on this card."
+    "basis": "Estimate: usable 23.04 GiB = 24 GiB x 0.96; weights + overhead per card 9.30 GiB (what the 27b-tp2-3090 pin leaves out of 23.04 GiB); 883 whole blocks of 16,711,680 B (960 tokens, fp8_e4m3 KV) = 14,756,413,440 B; pool = floor(883 x 262,144 / 280) = 826,689 tokens = 3 x 262K or 6 x 131K resident (D = 280 / 143 blocks per session + 1 null). Not measured on this card. 3.0.3.0 (vLLM 0.35.0): the release boot on 27b-tp2-3090 read a 817,926-token pool at the same 883-block pin (826,689 on 3.0.2.x, the figure quoted above and in the evidence); the 3 x 262K / 6 x 131K fits are unchanged."
    },
    "p2p": "Not required: the launcher takes P2P=on|off from merlin serve / preflight.",
    "evidence": [

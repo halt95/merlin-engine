@@ -1304,6 +1304,17 @@ def _gib(mib: float) -> float:
     return mib / 1024.0
 
 
+def explain_qwen4_no_profile(checkpoint: str, n: int, vclass: int | None, p2p: str) -> str:
+    """Why no Qwen4-35B-A3B row fits: its rule (docs/merlin/qwen4.md), not the Flash-Next host-RAM text."""
+    found = f"Found {n} card(s), VRAM class {vclass}, P2P {p2p}."
+    if n == 2 and p2p != "on":
+        return (f"two cards without P2P have no {checkpoint} profile: the 2-card rows need peer-to-peer; four cards "
+                f"serve without it (the quad no-P2P rows). merlin list {checkpoint} shows every row. {found}")
+    if n == 1:
+        return f"one card has no {checkpoint} profile: the smallest row is two 24 GB cards with P2P. merlin list {checkpoint} shows every row. {found}"
+    return f"no {checkpoint} row fits this hardware; merlin list {checkpoint} shows every row and what it needs. {found}"
+
+
 def explain_no_profile(
     model: str, n: int, arch: str | None, vclass: int | None, total_gib: float
 ) -> str:
@@ -1695,6 +1706,10 @@ def evaluate(
             cands.sort(key=keyf)
     if not cands:
         rep.no_profile_reason = explain_no_profile(model, n, arch, vclass, total_gib)
+        import launch as L
+
+        if checkpoint in L.QWEN4_CHECKPOINTS:  # the Qwen 4 lanes ride the Flash-Next family's rows, not its host-RAM text
+            rep.no_profile_reason = explain_qwen4_no_profile(checkpoint, n, vclass, rep.effective_p2p)
         if model not in STRICT_P2P_MODELS and n >= 2 and rep.effective_p2p != "on" and _p2p_qualified_rows(reg, n, arch, vclass):
             rep.no_profile_reason = no_p2p_hint(reg, model, arch, vclass, [g.index for g in inv.gpus], rep.effective_p2p, inv)
         cards = [g.index for g in inv.gpus]
@@ -2383,12 +2398,19 @@ def render_matrix(reg: dict[str, Any]) -> str:
         if srv.get("default_spec") == "dflash2" and d2.get("pool_tokens"):  # the row serves DFlash2 by default: name both pins
             how = "at boot" if d2.get("status") == "tested" else "engine replay, untested"  # untested rows are replay figures
             pool += f" (MTP; {d2['pool_tokens']:,} with the default DFlash2 pin, {how})"
+        fits = f"{est}{cap['fit_262k']} / {cap['fit_131k']}"
+        if srv.get("default_spec") == "dflash2" and d2.get("pool_tokens") and d2.get("fit_262k") is not None:
+            # the row serves DFlash2 by default: its fit leads (the registry's DFlash2 262K fit; the 131K fit scaled from
+            # the MTP pool's pool-per-session ratio, so marked ~), the MTP fit follows for --spec mtp
+            f131 = d2["pool_tokens"] * cap["fit_131k"] // cap["pool_tokens"]
+            f131 = max(f131, 1) if d2["pool_tokens"] >= CTX_131K else f131
+            fits = f"{d2['fit_262k']} / ~{f131} (DFlash2; MTP {fits})"
         seqs = str(srv["max_num_seqs"])
         if srv.get("default_spec") == "dflash2" and d2.get("max_num_seqs") not in (None, srv["max_num_seqs"]):
             seqs = f"{d2['max_num_seqs']} (DFlash2 default; {srv['max_num_seqs']} with `--spec mtp`)"  # the DFlash2 seat default
         lines.append(
             f"| `{rid}` | {m['cards']} x {m['vram_gib']} GB | {'/'.join(m['arch'])} | {m['p2p']} | "
-            f"{shape} | {seqs} | {kv} | {pool} | {est}{cap['fit_262k']} / {cap['fit_131k']} | "
+            f"{shape} | {seqs} | {kv} | {pool} | {fits} | "
             f"{R.label_text(reg, p)}{BLOCKED_TAG if R.blocked_reason(p) else ''} |"
         )
     return "\n".join(lines) + "\n"

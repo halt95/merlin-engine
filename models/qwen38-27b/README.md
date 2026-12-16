@@ -21,7 +21,7 @@ Qwen3.8-27B and its ThinkingCap fine-tune (W4A16, AWQ int4 body) at full 262K co
 | Cold prefill, 10K / 100K / 262K prompt | 3,903 / 3,023 / 2,118 tok/s | 2,345 / 1,687 / 1,117 tok/s | 1,234 / 891 / 587 tok/s |
 | 8 agents × 16K, thinking on / off | 1,012 / 857 tok/s | 740 / 677 tok/s | n/a |
 | GSM8K-200, thinking off | 195 | 194 | 194 |
-| KV pool | 2,012,105 tokens | 826,689 tokens | 271,506 tokens |
+| KV pool | 2,012,105 tokens | 817,926 tokens (826,689 on 3.0.2.x) | 271,506 tokens |
 
 Earlier cards: [2026-11-04](benchmarks/2026-11-04/BENCH-CARD.md) (3.0.2), [2026-11-02](benchmarks/2026-11-02/BENCH-CARD.md) (3.0.1), [2026-10-20](benchmarks/2026-10-20/BENCH-CARD.md) (3.0.0, sessions held and 8 MP image panels).
 
@@ -47,7 +47,7 @@ MAX_PIXELS=8388608 MODEL=$PWD/ckpt-thinkingcap models/thinkingcap/serve.sh
 MAX_PIXELS=8388608 MODEL=$PWD/ckpt-thinkingcap models/thinkingcap/serve-tp4.sh
 ```
 
-Choose one launch command. The server listens on `127.0.0.1:8100`; `HOST=0.0.0.0` exposes it, so set `VLLM_API_KEY` then. A fresh compile cache takes several minutes. Wait for `Application startup complete` (expected pool 826,689 tokens on TP2, 2,012,105 on TP4), then send a real generation; do not use `/v1/models` as a health check.
+Choose one launch command. The server listens on `127.0.0.1:8100`; `HOST=0.0.0.0` exposes it, so set `VLLM_API_KEY` then. A fresh compile cache takes several minutes. Wait for `Application startup complete` (expected pool 817,926 tokens on TP2 on 3.0.3.0, 826,689 on 3.0.2.x; 2,012,105 on TP4), then send a real generation; do not use `/v1/models` as a health check.
 
 ```bash
 curl http://127.0.0.1:8100/v1/chat/completions \

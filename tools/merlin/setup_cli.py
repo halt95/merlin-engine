@@ -8,7 +8,8 @@
               [--kv-disk-write-rate-max SIZE/s] [--kv-disk-cache-prune] [--kv-disk-probe] [--kv-disk-assume-nvme]]
              [--spec mtp|dflash2] [--engram fp8|bf16]
              [--from-source] [--no-start] [--dry-run] [--reconfigure] [--rehash] [--simulate SPEC]
-    merlin pull <model> [--models-dir D] [--rehash]        (download + verify only; no GPU needed)
+    merlin pull <model> [--models-dir D] [--ple fp8|int6|bf16] [--spec mtp|dflash2] [--yes] [--dry-run] [--rehash]
+                                                           (download + verify only; no GPU needed)
 
 Answers live in ``.merlin/setup.json`` per model (a re-run asks nothing), the API key in ``.merlin/api-key`` (0600),
 the install record in ``.merlin/state.json`` (wheel sha + lock hash + commit: a matching venv is reused), and a
@@ -147,11 +148,12 @@ KV_TIER_ENV = L.FN_KV_HOST_TIER
 # Flash-Next rows with a qualified DFlash2 geometry) downloads incoai's DFlash2 drafter and serves with it.
 SPEC_DEFAULT = "mtp"
 DFLASH2_TITLES = {"mtp": "MTP (recommended): bigger pool: 5x131K or 3x262K",
-                  "dflash2": "DFlash2: +5-18 % decode, 1x262K (2x131K) only; downloads the drafter"}
-# Qwen4-35B-A3B: the drafter's two tested 3090 rows, measured on both in the 3.0.2.5 bench. Both carry
+                  "dflash2": "DFlash2: 8 streams +34 %, 1 stream -5 % vs MTP, 1x262K (2x131K) only; downloads the drafter"}
+# Qwen4-35B-A3B: the drafter's two tested 3090 rows, measured on both in the 3.0.3.0 bench
+# (benchmarks/2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md). Both carry
 # serve.default_spec = dflash2: it is the recommended choice there.
 DFLASH2_TITLES_QWEN4 = {"mtp": "MTP: the K=3 head drafter (--spec mtp)",
-                        "dflash2": "DFlash2 (recommended): RadixArk's block-8 drafter (K=7), the default on these rows, measured on both rows (one stream at 4K: +30 % on two RTX 3090, +34 % on four, over MTP); downloads the 0.79 GB drafter"}
+                        "dflash2": "DFlash2 (recommended): RadixArk's block-8 drafter (K=7), the default on these rows, measured on both rows (one stream at 4K: +25.8 % on two RTX 3090, +25.1 % on four, over MTP); downloads the 754 MiB drafter"}
 
 
 class SetupError(Exception):
@@ -167,9 +169,9 @@ def gib(n: int | float | None) -> str:
     if n is None:
         return "size unknown"
     if n < 1 << 20:
-        return f"{n / 1024:.0f} KB"
+        return f"{n / 1024:.0f} KiB"
     if n < 1 << 30:
-        return f"{n / (1 << 20):.0f} MB"
+        return f"{n / (1 << 20):.0f} MiB"
     return f"{n / (1 << 30):.1f} GiB"
 
 
@@ -667,7 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Flash-Next: where the PLE table lives, ram (the default) or disk (experimental: read from the checkpoint's own files, "
                     "which frees the table's host RAM, but first reads are much slower). Asked after the models folder when it is on local NVMe. "
                     "hy4flash: the same for the Engram tables (PLE_STORE for launch.py; never asked, the default is ram)")
-    ap.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only; with --spec dflash2 only on a Qwen 4 row qualified for it, at its qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini and Hy4 Flash (untested): a host-RAM cache for prefix KV blocks the GPU pool "
+    ap.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental; with --spec dflash2 only on a Qwen 4 row qualified for it or on fn-quad-3090, at the qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini and Hy4 Flash (untested): a host-RAM cache for prefix KV blocks the GPU pool "
                     "evicts (restored instead of recomputed; adds no context and does not change the session cap (--swarm does); host RAM; an optional NVMe level can sit under it (--kv-disk-cache); ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = "
                     "host RAM per server (24g, 24gib or 24 = GiB; 0 = off, the default), split over its TP x PP ranks (rounded down to whole GiB per rank)")
     KD.add_flags(ap)  # (KVD-5): this run only, never saved
@@ -676,13 +678,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--swarm", action=argparse.BooleanOptionalAction, default=None,
                     help="the row's tested high-concurrency cap instead of its default (experimental): the Flash-Next 4 x 3090 profiles 24 "
                     "sessions (default 8), the 27B 4 x 3090 (TP4) profiles 32 (default 24). Needs the KV RAM cache at the size that cap was "
-                    "qualified at (the row's own size, e.g. 48g on four cards, 24g on two; 12g on Hy4 Flash): without --kv-ram-cache the cache is set to that size, a smaller one is refused. Asked once, "
+                    "qualified at (the row's own size: 48g on Flash-Next 4 x 3090, 48g on the Qwen4-35B-A3B 2 x 3090 rows and 64g on its quad rows, 12g on Hy4 Flash): without --kv-ram-cache the cache is set to that size, a smaller one is refused. Asked once, "
                     "default no, on rows that have a swarm cap; --no-swarm turns a saved one off. An exported SEQS still wins over every cap")
     ap.add_argument("--swarm=24", dest="swarm", action="store_const", const=24,
                     default=argparse.SUPPRESS, help="Inkling: untested 24-session swarm cap")
     ap.add_argument("--spec", choices=S.SPEC_CHOICES, help="Flash-Next: the drafter, mtp (default; bigger pool: 5 x 131K or "
-                    f"3 x 262K) or dflash2 ({S.dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; downloads {S.DFLASH2_REPO}; Qwen4-35B-A3B on its two "
-                    f"tested RTX 3090 rows: {S.QWEN4_DFLASH2_REPO}, the default there (--spec mtp keeps the MTP head), measured on the reference host; see docs/merlin/qwen4.md)")
+                    f"3 x 262K) or dflash2 ({S.dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; downloads {S.DFLASH2_REPO}; Qwen4-35B-A3B: "
+                    f"{S.QWEN4_DFLASH2_REPO}, the default on every row (--spec mtp keeps the MTP head), measured on the reference host; see docs/merlin/qwen4.md)")
     ap.add_argument("--engram", choices=list(H.ENGRAMS), default=None,
                     help=f"hy4flash: the Engram tables, fp8 (~{H.ENGRAM_FP8_GIB:.0f} GiB pinned in host RAM, the default) or "
                     f"bf16 (~{H.ENGRAM_BF16_GIB:.0f} GiB, ~{H.ram_need_gib(0, 'bf16'):.0f} GiB host RAM available): one pack each")
@@ -737,7 +739,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise SetupError(str(e), 2) from None
     if args.model and not fn_family(args.model) and args.spec == "dflash2":
         raise SetupError(f"--spec dflash2: DFlash2 is only available for the Flash-Next family ({L.FN_FAMILY_NAMES}); "
-                         f"{args.model} uses its MTP head", 2)
+                         f"{args.model} uses {L.own_drafter(args.model)}", 2)
     if args.model and not fn_family(args.model) and is_variant(args.ple):
         raise SetupError(f"--ple int6 applies to the Flash-Next family only, not {args.model}", 2)
     if args.model and args.ple == "bf16" and not qwen4_model(args.model):
@@ -759,12 +761,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                          f"Hy4 Flash only, not {args.model}", 2)
     if args.swarm:
         if args.model and not swarm_family(args.model):
-            raise SetupError(f"--swarm applies to the Flash-Next family, the 27B and Inkling 2 Mini only, not {args.model}", 2)
+            raise SetupError(f"--swarm applies to the Flash-Next family, the 27B, Hy4 Flash and Inkling 2 Mini only, not {args.model}", 2)
         if args.kv_ram_cache_gib == 0:
             raise SetupError("--swarm needs the KV RAM cache (it is sized for the swarm cap when --kv-ram-cache is not given); "
                              "--kv-ram-cache 0 turns it off", 2)
         if args.spec == "dflash2" and not _swarm_dflash2_model(args.model):
-            raise SetupError("--swarm with --spec dflash2: the KV RAM cache --swarm needs is qualified with MTP only", 2)
+            raise SetupError("--swarm with --spec dflash2: qualified only on the Qwen4-35B-A3B rows and Flash-Next's fn-quad-3090; "
+                             f"{args.model} serves --swarm with MTP (elsewhere the KV RAM cache --swarm needs is qualified with MTP only)", 2)
     return args
 
 
@@ -1801,7 +1804,53 @@ def migrate_pack(model: str, folder: Path, ple: str | None = None, *, yes: bool 
             say(f"FAIL lock: another ./setup.sh or merlin pull is downloading into or migrating {folder}; wait for it to "
                 "finish, then run again. Nothing changed.")
             return 1
+        if mine is not True:  # None: the lock file can't be created; never migrate without it (astra 3.0.3.0 audit #2)
+            say(f"FAIL lock: the migration lock {folder}/.cache/huggingface/download/.merlin-download.lock cannot be created "
+                "(a read-only or full folder?); the migration runs only while it holds that lock. Make the folder writable "
+                "and run again. Nothing changed.")
+            return 1
         return _migrate_pack(model, folder, ple, yes, False, fetch, repo, say, ask, sizes, free, env, runner)
+
+
+def _staging_problem(folder: Path, tmp: Path, prev: Path, model: str, ple: str | None, plan: "MigrationPlan") -> str | None:
+    """Why the staging folder (MIGRATE_TMP) or the previous folder can't be used, or None: neither may be a symlink, and an
+    existing MIGRATE_TMP is ours only when it is empty or holds this migration's journal (same model, pack, earlier release
+    and pinned revision), so a rerun resumes and nothing foreign is written into or removed."""
+    for d in (tmp, prev):
+        if d.is_symlink():
+            return f"{d} is a symbolic link; remove the link (or migrate a fresh folder) and run again"
+        if d.exists() and not d.is_dir():
+            return f"{d} exists and is not a folder; move it away and run again"
+    if not tmp.is_dir():
+        return None
+    st = _migrate_state(folder)
+    want = {"model": model, "ple": ple if pack_variant(model, ple) else None, "previous": plan.previous, "revision": plan.revision}
+    if st is None:
+        if any(tmp.iterdir()):
+            return f"{tmp} exists and holds files this tool's migration journal does not account for; move it away and run again"
+        return None
+    if any(st.get(k) != v for k, v in want.items()):
+        return (f"{tmp} holds another migration's journal ({st.get('model')} {st.get('previous')} -> "
+                f"{str(st.get('revision'))[:7]}, this one pins {plan.revision[:7]}); move it away and run again")
+    return None
+
+
+def _clean_staging(tmp: Path, names: Iterable[str]) -> bool:
+    """Remove only what the migration wrote in MIGRATE_TMP: its fetched files (normally already swapped out), its journal and
+    hf download's own .cache metadata, then the folders left empty. True when anything else is left (it stays)."""
+    for n in names:
+        with contextlib.suppress(OSError):
+            (tmp / n).unlink()
+    with contextlib.suppress(OSError):
+        (tmp / MIGRATE_STATE).unlink()
+    hfc = tmp / ".cache" / "huggingface"
+    if hfc.is_dir() and not hfc.is_symlink() and not (tmp / ".cache").is_symlink():
+        shutil.rmtree(hfc, ignore_errors=True)
+    dirs = sorted((p for p in tmp.rglob("*") if p.is_dir() and not p.is_symlink()), key=lambda p: len(p.parts), reverse=True)
+    for d in [*dirs, tmp]:
+        with contextlib.suppress(OSError):
+            d.rmdir()  # empty folders only
+    return tmp.exists()
 
 
 def _symlinked_pack_files(folder: Path, names: Iterable[str]) -> list[str]:
@@ -1860,6 +1909,10 @@ def _migrate_pack(model: str, folder: Path, ple: str | None, yes: bool, dry_run:
             f"{', ...' if len(links) > 5 else ''}); moving them would leave links that point nowhere. Replace each link with "
             "the file it points to (or download into a fresh folder with --models-dir), then run again. Nothing changed.")
         return 1
+    staging = _staging_problem(folder, tmp, prev, model, ple, plan)
+    if staging:
+        say(f"FAIL staging: {staging}. Nothing changed.")
+        return 1
     if dry_run:
         say("Dry run: nothing fetched or moved.")
         return 0
@@ -1871,7 +1924,8 @@ def _migrate_pack(model: str, folder: Path, ple: str | None, yes: bool, dry_run:
         if reply not in ("y", "yes"):
             say("pull: stopped; nothing changed.")
             return 1
-    tmp.mkdir(parents=True, exist_ok=True)
+    if not tmp.is_dir():
+        tmp.mkdir()  # exclusive: an existing one was accepted above only with this migration's own journal (or empty)
     write_json(tmp / MIGRATE_STATE, {"model": model, "ple": ple if pack_variant(model, ple) else None,
                                       "previous": plan.previous, "revision": plan.revision})
     get = fetch or _hf_fetch(model, plan.revision, ple, repo, env, runner or sh)
@@ -1912,7 +1966,9 @@ def _migrate_pack(model: str, folder: Path, ple: str | None, yes: bool, dry_run:
         _keep_aside(folder / name, prev / name)
     if "config.json" in plan.fetch:
         swap("config.json")
-    shutil.rmtree(tmp, ignore_errors=True)
+    left = _clean_staging(tmp, plan.fetch)
+    if left:
+        say(f"NOTE {tmp} keeps content this migration did not write; it was left in place")
     # the swapped-in files were hashed in tmp moments ago (a rename keeps their bytes): only the kept ones are hashed here
     ok, bad = verify_checkpoint(folder, lst, say=say, model=model, rehash=True, trusted=swapped)
     if not ok:
@@ -2099,6 +2155,19 @@ def checkpoint_item(model: str, ckpt_dir: Path, repo: Path, table: dict[str, Any
     sums, _ = parse_checksums(list_path)
     missing = [n for n in sums if not (ckpt_dir / n).is_file()] if ckpt_dir.is_dir() else list(sums)
     rev = pinned_revision(model, repo, table, ple)
+    if ckpt_dir.is_dir() and previous_release_pack(model, ckpt_dir, ple, repo):
+        # An earlier release's pack under this release's file names: every name is present, but
+        # the changed files are fetched in place, so the plan, the disk check and the one confirmation carry their bytes
+        try:
+            mp = migration_plan(model, ckpt_dir, ple, repo, sizes=None if online else {})
+        except SetupError:
+            mp = None
+        if mp is not None and mp.fetch:
+            est = "" if mp.sizes_known else " (estimated: the Hugging Face API was not reachable)"
+            note = (f"upgrade of the {mp.previous} pack in place: {len(mp.fetch)} changed files{est}; the replaced files move to "
+                    f"{previous_dir_name(mp.previous)}/, nothing is deleted")
+            cmd = f"hf download {ck['repo']} --revision {mp.revision} -> {ckpt_dir}"
+            return Download(what, cmd, mp.pending_bytes, "models", note), True, rev, mp.pending_bytes
     if not missing:
         return Download(what, str(ckpt_dir), 0, "models", "present; verified before serving"), False, rev, 0
     if pending_publication(model, repo, table, ple):
@@ -3041,9 +3110,14 @@ def _ask_ple_store(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Name
         return a
     t = PLE_TABLES[a.ple_table or PLE_DEFAULT]
     ui.section("PLE table", "(Enter = RAM)")
-    ui.para(f"RAM holds the table in host memory (~{t.gib:.1f} GiB). NVMe (experimental) reads its rows from the model files and frees "
-            "that memory, for about 2 % slower decode once the table is cached; text it has not read yet is slower (decode 9-11 %, "
-            "and a cold 262K prompt takes 7-53 % longer to its first token).", "  ")
+    if a.model in L.QWEN4_CHECKPOINTS:  # Qwen4-35B-A3B's own table (19.07 GiB FP8, 38.14 BF16), not Flash-Next's 47.68
+        gib = 19.07 if t.key == "fp8" else t.gib
+        ui.para(f"RAM holds the table in host memory (~{gib:.1f} GiB). NVMe (experimental) reads its rows from the model files and "
+                "frees that memory; its decode cost was not measured on Qwen4-35B-A3B.", "  ")
+    else:
+        ui.para(f"RAM holds the table in host memory (~{t.gib:.1f} GiB). NVMe (experimental) reads its rows from the model files and frees "
+                "that memory, for about 2 % slower decode once the table is cached; text it has not read yet is slower (decode 9-11 %, "
+                "and a cold 262K prompt takes 7-53 % longer to its first token).", "  ")
     if _nvme_only_fits(a, inv, args, repo):
         ui.para("These flags would not fit with the table in RAM, and would fit with it on NVMe.", "  ")
     answer = ui.ask("PLE table: RAM or NVMe? (ram/nvme)", "ram", ["ram", "nvme"])
@@ -3105,6 +3179,15 @@ def _say_qwen4_context(a: Answers, plans: list[S.Plan], ui: Asker) -> None:
             pool = L.C.resolved_pool(plan, L._flag_values(plan.args + plan.extra))
         except ValueError:
             pool = None
+    fits: dict[int, int] = {}  # the registry's engine fits (fit_131k / fit_262k / fit_1m) of the drafter this row serves
+    if plan is not None:
+        prof = plan.profile or {}
+        d2 = ((prof.get("serve") or {}).get("qwen4_dflash2") or {}) if plan.caller_env.get("SPEC") == "dflash2" else {}
+        cap = prof.get("capacity") or {}
+        for key, length in (("fit_131k", 131072), ("fit_262k", 262144), ("fit_1m", 1048576)):
+            v = d2.get(key) if d2.get(key) is not None else cap.get(key)
+            if isinstance(v, int):
+                fits[length] = v
     for size in QWEN4_CONTEXT_SIZES:
         if size == served:
             continue
@@ -3113,7 +3196,8 @@ def _say_qwen4_context(a: Answers, plans: list[S.Plan], ui: Asker) -> None:
         elif size > pool:
             fit = f"does not fit this row's pool (~{pool:,} tokens)"
         else:
-            n = pool // size
+            n = fits.get(size)
+            n = pool // size if n is None else n  # the row's engine fit (registry fit_*), else the pool alone
             fit = f"fits this row's pool (~{pool:,} tokens, {n} full-context session{'s' if n != 1 else ''})"
         ui.say(f"  {size}: no YaRN, {fit}")
     ui.say(f"  Nothing above {QWEN4_NATIVE_CONTEXT:,} is offered: no YaRN recipe has run on Qwen4-35B-A3B.")
@@ -3191,7 +3275,10 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
             rows.append(("KV RAM cache", f"{a.kv_ram_cache_gib}g per server ({label})", "--kv-ram-cache 0 to turn it off"))
         return rows + swarm_rows
     spec = "DFlash2" if a.spec == "dflash2" else "MTP"
-    if a.spec == "dflash2":
+    if qwen4_model(a.model):  # Qwen4's MTP pool is the smaller one (card section 6): no pool hint, only the drafter
+        spec_hint = ("--spec mtp for the MTP head (K=3, no drafter download)" if a.spec == "dflash2"
+                     else "--spec dflash2 for faster decode (the default)" if dflash2_qualified(a, inv, repo) else "")
+    elif a.spec == "dflash2":
         spec_hint = "--spec mtp for the bigger pool (5x131K)"
     else:
         spec_hint = "--spec dflash2 for faster decode (1x262K)" if dflash2_qualified(a, inv, repo) else ""
@@ -3273,7 +3360,8 @@ def _ask_model(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespac
     if a.model == H.MODEL:  # its row, checks and questions are hy4_main's
         return a
     if _choose(a.model, inv) is None:
-        ui.note("NOTE", f"no {a.model} layout fits this hardware (merlin doctor --model {FAMILY[a.model]} explains)")
+        ui.note("NOTE", f"no {a.model} layout fits this hardware ("
+                + (f"merlin list {a.model} shows its rows)" if qwen4_model(a.model) else f"merlin doctor --model {FAMILY[a.model]} explains)"))
     return a
 
 
@@ -3551,13 +3639,17 @@ def swarm_problems(a: Answers, plans: list[S.Plan], sizes: list[int], args: argp
     cache is refused), or a --kv-ram-cache under the size the cap was qualified with (never raised)."""
     if not a.swarm:
         return []
+    profs = [p.vllm.profile for p in plans if p.vllm is not None]
     if cache_explicitly_off(args):
         src = "--swarm" if getattr(args, "swarm", None) else "your saved answer"
+        # the size the row's cap was qualified at (min_gib_per_rank x ranks: 48g / 64g on the Qwen4 2 x / quad 3090 rows,
+        # 48g on Flash-Next, 12g on Hy4 Flash), not one generic figure
+        gate = L.swarm_gate(profs[0]) if profs else None
+        size = f"{int(gate['min_gib_per_rank']) * sizes[0]}g" if gate and sizes else "the row's qualified size"
         return [Problem("FAIL", "swarm", f"--kv-ram-cache 0 turns the KV RAM cache off, but swarm mode is on ({src}) and its session cap "
-                        "needs the cache (tested with 48g); nothing is changed for you",
+                        f"needs the cache (qualified at {size}); nothing is changed for you",
                         "--no-swarm to keep the cache off at the default session cap, or leave out --kv-ram-cache 0 "
-                        "(the cache is then sized for the swarm cap) or give --kv-ram-cache 48g or more")]
-    profs = [p.vllm.profile for p in plans if p.vllm is not None]
+                        f"(the cache is then sized for the swarm cap) or give --kv-ram-cache {size} or more")]
     for pr in profs:
         if not L.swarm_gate(pr):
             return [Problem("FAIL", "swarm", L.swarm_not_qualified(pr["id"]), "--no-swarm (the default session cap), or a layout whose row has a swarm cap")]
@@ -4213,7 +4305,7 @@ def pull_main(args: argparse.Namespace, a: Answers, repo: Path, table: dict[str,
     if not a.model:
         raise SetupError("merlin pull needs a model name", 2)
     # Merlin pull has no hardware to read, and every Qwen4-35B-A3B
-    # row serves DFlash2 by default (merlin serve refuses them without the drafter): it fetches the 0.79 GB drafter beside the
+    # row serves DFlash2 by default (merlin serve refuses them without the drafter): it fetches the 754 MiB drafter beside the
     # checkpoint unless --spec mtp says the MTP head is wanted (a saved answer of an earlier release does not say so).
     if qwen4_model(a.model) and args.spec is None and dflash2_default_row_ids(a.model):
         a.spec = "dflash2"
@@ -4281,8 +4373,8 @@ def print_endpoint(a: Answers, ui: Asker, key_path: Path) -> None:
         ui.say(line)
     ui.gap()
     if n > 1:
-        ui.para(f"--instances {n}: the servers start in the background (own process groups), logs merlin-<profile>-<port>.log in the "
-                "current directory; stop them by PID.")
+        ui.para(f"--instances {n}: the servers run in the foreground (own process groups), logs merlin-<profile>-<port>.log in the "
+                "current directory; Ctrl+C stops all instances.")
     else:
         ui.say("Ctrl+C stops the server; ./setup.sh starts it again without questions.")
     ui.say("")

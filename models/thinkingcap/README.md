@@ -16,7 +16,7 @@ Thinking on at medium, 4× RTX 3090 (220 W, PCIe Gen4). TP4 is the Merlin 3.0.2.
 | Cold prefill, 10K / 100K / 262K prompt | 3,900 / 3,025 / 2,118 tok/s | 2,332 / 1,679 / 1,116 tok/s |
 | 8 agents × 16K, thinking on / off | 997 / 875 tok/s | 731 / 663 tok/s |
 | GSM8K-200, thinking on at medium / off | 197 / 194 | - / 195 |
-| KV pool | 2,012,105 tokens | 826,689 tokens |
+| KV pool | 2,012,105 tokens | 817,926 tokens (826,689 on 3.0.2.x) |
 
 Earlier cards: [2026-11-05](benchmarks/2026-11-05/BENCH-CARD.md) (3.0.2), [2026-11-02](benchmarks/2026-11-02/BENCH-CARD.md) (3.0.1), [2026-10-12](benchmarks/2026-10-12/ThinkingCap-BENCH-CARD.md) (historical vLLM 0.30). Profile detail: [ThinkingCap checkpoint profile](../qwen38-27b/docs/reference.md#thinkingcap-checkpoint-profile).
 
@@ -51,7 +51,7 @@ MAX_PIXELS=8388608 MODEL=$PWD/ckpt-thinkingcap models/thinkingcap/serve-tp4.sh  
 
 ## Known limitations
 
-- The historical 0.30 ThinkingCap token saving was measured on arithmetic word problems only; no token-savings result is claimed on 0.33 beyond the 3.0.2 card.
+- The historical 0.30 ThinkingCap token saving was measured on arithmetic word problems only; no token-savings result is claimed on 0.35 beyond the 3.0.2 card.
 - Everything in the [Qwen3.8-27B known limitations](../qwen38-27b/README.md#known-limitations) applies.
 
 ## Credits

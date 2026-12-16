@@ -67,7 +67,7 @@ The FlashInfer 0.7.6.post1 tile tooling is integrated. From the repository root,
 release wheel (about 1.5 minutes; the installer checks it against `release/merlin-wheel.sha256`):
 
 ```bash
-curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.0/vllm-0.35.0+merlin3.0.3.0.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
+curl -fLO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.0/vllm-0.35.0+merlin3.0.3.0.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
 MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.0.89ebf9e7a9-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
 ```
 
@@ -142,4 +142,4 @@ The proof checker requires one complete planner selection line per device in the
 current boot. This proves tile selection; it is not a numerical correctness test
 or proof that a kernel completed. Capture the log after a successful request.
 
-A fresh install from the 3.0.0 release wheel (vLLM 0.32.0) was verified on the reference host and on a second host with 4× RTX 4090 (2026-10-20); on vLLM 0.33.0, fresh installs from the 3.0.2.1 and 3.0.2.2 release wheels passed (2026-11-12 and 2026-11-21), the 3.0.2.3 wheel installed and verified on a CPU-only host (2026-11-28, no GPU, no model boot), the 3.0.2.5 wheel installed, verified and served on 2 x RTX 3090 (2026-12-06), and the 3.0.2 wheel was not fresh-installed; the container image is not yet qualified.
+A fresh install from the 3.0.0 release wheel (vLLM 0.32.0) was verified on the reference host and on a second host with 4× RTX 4090 (2026-10-20); on vLLM 0.33.0, fresh installs from the 3.0.2.1 and 3.0.2.2 release wheels passed (2026-11-12 and 2026-11-21), the 3.0.2.3 wheel installed and verified on a CPU-only host (2026-11-28, no GPU, no model boot), the 3.0.2.5 wheel installed, verified and served on 2 x RTX 3090 (2026-12-07), and the 3.0.2 wheel was not fresh-installed; the container image is not yet qualified.

@@ -56,7 +56,7 @@ The host needs about 96 GB RAM (the checkpoint carries a host-resident n-gram em
 
 | Option | Effect |
 |---|---|
-| `--spec dflash2` | DFlash2 instead of MTP on the three qualified 4 × 3090 P2P rows (run `./setup.sh --model flash-next --spec dflash2` first; it prints the resolved pool). Decode speed is not re-measured on 3.0.2.3; the +5-18 % recorded earlier was against the MTP row before the four-card draft head |
+| `--spec dflash2` | DFlash2 instead of MTP on the three qualified 4 × 3090 P2P rows (run `./setup.sh --model flash-next --spec dflash2` first; it prints the resolved pool). The +5-18 % recorded earlier was against the MTP row before the four-card draft head; on 3.0.3.0 (`fn-quad-3090`, without `--swarm`) it reads -4.5 % at one stream and +33.8 % at eight streams at 4K against MTP ([CHANGELOG](../../docs/CHANGELOG.md#3030-new)) |
 | `--profile fn-quad-3090-seats16` | opt-in 16-seat row on the 4 × 3090 quad, named only, same pool (886,980 tokens as printed); FNS16 (2026-11-30) measured +35.2 % throughput at 16 streams, tokcmp MATCH. The 8-seat `fn-quad-3090` stays the default |
 | Restore points (`fn-quad-3090` row) | a restore point every 16,384 tokens, set by the row (`--prefix-cache-retention-interval 16384`, not a flag). Measured on 4 × 3090: an edited turn at about 125K tokens answers in 2.09 s instead of 18.67 s, append turns unchanged, pool loss 0.00 %. Host-cache eviction has no retention interval |
 | `--kv-ram-cache 64g` | experimental host-RAM tier for evicted prefix KV; with MTP the smallest size on 4 × 3090 is `8g`; with `--spec dflash2` it is accepted on the qualified quad row `fn-quad-3090` (with or without `--swarm`) at `48g` or more |
@@ -67,7 +67,7 @@ The host needs about 96 GB RAM (the checkpoint carries a host-resident n-gram em
 | `CHAT_TEMPLATE=<path>` | serve another template; empty serves the checkpoint's own |
 | `VLLM_RECOVERSSM_PP_SPLIT_RECV=1`, `VLLM_MERLIN_PP_DECODE_BALANCE=1` | optional engine switches, off by default |
 
-Supported rows, sizing and limits: [3.0.1 options](docs/reference.md#merlin-301-options), [3.0.2 options](docs/reference.md#merlin-302-options), [Context size](docs/reference.md#context-size-302), [How to serve](../../docs/how-to-serve.md#the-ple-table-on-nvme-experimental). The container and Proxmox LXC recipes ([container](../../container/README.md), [LXC](docs/reference.md#proxmox-lxc)) are not re-qualified on the 0.33 tree.
+Supported rows, sizing and limits: [3.0.1 options](docs/reference.md#merlin-301-options), [3.0.2 options](docs/reference.md#merlin-302-options), [Context size](docs/reference.md#context-size-302), [How to serve](../../docs/how-to-serve.md#the-ple-table-on-nvme-experimental). The container and Proxmox LXC recipes ([container](../../container/README.md), [LXC](docs/reference.md#proxmox-lxc)) are not re-qualified on the 0.35 tree.
 
 ## Talk to it
 
