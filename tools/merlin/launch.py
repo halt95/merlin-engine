@@ -1712,6 +1712,19 @@ def _swarm_prepare(p: dict, env: dict[str, str]) -> str | None:
     return None
 
 
+def swarm_launch_status(p: dict, spec: str | None = None) -> tuple[str, str]:
+    """(status, evidence) of a ``--swarm`` launch of this row with drafter ``spec`` (None = the row's default): the same
+    drafter-aware status ``cap_report`` uses (a Qwen4-35B-A3B launch drafting with DFlash2 reads its DFlash2 swarm block,
+    ``swarm_dflash2_tested``; any other the swarm tier, ``swarm_tested``). ``status`` is "tested" or "untested";
+    ``evidence`` is the first sentence of that block's basis ("" when it has none)."""
+    df2 = p.get("checkpoint") in QWEN4_CHECKPOINTS and (spec or _swarm_spec(p, {})).strip() == "dflash2"
+    block = (swarm_dflash2_gate(p) if df2 else swarm_gate(p)) or {}
+    tested = swarm_dflash2_tested(p) if df2 else swarm_tested(p)
+    basis = str(block.get("basis") or "").strip()
+    first = re.split(r"(?<=[a-z0-9)])\. ", basis, maxsplit=1)[0].rstrip(".") if basis else ""
+    return (R.LABEL_TESTED if tested else "untested"), first
+
+
 def cap_report(p: dict, swarm: bool, seqs: str, gib: int, spec: str | None = None) -> tuple[str, list[str]]:
     """The session cap that applies on this row and the notes saying which and why (default / swarm / SEQS).
     ``seqs`` is the exported SEQS ("" when unset), ``gib`` the KV RAM cache in GiB per rank (0 = off), ``spec`` the
@@ -1805,7 +1818,7 @@ def _swarm_capture(p: dict, capture: list[int], notes: list[str]) -> list[int]:
 
 def _q4_dflash2_seats(p: dict, q4dfl: dict | None, spec_method: str) -> dict:
     """the profile the session cap is read from: under SPEC=dflash2 a Qwen4-35B-A3B
-    row whose DFlash2 geometry names its own ``max_num_seqs`` (the 2 x 3090 row: 10, the 10-agent coding cell) serves that
+    row whose DFlash2 geometry names its own ``max_num_seqs`` (the 2 x 3090 and quad rows: 24) serves that
     many sequences by default; the MTP lane, --swarm (its own cap) and an exported SEQS are unchanged. The capture list
     follows SEQS (SEQS x (K + 1)) and the step budget 1024 + SEQS x (K + 1), as for any SEQS off the row's 8."""
     seats = (q4dfl or {}).get("max_num_seqs") if spec_method == "dflash2" else None
@@ -1818,8 +1831,8 @@ def _q4_dflash2_chunk(q4dfl: dict | None, spec_method: str, environ_in: dict[str
     """the default prefill chunk (CHUNK): under SPEC=dflash2 a Qwen4-35B-A3B row whose
     DFlash2 geometry names its own ``chunk`` (the 2 x 3090 row: 4096, measured on that row; the quad row: 4096) prefills in that many tokens a step; the MTP lane
     keeps the row's 1024, --swarm (its own pin, not measured at this chunk) and an exported CHUNK are unchanged. The step
-    budget follows CHUNK (CHUNK + SEQS x (K + 1) with the prefill runs, 4096 + 10 x 8 = 4176 on the 2 x 3090 row, 4096 + 8 x 8 = 4160 on the quad), and the capture list
-    (SEQS x (K + 1) = 80) stays far below it."""
+    budget follows CHUNK (CHUNK + SEQS x (K + 1) with the prefill runs, 4096 + 24 x 8 = 4288 on the 24-seat 3090 rows), and the capture list
+    (SEQS x (K + 1) = 192) stays below it."""
     chunk = (q4dfl or {}).get("chunk") if spec_method == "dflash2" and not swarm_requested(environ_in) else None
     return int(chunk) if chunk else None
 

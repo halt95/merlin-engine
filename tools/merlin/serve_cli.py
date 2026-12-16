@@ -111,6 +111,32 @@ class Plan:
     skipped: list[int] = field(default_factory=list)  # cards of another class
     notes: list[str] = field(default_factory=list)
     vllm: L.Plan | None = None  # the resolved launcher plan (pure build), for dry-run display
+    swarm_status: str | None = None  # --swarm only: "tested" / "untested" for this row and drafter (L.swarm_launch_status)
+
+
+def plan_label(plan: Plan) -> str:
+    """The status in the plan's head line: the row's, plus the --swarm launch's when that differs (drafter-aware, the
+    same status the concurrency WARN gives), e.g. "tested; --swarm untested" or "untested; --swarm tested"."""
+    if plan.swarm_status and plan.swarm_status != plan.status:
+        return f"{plan.status}; --swarm {plan.swarm_status}"
+    return plan.status
+
+
+def _swarm_status_notes(plans: list[Plan], spec: str | None) -> None:
+    """Set each --swarm plan's swarm status (drafter-aware) and, where the row is untested but its --swarm launch is
+    tested, say so beside the row's label WARN with the swarm block's evidence."""
+    for p in plans:
+        if p.vllm is None or not L.swarm_gate(p.vllm.profile):
+            continue
+        st, ev = L.swarm_launch_status(p.vllm.profile, spec or (p.vllm.caller_env.get("SPEC") or "").strip() or None)
+        p.swarm_status = st
+        if st == R.LABEL_TESTED and p.status != R.LABEL_TESTED:
+            text = f"--swarm on {p.profile_id}: tested" + (f". Evidence: {ev}" if ev else "")
+            at = next((i for i, w in enumerate(p.warnings) if w.startswith("label: ")), None)
+            if at is None:
+                p.notes.append(text)
+            else:
+                p.warnings[at] += f"; {text}"
 
 
 def _profiles_for(name: str, reg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1347,8 +1373,17 @@ KV_TIER_UNTESTED = {"27b": "KV RAM cache on the 27B: experimental (RecoverSSM pa
                               "its hardware qualification has not run yet)",
                     "inkling2-mini": "Inkling KV RAM cache and swarm: untested; restore qualification pending"}
 # Above this --kv-ram-cache total (GiB per server) the plan adds an untested note. 48 GiB is the largest size with a
-# recorded run; raise it only when a larger size has been run.
+# recorded run on a row without a swarm cap; a row with one was tested at its swarm size (min_gib_per_rank x ranks,
+# e.g. 64g on the Qwen4 quad rows): kv_ram_cache_tested_gib.
 KV_RAM_CACHE_TESTED_GIB = 48
+
+
+def kv_ram_cache_tested_gib(prof: dict[str, Any] | None, ranks: int) -> int:
+    """The largest --kv-ram-cache total (GiB per server) a run has covered on this row: its swarm size (the swarm
+    block's GiB per rank x ``ranks``) when the row has a swarm cap, never below KV_RAM_CACHE_TESTED_GIB."""
+    gate = L.swarm_gate(prof) if prof else None
+    row = int(gate["min_gib_per_rank"]) * int(ranks) if gate and ranks else 0
+    return max(KV_RAM_CACHE_TESTED_GIB, row)
 _KV_RAM_CACHE = re.compile(r"(\d+)(?:g|gib)?", re.IGNORECASE)
 
 
@@ -1384,11 +1419,12 @@ def kv_ram_cache_per_rank(total: int, ranks: list[int], minimum: int | None = No
     return per_rank  # kv_ram_cache_text reports the size actually used
 
 
-def kv_ram_cache_untested(total: int | None) -> str | None:
-    """The NOTE for a --kv-ram-cache total above the tested size; None at or below it."""
-    if not total or total <= KV_RAM_CACHE_TESTED_GIB:
+def kv_ram_cache_untested(total: int | None, tested: int = KV_RAM_CACHE_TESTED_GIB) -> str | None:
+    """The NOTE for a --kv-ram-cache total above the tested size (``tested``, kv_ram_cache_tested_gib of the row); None
+    at or below it."""
+    if not total or total <= tested:
         return None
-    return f"--kv-ram-cache {total}g: sizes above {KV_RAM_CACHE_TESTED_GIB}g are untested ⚫ (no run has covered them)"
+    return f"--kv-ram-cache {total}g: sizes above {tested}g are untested ⚫ (no run has covered them)"
 
 
 def kv_ram_cache_text(total: int, per_rank: int, ranks: int, servers: int = 1) -> str:
@@ -1719,7 +1755,9 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
     plans[0].notes.append(kv_ram_cache_text(total, per, ranks[0], len(plans)))
     if swarm_note:
         plans[0].notes.append(swarm_note)
-    big = kv_ram_cache_untested(total)
+    if swarm:
+        _swarm_status_notes(plans, spec_req)
+    big = kv_ram_cache_untested(total, kv_ram_cache_tested_gib(plans[0].vllm.profile if plans[0].vllm else None, ranks[0]))
     if big:
         plans[0].notes.append(big)
     return plans
@@ -2057,7 +2095,7 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
     if args.dry_run:
         for i, plan in enumerate(plans):
             cards = ",".join(map(str, plan.cards))
-            label = f"{plan.checkpoint} -> {plan.profile_id} [{plan.status}] on GPUs {cards} -> {plan.launcher}"
+            label = f"{plan.checkpoint} -> {plan.profile_id} [{plan_label(plan)}] on GPUs {cards} -> {plan.launcher}"
             if len(plans) > 1:
                 label = f"instance {i}: " + label + f" port {plan.env.get('PORT')}"
             _print_plan(plan, out, label)
@@ -2073,7 +2111,7 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
     sys.stdout.flush()
     if len(plans) == 1:
         plan = plans[0]
-        print(f"merlin: {plan.checkpoint} -> {plan.profile_id} [{plan.status}] on GPUs {','.join(map(str, plan.cards))} -> {plan.launcher}", file=sys.stderr)
+        print(f"merlin: {plan.checkpoint} -> {plan.profile_id} [{plan_label(plan)}] on GPUs {','.join(map(str, plan.cards))} -> {plan.launcher}", file=sys.stderr)
         for n in plan.notes:
             print(f"merlin: NOTE {n}", file=sys.stderr)
         for w in plan.warnings:
@@ -2228,7 +2266,7 @@ def launch_instances(plans: list[Plan], log_dir: Path, wait_ready: float = 0.0) 
                                             pass_fds=pass_fds)
                     spawned.append((i, plan, port, proc, log))
                 check_interrupted()
-                print(f"merlin: instance {i}: {plan.profile_id} [{plan.status}] GPUs {','.join(map(str, plan.cards))} -> {schemes[i]}://{_url_host(hosts[i])}:{port} pid {proc.pid} (own process group) log {log}", file=sys.stderr)
+                print(f"merlin: instance {i}: {plan.profile_id} [{plan_label(plan)}] GPUs {','.join(map(str, plan.cards))} -> {schemes[i]}://{_url_host(hosts[i])}:{port} pid {proc.pid} (own process group) log {log}", file=sys.stderr)
                 for n in plan.notes:
                     print(f"merlin: NOTE {n}", file=sys.stderr)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -2463,7 +2501,7 @@ def doctor_report(rest: list[str], out: Any) -> int:
                 plan = _plan_from_report(name, ckpt, reg, rep, inv, [], REPO, env, check_live_ram=False)
                 cards = ",".join(map(str, plan.cards))
                 plan.env["GPUS"] = cards
-                _print_plan(plan, buf, f"{plan.checkpoint} -> {plan.profile_id} [{plan.status}] on GPUs {cards} -> {plan.launcher}")
+                _print_plan(plan, buf, f"{plan.checkpoint} -> {plan.profile_id} [{plan_label(plan)}] on GPUs {cards} -> {plan.launcher}")
                 rc = 0
         except CliError as e:
             print(f"merlin: {e}", file=err)
@@ -2519,7 +2557,9 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
         if len(argv) < 2 or argv[1] not in CHECKPOINTS:
             print(f"merlin: pull needs a checkpoint name ({', '.join(CHECKPOINTS)}) [--models-dir DIR]", file=sys.stderr)
             return 2
-        return setup_cli.main(["--pull-only", "--yes", "--model", argv[1], *argv[2:]], out=out)
+        # downloads are confirmed (--yes), but an in-place pack migration still needs the user's own --yes or an answer
+        ask = [] if {"--yes", "-y"} & set(argv[2:]) else ["--migrate-ask"]
+        return setup_cli.main(["--pull-only", "--yes", *ask, "--model", argv[1], *argv[2:]], out=out)
     extra: list[str] = []
     if "--" in argv:
         i = argv.index("--")
@@ -2550,7 +2590,7 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
                    "auto-YaRN past native, checked against the resolved KV pool; explicit --hf-overrides wins")
     s.add_argument("--swarm", action="store_true", help="the row's tested high-concurrency cap instead of its default (experimental): "
                    "the Flash-Next 4 x 3090 profiles 24 sessions (default 8), the 27B 4 x 3090 (TP4) profiles 32 (default 24). Needs the KV RAM cache "
-                   "at the size that cap was qualified at (the row's own size, e.g. 48g on four cards, 24g on two; 12g on Hy4 Flash): without --kv-ram-cache the cache is set to that size, a smaller "
+                   "at the size that cap was qualified at (the row's own size, e.g. 48g on the Flash-Next quad, 64g on the Qwen4 quad, 48g on the Qwen4 2 x 3090, 12g on Hy4 Flash): without --kv-ram-cache the cache is set to that size, a smaller "
                    "--kv-ram-cache is refused. Refused on rows with no swarm cap (the error names the rows that have one). An exported SEQS still "
                    "wins over every cap; the plan and the boot log say which cap applies (default, --swarm or SEQS)")
     # Exact alias preserves the positional-argument behavior of bare --swarm.

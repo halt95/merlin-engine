@@ -16,9 +16,12 @@
 
 <br>
 
-Merlin is a [vLLM](https://github.com/vllm-project/vllm) fork tuned for NVIDIA Ampere and Ada GPUs. It serves eleven open
-models at long context (262K, up to 1M) on one to four RTX 3090s, behind one OpenAI-compatible API with vision, reasoning
-and tool calling. One install, one command, pre-tuned profiles for the GPUs it finds.
+Merlin is a serving engine for open models on NVIDIA Ampere and Ada GPUs, at native context windows with large KV pools.
+Qwen4-35B-A3B, Flash-Next, Qwen3.8-27B, Nemotron 3.5 Super VL, Ornith 1.5, Hy4 Flash and Inkling 2 Mini run behind one
+OpenAI-compatible API, with vision, reasoning and tool calling. It is built on [vLLM](https://github.com/vllm-project/vllm),
+with Merlin's own stack on top: its quantisation recipes and checkpoints, MTP and DFlash2 speculative decoding, KV caches in
+host RAM, a launcher with measured per-GPU profiles, and the kernels and fixes behind them. Install: `./setup.sh`, then
+`merlin serve`.
 
 **New in [3.0.3.0](docs/CHANGELOG.md#merlin-3030)** (2026-12-15, vLLM 0.35.0):
 
@@ -45,7 +48,7 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 | Model | Size | GPUs | `--model` | Page |
 |---|---|---|---|---|
 | [Qwen4-35B-A3B](https://huggingface.co/halt95/Qwen4-35B-A3B-W4A16-Merlin) | 35B-A3B MoE | 2 / 4 | `qwen4-35b-a3b` | [page](docs/merlin/qwen4.md) |
-| Qwen4-35B-A3B-abliterated | 35B-A3B MoE | 2 / 4 | `qwen4-35b-a3b-abliterated` | [page](models/qwen4-35b-a3b-abliterated/README.md) |
+| [Qwen4-35B-A3B-abliterated](https://huggingface.co/halt95/Qwen4-35B-A3B-abliterated-W4A16-Merlin) | 35B-A3B MoE | 2 / 4 | `qwen4-35b-a3b-abliterated` | [page](models/qwen4-35b-a3b-abliterated/README.md) |
 | [Flash-Next](https://huggingface.co/halt95/Qwen3.8-Flash-Next-W4A16-Merlin) | 125B MoE | 4 | `flash-next` | [page](models/flash-next/README.md) |
 | [Swift1.5](https://huggingface.co/halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin) | 125B MoE | 4 | `swift1.5` | [page](models/swift1.5/README.md) |
 | [Swift1.5-Huihui](https://huggingface.co/halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin) | 125B MoE | 4 | `swift1.5-huihui` | [page](models/swift1.5-huihui/README.md) |
@@ -58,25 +61,15 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 
 <sub>GPUs: RTX 3090 count. Other cards: see [Hardware](#hardware).</sub>
 
-**Qwen4-35B-A3B** (Merlin 3.0.3.0, DFlash2, 24 concurrent requests by default on the tested 2x and quad P2P rows)
-- 4× RTX 3090: 284 tok/s one stream, 1,192 tok/s 8 at once, 1,481 tok/s with 24 at once, 4,644,803-token KV pool, 1M context. (3.0.3.0 release bench, rotated pack)
-- 2× RTX 3090: 271 tok/s one stream, 1,060 tok/s 8 at once, 1,074 tok/s with 24 at once, 1,477,361-token KV pool, 1M context. (3.0.3.0 release bench, rotated pack)
+**Qwen4-35B family** (Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated; Merlin 3.0.3.0, DFlash2, 24 concurrent requests by default on the tested 2x and quad P2P rows)
+- 4× RTX 3090: 284 / 268 tok/s one stream, 1,192 / 1,063 tok/s 8 at once, 1,481 / 1,431 tok/s with 24 at once, 4,644,803-token KV pool, 1M context.
+- 2× RTX 3090: 271 / 274 tok/s one stream, 1,060 / 941 tok/s 8 at once, 1,074 / 1,057 tok/s with 24 at once, 1,477,361-token KV pool, 1M context.
 - Plain `vllm serve` with tensor parallelism 2 warns and reports the fitted limit through `/v1/models`; an explicit `--max-model-len` is honoured.
-- [Page](docs/merlin/qwen4.md) · [bench card (3.0.3.0)](benchmarks/2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md) · [abliterated bench card (3.0.3.0)](benchmarks/2026-12-14/Qwen4-35B-A3B-abliterated-BENCH-CARD.md)
+- [Page](docs/merlin/qwen4.md) · bench cards (3.0.3.0): [Qwen4-35B-A3B](benchmarks/2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md) · [Qwen4-35B-A3B-abliterated](benchmarks/2026-12-14/Qwen4-35B-A3B-abliterated-BENCH-CARD.md)
 
 **Flash-Next family** (Flash-Next, Swift1.5, Swift1.5-Huihui)
 - 4× RTX 3090: 178 / 180 / 178 tok/s one stream, 606 / 688 / 719 tok/s 8 at once, 262K context.
 - Bench cards: [Flash-Next](models/flash-next/benchmarks/2026-11-27/BENCH-CARD.md) · [Swift1.5](models/swift1.5/benchmarks/2026-11-12/BENCH-CARD.md) · [Swift1.5-Huihui](models/swift1.5-huihui/benchmarks/2026-11-12/BENCH-CARD.md)
-
-**Qwen3.8-27B / ThinkingCap**
-- 1× RTX 3090: 131 tok/s one stream, 262K context.
-- 2× RTX 3090: 248 / 244 tok/s one stream, 740 / 731 tok/s 8 at once, 262K context.
-- 4× RTX 3090: 316 / 287 tok/s one stream, 1,012 / 997 tok/s 8 at once, 262K context.
-- Bench cards: [Qwen3.8-27B](models/qwen38-27b/benchmarks/2026-11-21/BENCH-CARD.md) · [ThinkingCap](models/thinkingcap/benchmarks/2026-11-21/BENCH-CARD.md)
-
-**Nemotron 3.5 Super VL / Ornith 1.5**
-- 4× RTX 3090: 105 / 152 tok/s one stream, 444 / 522 tok/s 8 at once, 1M / 262K context.
-- Bench cards: [Nemotron 3.5 Super VL](models/nemotron-super-vl/benchmarks/2026-11-12/BENCH-CARD.md) · [Ornith 1.5](models/ornith1.5/benchmarks/2026-11-21/BENCH-CARD.md)
 
 **Hy4 Flash**
 - 4× RTX 3090: 112 tok/s one stream, 254 tok/s 8 at once, 262K context.
@@ -87,6 +80,20 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 - 2× RTX 3090: 294 tok/s one stream, 838 tok/s 8 at once, 1M context.
 - 4× RTX 3090: 367 tok/s one stream, 1,153 tok/s 8 at once, 1M context.
 - [Page](models/inkling2-mini/README.md) · bench cards: [1×](models/inkling2-mini/benchmarks/2026-11-27/BENCH-CARD.md) · [2×](models/inkling2-mini/benchmarks/2026-11-27/TP2-BENCH-CARD.md) · [4×](models/inkling2-mini/benchmarks/2026-11-27/TP4-BENCH-CARD.md)
+
+**Qwen3.8-27B family** (Qwen3.8-27B, ThinkingCap)
+- 1× RTX 3090: 131 tok/s one stream, 262K context.
+- 2× RTX 3090: 248 / 244 tok/s one stream, 740 / 731 tok/s 8 at once, 262K context.
+- 4× RTX 3090: 316 / 287 tok/s one stream, 1,012 / 997 tok/s 8 at once, 262K context.
+- Bench cards: [Qwen3.8-27B](models/qwen38-27b/benchmarks/2026-11-21/BENCH-CARD.md) · [ThinkingCap](models/thinkingcap/benchmarks/2026-11-21/BENCH-CARD.md)
+
+**Nemotron 3.5 Super VL**
+- 4× RTX 3090: 105 tok/s one stream, 444 tok/s 8 at once, 1M context.
+- [Bench card](models/nemotron-super-vl/benchmarks/2026-11-12/BENCH-CARD.md)
+
+**Ornith 1.5**
+- 4× RTX 3090: 152 tok/s one stream, 522 tok/s 8 at once, 262K context.
+- [Bench card](models/ornith1.5/benchmarks/2026-11-21/BENCH-CARD.md)
 
 <sub>RTX 3090 at 220 W with P2P. One stream at a ~4K prompt, thinking on; 8 at once is the summed decode of eight concurrent 4K requests (Qwen4's 24 at once: 24 concurrent 4K prompts); context is the longest served. Figures are from the linked bench cards (Qwen4: the [3.0.3.0 cards](benchmarks/2026-12-14/README.md)); Flash-Next, 27B and Hy4 are from earlier cards, with 3.0.3.0 spot readings in the [release bench](docs/CHANGELOG.md#3030-release-bench). One-stream cells are medians of a few prompts.</sub>
 
@@ -105,7 +112,7 @@ Every option: [How to serve](docs/how-to-serve.md) · [CHANGELOG](docs/CHANGELOG
 
 ## Performance
 
-<img src="docs/images/performance.svg" alt="Single-stream decode and cold prefill speed from 4K to 262K context: the default Qwen4-35B-A3B lane (2x and 4x RTX 3090) and the other model families; the abliterated Qwen4 lane is not in the graphic" width="100%">
+<img src="docs/images/performance.svg" alt="Single-stream decode and cold prefill speed from 4K to 262K context, plus 1M for Qwen4-35B-A3B (2x and 4x): the default Qwen4-35B-A3B lane (2x and 4x RTX 3090) and the other model families; the abliterated Qwen4 lane is not in the graphic" width="100%">
 
 **Bench cards** (the newest is 3.0.3.0; the other figures on this page come from these cards): [3.0.3.0](benchmarks/2026-12-14/README.md) ([Qwen4-35B-A3B](benchmarks/2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md), [Qwen4-35B-A3B-abliterated](benchmarks/2026-12-14/Qwen4-35B-A3B-abliterated-BENCH-CARD.md)) · [3.0.2.5](benchmarks/2026-12-06/README.md) · [3.0.2.4](benchmarks/2026-12-04/README.md) · [3.0.2.3](benchmarks/2026-11-27/README.md) · [3.0.2.2](benchmarks/2026-11-21/README.md) · [3.0.2.1](benchmarks/2026-11-12/README.md)
 

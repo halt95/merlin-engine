@@ -39,7 +39,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hy4_setup as H  # noqa: E402
@@ -645,6 +645,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Every option and the update / uninstall flow: docs/SETUP.md",
     )
     ap.add_argument("--yes", "-y", action="store_true", help="no questions: the recommended (or given) answers, downloads confirmed")
+    ap.add_argument("--migrate-ask", action="store_true", help=argparse.SUPPRESS)  # merlin pull: --yes for downloads, the migration still asks
     ap.add_argument(
         "--model",
         choices=CHOICES,
@@ -1505,8 +1506,11 @@ def marker_ok(ckpt_dir: Path, model: str, sums: dict[str, str], list_sha: str) -
 
 
 def verify_checkpoint(ckpt_dir: Path, list_path: Path, say: Callable[[str], None] = print, model: str = "",
-                      rehash: bool = False) -> tuple[bool, list[str]]:
-    """Hash every listed file (skipped when the marker is current, unless ``rehash``). (ok, missing-or-wrong files)."""
+                      rehash: bool = False, trusted: Iterable[str] = ()) -> tuple[bool, list[str]]:
+    """Hash every listed file (skipped when the marker is current, unless ``rehash``). (ok, missing-or-wrong files).
+    ``trusted`` names files the caller hashed against this list itself just before (the migration's swapped-in files):
+    they are checked present, not hashed again."""
+    trusted = set(trusted)
     problem = checksum_list_problem(list_path)
     if problem:
         return False, [problem]
@@ -1523,6 +1527,9 @@ def verify_checkpoint(ckpt_dir: Path, list_path: Path, say: Callable[[str], None
             bad.append(f"{name}: missing")
             continue
         before = p.stat()  # stat before hashing; the marker records this, and the file is re-checked afterwards
+        if name in trusted:
+            stats[name] = (before.st_size, before.st_mtime_ns)
+            continue
         say(f"  hashing {i}/{len(sums)} {name} ({gib(before.st_size)})")
         if sha256_file(p) != want:
             bad.append(f"{name}: sha256 differs")
@@ -1613,6 +1620,8 @@ def folder_conflict(ckpt_dir: Path, model: str, repo: Path = REPO, ple: str | No
     m = read_json(ckpt_dir / VERIFIED_MARKER)
     if m and m.get("model") and m["model"] != key:
         return f"holds a verified {m['model']} checkpoint"
+    if previous_release_pack(model, ckpt_dir, ple, repo):
+        return None  # an earlier release's pack of this model: migrated in place (migrate_pack)
     cfg = ckpt_dir / "config.json"
     if cfg.is_file() and local_qwen4_kind(ckpt_dir, model, repo):
         return None  # a local Qwen 4 copy is this recipe's to serve
@@ -1632,6 +1641,286 @@ def folder_conflict(ckpt_dir: Path, model: str, repo: Path = REPO, ple: str | No
         return "holds a checkpoint that is not this release's revision of any Merlin model (its config.json matches none)"
     return None
 
+
+# --------------------------------------------------------------------------------------------
+# In-place upgrade of an earlier release's pack
+# --------------------------------------------------------------------------------------------
+# An earlier Merlin release's pack of the same model (its checksum list ships in models/<model>/previous/<label>-<list>) is
+# migrated in place: the files this release changed or lacks are fetched at the pinned revision into MIGRATE_TMP, verified,
+# then swapped in; the earlier versions, and the files this release no longer ships, move (a rename on the same
+# filesystem, no extra space) into .merlin-previous-<label>/. A rerun resumes. Any other folder keeps folder_conflict's refusal.
+PREVIOUS_LISTS = "previous"
+MIGRATE_TMP = ".merlin-migrate-tmp"
+MIGRATE_STATE = "migrate.json"
+MIGRATE_MARGIN = 1 << 30  # free space kept beyond the fetch (hf's partial files, metadata)
+
+
+def previous_dir_name(label: str) -> str:
+    return f".merlin-previous-{label}"
+
+
+def previous_lists(model: str, ple: str | None = None, repo: Path = REPO) -> list[tuple[str, Path]]:
+    """(label, list) of the earlier releases' checksum lists of ``model``'s pack ``ple`` selects, newest label first."""
+    name = pack_checksum_list(model, repo, ple).name
+    d = checksum_list(model, repo).parent / PREVIOUS_LISTS
+    if not d.is_dir():
+        return []
+    # "*-checkpoint.sha256" never takes a "*-checkpoint-bf16ple.sha256" list (nor the reverse): the glob keeps variants apart
+    out = [(p.name[: -len(name) - 1], p) for p in d.glob(f"*-{name}") if p.name[: -len(name) - 1]]
+    return sorted(out, key=lambda x: [int(t) if t.isdigit() else t for t in re.split(r"[.]", x[0])], reverse=True)
+
+
+def _migrate_state(folder: Path) -> dict[str, Any] | None:
+    return read_json(Path(folder) / MIGRATE_TMP / MIGRATE_STATE)
+
+
+def previous_release_pack(model: str, folder: Path, ple: str | None = None, repo: Path = REPO) -> str | None:
+    """The earlier release label (e.g. "3.0.2.5") when ``folder`` holds that release's pack of ``model`` (the one ``ple``
+    selects), recognised by its config.json against the shipped previous lists, or a migration of it this tool started
+    and did not finish; else None (nothing to migrate: an empty or current folder, another model's, an unknown one)."""
+    folder = Path(folder)
+    if model not in RECIPE or not folder.is_dir() or (folder / PP.OVERLAY_MARKER).is_file():
+        return None
+    m = read_json(folder / VERIFIED_MARKER)
+    if m and m.get("model") and m["model"] != model:
+        return None
+    st = _migrate_state(folder)
+    lists = previous_lists(model, ple, repo)
+    if st and st.get("model") == model and (st.get("ple") or None) == (ple if pack_variant(model, ple) else None) \
+            and any(lab == st.get("previous") for lab, _ in lists):
+        return str(st["previous"])
+    cfg = folder / "config.json"
+    if not cfg.is_file():
+        return None
+    digest = sha256_file(cfg)
+    for lab, lst in lists:
+        if parse_checksums(lst)[0].get("config.json") == digest:
+            return lab
+    return None
+
+
+@dataclass
+class MigrationPlan:
+    fetch: list[str]  # files fetched at the pinned revision (changed since the earlier release, or missing)
+    stale: list[str]  # the earlier release's files this release does not ship (moved to the previous folder)
+    keep: list[str]  # files already this release's (unchanged since the earlier one, or swapped in by an earlier run)
+    fetch_bytes: int  # bytes to fetch (with sizes_known False, estimated from the earlier versions in the folder)
+    previous: str  # the earlier release label
+    revision: str  # the pinned revision fetched from
+    sizes_known: bool = True
+    moved_bytes: int = 0  # bytes of the earlier files moved into the previous folder (changed versions + stale)
+    moved_files: int = 0
+    pending_bytes: int = 0  # fetch bytes still to download (fetch_bytes less what MIGRATE_TMP already holds)
+    pending_files: int = 0  # fetch files not yet whole in MIGRATE_TMP (by size; their hash is checked before the swap)
+
+
+def _pack_file_sizes(model: str, revision: str, ple: str | None, repo: Path) -> dict[str, int] | None:
+    info = hf_info(hf_repo(model, repo, ple), revision)
+    return info.sizes if info else None
+
+
+def migration_plan(model: str, folder: Path, ple: str | None = None, repo: Path = REPO,
+                   sizes: dict[str, int] | None = None) -> MigrationPlan:
+    """What migrating ``folder`` (an earlier release's pack, previous_release_pack) to this release's pinned pack does.
+    From the lists alone (no file is hashed here; the swapped-in files are verified as they arrive and the whole folder
+    after). ``sizes`` (name -> bytes of this release's files) defaults to the Hugging Face API at the pinned revision; without
+    it (offline) the fetch size is estimated from the earlier versions' sizes in the folder and sizes_known is False."""
+    folder = Path(folder)
+    label = previous_release_pack(model, folder, ple, repo)
+    if label is None:
+        raise SetupError(f"{folder} does not hold an earlier release's {model} pack; nothing to migrate")
+    lst = pack_checksum_list(model, repo, ple)
+    new, _ = parse_checksums(lst)
+    old, _ = parse_checksums(dict(previous_lists(model, ple, repo))[label])
+    revision = pinned_revision(model, repo, None, ple)
+    if not revision:
+        raise SetupError(f"{model} has no pinned revision in this release; nothing to migrate to")
+    prev, tmp = folder / previous_dir_name(label), folder / MIGRATE_TMP
+    running = _migrate_state(folder) is not None  # a run this tool started and did not finish (its journal)
+    fetch, keep = [], []
+    for name in sorted(new):
+        dest = folder / name
+        if dest.is_file() and dest.is_symlink():
+            fetch.append(name)  # migrate_pack refuses symlinked packs before anything changes
+        elif dest.is_file() and old.get(name) == new[name]:
+            keep.append(name)  # unchanged since the earlier release
+        elif dest.is_file() and (prev / name).is_file() and (
+                (not (tmp / name).exists()) if running else sha256_file(dest) == new[name]):
+            # swapped in by an interrupted earlier run: trusted from its journal; without one (a finished run, then a
+            # copy-back roll-back, then a rerun) only the file's hash says it is this release's
+            keep.append(name)
+        else:
+            fetch.append(name)
+    stale = sorted(n for n in old if n not in new and (folder / n).is_file())
+    if sizes is None:
+        sizes = _pack_file_sizes(model, revision, ple, repo)
+    known = sizes is not None and all(n in sizes for n in fetch)
+    if known:
+        fetch_bytes = sum(int(sizes[n]) for n in fetch)
+    else:  # the rotated pack keeps every tensor's shape: the earlier versions' sizes are the estimate
+        fetch_bytes = sum((folder / n).stat().st_size for n in fetch if (folder / n).is_file())
+    have = sum((tmp / n).stat().st_size for n in fetch if (tmp / n).is_file())
+    done = [n for n in fetch if (tmp / n).is_file() and (not known or (tmp / n).stat().st_size == int(sizes[n]))]
+    moving = [folder / n for n in fetch if (folder / n).is_file()] + [folder / n for n in stale]
+    return MigrationPlan(fetch, stale, keep, fetch_bytes, label, revision, known,
+                         sum(p.stat().st_size for p in moving), len(moving), max(0, fetch_bytes - have),
+                         len(fetch) - len(done))
+
+
+def _hf_fetch(model: str, revision: str, ple: str | None, repo: Path, env: dict[str, str] | None,
+              runner: Callable[..., int]) -> Callable[[str, Path], None]:
+    """The default fetch: ``hf download <repo> <file> --revision <pin> --local-dir <dest>`` (the hf tool setup installs)."""
+    env = dict(os.environ if env is None else env)
+    hf: list[Path] = []
+
+    def fetch(rel: str, dest: Path) -> None:
+        if not hf:
+            hf.append(hf_tool(repo, env, runner))
+        rc = runner([str(hf[0]), "download", hf_repo(model, repo, ple), rel, "--revision", revision, "--local-dir", str(dest)],
+                    env={**env, "HF_HUB_DISABLE_TELEMETRY": "1"})
+        if rc != 0:
+            raise SetupError(f"hf download {rel} failed (rc {rc}); run again: the migration resumes, files already fetched stay")
+    return fetch
+
+
+def migrate_pack(model: str, folder: Path, ple: str | None = None, *, yes: bool = False, dry_run: bool = False,
+                 fetch: Callable[[str, Path], None] | None = None, repo: Path = REPO, say: Callable[[str], None] = print,
+                 ask: Callable[[str], str] | None = None, sizes: dict[str, int] | None = None,
+                 free: Callable[[Path], int | None] = disk_free, env: dict[str, str] | None = None,
+                 runner: Callable[..., int] | None = None) -> int:
+    """Migrate ``folder`` (previous_release_pack) in place to this release's pinned pack of ``model``; returns an exit
+    code (0 done, or the plan shown under ``dry_run``; 1 refused, stopped or short of space). The plan is shown first and
+    asked about unless ``yes``. Fetches go to MIGRATE_TMP and are each checked against this release's list before
+    anything in the folder moves; config.json is swapped last, so until then the folder still reads as the earlier pack
+    and a rerun resumes. Nothing is deleted: the earlier files end in .merlin-previous-<label>/."""
+    folder = Path(folder)
+    if dry_run:
+        return _migrate_pack(model, folder, ple, yes, True, fetch, repo, say, ask, sizes, free, env, runner)
+    with _download_lock(folder) as mine:  # the lock hf_download takes: one pull / setup per folder at a time
+        if mine is False:
+            say(f"FAIL lock: another ./setup.sh or merlin pull is downloading into or migrating {folder}; wait for it to "
+                "finish, then run again. Nothing changed.")
+            return 1
+        return _migrate_pack(model, folder, ple, yes, False, fetch, repo, say, ask, sizes, free, env, runner)
+
+
+def _symlinked_pack_files(folder: Path, names: Iterable[str]) -> list[str]:
+    return sorted(n for n in names if (folder / n).is_symlink())
+
+
+def _retired_pack_docs(folder: Path, new: dict[str, str]) -> list[str]:
+    """The earlier revision's own checksum lists and README (no list names them) that this release's list doesn't:
+    left in place, ``sha256sum -c checkpoint.sha256`` would check the folder against the earlier release."""
+    return sorted(p.name for p in folder.iterdir() if p.is_file() and not p.is_symlink() and p.name not in new
+                  and (p.name == "README.md" or (p.name.startswith("checkpoint") and p.name.endswith(".sha256"))))
+
+
+def _keep_aside(src: Path, keep: Path) -> None:
+    """Move ``src`` to ``keep``, or to ``keep``.<n> (the first free n) when ``keep`` is taken: nothing is overwritten."""
+    keep.parent.mkdir(parents=True, exist_ok=True)
+    dst, n = keep, 0
+    while dst.exists() or dst.is_symlink():
+        n += 1
+        dst = keep.with_name(f"{keep.name}.{n}")
+    os.replace(src, dst)
+
+
+def _migrate_pack(model: str, folder: Path, ple: str | None, yes: bool, dry_run: bool,
+                  fetch: Callable[[str, Path], None] | None, repo: Path, say: Callable[[str], None],
+                  ask: Callable[[str], str] | None, sizes: dict[str, int] | None, free: Callable[[Path], int | None],
+                  env: dict[str, str] | None, runner: Callable[..., int] | None) -> int:
+    plan = migration_plan(model, folder, ple, repo, sizes)
+    lst = pack_checksum_list(model, repo, ple)
+    new, _ = parse_checksums(lst)
+    prev, tmp = folder / previous_dir_name(plan.previous), folder / MIGRATE_TMP
+    fetch_size = gib(plan.fetch_bytes) if plan.sizes_known else f"about {gib(plan.fetch_bytes)} (estimated: the Hugging Face API was not reachable)"
+    say(f"pull: {folder} holds the Merlin {plan.previous} pack of {model}; this release pins {hf_repo(model, repo, ple)} @ "
+        f"{plan.revision[:7]}. It is migrated in place:")
+    if plan.pending_files < len(plan.fetch) or plan.pending_bytes < plan.fetch_bytes:  # a resumed run: what is left
+        left = gib(plan.pending_bytes) if plan.sizes_known else f"about {gib(plan.pending_bytes)}"
+        say(f"  fetch   {plan.pending_files} more files, {left} (of {len(plan.fetch)} files, {fetch_size}; the rest are in "
+            f"{MIGRATE_TMP}/ from an earlier run), each verified, then swapped in")
+    else:
+        say(f"  fetch   {len(plan.fetch)} files, {fetch_size}, into {MIGRATE_TMP}/, each verified, then swapped in")
+    say(f"  keep    {len(plan.keep)} files (the same in both releases)")
+    say(f"  move    {plan.moved_files} files, {gib(plan.moved_bytes)} ({plan.moved_files - len(plan.stale)} "
+        f"earlier versions of the fetched files and {len(plan.stale)} files this release no longer ships) into "
+        f"{previous_dir_name(plan.previous)}/ (a rename: no extra space); nothing is deleted")
+    say(f"  after   delete them with: rm -rf {shlex.quote(str(prev))}   (or move them back to roll back to {plan.previous})")
+    need = plan.pending_bytes + MIGRATE_MARGIN
+    have = free(folder)
+    if have is not None and have < need:
+        say(f"FAIL disk: {gib(have)} free on {folder}'s filesystem; the migration needs {gib(need)} "
+            f"({gib(plan.pending_bytes)} to fetch + {gib(MIGRATE_MARGIN)} margin). Free space there and run again; nothing changed.")
+        return 1
+    old, _ = parse_checksums(dict(previous_lists(model, ple, repo))[plan.previous])
+    links = _symlinked_pack_files(folder, set(new) | set(old))
+    if links:
+        say(f"FAIL symlinks: {folder} holds pack files that are symbolic links ({', '.join(links[:5])}"
+            f"{', ...' if len(links) > 5 else ''}); moving them would leave links that point nowhere. Replace each link with "
+            "the file it points to (or download into a fresh folder with --models-dir), then run again. Nothing changed.")
+        return 1
+    if dry_run:
+        say("Dry run: nothing fetched or moved.")
+        return 0
+    if not yes:
+        if ask is None:
+            say("pull: the migration needs a yes: run again with --yes, or answer its question in a terminal; nothing changed.")
+            return 1
+        reply = ask("Migrate this folder in place as above? (y/n) ").strip().lower() or "y"
+        if reply not in ("y", "yes"):
+            say("pull: stopped; nothing changed.")
+            return 1
+    tmp.mkdir(parents=True, exist_ok=True)
+    write_json(tmp / MIGRATE_STATE, {"model": model, "ple": ple if pack_variant(model, ple) else None,
+                                      "previous": plan.previous, "revision": plan.revision})
+    get = fetch or _hf_fetch(model, plan.revision, ple, repo, env, runner or sh)
+    for name in plan.fetch:
+        t = tmp / name
+        if t.is_file() and sha256_file(t) == new[name]:
+            continue  # fetched and whole in an earlier run
+        if t.exists():
+            t.unlink()
+        get(name, tmp)
+        if not t.is_file() or sha256_file(t) != new[name]:
+            with contextlib.suppress(OSError):
+                t.unlink()
+            raise SetupError(f"{name}: the fetched file does not match {lst.name}; run again (the migration resumes)")
+    # every fetched file is whole: swap them in (config.json last), moving the earlier versions aside
+    prev.mkdir(exist_ok=True)
+    for extra in (VERIFIED_MARKER,):
+        if (folder / extra).is_file():
+            _keep_aside(folder / extra, prev / extra)
+
+    swapped: set[str] = set()  # verified in tmp by this run, then renamed into place
+
+    def swap(name: str) -> None:
+        t, dest, keep = tmp / name, folder / name, prev / name
+        if not t.is_file():
+            return  # swapped in by an earlier run
+        if dest.is_file():
+            _keep_aside(dest, keep)  # never overwritten: an earlier copy there (a copy-back roll-back) gets keep.<n>
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(t, dest)
+        swapped.add(name)
+    for name in plan.fetch:
+        if name != "config.json":
+            swap(name)
+    for name in plan.stale:
+        _keep_aside(folder / name, prev / name)
+    for name in _retired_pack_docs(folder, new):
+        _keep_aside(folder / name, prev / name)
+    if "config.json" in plan.fetch:
+        swap("config.json")
+    shutil.rmtree(tmp, ignore_errors=True)
+    # the swapped-in files were hashed in tmp moments ago (a rename keeps their bytes): only the kept ones are hashed here
+    ok, bad = verify_checkpoint(folder, lst, say=say, model=model, rehash=True, trusted=swapped)
+    if not ok:
+        raise SetupError(f"checkpoint verification failed in {folder} after the migration:\n  " + "\n  ".join(bad)
+                         + "\n  delete the listed files and run again (hf download fetches them anew)")
+    say(f"pull: migrated {folder} to this release's pack ({len(new)} files verified); the {plan.previous} files are in "
+        f"{prev} ({gib(plan.moved_bytes)}): rm -rf {shlex.quote(str(prev))} deletes them")
+    return 0
 
 # --------------------------------------------------------------------------------------------
 # The INT6 PLE pack and the overlay
@@ -2466,20 +2755,9 @@ def hf_download(hf: Path, repo_id: str, revision: str, dest: Path, env: dict[str
     attempt removed before it and, if it fails, after it. ``.merlin-download.lock`` in hf's cache folder serializes
     downloads into one folder for the whole download and its cleanup, so no setup can delete another's partial files:
     a second one fails fast. Where the lock can't be created (a read-only cache folder) nothing is cleaned."""
-    cache = dest / ".cache" / "huggingface" / "download"
-    fd = None
-    mine = False
-    try:
-        cache.mkdir(parents=True, exist_ok=True)
-        fd = os.open(cache / ".merlin-download.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        mine = _try_lock(fd)
-    except OSError:
-        pass
-    else:
-        if not mine:
-            os.close(fd)
+    with _download_lock(dest) as mine:
+        if mine is False:
             raise SetupError(f"another ./setup.sh is downloading into {dest}; wait for it to finish, then run ./setup.sh again", 1)
-    try:
         if mine:
             clear_partial_downloads(dest)
         rc = runner([str(hf), "download", repo_id, "--revision", revision, "--local-dir", str(dest)],
@@ -2487,13 +2765,35 @@ def hf_download(hf: Path, repo_id: str, revision: str, dest: Path, env: dict[str
         if mine and rc != 0:
             clear_partial_downloads(dest)
         return rc
+
+
+@contextlib.contextmanager
+def _download_lock(dest: Path):
+    """``.merlin-download.lock`` in ``dest``'s hf cache folder, held for the block: yields True (held), False (another
+    process holds it) or None (it can't be created, e.g. a read-only folder: the caller goes on without it)."""
+    cache = Path(dest) / ".cache" / "huggingface" / "download"
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        fd = os.open(cache / ".merlin-download.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield None
+        return
+    try:
+        yield _try_lock(fd)
     finally:
-        if fd is not None:
-            os.close(fd)  # closing the descriptor releases the lock
+        os.close(fd)  # closing the descriptor releases the lock
+
+
+def _migrate_default(ui: "Asker") -> str:
+    """The migration question's default: yes at a terminal, no when the answers are piped (or absent: EOF takes it)."""
+    try:
+        return "y" if ui.inp.isatty() else "n"
+    except (AttributeError, ValueError):
+        return "n"
 
 
 def pull_checkpoint(repo: Path, a: Answers, env: dict[str, str], revision: str | None, rehash: bool = False,
-                    runner: Callable[..., int] = sh) -> None:
+                    runner: Callable[..., int] = sh, ui: "Asker | None" = None) -> None:
     """The FP8 checkpoint (downloaded or reused, verified); with --ple int6 then the pack and the overlay over both."""
     if a.model in SETUP_WITHHELD and not local_qwen4_kind(a.base_dir(), a.model):
         raise SetupError(SETUP_WITHHELD[a.model], 2)
@@ -2511,6 +2811,16 @@ def pull_checkpoint(repo: Path, a: Answers, env: dict[str, str], revision: str |
         print(f"setup: {ckpt_dir}: {local_qwen4_note(ckpt_dir, kind)}", flush=True)
         return
     list_path = pack_checksum_list(a.model, repo, a.ple_table)
+    if not int6 and previous_release_pack(a.model, ckpt_dir, a.ple_table, repo):
+        # An earlier release's pack of this model: shown, asked (unless --yes), migrated in place
+        # without a ui (a caller that can't ask) nothing migrates: migrate_pack refuses without a yes or a question
+        rc = migrate_pack(a.model, ckpt_dir, a.ple_table, yes=bool(ui and ui.yes), repo=repo,
+                          say=ui.say if ui else print,
+                          ask=(lambda q: ui.ask(q.strip(), _migrate_default(ui), ["y", "n", "yes", "no"])) if ui else None,
+                          env=env, runner=runner)
+        if rc:
+            raise SetupError(f"{ckpt_dir}: the in-place migration did not run; nothing changed there", rc)
+        return
     conflict = folder_conflict(ckpt_dir, a.model, repo, a.ple_table)
     if conflict:
         raise SetupError(f"{ckpt_dir} {conflict}; nothing downloaded there. Choose another folder (--models-dir) or remove it.")
@@ -2886,8 +3196,10 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
     else:
         spec_hint = "--spec dflash2 for faster decode (1x262K)" if dflash2_qualified(a, inv, repo) else ""
     if a.kv_ram_cache_gib:
-        cache = f"{a.kv_ram_cache_gib}g per server" + (f" (untested \u26ab above {S.KV_RAM_CACHE_TESTED_GIB}g)"
-                                                      if S.kv_ram_cache_untested(a.kv_ram_cache_gib) else " (experimental)")
+        row = swarm_row(a, inv, repo)
+        tested = S.kv_ram_cache_tested_gib(row[0], int(row[0]["match"]["cards"])) if row else S.KV_RAM_CACHE_TESTED_GIB
+        cache = f"{a.kv_ram_cache_gib}g per server" + (f" (untested \u26ab above {tested}g)"
+                                                      if S.kv_ram_cache_untested(a.kv_ram_cache_gib, tested) else " (experimental)")
         cache_hint = "--kv-ram-cache 0 to turn it off"
     elif a.swarm:
         cache, cache_hint = "sized by --swarm", "--kv-ram-cache SIZE to set another size"
@@ -3435,8 +3747,9 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         if a.swarm and not a.kv_ram_cache_gib and plans[0].vllm is not None and L.swarm_gate(plans[0].vllm.profile):
             gate = L.swarm_gate(plans[0].vllm.profile)
             notes.append(S.swarm_cache_set_text(a_run.kv_ram_cache_gib, int(gate["min_gib_per_rank"]), sizes[0], int(gate["max_num_seqs"])))
-        if S.kv_ram_cache_untested(a_run.kv_ram_cache_gib):
-            notes.append(S.kv_ram_cache_untested(a_run.kv_ram_cache_gib))
+        tested = S.kv_ram_cache_tested_gib(plans[0].vllm.profile if plans[0].vllm is not None else None, sizes[0])
+        if S.kv_ram_cache_untested(a_run.kv_ram_cache_gib, tested):
+            notes.append(S.kv_ram_cache_untested(a_run.kv_ram_cache_gib, tested))
         if FAMILY[a.model] in S.KV_TIER_UNTESTED:
             notes.append(S.KV_TIER_UNTESTED[FAMILY[a.model]])
     notes += [n.removeprefix("note: ") for n in cap_said if n.startswith("note: ")]
@@ -3458,6 +3771,10 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         ui.gap()
         ui.para(f"Licence: {THINKINGCAP_LICENCE}", "", " " * 9)
     if args.dry_run:
+        if previous_release_pack(a.model, a.base_dir(), a.ple_table, repo):  # its plan
+            ui.gap()
+            if migrate_pack(a.model, a.base_dir(), a.ple_table, dry_run=True, repo=repo, say=ui.say):
+                return 1
         ui.gap()
         ui.say("Dry run: nothing downloaded, nothing installed, nothing written, nothing started.")
         return 0
@@ -3487,7 +3804,9 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         else:
             ui.gap()
             ui.para("Engine: venv is current (wheel + lock + commit unchanged since the last install); nothing to install.")
-    pull_checkpoint(repo, a, env, plan.revision, args.rehash)
+    # The migration's plan, question and --yes come from this ui
+    mui = Asker(False, ui.inp, ui.out) if getattr(args, "migrate_ask", False) else ui
+    pull_checkpoint(repo, a, env, plan.revision, args.rehash, ui=mui)
     pull_drafter(repo, a, env, table, args.rehash)
     if args.no_start:
         ui.gap()
@@ -3920,6 +4239,10 @@ def pull_main(args: argparse.Namespace, a: Answers, repo: Path, table: dict[str,
         ui.gap()
         ui.para(f"Licence: {THINKINGCAP_LICENCE}", "", " " * 9)
     if args.dry_run:
+        if previous_release_pack(a.model, a.base_dir(), a.ple_table, repo):  # its plan
+            ui.gap()
+            if migrate_pack(a.model, a.base_dir(), a.ple_table, dry_run=True, repo=repo, say=ui.say):
+                return 1
         ui.gap()
         ui.say("Dry run: nothing downloaded.")
         return 0
@@ -3928,7 +4251,9 @@ def pull_main(args: argparse.Namespace, a: Answers, repo: Path, table: dict[str,
         return 1
     env = dict(os.environ)
     env["PATH"] = f"{repo / '.merlin' / 'bin'}:{env.get('PATH', '')}"
-    pull_checkpoint(repo, a, env, plan.revision, args.rehash)
+    # The migration's plan, question and --yes come from this ui
+    mui = Asker(False, ui.inp, ui.out) if getattr(args, "migrate_ask", False) else ui
+    pull_checkpoint(repo, a, env, plan.revision, args.rehash, ui=mui)
     pull_drafter(repo, a, env, table, args.rehash)
     ui.gap()
     ui.say("Done.")
