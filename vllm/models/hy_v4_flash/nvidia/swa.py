@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 # Modified by the Merlin project; see NOTICE.
 """Causal window indexing over engine-managed sliding MLA pages.
 
-``FlashWindowIndexer`` is #68296 ``hy_v4_flash/nvidia/swa.py:59-94``, its body
-split into ``select`` so the CPU gate can call it without a forward context;
-``window_indices`` is a copy of :50-56. Upstream's FlashMLA-based
-``FlashSparseBackend``/``FlashSWABackend`` (:17-47) are replaced on this lane by
-the ``Hy4TritonSparseBackend``/``Hy4TritonSWABackend``
-(``vllm.merlin.hy4_backend``), whose builder already takes ``topk_tokens``
-from the layer's ``topk_buffer_width``; ``backend.build_attention_parts`` picks
-them.
+Merlin: ``FlashWindowIndexer.forward`` is split into ``select`` (callable by
+the CPU gate without a forward context) and the opt-in window reuse
+(hy4-swa-window-reuse, hy4-swa-reuse-groups). The FlashMLA backends below are
+upstream's Hopper/Blackwell path; the sm_86 lane binds the Hy4 Triton backends
+instead (``vllm.models.hy_v4_flash.backend``).
 """
 
 from contextlib import contextmanager
@@ -23,11 +19,80 @@ import torch
 from torch import nn
 
 from vllm.forward_context import get_forward_context
+from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
+from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadataBuilder
 
-from .indexpool_ops import window_indices
 
-__all__ = ["FlashWindowIndexer", "window_indices"]
+class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
+    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
+        assert layer.topk_buffer_width is not None
+        self.topk_tokens = layer.topk_buffer_width
+        self.topk_tokens_tensor.fill_(self.topk_tokens)
+        # The direct paged kernel never gathers evicted SWA history.
+        self.fp8_use_mixed_batch = True
+
+
+class FlashSparseBackend(HYV4FlashMLASparseBackend):
+    @staticmethod
+    def get_builder_cls():
+        return FlashSparseMetadataBuilder
+
+    @classmethod
+    def supports_pcp(cls):
+        return False
+
+    @classmethod
+    def supports_dcp(cls):
+        return False
+
+
+class FlashSWABackend(FlashSparseBackend):
+    @classmethod
+    def supports_sliding_window(cls):
+        return True
+
+
+@triton.jit(do_not_specialize=["num_requests", "num_tokens"])
+def _window_indices_kernel(
+    Out,
+    Starts,
+    SeqLens,
+    num_requests,
+    num_tokens,
+    OUT_ROW,
+    WINDOW: tl.constexpr,
+    WIDTH: tl.constexpr,
+    WIDTH_P2: tl.constexpr,
+):
+    row = tl.program_id(0)
+    lo = 0
+    hi = num_requests
+    while lo < hi:
+        mid = (lo + hi) // 2
+        right = tl.load(Starts + mid + 1) <= row
+        lo = tl.where(right, mid + 1, lo)
+        hi = tl.where(right, hi, mid)
+    request = tl.minimum(lo, num_requests - 1)
+    start = tl.load(Starts + request)
+    end = tl.load(Starts + request + 1)
+    position = tl.load(SeqLens + request) - (end - start) + row - start
+    live = (row < num_tokens) & (row < tl.load(Starts + num_requests))
+    position = tl.where(live, position, -1)
+    column = tl.arange(0, WIDTH_P2)
+    index = position - WINDOW + 1 + column
+    valid = (position >= 0) & (column < WINDOW) & (index >= 0)
+    tl.store(
+        Out + row.to(tl.int64) * OUT_ROW + column,
+        tl.where(valid, index, -1),
+        column < WIDTH,
+    )
 
 
 # The causal window rows depend only on the
@@ -35,14 +100,19 @@ __all__ = ["FlashWindowIndexer", "window_indices"]
 # MERLIN_HY4_SWA_WINDOW_REUSE=1 the first SWA layer of a forward computes them
 # (about 30 small torch kernels) and keeps a copy on the invocation scope (or
 # forward context for standalone callers); every later SWA layer with the same
-# metadata object and window copies that instead (one kernel), or skips the
-# copy entirely inside a model invocation's ``topk_writer_scope`` when no
-# intervening writer touched the shared topk_indices_buffer. The rows are
-# identical, so the attention is unchanged. Inside a CUDA graph capture the
-# first layer's kernels are captured and recompute the copy from the live
-# metadata on every replay. Unset/blank/0 = stock.
+# inputs and window copies that instead (one kernel), or skips the copy entirely
+# inside a model invocation's ``topk_writer_scope`` when no intervening writer
+# touched the shared topk_indices_buffer. The rows are identical, so the
+# attention is unchanged. Inside a CUDA graph capture the first layer's kernels
+# are captured and recompute the copy from the live metadata on every replay.
+# Unset/blank/0 = stock.
 def swa_window_reuse_requested(environ=None) -> bool:
-    raw = ((os.environ if environ is None else environ).get("MERLIN_HY4_SWA_WINDOW_REUSE", "") or "").strip()
+    raw = (
+        (os.environ if environ is None else environ).get(
+            "MERLIN_HY4_SWA_WINDOW_REUSE", ""
+        )
+        or ""
+    ).strip()
     if raw in ("", "0"):
         return False
     if raw == "1":
@@ -148,15 +218,14 @@ class FlashWindowIndexer(nn.Module):
         the hybrid KV planner deals SWA
         layers out to its groups round-robin (``layers[i::num_groups]``), so
         neighbouring SWA layers carry different metadata objects and a one-slot
-        cache keyed on the object missed on every layer (in a profile the ~27-kernel
-        window build ran on all 15 SWA layers of each PP stage). The cache now
-        holds one entry per input set, keyed on the storage of the tensors the
-        rows are computed from (query_start_loc, seq_lens) plus
-        num_actual_tokens, the window and the output shape: groups whose
-        metadata share those tensors share one entry, other groups get their
-        own. The rows are a pure function of those inputs, so the copy is
-        bitwise the rows ``select`` would write. Each entry keeps its metadata
-        object alive, so no key's storage can be reused within the forward."""
+        cache keyed on the object missed on every layer. The cache holds one
+        entry per input set, keyed on the storage of the tensors the rows are
+        computed from (query_start_loc, seq_lens) plus num_actual_tokens, the
+        window and the output shape: groups whose metadata share those tensors
+        share one entry, other groups get their own. The rows are a pure
+        function of those inputs, so the copy is bitwise the rows ``select``
+        would write. Each entry keeps its metadata object alive, so no key's
+        storage can be reused within the forward."""
         capturing = output.is_cuda and torch.cuda.is_current_stream_capturing()
         key = (_tensor_key(meta.query_start_loc), _tensor_key(meta.seq_lens),
                int(meta.num_actual_tokens), self.window, tuple(output.shape),
@@ -198,6 +267,27 @@ class FlashWindowIndexer(nn.Module):
         """Fill ``output`` from one layer's attention metadata (split for tests)."""
         if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
             return output.fill_(-1)
+        if not output.is_cuda:
+            return self._select_reference(meta, output)
+        num_requests = meta.query_start_loc.numel() - 1
+        _window_indices_kernel[(output.shape[0],)](
+            output,
+            meta.query_start_loc,
+            meta.seq_lens,
+            num_requests,
+            meta.num_actual_tokens,
+            output.stride(0),
+            self.window,
+            output.shape[1],
+            triton.next_power_of_2(output.shape[1]),
+        )
+        return output
+
+    # The torch rows #68770's kernel replaced (the
+    # 3.0.2.x select, line for line the kernel's math), for CPU tensors only.
+    def _select_reference(self, meta, output):
+        from vllm.merlin.hy4_reference import window_indices
+
         rows = torch.arange(output.shape[0], device=output.device)
         starts = meta.query_start_loc
         requests = torch.searchsorted(starts[1:], rows, right=True)

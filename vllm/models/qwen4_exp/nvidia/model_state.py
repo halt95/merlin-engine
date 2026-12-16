@@ -15,6 +15,11 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
 from ..common.ple_config import ple_eos_token_id
+from .ngram_embedding import (
+    Qwen4ExpNGramEmbedding,
+    Qwen4ExpPLEHostStagedEmbedding,
+    stage_host_rows,
+)
 
 
 class Qwen4ExpModelState(MambaHybridModelState):
@@ -23,6 +28,12 @@ class Qwen4ExpModelState(MambaHybridModelState):
     # The batch whose PLE inputs prepare_ple_inputs already wrote (early PLE
     # request); prepare_inputs reuses them for that batch only.
     _ple_prepared_batch: InputBatch | None = None
+    # Empty unless __init__ finds host-staged PLE tables (a class default so
+    # states built without __init__, as in the PLE early-request tests, work).
+    host_staged_modules: (
+        list[tuple[Qwen4ExpNGramEmbedding, Qwen4ExpPLEHostStagedEmbedding]]
+        | tuple[()]
+    ) = ()
 
     def __init__(
         self,
@@ -63,6 +74,13 @@ class Qwen4ExpModelState(MambaHybridModelState):
             device=self.device,
         )
         self._ple_prepared_batch = None
+        self.host_staged_modules = [
+            (module, module.ngram_embedding)
+            for module in model.modules()
+            if isinstance(module, Qwen4ExpNGramEmbedding)
+            # The GPU pull placeholder has no table
+            and isinstance(getattr(module, "ngram_embedding", None), Qwen4ExpPLEHostStagedEmbedding)  # noqa: E501
+        ]
 
     def _prepare_ngram_context(
         self,
@@ -111,6 +129,13 @@ class Qwen4ExpModelState(MambaHybridModelState):
         # Represent unused capacity as trailing zero-length requests.
         query_start_loc[num_reqs_padded + 1 :].copy_(input_batch.query_start_loc[-1])
         ngram_context = self._prepare_ngram_context(input_batch, req_states)
+        if self.host_staged_modules:
+            stage_host_rows(
+                self.host_staged_modules,
+                input_batch.input_ids,
+                query_start_loc,
+                ngram_context,
+            )
         self._ple_prepared_batch = input_batch
         return {"query_start_loc": query_start_loc, "ngram_context": ngram_context}
 
@@ -124,7 +149,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
             return model_inputs
 
         if self._ple_prepared_batch is input_batch:
-            # Already written for this batch by the early PLE request.
+            # Already written (and host-staged rows staged) for this batch by
+            # the early PLE request.
             ple_inputs = {
                 "query_start_loc": self.ple_query_start_loc,
                 "ngram_context": self.ngram_context,

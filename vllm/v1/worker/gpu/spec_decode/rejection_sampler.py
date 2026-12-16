@@ -13,10 +13,10 @@ from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.logger import init_logger
 from vllm.merlin import spec_residual_diag
 from vllm.merlin.spec_verify_fast_paths import spec_verify_batch_flags
+from vllm.merlin.spec_jit_nospec import nospec as _spec_nospec  # (gh26)
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import exact_sampled_verify_enabled
-from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -26,7 +26,7 @@ from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
 )
@@ -44,6 +44,12 @@ logger = init_logger(__name__)
 # its traffic entirely.
 MAX_CHUNK_BYTES = 2**30  # 1GB
 _FP32_BYTES = 4
+
+
+def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
+    """Convert per-position unconditional rates to per-position conditional
+    rates for the early-terminating rejection loop (c_i = p_i / p_{i-1})."""
+    return [p / q if q > 0.0 else 0.0 for p, q in zip(rates, [1.0, *rates[:-1]])]
 
 
 def get_max_chunk_logits(vocab_size: int) -> int:
@@ -86,7 +92,8 @@ def _flatten_sampled_kernel(
         tl.store(flat_sampled_ptr + start_idx + i, token_id)
 
 
-@triton.jit
+# (gh26)
+@triton.jit(do_not_specialize=_spec_nospec("num_logits"))
 def _gather_draft_sampled_kernel(
     # [num_logits]
     draft_sampled_ptr,
@@ -226,6 +233,9 @@ class RejectionSampler:
                 dtype=torch.float32,
                 device=device,
             )
+            # Optional FLy cost overlay: entropy is computed but never defers.
+            if spec_config.fly_window_size is not None:
+                self.fly_window_size = spec_config.fly_window_size
         elif rejection_sample_method == "block":
             self.use_block_verification = True
         elif rejection_sample_method == "fly":
@@ -259,10 +269,12 @@ class RejectionSampler:
         logits: torch.Tensor,
         cu_num_logits: torch.Tensor,
         cu_num_logits_np: np.ndarray,
-        max_num_logprobs: int,
+        expanded_idx_mapping: torch.Tensor,
+        logprobs_dims: tuple[int, int] | None,
     ) -> LogprobsTensors | None:
-        if max_num_logprobs == NO_LOGPROBS:
+        if logprobs_dims is None:
             return None
+        num_logprobs, max_token_ids = logprobs_dims
 
         num_reqs = cu_num_logits.shape[0] - 1
         num_logits = logits.shape[0]
@@ -288,9 +300,12 @@ class RejectionSampler:
                 cu_num_generated_tokens = cu_num_logits_np.tolist()
         return compute_topk_scores(
             logits,
-            max_num_logprobs,
+            num_logprobs,
             flat_sampled,
             cu_num_generated_tokens,
+            logprob_token_ids_state=self.sampler.logprob_token_ids_state,
+            expanded_idx_mapping=expanded_idx_mapping,
+            max_per_req_token_ids=max_token_ids,
             logits_mode=self.sampler.logprobs_mode
             in ("raw_logits", "processed_logits"),
         )
@@ -307,9 +322,9 @@ class RejectionSampler:
         contexts = self.sampler._get_contexts(
             expanded_idx_mapping, expanded_local_pos, draft_sampled
         )
-        watermarking_skip_mask = None
+        watermarking_skip_mask = (contexts < 0).any(dim=-1)
         if self.sampler.deduplicate_contexts != "none":
-            watermarking_skip_mask = self.sampler._get_repeated_contexts(
+            watermarking_skip_mask |= self.sampler._get_repeated_contexts(
                 expanded_idx_mapping, contexts, expanded_local_pos
             )
         return {
@@ -322,7 +337,7 @@ class RejectionSampler:
     def _verify(
         self,
         logits: torch.Tensor,
-        draft_logits: torch.Tensor | None,
+        draft_logits: DraftLogitsCache | None,
         draft_sampled: torch.Tensor,
         pos: torch.Tensor,
         cu_num_logits: torch.Tensor,
@@ -331,8 +346,15 @@ class RejectionSampler:
         expanded_idx_mapping: torch.Tensor,
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
-        verify_draft_sampled: torch.Tensor,
+        verify_draft_sampled: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Verification reads its own copy of the draft
+        # ids (forbidden drafts set to -1); `apply_sampling_params`, watermarking
+        # and trace replay keep the real ids. 0.35 dropped upstream's grammar
+        # `invalid_drafts` copy (vllm#63219 retains drafts per request instead),
+        # so the copy defaults to the real ids.
+        if verify_draft_sampled is None:
+            verify_draft_sampled = draft_sampled
         processed_logits = self.sampler.apply_sampling_params(
             logits,
             expanded_idx_mapping,
@@ -394,17 +416,21 @@ class RejectionSampler:
                 draft_sampled, expanded_idx_mapping, expanded_local_pos
             ),
         )
+        if self.sampler.trace_replay_state is not None:
+            self.sampler.trace_replay_state.apply_trace_to_verified(
+                sampled, num_sampled, draft_sampled, cu_num_logits, idx_mapping
+            )
         return processed_logits, sampled, num_sampled
 
     def _verify_in_chunks(
         self,
         logits: torch.Tensor,
         input_batch: InputBatch,
-        draft_logits: torch.Tensor | None,
+        draft_logits: DraftLogitsCache | None,
         draft_sampled: torch.Tensor,
         pos: torch.Tensor,
         max_chunk_logits: int,
-        max_num_logprobs: int,
+        logprobs_dims: tuple[int, int] | None,
         verify_draft_sampled: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
@@ -412,8 +438,6 @@ class RejectionSampler:
         LogprobsTensors | None,
         SamplingMaskTensors | None,
     ]:
-        if verify_draft_sampled is None:
-            verify_draft_sampled = draft_sampled
         cu_num_logits_np = input_batch.cu_num_logits_np
         use_processed_logits = self.sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
         num_reqs = input_batch.num_reqs
@@ -445,7 +469,7 @@ class RejectionSampler:
             hi = int(cu_num_logits_np[end])
             chunk_cu_num_logits_np = cu_num_logits_np[start : end + 1] - lo
             chunk_cu_num_logits = input_batch.cu_num_logits[start : end + 1] - lo
-            # draft_logits uses persistent request-state indices and stays global.
+            # draft_logits uses persistent request-state indices, not batch rows.
             processed_logits, sampled, num_sampled = self._verify(
                 logits[lo:hi],
                 draft_logits,
@@ -457,7 +481,13 @@ class RejectionSampler:
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
-                verify_draft_sampled[lo:hi],
+                # Drafts dropped from a mixed
+                # batch verify as -1 placeholders (rejected, resampled).
+                verify_draft_sampled=(
+                    None
+                    if verify_draft_sampled is None
+                    else verify_draft_sampled[lo:hi]
+                ),
             )
             chunk_logprobs = self._get_logprobs_tensors(
                 sampled,
@@ -465,7 +495,8 @@ class RejectionSampler:
                 processed_logits if use_processed_logits else logits[lo:hi],
                 chunk_cu_num_logits,
                 chunk_cu_num_logits_np,
-                max_num_logprobs,
+                input_batch.expanded_idx_mapping[lo:hi],
+                logprobs_dims,
             )
             if chunk_logprobs is not None:
                 logprobs_chunks.append(chunk_logprobs)
@@ -518,8 +549,10 @@ class RejectionSampler:
         self,
         logits: torch.Tensor,
         input_batch: InputBatch,
-        draft_logits: torch.Tensor | None = None,
-        invalid_drafts: torch.Tensor | None = None,
+        draft_logits: DraftLogitsCache | None = None,
+        # Per-batch-row bool: requests whose
+        # drafts this verify drops (a batch that mixed suffix and DFlash2 drafts).
+        drop_draft_reqs: np.ndarray | None = None,
     ) -> SamplerOutput:
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
@@ -534,17 +567,23 @@ class RejectionSampler:
             self.sampler.req_states.prefill_len.gpu,
         )
 
-        # Marking a draft invalid (`is_valid_draft = draft_sampled >= 0`) pins the
-        # accepted length before it reaches a permissive bitmask row. Only
-        # verification sees the copy: `apply_sampling_params` and watermarking
-        # keep the real draft ids.
-        verify_draft_sampled = draft_sampled
-        if invalid_drafts is not None:
-            verify_draft_sampled = draft_sampled.masked_fill(invalid_drafts, -1)
+        verify_draft_sampled = None
+        if drop_draft_reqs is not None and drop_draft_reqs.any():
+            # The hybrid never runs adaptive verification, so the logits layout
+            # is the batch's cu_num_logits_np.
+            assert not self.enable_adaptive_verification
+            from vllm.merlin.qwen4_suffix_draft import drop_draft_mask
 
-        max_num_logprobs = self.sampler.sampling_states.max_num_logprobs(
-            input_batch.idx_mapping_np
-        )
+            drop = drop_draft_mask(
+                input_batch.cu_num_logits_np,
+                drop_draft_reqs,
+                draft_sampled.shape[0],
+            )
+            verify_draft_sampled = draft_sampled.masked_fill(
+                torch.from_numpy(drop).to(draft_sampled.device), -1
+            )
+
+        logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
 
         if self.residual_diag is not None:
@@ -563,7 +602,7 @@ class RejectionSampler:
             draft_sampled,
             pos,
             chunk_logit_limit,
-            max_num_logprobs,
+            logprobs_dims,
             verify_draft_sampled,
         )
 

@@ -2,6 +2,11 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """The KV cache groups that hold a DFlash drafter's layers.
 
+Since vllm#66234 removed the EAGLE block drop there is no group flag to set:
+``flag_dflash_draft_groups`` is gone with ``KVCacheGroupSpec.is_eagle_group``,
+and only the layer-name rule (``dflash_draft_layer_names``) remains. The
+history below explains why the rule exists.
+
 ``kv_cache_planning.get_global_kv_cache_groups`` flags the groups whose
 prefix hits drop the EAGLE trailing unit (``KVCacheGroupSpec.is_eagle_group``)
 from the proposer's draft-layer tags (``KVCacheSpec.is_draft``, vllm#61455).
@@ -35,7 +40,7 @@ the coordinator fallback apply as before.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 _LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)(?=\.|$)")
@@ -77,24 +82,6 @@ def dflash_draft_layer_names(
     return draft
 
 
-def flag_dflash_draft_groups(
-    vllm_config: Any,
-    kv_cache_spec: Mapping[str, Any],
-    kv_cache_groups: Sequence[Any],
-) -> bool:
-    """Flag (``is_eagle_group``) every group holding a DFlash draft layer.
-    Returns whether any group was flagged."""
-    draft = set(dflash_draft_layer_names(vllm_config, kv_cache_spec))
-    if not draft:
-        return False
-    flagged = False
-    for group in kv_cache_groups:
-        if draft.intersection(group.layer_names):
-            group.is_eagle_group = True
-            flagged = True
-    return flagged
-
-
 def write_dspark_kv(key: Any, value: Any, cache: Any, slots: Any) -> None:
     """Write BF16 DSpark K/V into logical (blocks, heads, page, 2*D).
 
@@ -110,7 +97,6 @@ def write_dspark_kv(key: Any, value: Any, cache: Any, slots: Any) -> None:
 
 __all__ = [
     "dflash_draft_layer_names",
-    "flag_dflash_draft_groups",
     "layer_index",
     "write_dspark_kv",
 ]

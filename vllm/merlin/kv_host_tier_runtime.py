@@ -272,6 +272,7 @@ class TierRuntime:
         # its pending load (for the admission split and failure accounting).
         self._queried: dict[str, int] = {}
         self._load_tokens: dict[str, int] = {}
+        self._return_counted: set[str] = set()
         self._invalidating = False
         # Set while a coordinated reset un-keys every host block.
         self._resetting = False
@@ -348,8 +349,30 @@ class TierRuntime:
     def on_lookup(self, req_id: str, queried_tokens: int) -> None:
         self._queried[req_id] = max(0, queried_tokens)
 
+    def note_return(
+        self, req_id: str, local_tokens: int, external_tokens: int
+    ) -> None:
+        """Count the admission's return class (host / mixed / gpu / cold)
+        once per request, whether debug census is on or off."""
+        if req_id in self._return_counted:
+            return
+        self._return_counted.add(req_id)
+        cls = (
+            "mixed" if local_tokens and external_tokens
+            else "host" if external_tokens
+            else "gpu" if local_tokens
+            else "cold"
+        )
+        name = "returns_" + cls
+        setattr(self.counters, name, getattr(self.counters, name) + 1)
+
     def on_admission(
-        self, req_id: str, num_external_tokens: int, *, hit_tokens: int | None = None
+        self,
+        req_id: str,
+        num_external_tokens: int,
+        *,
+        hit_tokens: int | None = None,
+        local_tokens: int | None = None,
     ) -> None:
         """``hit_tokens``: the external tokens actually handed off to a restore
         (default: all of them). A plan whose hand-off was refused books miss
@@ -360,6 +383,8 @@ class TierRuntime:
         hit = min(booked, queried) if queried else booked
         self.counters.hit_tokens += hit
         self.counters.miss_tokens += max(0, queried - hit)
+        if local_tokens is not None:
+            self.note_return(req_id, local_tokens, booked)
         if num_external_tokens > 0:
             self._load_tokens[req_id] = num_external_tokens
             self.census.pending_loads.setdefault(req_id, (num_external_tokens, 0))
@@ -411,6 +436,7 @@ class TierRuntime:
 
     def on_request_gone(self, req_id: str) -> None:
         self._queried.pop(req_id, None)
+        self._return_counted.discard(req_id)
         self.ledger.restore_retired(req_id, None)
 
     def forget_load(self, req_id: str) -> None:
@@ -546,6 +572,7 @@ class TierRuntime:
         any physical reuse; in-flight copies keep their storage refs."""
         pool = self.cpu_block_pool
         self.reset_epoch += 1
+        self._return_counted.clear()
         self.flush_detector.rearm()
         self._resetting = True
         try:
@@ -637,11 +664,6 @@ class TierRuntime:
             if delta > 0:
                 stats.increase_counter(MetricName.BLOCKS, delta, (event,))
         for name in EVENTS:
-            if not self.census.enabled and name in (
-                "restore_completed_requests", "restore_completed_tokens",
-                "restore_completed_blocks",
-            ):
-                continue
             delta = getattr(cur, name) - getattr(prev, name)
             if delta > 0:
                 stats.increase_counter(MetricName.CENSUS_EVENTS, delta, (name,))
@@ -1032,6 +1054,10 @@ def build_prom_metrics(base_cls: type, *args: Any) -> Any:
                     MetricName.CAPACITY_BLOCKS: 0,
                 }
             )
+            # The NVMe tier's series (switch on only).
+            from vllm.merlin import kv_disk_tier
+
+            kv_disk_tier.register_prom(self)
 
     return MerlinKVHostTierPromMetrics(*args)
 

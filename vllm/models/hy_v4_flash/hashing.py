@@ -34,6 +34,8 @@ class FlashEngramLayout:
         self.pad_token_id = config.engram_pad_id
         self.vocab_size = config.vocab_size
         self.seed = config.engram_seed
+        if not 0 <= self.pad_token_id < self.vocab_size:  # upstream #69404
+            raise ValueError("engram_pad_id is outside the vocabulary")
         groups = config.engram_layer_head_vocab_sizes or {}
         self.primes = tuple(
             groups.get(str(layer), groups.get(layer)) for layer in self.layer_ids
@@ -64,9 +66,9 @@ class FlashEngramLayout:
         self.compressed_vocab_size = int(lookup.max()) + 1
         self.token_map = lookup.tolist()
         # Ids at or past the frozen table (the padded
-        # vocabulary rows, 120,818..120,831 on Hy4 Flash) read as the Engram pad, as
-        # the reference model does; every mapped id then stays below
-        # compressed_vocab_size, the bound the int64 multipliers are drawn for.
+        # vocabulary rows, 120,818..120,831 on Hy4 Flash) hash as the Engram pad, as
+        # the reference model reads them (the same rule as upstream #69404); every
+        # mapped id stays below compressed_vocab_size, the multipliers' bound.
         pad = self.token_map[self.pad_token_id]
         self.token_map.extend([pad] * (self.vocab_size - len(self.token_map)))
         bound = max(1, (np.iinfo(np.int64).max // self.compressed_vocab_size) // 2)

@@ -738,25 +738,32 @@ def warmup_grouped(
         (rows, selection_width + 1), -1, dtype=torch.int32, device=device
     )
     indices[:, -1] = 0
-    token_to_req = torch.zeros((rows,), dtype=torch.int32, device=device)
+    # Serving passes the row-to-request map as a slice at the chunk's first
+    # row, so its pointer is 16-byte aligned only for starts that are
+    # multiples of 4; Triton keys both group kernels on that alignment.
+    token_maps = (
+        torch.zeros((rows,), dtype=torch.int32, device=device),
+        torch.zeros((rows + 1,), dtype=torch.int32, device=device)[1:],
+    )
     scale = torch.ones((), dtype=torch.float32, device=device)
     scale_ptr = q if kv_dtype == 0 else scale
-    for num_splits in splits:
-        qsa_sparse_grouped_attention(
-            q,
-            key_cache,
-            value_cache,
-            indices,
-            block_table,
-            token_to_req,
-            out,
-            gate,
-            scale_ptr,
-            scale_ptr,
-            kv_dtype,
-            compress_ratio,
-            num_splits=num_splits,
-        )
+    for token_to_req in token_maps:
+        for num_splits in splits:
+            qsa_sparse_grouped_attention(
+                q,
+                key_cache,
+                value_cache,
+                indices,
+                block_table,
+                token_to_req,
+                out,
+                gate,
+                scale_ptr,
+                scale_ptr,
+                kv_dtype,
+                compress_ratio,
+                num_splits=num_splits,
+            )
     logger.info(
         "Warmed up Qwen4 grouped-row QSA sparse prefill (splits %s).", splits
     )

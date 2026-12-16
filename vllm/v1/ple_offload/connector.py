@@ -110,6 +110,23 @@ class _PendingPleOffloadRequest:
     eligible: bool = False
     transaction_id: str | None = None
     correlation_id: str | None = None
+    # MERLIN_QWEN4_PLE_GPU_READY: the main thread already sent the request;
+    # the request thread only waits for the D2H and recycles the event.
+    sent: bool = False
+
+
+def gpu_ready_requested(vllm_config: VllmConfig) -> bool:
+    """MERLIN_QWEN4_PLE_GPU_READY applies: switch on, official Qwen 4 config
+    (Flash-Next ``qwen4_exp`` keeps the 3.0.2.5 request path) and the fault
+    harness disarmed (its two-frame requests stay on the request thread)."""
+    if not envs.MERLIN_QWEN4_PLE_GPU_READY or _FAULT is not None:
+        return False
+    from vllm.flashnext_family import is_official_qwen4_model_type
+
+    model_config = getattr(vllm_config, "model_config", None)
+    text = getattr(model_config, "hf_text_config", None)
+    model_type = str(getattr(text, "model_type", "") or "")
+    return is_official_qwen4_model_type(model_type)
 
 
 class PleOffloadConnector:
@@ -164,6 +181,18 @@ class PleOffloadConnector:
                 device="cpu",
             ).share_memory_()
 
+        # TP0 only: a shared int32 word
+        # the GPU stamps with the request sequence after the input D2H.
+        self._gpu_ready = self.tp_rank == 0 and gpu_ready_requested(vllm_config)
+        self._input_ready_buf: torch.Tensor | None = None
+        if self._gpu_ready:
+            self._input_ready_buf = torch.zeros(
+                1, dtype=torch.int32, device="cpu"
+            ).share_memory_()
+        self._input_ready_dev_ptr = 0
+        self._ready_seq = 0
+        self._main_socket: zmq.Socket | None = None
+
         # Runner input allocations are address-stable, so bind them once and
         # pass only batch sizes through the per-forward request queue.
         self._input_ids_source = input_ids_source
@@ -203,12 +232,26 @@ class PleOffloadConnector:
                     )
                     # VLLM_E2_PLE_BLOCKING_SYNC: the request thread sleeps in
                     # event.synchronize() instead of spinning a core.
-                    blocking = bool(envs.VLLM_E2_PLE_BLOCKING_SYNC)
+                    # With the GPU-ready word the wait is off the critical
+                    # path (the request is already sent), so it always sleeps.
+                    blocking = bool(envs.VLLM_E2_PLE_BLOCKING_SYNC) or self._gpu_ready
                     for _ in range(vllm_config.max_concurrent_batches):
                         self._d2h_event_pool.put_nowait(
                             torch.cuda.Event(blocking=blocking)
                         )
                 self._start_request_thread(ipc_addr)
+                if self._gpu_ready:
+                    # zmq sockets are single-thread: the main thread sends on
+                    # its own PUSH socket; with the switch on every request
+                    # goes through it, so requests stay in issue order.
+                    self._main_socket = self._zmq_ctx.socket(zmq.PUSH)
+                    self._main_socket.connect(ipc_addr)
+                    logger.info(
+                        "PleOffload: GPU-written input-ready word on "
+                        "(MERLIN_QWEN4_PLE_GPU_READY=1, dp_rank=%d, dev 0x%x)",
+                        self.dp_rank,
+                        self._input_ready_dev_ptr,
+                    )
         except Exception:
             self.close()
             raise
@@ -299,6 +342,16 @@ class PleOffloadConnector:
             buffers.append(self._ngram_context_buf)
         for buffer in buffers:
             self._register_host_buffer(buffer, device_map=False)
+        if getattr(self, "_input_ready_buf", None) is not None:
+            self._register_host_buffer(self._input_ready_buf, device_map=True)
+            self._input_ready_dev_ptr = int(
+                _cuda_check(
+                    cuda_driver.cuMemHostGetDevicePointer(
+                        self._input_ready_buf.data_ptr(), 0
+                    ),
+                    "cuMemHostGetDevicePointer(PLE input-ready word)",
+                )[1]
+            )
 
     def _register_host_buffer(self, buffer: torch.Tensor, device_map: bool) -> None:
         """Page-lock (and optionally device-map) a shared CPU allocation."""
@@ -341,6 +394,7 @@ class PleOffloadConnector:
             input_ids_buf=self._input_ids_buf,
             query_start_loc_buf=self._query_start_loc_buf,
             ngram_context_buf=self._ngram_context_buf,
+            input_ready_buf=getattr(self, "_input_ready_buf", None),
         )
 
         # ForkingPickler transmits tensors through shared-memory and CUDA IPC.
@@ -428,6 +482,8 @@ class PleOffloadConnector:
         with torch.accelerator.device_index(self.device.index):
             event.synchronize()
         event_pool.put_nowait(event)
+        if pending.sent:
+            return
 
         payload = msgspec.msgpack.encode(request)
         if _FAULT is None:
@@ -500,6 +556,19 @@ class PleOffloadConnector:
                     self._ngram_context_source[: request.num_reqs],
                     non_blocking=True,
                 )
+            if request.ready_seq:
+                # Ordered after the copies above (default flags = with a
+                # memory barrier): the word turns to ready_seq only once the
+                # inputs are in host memory.
+                _cuda_check(
+                    cuda_driver.cuStreamWriteValue32(
+                        cuda_driver.CUstream(stream.cuda_stream),
+                        cuda_driver.CUdeviceptr(self._input_ready_dev_ptr),
+                        int(request.ready_seq),
+                        0,  # CU_STREAM_WRITE_VALUE_DEFAULT
+                    ),
+                    "cuStreamWriteValue32(PLE input-ready word)",
+                )
             d2h_done_event.record(stream)
 
     def _launch(
@@ -517,10 +586,14 @@ class PleOffloadConnector:
         if self.tp_rank != 0:
             return
 
+        ready_seq = 0
+        if getattr(self, "_gpu_ready", False):
+            ready_seq = self._next_ready_seq()
         request = PleOffloadRequest(
             dp_rank=self.dp_rank,
             num_tokens=num_tokens,
             num_reqs=num_reqs,
+            ready_seq=ready_seq,
         )
         assert self._d2h_event_pool is not None, "PLE D2H event pool is not initialized"
         try:
@@ -545,6 +618,14 @@ class PleOffloadConnector:
             # premature event-pool reuse while that D2H may still be in flight.
             self._dropped_events.append(d2h_done_event)
             return
+        sent = False
+        if ready_seq:
+            # The offload process waits on the GPU-written word, so the
+            # request may leave before the D2H runs: it is off the critical
+            # path, and so is the request thread.
+            assert self._main_socket is not None
+            self._main_socket.send(msgspec.msgpack.encode(request))
+            sent = True
         self._request_queue.put_nowait(
             _PendingPleOffloadRequest(
                 request,
@@ -552,8 +633,14 @@ class PleOffloadConnector:
                 eligible=serving,
                 transaction_id=transaction_id,
                 correlation_id=correlation_id,
+                sent=sent,
             )
         )
+
+    def _next_ready_seq(self) -> int:
+        """Next nonzero int32 sequence (0 means "no GPU-ready wait")."""
+        self._ready_seq = self._ready_seq % 0x7FFFFFFF + 1
+        return self._ready_seq
 
     def _fail_closed(self, where: str, error: BaseException) -> None:
         ple_fail_closed(
@@ -736,6 +823,8 @@ class PleOffloadConnector:
         ]
         if self._ngram_context_buf is not None:
             buffers.append(self._ngram_context_buf)
+        if getattr(self, "_input_ready_buf", None) is not None:
+            buffers.append(self._input_ready_buf)
         for buffer in buffers:
             _unlink_filename_shared_storage(
                 buffer,
@@ -766,6 +855,9 @@ class PleOffloadConnector:
                 registered,
             )
         self._d2h_event_pool = None
+        if getattr(self, "_main_socket", None) is not None:
+            self._main_socket.close(linger=0)
+            self._main_socket = None
         if self._registration_socket is not None:
             self._registration_socket.close(linger=0)
             self._registration_socket = None

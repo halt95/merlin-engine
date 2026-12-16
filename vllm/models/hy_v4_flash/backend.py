@@ -19,7 +19,41 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
+
+
+class Hy4MLAAttention(MLAAttention):
+    """The ``MLAAttention`` of the Hy4 sm_86 backends.
+
+    vLLM 0.35 refuses sliding-window MLA with ``fp8_ds_mla`` KV
+    (``MLAAttention._check_sliding_window_kv_cache_dtype``, upstream #63795):
+    the dense Triton MLA sliding-window path it added reads the cache as plain
+    latent rows, and cannot decode the packed 656-byte ``fp8_ds_mla`` row
+    (NoPE FP8 + scales + BF16 RoPE). Upstream #68365 exempts Hy4 Flash's
+    FlashSWABackend (``nvidia/attention.py`` ``HYV4FlashMLAAttention``),
+    which indexes the live window pages and reads them with the paged FP8
+    sparse kernel. The Hy4 Triton SWA backend does the same:
+    ``FlashWindowIndexer`` writes the window's live token indices as the
+    layer's top-k, and ``Hy4TritonSWAImpl`` reads those rows with the
+    fp8_ds_mla sparse kernels, as on 3.0.2.5. The exemption is scoped to the
+    Hy4 Triton backends: any other backend is refused here.
+    """
+
+    supports_fp8_ds_mla_sliding_window = True
+
+    def __init__(self, *, attn_backend, **kwargs):
+        from vllm.merlin.hy4_backend import Hy4TritonSparseBackend
+
+        if not (
+            isinstance(attn_backend, type)
+            and issubclass(attn_backend, Hy4TritonSparseBackend)
+        ):
+            raise ValueError(
+                "Hy4MLAAttention serves the Hy4 Triton sparse/SWA backends only "
+                f"(got {getattr(attn_backend, '__name__', attn_backend)})"
+            )
+        super().__init__(attn_backend=attn_backend, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -83,7 +117,6 @@ def build_mla_attention(
 ) -> nn.Module:
     from vllm.distributed import get_tensor_model_parallel_world_size
     from vllm.merlin.hy4_backend import Hy4TritonSparseBackend, Hy4TritonSWABackend
-    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 
     window = _is_window_layer(config, layer_idx)
     heads = config.swa_num_attention_heads if window else config.num_attention_heads
@@ -101,7 +134,7 @@ def build_mla_attention(
             "Hy4 Flash needs attention_config.sparse_mla_force_mqa=True from its "
             "config hook (vllm/merlin/hy4flash_pp.py); it was not applied"
         )
-    return MLAAttention(
+    return Hy4MLAAttention(
         num_heads=heads // get_tensor_model_parallel_world_size(),
         scale=(nope + rope) ** -0.5,
         qk_nope_head_dim=nope,

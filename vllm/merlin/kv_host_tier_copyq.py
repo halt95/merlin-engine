@@ -106,6 +106,7 @@ class CopyQueue:
         # hears of (take, release, CoW move): the ``twin_kind`` cache key.
         self._pin_version = 0
         self._pins_cache: tuple[tuple, dict[int, int]] | None = None
+        self._grace_early_cache: tuple[tuple, dict[int, int]] | None = None
         # Request id -> id() of the grace pin list already reported released
         # (``grace_released`` idempotence).
         self._released: dict[str, int] = {}
@@ -114,6 +115,7 @@ class CopyQueue:
     def bind_manager(self, kv_cache_manager: Any) -> None:
         self.manager = kv_cache_manager
         self._pin_version += 1  # another manager's pins
+        self._grace_early_cache = None
 
     @property
     def _units(self):
@@ -447,6 +449,36 @@ class CopyQueue:
         other = block.ref_cnt - tier_refs - self._pin_counts().get(id(block), 0)
         return "running" if other > 0 else "imminent"
 
+    def _grace_early_counts(self) -> dict[int, int]:
+        """id(block) -> refs held by deep grace pins (``yield_rank >=
+        YOW_LOOKAHEAD``), cached on step, pin version and unit directory
+        version."""
+        m = self.manager
+        if m is None:
+            return {}
+        dir_ver = getattr(self._units, "_dir_version", 0)
+        key = (self.wb.step, self._pin_version, dir_ver)
+        cached = self._grace_early_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        counts: dict[int, int] = {}
+        pins = getattr(m, "_grace_pins", None) or {}
+        for rid in self._grace_order()[YOW_LOOKAHEAD:]:
+            for b in pins.get(rid, ()):
+                counts[id(b)] = counts.get(id(b), 0) + 1
+        self._grace_early_cache = (key, counts)
+        return counts
+
+    def grace_early_twin(self, block: "KVCacheBlock") -> bool:
+        """True when ``block`` is referenced solely by deep grace pins
+        (``yield_rank >= YOW_LOOKAHEAD``: no head grace, running request,
+        waiter pin, preempt grace or DMA ref). Safe to evict early as a
+        duplicate under ``dup_first``; ``GRACE`` re-copies it atomically when
+        it advances into ``YOW_LOOKAHEAD``."""
+        if self.manager is None or block.ref_cnt <= 0:
+            return False
+        return self._grace_early_counts().get(id(block), 0) == block.ref_cnt
+
     def note_grace_yield(self, request_id: str) -> None:
         """A grace is being released by a yield or an overflow: count it
         ``yield_incomplete`` when its unit is not host-complete (a GPU
@@ -579,6 +611,7 @@ class CopyQueue:
         # REPAIR: revoked backing now free and dirty.
         tier = wb.tier
         blocks = wb.gpu_pool.blocks
+        pending_df = getattr(units, "_dup_first_pending", None)
         for bid, gen in list(self._repair.items()):
             b = blocks[bid]
             if tier.generation[bid] != gen:
@@ -591,6 +624,14 @@ class CopyQueue:
                 continue
             if b.ref_cnt != 0:
                 continue  # referenced: GRACE / PREEMPT / RUNNING cover it
+            if pending_df and any(
+                u.uid in pending_df for u in units.unit_of_block(b)
+            ):
+                # Intentionally evicted early by dup_first: avoid single-row
+                # fragment re-copies while deep in the GPU free queue; the
+                # walker's REACTIVE / _df_forced path re-copies atomically
+                # when a twin nears reclaim.
+                continue
             if not add(self._offer(CopyLane.REPAIR, step, [b], busy, txn_atomic=False)):
                 return out
         wb.counters.repair_pending = len(self._repair)
@@ -657,22 +698,21 @@ class CopyQueue:
     def _page_size(coord: Any, gid: int) -> int:
         """Tokens per block of group ``gid`` (the manager's block size)."""
         m = coord.single_type_managers[gid]
-        size = getattr(m, "block_size", None) or m.kv_cache_spec.block_size
+        size = getattr(m, "block_size", None) or m.group_block_size
         return max(1, int(size))
 
     def _fa_group_ids(self, coord: Any) -> tuple[int, ...]:
         if self._fa_groups is None:
-            from vllm.v1.kv_cache_interface import (
-                FullAttentionSpec,
-                MLAAttentionSpec,
+            from vllm.v1.core.single_type_kv_cache_manager import (
+                FullAttentionManager,
             )
 
             # Exact full attention only (a sliding or sink variant's pages
-            # are not restore dependencies the way FA pages are).
-            exact = (FullAttentionSpec, MLAAttentionSpec)
+            # are not restore dependencies the way FA pages are). Since
+            # vllm#61452 the policy is the manager class (MLA included).
             self._fa_groups = tuple(
                 i for i, m in enumerate(coord.single_type_managers)
-                if type(m.kv_cache_spec) in exact and i in self.wb.group_ids
+                if type(m) is FullAttentionManager and i in self.wb.group_ids
             )
         return self._fa_groups
 
@@ -752,6 +792,7 @@ class CopyQueue:
         self._uid_of.clear()
         self._pin_version += 1
         self._pins_cache = None
+        self._grace_early_cache = None
         self._released.clear()
 
 

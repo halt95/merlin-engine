@@ -9,7 +9,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-REQ="$REPO/release/requirements-0.33.lock"
+REQ="$REPO/release/requirements-0.35.lock"
 die() { echo "build-wheel: $*" >&2; exit 1; }
 
 [ "$#" -le 1 ] || die "usage: build-wheel.sh [output-dir]"
@@ -34,11 +34,11 @@ done < <(compgen -e)
 [ -z "$(git -C "$REPO" status --porcelain --untracked-files=no)" ] \
   || die "commit or discard tracked changes before building the release wheel"
 COMMIT="$(git -C "$REPO" rev-parse --short=10 HEAD)"
-# MERLIN_WHEEL_RELEASE=3.0.2.2 puts the release in the local version: 0.33.0+merlin3.0.2.2.<commit>
-# (release/wheel.py accepts it and the old 0.33.0+merlin.<commit>). Unset keeps the old form.
+# MERLIN_WHEEL_RELEASE=3.0.3.0 puts the release in the local version: 0.35.0+merlin3.0.3.0.<commit>
+# (release/wheel.py accepts it and the old 0.35.0+merlin.<commit>). Unset keeps the old form.
 REL="${MERLIN_WHEEL_RELEASE:-}"
 [ -z "$REL" ] || [[ "$REL" =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "MERLIN_WHEEL_RELEASE must be dotted digits (e.g. 3.0.2.2), not '$REL'"
-VERSION="0.33.0+merlin$REL.$COMMIT"
+VERSION="0.35.0+merlin$REL.$COMMIT"
 NAME="vllm-$VERSION-cp313-cp313-linux_x86_64.whl"
 [ ! -e "$OUT/$NAME" ] || die "$OUT/$NAME already exists"
 

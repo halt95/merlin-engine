@@ -3,6 +3,7 @@
 # Modified by the Merlin project; see NOTICE.
 """Worker-side handler for SimpleCPUOffloadConnector."""
 
+import mmap
 from typing import TYPE_CHECKING
 import time
 
@@ -11,19 +12,25 @@ import torch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.merlin import kv_commit_acks, kv_host_tier
+from vllm.utils.host_memory import (
+    host_registration_ranges,
+    pin_tensor,
+    unpin_tensor,
+)
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.simple_kv_offload.copy_backend import (
     DmaCopyBackend,
     blocks_per_call,
 )
-from vllm.v1.simple_kv_offload.cuda_mem_ops import lock_host_memory, pin_tensor
+from vllm.v1.simple_kv_offload.cuda_mem_ops import lock_host_memory
 from vllm.v1.simple_kv_offload.disk_backend import DiskBackend
+from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadVerificationMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
-from vllm.v1.simple_kv_offload.sizing import sync_num_offload_blocks_across_workers
+from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -57,6 +64,7 @@ class SimpleCPUOffloadWorker:
         disk_buffer_slots: int = 2,
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
+        cpu_hugepage_size: int | None = None,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -76,6 +84,7 @@ class SimpleCPUOffloadWorker:
         # Commit acks for the writer events the runner
         # retires.
         self.commit_acks = kv_commit_acks.WorkerCommitAcks() if self.host_tier else None
+        self.cpu_hugepage_size = cpu_hugepage_size
 
         self.gpu_kv_caches: dict[str, torch.Tensor] | None = None
         self.cpu_kv_caches: dict[str, torch.Tensor] | None = None
@@ -87,6 +96,7 @@ class SimpleCPUOffloadWorker:
         self.store_stream: torch.cuda.Stream | None = None
 
         self._backend: DmaCopyBackend | DiskBackend | None = None
+        self._pinned_host_ranges: list[torch.Tensor] = []
 
         # Ordered (event_idx, Event). Events pre-allocated on main thread.
         self._load_events: list[tuple[int, torch.Event]] = []
@@ -231,7 +241,7 @@ class SimpleCPUOffloadWorker:
                 unique_gpu_caches[key_name] = region
 
         # Compute per-tensor bytes_per_block. Tensors may have different
-        # page_size_bytes (e.g., UniformTypeKVCacheSpecs with varying head_size).
+        # page_size_bytes (e.g., layers of one group with varying head_size).
         per_tensor_bpb = [
             t.stride(0) * t.element_size() for t in unique_gpu_caches.values()
         ]
@@ -278,6 +288,7 @@ class SimpleCPUOffloadWorker:
                 self._init_cpu_mode(
                     unique_gpu_caches, total_bytes_per_block, self.device
                 )
+            self._maybe_init_disk_tier()
             return
         if self.disk_mode:
             self._init_disk_mode(unique_gpu_caches, total_bytes_per_block, self.device)
@@ -288,7 +299,10 @@ class SimpleCPUOffloadWorker:
         local_capacity = capacity_bytes // bytes_per_block
         requested = self._num_cpu_blocks_override
         if requested is None:
-            return sync_num_offload_blocks_across_workers(max(1, local_capacity))
+            assert self.kv_cache_config is not None
+            return num_offload_blocks(
+                self.kv_cache_config, capacity_bytes, bytes_per_block
+            )
         if type(requested) is not int or not 0 < requested <= local_capacity:
             raise ValueError(
                 f"num_cpu_blocks={requested!r} must be between 1 and "
@@ -352,24 +366,20 @@ class SimpleCPUOffloadWorker:
                 "Pinned memory not available. CPU offload performance may be degraded."
             )
 
-        self.cpu_kv_caches = {}
-        for name, gpu_tensor in unique_gpu_caches.items():
-            cpu_shape = (self.num_cpu_blocks,) + gpu_tensor.shape[1:]
-            # Allocate non-pinned first, then pin via cudaHostRegister to
-            # bypass PyTorch's CUDACachingHostAllocator which rounds up to
-            # the next power of 2 (e.g. 100 GB -> 128 GB).
-            # vllm#64345: CPU
-            # blocks are loaded only after a completed store, so the arena
-            # needs no zero fill (pin / mlock still fault in every page).
-            tensor = torch.empty(cpu_shape, dtype=gpu_tensor.dtype, device="cpu")
-            if pin_memory:
-                pin_tensor(tensor)
-            # Host RAM only: an arena that cannot
-            # be locked could be swapped to disk, so the tier refuses to start.
-            elif self.host_tier and not lock_host_memory(tensor):
-                self.cpu_kv_caches = None
-                raise kv_host_tier.mlock_refused(device, tensor.nbytes)
-            self.cpu_kv_caches[name] = tensor
+        # vllm#64345: one host
+        # mapping per rank (vllm#60130), never zero-filled by torch; its pages
+        # are faulted in once at allocation (pin / mlock fault them anyway).
+        self.cpu_kv_caches = self._alloc_cpu_caches(unique_gpu_caches, pin_memory)
+        # Host RAM only: an arena that cannot
+        # be locked could be swapped to disk, so the tier refuses to start.
+        if (
+            not pin_memory
+            and self.host_tier
+            and not lock_host_memory(self._host_buffer)
+        ):
+            nbytes = self._host_buffer.nbytes
+            self.cpu_kv_caches = None
+            raise kv_host_tier.mlock_refused(device, nbytes)
         if self.host_tier:
             kv_host_tier.log_arena(
                 device, self.num_cpu_blocks, total_bytes_per_block, True
@@ -407,6 +417,30 @@ class SimpleCPUOffloadWorker:
             ),
         )
 
+    def _maybe_init_disk_tier(self) -> None:
+        """The NVMe tier's row store over this rank's arena (KVD-2). With
+        ``MERLIN_KV_DISK_TIER_GIB`` unset nothing is set on the worker."""
+        from vllm.merlin import kv_disk_tier
+
+        if kv_disk_tier.DiskTierConfig.from_env() is None:
+            return
+        self.disk_tier = kv_disk_tier.DiskTierWorker(
+            self.cpu_kv_caches, self.vllm_config.parallel_config.rank
+        )
+        # KVD-6: the fused restore uploads through the DMA backend (private
+        # event ids; the ordered load high-water mark is never touched).
+        if isinstance(self._backend, DmaCopyBackend):
+            from vllm.merlin import kv_disk_tier_fused
+
+            def _compute_done():
+                event = torch.cuda.Event()
+                event.record(torch.cuda.current_stream())
+                return event
+
+            self.disk_tier.attach_h2d(
+                kv_disk_tier_fused.BackendH2D(self._backend, wait_event=_compute_done)
+            )
+
     def _init_event_leases(self) -> None:
         """Per-event load ownership, also for workers built without
         ``__init__`` (unit-test doubles). The ``getattr(self, ...)`` guards in
@@ -420,6 +454,42 @@ class SimpleCPUOffloadWorker:
             self._store_event_epochs = {}
             self._store_outcomes = {}
             self._load_outcomes = {}
+
+    def _alloc_cpu_caches(
+        self, unique_gpu_caches: dict[str, torch.Tensor], pin_memory: bool
+    ) -> dict[str, torch.Tensor]:
+        """Carve per-layer caches out of one mapping, pinned in bounded chunks."""
+        layer_bytes = [
+            self.num_cpu_blocks * t[0].nbytes for t in unique_gpu_caches.values()
+        ]
+        buf = alloc_host_buffer(sum(layer_bytes), self.cpu_hugepage_size)
+        self._host_buffer = buf  # mlocked by the tier
+
+        cpu_kv_caches = {}
+        offset = 0
+        for size, (name, gpu_tensor) in zip(layer_bytes, unique_gpu_caches.items()):
+            cpu_shape = (self.num_cpu_blocks,) + gpu_tensor.shape[1:]
+            view = buf[offset : offset + size].view(gpu_tensor.dtype)
+            cpu_kv_caches[name] = view.view(cpu_shape)
+            offset += size
+        if pin_memory:
+            registered = []
+            try:
+                for start, end in host_registration_ranges(
+                    layer_bytes,
+                    self.num_cpu_blocks,
+                    buf.nbytes,
+                    page_size=self.cpu_hugepage_size or mmap.PAGESIZE,
+                ):
+                    tensor = buf[start:end]
+                    pin_tensor(tensor)
+                    registered.append(tensor)
+            except Exception:
+                for tensor in reversed(registered):
+                    unpin_tensor(tensor)
+                raise
+            self._pinned_host_ranges = registered
+        return cpu_kv_caches
 
     def bind_connector_metadata(self, metadata: SimpleCPUOffloadMetadata) -> None:
         self._connector_metadata = metadata
@@ -437,6 +507,12 @@ class SimpleCPUOffloadWorker:
             self._failed_recving.update(metadata.failed_recving)
         for event, _, _ in metadata.load_transfer_list():
             self._pending_load_event_indices.add(event)
+        disk = getattr(self, "disk_tier", None)
+        if disk is not None:
+            disk.bind(metadata)
+            # KVD-6: a fused fill's load event is completed by its op (the rank's
+            # read + H2D pipeline), never by the ordered DMA high-water mark.
+            self._pending_load_event_indices.difference_update(disk.fused_event_ids(metadata))
         if metadata.store_event >= 0:
             self._pending_store_event_indices.add(metadata.store_event)
             if getattr(self, "host_tier", False):
@@ -462,7 +538,11 @@ class SimpleCPUOffloadWorker:
                 compute_done.record(torch.cuda.current_stream())
             # One copy (one event) per transfer.
             # An empty transfer still records its completion event.
+            disk = getattr(self, "disk_tier", None)  # (KVD-6)
+            fused_events = disk.fused_event_ids(metadata) if disk is not None else ()
             for event, gpu_blocks, cpu_blocks in metadata.load_transfer_list():
+                if event in fused_events:
+                    continue  # the fused op uploads these rows as they verify
                 verification = None
                 if isinstance(metadata, SimpleCPUOffloadVerificationMetadata):
                     verification = self._verify_transfer(
@@ -549,18 +629,37 @@ class SimpleCPUOffloadWorker:
         )
 
     def shutdown(self) -> None:
-        """Ask the copy backend to drain queued copies before teardown.
-        Copy failures and join timeouts are logged so engine teardown goes on;
-        a timeout means that direction's DMA completion is not established."""
+        """Ask the copy backend to drain queued copies before teardown, then
+        unregister the pinned CPU caches (vllm#68710: an in-process engine
+        frees the host mapping without exiting, so a later registration can
+        land on the same addresses). Copy failures and join timeouts are
+        logged so engine teardown goes on; a timeout means that direction's
+        DMA completion is not established, and the ranges then stay
+        registered. Never raises: it runs on the worker teardown path."""
         backend = self._backend
-        if backend is None:
-            return
-        try:
-            backend.shutdown()
-        except Exception:  # noqa: BLE001
-            if self not in _FAILED_SHUTDOWN_WORKERS:
-                _FAILED_SHUTDOWN_WORKERS.append(self)
-            logger.exception("SimpleCPUOffload copy backend failed before shutdown")
+        if backend is not None:
+            try:
+                backend.shutdown()
+                self._flush_and_sync_all()
+            except Exception:  # noqa: BLE001
+                if self not in _FAILED_SHUTDOWN_WORKERS:
+                    _FAILED_SHUTDOWN_WORKERS.append(self)
+                logger.exception(
+                    "SimpleCPUOffload copy backend failed before shutdown"
+                )
+                return
+        disk = getattr(self, "disk_tier", None)
+        if disk is not None:
+            try:
+                disk.close()
+            except Exception:  # noqa: BLE001 - teardown goes on
+                logger.exception("KV disk tier: store close failed")
+        for tensor in reversed(getattr(self, "_pinned_host_ranges", ())):
+            try:
+                unpin_tensor(tensor)
+            except RuntimeError as e:
+                logger.warning("Failed to unpin a CPU KV cache range: %s", e)
+        self._pinned_host_ranges = []
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -570,9 +669,10 @@ class SimpleCPUOffloadWorker:
         Loads are submitted in start_load_kv() and stores in wait_for_save().
 
         Returns:
-            tuple of (finished_sending, finished_recving).
-            - finished_sending: always None (stores use worker metadata).
-            - finished_recving: req_ids whose loads have completed.
+            `(finished_sending, finished_recving)`, where `finished_sending` is
+                always `None` (stores are reported by
+                `build_connector_worker_meta()`) and `finished_recving` holds the
+                req_ids whose loads have completed.
 
         """
         if isinstance(self._backend, DmaCopyBackend):
@@ -582,6 +682,17 @@ class SimpleCPUOffloadWorker:
         # Failed receives must also finish the wait.
         if getattr(self, "host_tier", False):
             finished_recving.update(self._failed_recving)
+
+        disk = getattr(self, "disk_tier", None)  # (KVD-6)
+        if disk is not None and getattr(self, "host_tier", False):
+            for event_idx, ok in disk.take_fused_loads():
+                self._init_event_leases()
+                req_ids = self._load_event_to_reqs.pop(event_idx, ())
+                event_epoch = self._load_event_epochs.pop(event_idx, self._cache_epoch)
+                finished_recving.update(req_ids)
+                self._load_outcomes[(event_epoch, event_idx)] = ok
+                if not ok or event_epoch != self._cache_epoch:
+                    self._failed_recving.update(req_ids)
 
         if self._pending_load_event_indices:
             load_wm = self._poll_stream_events(is_store=False)
@@ -606,6 +717,18 @@ class SimpleCPUOffloadWorker:
                     self._failed_load_events.discard(j)
                     self._failed_recving.update(req_ids or ())
 
+        return None, finished_recving or None
+
+    def take_failed_recving(self) -> set[str]:
+        """Requests whose restore failed since the last call (they are also in
+        that step's finished_recving)."""
+        failed, self._failed_recving = self._failed_recving, set()
+        return failed
+
+    def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
+        """Return stores, census samples and content-writer retirement,
+        even without stores. Store events are polled here (upstream #69701), so
+        a between-steps get_finished() poll reports only loads."""
         if self._pending_store_event_indices:
             store_wm = self._poll_stream_events(is_store=True)
             for j in [j for j in self._pending_store_event_indices if j <= store_wm]:
@@ -618,18 +741,6 @@ class SimpleCPUOffloadWorker:
                         j not in self._failed_store_events
                     )
                     self._failed_store_events.discard(j)
-
-        return None, finished_recving or None
-
-    def take_failed_recving(self) -> set[str]:
-        """Requests whose restore failed since the last call (they are also in
-        that step's finished_recving)."""
-        failed, self._failed_recving = self._failed_recving, set()
-        return failed
-
-    def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
-        """Return stores, census samples and content-writer retirement,
-        even without stores."""
         tracker = getattr(self, "commit_acks", None)
         steps, masked = {}, set()
         if tracker is not None:
@@ -670,6 +781,11 @@ class SimpleCPUOffloadWorker:
             }
             self._store_outcomes = {}
             self._load_outcomes = {}
+            disk = getattr(self, "disk_tier", None)
+            if disk is not None:
+                rep = disk.report()
+                if rep is not None:
+                    meta.disk_reports = {my_rank: rep}
         self._completed_store_events = {}
         self._census_dirty = False
         return meta

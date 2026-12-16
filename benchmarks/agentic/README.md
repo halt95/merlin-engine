@@ -38,7 +38,7 @@ python benchmarks/agentic/agentic_bench.py --base-url http://127.0.0.1:8000 --ag
 The model defaults to the first one `/v1/models` lists (`--model` to choose). `--api-key` or
 `$OPENAI_API_KEY` sets a bearer token. Results go to `agentic-results/<UTC time>/` (`--out` to choose).
 
-To value the tokens, pass all four prices yourself (per million tokens, and the box's cost per hour,
+To value the tokens, pass all four prices yourself (per million tokens, and the machine's cost per hour,
 in one currency). There are no defaults:
 
 ```

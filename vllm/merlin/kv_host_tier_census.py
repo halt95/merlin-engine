@@ -21,14 +21,11 @@ from vllm.merlin.kv_host_tier import RESTORE_UNIT_TOKENS
 from vllm.merlin.kv_host_tier_units import UnitManifest
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.kv_cache_utils import (
-    eagle_proof_margin,
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.v1.kv_cache_interface import (
-    MambaSpec,
-    get_mamba_prefill_checkpoint_position,
-)
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
 logger = init_logger(__name__)
 
@@ -253,7 +250,7 @@ class TierCensus:
         self._layout_logged = True
         unit_blocks = unit_blocks_by_group(scheduler)
         for gid, group in enumerate(scheduler.cpu_kv_cache_config.kv_cache_groups):
-            spec = group.kv_cache_spec
+            spec = next(iter(group.distinct_specs), None)
             tensors = [
                 t for t in scheduler.cpu_kv_cache_config.kv_cache_tensors
                 if set(t.layers).intersection(group.layer_names)
@@ -262,8 +259,8 @@ class TierCensus:
                 "SimpleCPU tier census layout: group=%d spec=%s cacheable=%s "
                 "block_size=%d page_bytes=%d strides=%s dtype=%s "
                 "unit_tokens=%d unit_blocks=%d",
-                gid, type(spec).__name__, spec.prefix_cacheable,
-                scheduler.group_block_sizes[gid], spec.page_size_bytes,
+                gid, group.manager_cls.__name__, group.prefix_cacheable,
+                scheduler.group_block_sizes[gid], group.page_size_bytes,
                 [t.block_stride for t in tensors],
                 getattr(spec, "dtypes", getattr(spec, "dtype", None)),
                 RESTORE_UNIT_TOKENS, unit_blocks[gid],
@@ -281,19 +278,13 @@ class TierCensus:
         for gid, (group, manager) in enumerate(zip(
             co.kv_cache_config.kv_cache_groups, co.single_type_managers
         )):
-            spec = group.kv_cache_spec
-            if not spec.prefix_cacheable:
+            if not group.prefix_cacheable:
                 continue  # Ring slot ids are never indexed.
-            eagle = gid in co.eagle_group_ids
-            fine = (co.enable_partial_hash_hits
-                    and manager.supports_fine_grained_hash_lookup)
             alignment = (self.scheduler.hash_block_size if co.enable_partial_hash_hits
                          else co.scheduler_block_size)
-            margin = eagle_proof_margin(
-                manager.block_size, self.scheduler.hash_block_size, fine
-            )
+            # No EAGLE margin since vllm#66234 (lookahead hashes instead).
             maximum = min(
-                boundary + (margin if eagle else 0),
+                boundary,
                 len(request.block_hashes) * self.scheduler.hash_block_size,
             )
             before = proof.keys.copy()
@@ -302,15 +293,14 @@ class TierCensus:
                 max_length=maximum,
                 kv_cache_group_ids=[gid],
                 block_pool=proof,
-                kv_cache_spec=spec,
-                drop_eagle_block=eagle,
+                block_size=group.block_size,
+                manager_config=group.manager_config,
                 alignment_tokens=alignment,
                 dcp_world_size=manager.dcp_world_size,
-                pcp_world_size=manager.pcp_world_size,
             )
             if reach != boundary:
                 return None
-            if isinstance(spec, MambaSpec):
+            if issubclass(group.manager_cls, MambaManager):
                 checkpoints.update(proof.keys - before)
         return frozenset(proof.keys), frozenset(checkpoints)
 
@@ -335,12 +325,11 @@ class TierCensus:
         alignment = (self.scheduler.hash_block_size if co.enable_partial_hash_hits
                      else co.scheduler_block_size)
         prompt = request.num_prompt_tokens
-        positions = replay_boundaries(
-            prompt, co.scheduler_block_size, bool(co.eagle_group_ids)
-        )
+        lookahead = co.block_pool.num_hash_lookahead_tokens
+        # (resend boundary, full prompt); no EAGLE shift since vllm#66234.
+        positions = replay_boundaries(prompt, lookahead)
         replay = positions[0] // alignment * alignment
-        tail = (positions[-1] if co.eagle_group_ids else prompt)
-        tail = tail // alignment * alignment
+        tail = positions[-1] // alignment * alignment
         table = getattr(self.rt, "units", None)
         if table is not None:
             # The unit is the restore's own manifest (UnitTable: the
@@ -354,10 +343,12 @@ class TierCensus:
             found = table.manifest(request)
             if isinstance(found, UnitManifest):
                 # "tail" only at the prompt-tail checkpoint the manager
-                # registers (one unit lower with EAGLE); any other boundary
-                # (a decode-time state, a lower fallback) is "unknown".
-                prompt_tail = get_mamba_prefill_checkpoint_position(
-                    prompt, alignment, bool(co.eagle_group_ids)
+                # registers; any other boundary (a decode-time state, a lower
+                # fallback) is "unknown".
+                prompt_tail = get_reusable_prefix_length(
+                    prompt,
+                    num_hash_lookahead_tokens=lookahead,
+                    alignment_tokens=alignment,
                 )
                 b = found.boundary
                 position = ("both" if b == replay == prompt_tail else
@@ -484,8 +475,8 @@ class TierCensus:
             block = pool.blocks[block_id]
             keys = [block.block_hash,
                     *pool.cached_block_hashes_by_block.get(block_id, ())]
-            if any(key is not None and isinstance(
-                groups[get_group_id(key)].kv_cache_spec, MambaSpec
+            if any(key is not None and issubclass(
+                groups[get_group_id(key)].manager_cls, MambaManager
             ) for key in keys):
                 continue
             count += 1
@@ -509,9 +500,9 @@ class TierCensus:
             kind = "finished_unit"
         elif key in self.superseded_keys:
             kind = "superseded_checkpoint"
-        elif isinstance(sched.cpu_kv_cache_config.kv_cache_groups[
+        elif issubclass(sched.cpu_kv_cache_config.kv_cache_groups[
             get_group_id(key)
-        ].kv_cache_spec, MambaSpec):
+        ].manager_cls, MambaManager):
             # No producer provenance here: do not call every orphan superseded.
             kind = "unowned_checkpoint"
         else:
@@ -632,7 +623,7 @@ class TierCensus:
             for gid, group in enumerate(
                 self.scheduler.cpu_kv_cache_config.kv_cache_groups
             )
-            if local > 0 and isinstance(group.kv_cache_spec, MambaSpec)
+            if local > 0 and issubclass(group.manager_cls, MambaManager)
         }
         positions = {u.position for u in self._holding(checkpoints)
                      if u.checkpoints & checkpoints}
@@ -672,8 +663,12 @@ class TierCensus:
         cls = ("mixed" if local and external else "host" if external
                else "gpu" if local else "cold")
         c = self.rt.counters
-        name = "returns_" + cls
-        setattr(c, name, getattr(c, name) + 1)
+        counted = getattr(self.rt, "_return_counted", None)
+        if counted is None or req_id not in counted:
+            if counted is not None:
+                counted.add(req_id)
+            name = "returns_" + cls
+            setattr(c, name, getattr(c, name) + 1)
         position = gpu_position if local and recurrent else "none"
         if external and pending is not None:
             blocks, _, _ = pending
@@ -686,7 +681,7 @@ class TierCensus:
                             block.block_id, ()
                         ))
             has_recurrent = recurrent or any(
-                isinstance(group.kv_cache_spec, MambaSpec)
+                issubclass(group.manager_cls, MambaManager)
                 for group in self.scheduler.cpu_kv_cache_config.kv_cache_groups
             )
             if has_recurrent:
@@ -704,9 +699,9 @@ class TierCensus:
         )
 
     def load_done(self, req_id, failed, cancelled=False):
-        # Retirement is always-on; only completion geometry is debug census.
+        # Retirement and completion counters are always-on.
         pending = self.rt.finish_restore(req_id, failed, cancelled=cancelled)
-        if pending is None or not self.enabled:
+        if pending is None:
             return
         tokens, blocks = pending
         c = self.rt.counters
@@ -718,6 +713,9 @@ class TierCensus:
         self.load_done(req_id, failed=False, cancelled=True)
         self.lookups.pop(req_id, None)
         self.admitted.discard(req_id)
+        counted = getattr(self.rt, "_return_counted", None)
+        if counted is not None:
+            counted.discard(req_id)
 
     def reset(self):
         self.units.clear()
@@ -725,6 +723,9 @@ class TierCensus:
         self.members = 0
         self.lookups.clear()
         self.admitted.clear()
+        counted = getattr(self.rt, "_return_counted", None)
+        if counted is not None:
+            counted.clear()
         # Reset settles every admitted attempt now, as cancelled (an expected
         # reset is not a transfer failure). Late DMA
         # completions still release storage through the existing lifecycle,
@@ -741,8 +742,14 @@ def _census_debug_only(method):
         if not self.enabled:
             if method.__name__ == "reset":
                 self.pending_loads.clear()
+                counted = getattr(self.rt, "_return_counted", None)
+                if counted is not None:
+                    counted.clear()
             elif method.__name__ in ("load_done", "gone") and args:
                 self.pending_loads.pop(args[0], None)
+                counted = getattr(self.rt, "_return_counted", None)
+                if counted is not None:
+                    counted.discard(args[0])
             return None
         return method(self, *args, **kwargs)
     guarded.__name__ = method.__name__

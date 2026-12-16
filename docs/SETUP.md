@@ -9,16 +9,16 @@ finds), shows every download with its size, installs the engine from the prebuil
 nothing system-wide, no sudo), downloads and verifies the checkpoint, and starts the server in the foreground.
 Ctrl+C stops it; `./setup.sh` again starts it straight away with the saved answers and asks nothing;
 To update, stop the server, then `git pull && ./setup.sh`: the engine updates without re-downloading the model.
-A checkout of a release tag (for example `git clone --depth 1 --branch merlin-v3.0.2.5 ...`) is on no branch, so
+A checkout of a release tag (for example `git clone --depth 1 --branch merlin-v3.0.3.0 ...`) is on no branch, so
 `git pull` cannot move it: fetch the new tag and check it out instead, then run setup:
-`git fetch --depth 1 origin tag merlin-v3.0.2.5 && git checkout merlin-v3.0.2.5 && ./setup.sh`.
+`git fetch --depth 1 origin tag merlin-v3.0.3.0 && git checkout merlin-v3.0.3.0 && ./setup.sh`.
 
 New to serving? [How to serve](how-to-serve.md) walks through it end to end, from the first run to a networked endpoint.
 
 ## What a run looks like
 
 ```
-Merlin 3.0.2.5 setup (by Halt95)
+Merlin 3.0.3.0 setup (by Halt95)
   repo     ~/merlin-engine
   host     GPUs 4 x NVIDIA GeForce RTX 3090 (24 GB), P2P on, driver 610.43.02, RAM 96 GiB
 
@@ -36,6 +36,8 @@ Model  (Enter = recommended)
   9) hy4flash           142.1 GiB  Hy4 Flash W4A16 + FP8 or BF16 Engram (4 or 8 cards, 24 GB sm_86
                                    or 48 GB sm_89)
  10) qwen4-35b-a3b      42.3 GiB  Qwen4-35B-A3B W4A16 (official Qwen 4 MoE; 4 x and 2 x RTX 3090 tested,
+                                   other rows untested)
+ 11) qwen4-35b-a3b-abliterated  42.3 GiB  Qwen4-35B-A3B-abliterated W4A16 (huihui-ai's model on the rotated W4A16 recipe; 4 x and 2 x RTX 3090 tested,
                                    other rows untested)
      why flash-next: 4 x GeForce RTX 3090, P2P on, 96 GiB RAM: fn-quad-3090 [tested] fits with the
      qualified RAM
@@ -68,15 +70,15 @@ Your answers  (nothing is downloaded or saved yet)
 Change an answer? (Enter = no, or 1-5) [no]:
 
 Downloads
-  engine wheel                                                  221 MiB
-    github.com/halt95/merlin-engine release merlin-v3.0.2.5
-  Python packages (223 from release/requirements-0.33.lock)    3.7 GiB
-    PyPI via uv (cached after the first install); about 11.1 GiB installed
+  engine wheel                                                  130 MB
+    github.com/halt95/merlin-engine release merlin-v3.0.3.0
+  Python packages (224 from release/requirements-0.35.lock)    3.7 GiB
+    PyPI via uv (cached after the first install); about 11.2 GiB installed
   checkpoint flash-next                                      115.3 GiB
     Hugging Face halt95/Qwen3.8-Flash-Next-W4A16-Merlin @ cec53e9 -> ~/models/flash-next
     40 files, 115.3 GiB in all, size from Hugging Face API
   --------------------------------------------------------------------
-  total                                                      119.2 GiB
+  total                                                      119.1 GiB
 
 Serve
   HOST=127.0.0.1 PORT=8000 ~/merlin-engine/venv/bin/python ~/merlin-engine/merlin_cli.py serve flash-next       ~/models/flash-next
@@ -111,19 +113,22 @@ before the Python checks because the checks are written in Python; a `--dry-run`
 | GPUs | at least one card with a Merlin layout | `merlin doctor` explains what fits |
 | compiler | GCC/G++ >= 11 for the release wheel (serving JIT-compiles FlashInfer and Triton code; 11 and 12 are a `WARN`, untested), >= 13 for `--from-source`: `CC` / `CXX`, else the remembered pair, else `cc` / `c++`; a `gcc-13` / `g++-13` (or 14, 15) pair on PATH is found by itself and remembered in `.merlin/setup.json` | Ubuntu 24.04 `sudo apt install gcc-13 g++-13`; Ubuntu 22.04 the same after `sudo add-apt-repository ppa:ubuntu-toolchain-r/test`; RHEL 9 `sudo dnf install gcc-toolset-13-gcc gcc-toolset-13-gcc-c++` with `CC` / `CXX` set to `/opt/rh/gcc-toolset-13/root/usr/bin/gcc` / `g++`; Debian 12 packages no GCC 13. Then `./setup.sh` again |
 | git | a git clone (not a ZIP), tracked tree clean | `git clone`; commit or revert changes |
+| patch, flock | GNU `patch` and `flock` (util-linux); the FlashInfer tile patch needs both, and checking now avoids a failure after the downloads | `sudo apt install patch util-linux` |
 | host RAM | Flash-Next: the resident need of the PLE table and KV RAM cache the flags ask for (Flash-Next FP8, cache off: 69 GiB floor, 96 GiB qualified; Qwen4 with the table in RAM and the cache off: 69 GiB with the FP8 table, about 88 GiB with the BF16 table; [the table below](#flash-next-host-ram-ple-table-and-kv-ram-cache)) against host RAM (MemTotal, lowered to the cgroup `memory.max`) and, on real hardware, the memory available now (MemAvailable, capped by what the cgroup has left); 27B / Super VL: a warning below 32 GiB | a smaller `--kv-ram-cache`, add RAM, or `--model 27b` |
-| disk | per filesystem: the wheel download, uv's package cache (up to 3.7 GiB), the new venv (about 10 GiB), the previous venv while the new one verifies, and the checkpoint's remaining bytes (a resume needs only what is still missing) | free space or `--models-dir` |
+| disk | per filesystem: the wheel download, uv's package cache (up to 3.7 GiB), the new venv (about 11 GiB), the previous venv while the new one verifies, and the checkpoint's remaining bytes (a resume needs only what is still missing) | free space or `--models-dir` |
 | models folder | empty, or this model's checkpoint; a folder holding another checkpoint (by its `config.json` or verified marker) is refused | `--models-dir` another folder |
 | `--from-source` only | cargo, cmake, ninja | rustup; `sudo apt install cmake ninja-build` |
+
+NUMA is not a check, but it changes how the server starts: with more than one NUMA node holding memory, the launcher runs the engine under `numactl --interleave=all` (the host-RAM tables then use every memory controller; +2 to +7 % decode on a cross-NUMA 2× A30 host, [discussion #56](https://github.com/halt95/merlin-engine/discussions/56) by [privat](https://github.com/privat)). Install `numactl` (`sudo apt install numactl`) to get it; without it the server starts as before with one warning. `MERLIN_NUMA_INTERLEAVE=0` opts out, `=1` forces it. `merlin doctor` shows the node count and the choice. Details: [How to serve](how-to-serve.md#hosts-with-more-than-one-numa-node).
 
 ## Questions
 
 | Question | Default (Enter) | Flag |
 |---|---|---|
-| model | recommended from the hardware: Flash-Next on 4 x 24 GB (or 2 x 48 GB) with >= 96 GiB RAM; otherwise the 27B; the reason is shown | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5\|inkling2-mini\|hy4flash\|qwen4-35b-a3b` |
+| model | recommended from the hardware: Flash-Next on 4 x 24 GB (or 2 x 48 GB) with >= 96 GiB RAM; otherwise the 27B; the reason is shown | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5\|inkling2-mini\|hy4flash\|qwen4-35b-a3b\|qwen4-35b-a3b-abliterated` (the last is huihui-ai's abliterated Qwen4-35B-A3B on the rotated pack; the 2 x, quad and quad TP4 RTX 3090 rows are tested, every other row untested) |
 | layout | what `merlin serve` picks (the largest tested layout that fits), with every other tensor-parallel size and every `--instances N` partition the host allows listed; one exception: a single-card 27B pick on a multi-card class without P2P recommends `--tp 1 --instances N` over all idle cards, with the measured reason (4 x CMP 170HX: TP1 x 4 = 873 tok/s, TP2 x 2 = 523, TP4 = 371; each single-card server takes images up to 4 MP, the multi-card layouts 8 MP) -- this is setup's recommendation only, `merlin serve`'s own default is unchanged | `--tp N`, `--instances N` (Qwen4-35B-A3B: four cards run TP2 x PP2; TP4 with expert parallelism off is an opt-in named row; TP above 4, and TP4 with expert parallelism on, are refused) |
-| drafter (Flash-Next family) | asked only on the rows with a qualified DFlash2 geometry (the three 4 x 3090 P2P rows: Flash-Next, Swift1.5, Swift1.5-Huihui; and the Swift1.5 / Swift1.5-Huihui `-nop2p` rows): `mtp` (recommended; the bigger pool: 6 x 131K or 3 x 262K) or `dflash2` (+5-18 % decode, 3 x 262K only; downloads the drafter). On the Qwen4-35B-A3B 2 x and 4 x RTX 3090 rows the question is asked too, with `dflash2` recommended (3.0.2.5); `--yes`, a piped run and every other row take the row's default: `mtp`, `dflash2` on those two Qwen4 rows | `--spec mtp\|dflash2` |
-| swarm (Flash-Next 4 x 3090, 27B quad-card and Inkling 2 Mini two- and four-card 3090 rows; Hy4 Flash quad by flag) | asked only on the rows that have a swarm cap: no (the default session cap, 8 on Flash-Next and Inkling and 24 on the 27B quad card); yes serves up to 24 / 32 / 24 sessions with the KV RAM cache set to 48g on Flash-Next and the 27B and 12 GiB per rank on Inkling (experimental; Inkling tested on four cards, untested on two); the Hy4 Flash quad row takes `--swarm` for 16 sessions at 3 GiB per rank (16 seats tested, 24 untested); `--yes`, a piped run and every other row take no | `--swarm` / `--no-swarm` |
+| drafter (Flash-Next family) | asked only on the rows with a qualified DFlash2 geometry (the three 4 x 3090 P2P rows: Flash-Next, Swift1.5, Swift1.5-Huihui; and the Swift1.5 / Swift1.5-Huihui `-nop2p` rows): `mtp` (recommended; the bigger pool: 5 x 131K or 3 x 262K) or `dflash2` (+5-18 % decode, 1 x 262K or 2 x 131K only; downloads the drafter). On the Qwen4-35B-A3B 2 x and 4 x RTX 3090 rows the question is asked too, with `dflash2` recommended (3.0.2.5); `--yes`, a piped run and every other row takes its registered default: `mtp`, and `dflash2` on every Qwen4 row (the two asked rows and the other Qwen4 rows, each at its registered DFlash2 default) | `--spec mtp\|dflash2` |
+| swarm (Flash-Next 4 x 3090, Qwen4-35B-A3B 2 x / quad 3090 (32 sessions, DFlash2), 27B quad-card and Inkling 2 Mini two- and four-card 3090 rows; Hy4 Flash quad by flag) | asked only on the rows that have a swarm cap: no (the default session cap, 8 on Flash-Next and Inkling and 24 on the 27B quad card); yes serves up to 24 / 32 / 24 sessions with the KV RAM cache set to 48g on Flash-Next and the 27B and 12 GiB per rank on Inkling (experimental; Inkling tested on four cards, untested on two); the Hy4 Flash quad row takes `--swarm` for 16 sessions at 3 GiB per rank (16 seats tested, 24 untested); `--yes`, a piped run and every other row take no | `--swarm` / `--no-swarm` |
 | Engram pack (Hy4 Flash) | not asked: FP8 Engram tables (about 60 GiB pinned in host RAM). The BF16 Engram tables (about 118 GiB pinned, about 198 GiB of host RAM available) are chosen with the flag; setup sizes the host RAM, memlock and disk checks for the pack and starts the launcher with `ENGRAM` set to match | `--engram fp8\|bf16` |
 | models folder | `~/models/<model>` (with `--ple int6` still the FP8 checkpoint; the INT6 overlay is `<folder>-int6`); an existing folder is reused and skipped when its checksums pass | `--models-dir DIR` |
 | access | this machine only (127.0.0.1); network (0.0.0.0) generates an API key, shows it once, and keeps it in `.merlin/api-key` (mode 0600); clients send `Authorization: Bearer <key>`; any other saved bind (a specific address such as `192.0.2.10` or `fd00::5`, the IPv6 wildcard `::`, the IPv6 loopback `::1`) is offered as a third choice, `keep`, and is the default, so Enter or `--yes --reconfigure` never changes it; only the literal loopback addresses 127.0.0.1 and ::1 serve without an API key: `localhost` is a name, and setup saves it as 127.0.0.1 (and says so) | `--host 127.0.0.1\|0.0.0.0`, `--api-key KEY` |
@@ -163,7 +168,7 @@ on `merlin serve` alike (so the cache can be turned on without running setup aga
 
 - `--kv-ram-cache SIZE` turns on a host-RAM cache for the prefix KV blocks the GPU pool evicts: a later request that
   shares the prefix gets them restored from RAM instead of recomputed. It does not add context (the GPU KV pool is
-  unchanged) and it does not change the session cap (`--swarm`, below, does); it is host RAM only, never disk. SIZE is the host RAM the cache takes per server,
+  unchanged) and it does not change the session cap (`--swarm`, below, does); it is host RAM (an optional NVMe level can sit under it: `--kv-disk-cache`, below). SIZE is the host RAM the cache takes per server,
   in whole GiB: `24g`, `24G`, `24gib` or `24`; `0` turns a saved one off. It is split over the server's ranks
   (TP x PP) into the engine knob `MERLIN_KV_HOST_TIER_GIB` (the KV host tier, GiB per rank): `--kv-ram-cache 24g` on
   the four-rank TP2 x PP2 layout is 6 GiB per rank. With `--instances N` every server gets SIZE. A size that does not
@@ -209,7 +214,7 @@ on `merlin serve` alike (so the cache can be turned on without running setup aga
   and `--yes` keep native. Setup checks the layout's KV pool before downloading; the YaRN recipe is built from the
   checkpoint's `config.json` at serve time.
 - `--swarm` (experimental) serves the row's tested high-concurrency cap instead of its default: up to 24 sessions on the
-  Flash-Next 4 x 3090 profiles (default 8), 32 on the 27B quad card, TP4 (default 24). Two rows are new in 3.0.2.4: Inkling 2 Mini on two and four RTX 3090s (24 sessions instead of 8, KV host cache at 12 GiB per rank; tested on four cards, untested on two) and Hy4 Flash on the
+  Flash-Next 4 x 3090 profiles (default 8), 32 on the 27B quad card, TP4 (default 24). The Qwen4-35B-A3B 3090 rows are different since 3.0.3.0: default 24 sessions, `--swarm` 32 on two and four cards, the KV RAM cache at 16 GiB per rank on four cards (64g) and 24 GiB per rank on two (48g) with `--swarm` and under DFlash2; tested at the 24-seat default on two and four cards (and TP4) and at the 32-seat DFlash2 `--swarm` cap on two cards (2026-12-13), four cards (2026-12-14) and four cards without P2P (2026-12-15, 32 of 32 streams); TP4 and the no-P2P PP4 row have no swarm cap and refuse `--swarm`; the 32-seat MTP `--swarm` tier has no passing test on any Qwen4 row, and every other Qwen4 row launches `--swarm` labelled untested ⚫ at those caps (the [Qwen4 page](merlin/qwen4.md) has the numbers). Two rows are new in 3.0.2.4: Inkling 2 Mini on two and four RTX 3090s (24 sessions instead of 8, KV host cache at 12 GiB per rank; tested on four cards, untested on two) and Hy4 Flash on the
   four-card 3090 row (16 sessions instead of 8, 3 GiB per rank, CUDA-graph capture capped at 64; the 24-seat arm stalled at admission,
   the fix is in this release, 16 seats are tested and 24 stay untested); every other Inkling and Hy4 row refuses
   `--swarm` while its cap is provisional. The Flash-Next and 27B caps were tested with the KV RAM
@@ -217,7 +222,7 @@ on `merlin serve` alike (so the cache can be turned on without running setup aga
   serve` set the cache to 48g and say so, and the RAM check counts it; a smaller `--kv-ram-cache` is refused, never
   raised, and so is `--kv-ram-cache 0` beside swarm mode (a saved answer included: setup says which flag to change; the
   question is not asked while `--kv-ram-cache 0` is given). It is refused on rows with no swarm cap (the message names the
-  rows that have one) and with `--spec dflash2`, except on the two Qwen4 DFlash2 rows (`fn-qwen4-35b-2x3090`, `fn-qwen4-35b-quad-3090`: tested with it). `merlin serve` counts an exported `SWARM=1` as `--swarm` and checks an
+  rows that have one) and with `--spec dflash2`, except on the Qwen4 DFlash2 rows and, since 3.0.3.0, on `fn-quad-3090`, where `--spec dflash2 --swarm` is an opt-in (Flash-Next stays on MTP by default). `merlin serve` counts an exported `SWARM=1` as `--swarm` and checks an
   exported `MERLIN_KV_HOST_TIER_GIB` instead of overwriting it. An exported `SEQS` still wins over every cap. A row whose
   swarm cap has not been run on the reference host says "untested ⚫ (expected to work)" in the notes. Setup asks once, default no, on rows that have a swarm cap; `--no-swarm`
   turns a saved answer off. On a profile that has a swarm cap, setup's notes and the plan say which cap applies (default or `--swarm`; setup does not
@@ -284,11 +289,11 @@ must hold it (about 48 GiB with FP8, 39 GiB with INT6, plus 4 GiB of headroom); 
 
 ## Drafter: MTP or DFlash2
 
-`--spec mtp|dflash2` (on `./setup.sh` and `merlin serve`; default `mtp`, except `dflash2` on the two Qwen4-35B-A3B rows below) picks the speculative drafter. `dflash2` is
-incoai's DFlash2 block-diffusion drafter: +5-18 % decode against MTP on 4 x 3090, but its KV pool is 815,203 tokens
-(pin 3,630,000,000 B, FP32 GDN state, align-mode prefix caching), which holds 3 x 262K (5 x 131K) by the engine's fit and not
-6 x 131K. It runs only on the Flash-Next family rows
-with a qualified DFlash2 geometry, the three 4 x 3090 P2P rows and the Swift1.5 / Swift1.5-Huihui `-nop2p` rows; every other row, and 27B, Super VL and Ornith (which run
+`--spec mtp|dflash2` (on `./setup.sh` and `merlin serve`; default `mtp`, except `dflash2` on the Qwen4-35B-A3B rows below) picks the speculative drafter. `dflash2` is
+incoai's DFlash2 block-diffusion drafter: +5-18 % decode against MTP on 4 x 3090, but its KV pool is 495,480 tokens
+(pin 3,628,072,960 B = 173 whole 20 MiB blocks, FP32 GDN state, align-mode prefix caching; the engine replay of 3.0.3.0), which holds 1 x 262K (2 x 131K) by the engine's fit,
+fewer sessions than MTP's pool. It runs only on the Flash-Next family rows
+with a qualified DFlash2 geometry, the three 4 x 3090 P2P rows and the Swift1.5 / Swift1.5-Huihui `-nop2p` rows, and on the Qwen4-35B-A3B rows; every other row, and 27B, Super VL and Ornith (which run
 their own MTP head), refuse it, as does the launcher for a raw `SPEC=dflash2`. On cards that report a little less VRAM
 than their class the DFlash2 pin is lowered the same way as the MTP one and the plan marks it untested ⚫.
 `./setup.sh --spec dflash2` downloads `incoai/Qwen3.8-Flash-Next-DFlash2` at its pinned revision (about 1.2 GB) to
@@ -301,7 +306,7 @@ releases put it with any `--models-dir`, so an existing copy is not downloaded a
 checkpoint, where setup downloads it. The start-up note names the folder taken. `merlin serve` refuses before boot when
 the drafter is not there.
 
-Since 3.0.2.5 DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, about 0.8 GB, checked against `models/qwen4-35b-a3b/dflash2.sha256`) is the default drafter on `fn-qwen4-35b-quad-3090` and `fn-qwen4-35b-2x3090`: `./setup.sh --model qwen4-35b-a3b` and `merlin pull qwen4-35b-a3b` fetch it into `qwen4-35b-a3b-dflash2` beside the checkpoint, and `--spec mtp` opts out (a saved 3.0.2.4 `mtp` answer is not kept). The drafter has no stated licence and Merlin does not redistribute it; seats, swarm and numbers are on the [Qwen4 page](merlin/qwen4.md).
+Since 3.0.2.5 DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, about 0.8 GB, checked against `models/qwen4-35b-a3b/dflash2.sha256`) is the default drafter on every Qwen4-35B-A3B row (the two RTX 3090 rows since 3.0.2.5, every row since 3.0.3.0): `./setup.sh --model qwen4-35b-a3b` and `merlin pull qwen4-35b-a3b` fetch it into `qwen4-35b-a3b-dflash2` beside the checkpoint, and `--spec mtp` opts out (a saved 3.0.2.4 `mtp` answer is not kept). The drafter is licensed Apache-2.0 (LICENSE commit e2d573467f835d61d460885e34eb2b0fdd52f187) and Merlin does not redistribute it; seats (24 by default and 32 with `--swarm` since 3.0.3.0), swarm and numbers are on the [Qwen4 page](merlin/qwen4.md).
 
 ## Flags
 
@@ -313,9 +318,17 @@ Since 3.0.2.5 DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, about 0.8 GB, checked a
 | `--simulate SPEC` | run the checks and plan against preflight's fabricated hardware (`4x3090`, `2x3090:ram=64`, `4x4090:nop2p`, ...); implies `--dry-run` unless `--no-start` (nothing ever starts on simulated hardware) |
 | `--no-start` | install and download, then stop before `merlin serve` |
 | `--rehash` | hash every checkpoint file again even when the verified marker is current |
-| `--kv-ram-cache SIZE` | Flash-Next and the 27B (both experimental: a session evicted under heavy concurrent prefill may recompute, output identical) and Ornith 1.5 (untested ⚫): a host-RAM cache for evicted prefix KV blocks (restored instead of recomputed; no extra context or sessions; never disk), SIZE GiB per server (`24g`, `24gib`, `24`; `0` = off), split evenly over its ranks; also on `merlin serve` |
-| `--swarm` / `--no-swarm` | Flash-Next 4 x 3090 and 27B quad-card rows (experimental): the row's tested high-concurrency cap, 24 / 32 sessions instead of 8 / 24, with the KV RAM cache set to the tested 48g unless `--kv-ram-cache` gives at least that; a smaller cache is refused; also on `merlin serve --swarm`. 3.0.2.4 adds two rows: Inkling 2 Mini on two and four RTX 3090s (24 sessions, 12 GiB per rank; tested on four cards, untested on two) and Hy4 Flash on four RTX 3090s (16 sessions, 3 GiB per rank; 16 tested, 24 untested); every other Inkling and Hy4 row refuses it |
-| `--spec mtp\|dflash2` | Flash-Next: the drafter, `mtp` (default) or `dflash2` (+5-18 % decode, 3 x 262K only; downloads the drafter). Qwen4-35B-A3B 2 x and 4 x RTX 3090 rows: `dflash2` is the default (3.0.2.5), `mtp` opts out; also on `merlin serve` and `merlin pull` |
+| `--kv-ram-cache SIZE` | Flash-Next and the 27B (both experimental: a session evicted under heavy concurrent prefill may recompute, output identical) and Ornith 1.5 (untested ⚫): a host-RAM cache for evicted prefix KV blocks (restored instead of recomputed; no extra context or sessions; host RAM, with an optional NVMe level under it, see the `--kv-disk-*` rows), SIZE GiB per server (`24g`, `24gib`, `24`; `0` = off), split evenly over its ranks; also on `merlin serve` |
+| `--kv-disk-cache SIZE --kv-disk-dir PATH` | experimental, off by default: an NVMe level under `--kv-ram-cache` (needs it), `SIZE` GiB per server (`400g`, `1t`; `0` = off) in `PATH`, a folder on a local drive. Setup runs the host checks before it downloads, applies the flags to this run only and never saves them. Guide: [NVMe KV cache](merlin/kv-disk-cache.md); also on `merlin serve` |
+| `--kv-disk-persist on\|off` | keep the NVMe cache across restarts (default `on`) |
+| `--kv-disk-mode rw\|ro` | `rw` (default) or `ro` (serve what is on disk, never write) |
+| `--kv-disk-write-budget SIZE` | most the NVMe cache writes per day, the total across ranks (default `200g`); set it from the drive's TBW |
+| `--kv-disk-write-rate-max SIZE/s` | cap on the spill write rate (default auto: backs off when write latency climbs) |
+| `--kv-disk-cache-prune` | delete other namespaces in the cache folder at boot (default off) |
+| `--kv-disk-probe` | log a short (up to 1 GiB) burst write and read probe at boot (default off) |
+| `--kv-disk-assume-nvme` | record that the folder is NVMe when a container or VM hides the drive type; the O_DIRECT check still runs |
+| `--swarm` / `--no-swarm` | Flash-Next 4 x 3090 and 27B quad-card rows (experimental): the row's tested high-concurrency cap, 24 / 32 sessions instead of 8 / 24, with the KV RAM cache set to the tested 48g unless `--kv-ram-cache` gives at least that; a smaller cache is refused; also on `merlin serve --swarm`. Since 3.0.3.0 `fn-quad-3090` also takes `--spec dflash2 --swarm` (opt-in) and the Qwen4-35B-A3B 3090 rows serve 24 sessions by default and 32 with it (KV RAM cache 64g on four cards, 48g on two). 3.0.2.4 adds two rows: Inkling 2 Mini on two and four RTX 3090s (24 sessions, 12 GiB per rank; tested on four cards, untested on two) and Hy4 Flash on four RTX 3090s (16 sessions, 3 GiB per rank; 16 tested, 24 untested); every other Inkling and Hy4 row refuses it |
+| `--spec mtp\|dflash2` | Flash-Next: the drafter, `mtp` (default) or `dflash2` (+5-18 % decode, 1 x 262K or 2 x 131K only; downloads the drafter). Qwen4-35B-A3B rows: `dflash2` is the default (every row since 3.0.3.0; the 2 x and 4 x RTX 3090 rows since 3.0.2.5), `mtp` opts out; also on `merlin serve` and `merlin pull` |
 | `--ple fp8\|int6\|bf16` | Flash-Next: the PLE table, `fp8` (default) or `int6` (INT6 g32: the family pack laid over the FP8 checkpoint as `<folder>-int6`; flash-next and swift1.5 only, swift1.5-huihui not yet qualified); Qwen4-35B-A3B: `bf16` selects the BF16 n-gram table pack (`PLE_TABLE=bf16` on `merlin serve`); also on `merlin serve` and `merlin pull` |
 | `--ple-store ram\|disk` | Flash-Next: where the PLE table lives, `ram` (default) or `disk` (experimental: read from the checkpoint's files on NVMe, frees the table's host RAM, about 2 % slower decode once cached, 9-11 % on text not read before; measured on 4 x RTX 3090 with one NVMe, other setups untested ⚫); Qwen4-35B-A3B: experimental, FP8 table (measured on 2 x RTX 3090: frees ~19 GiB, 177.5 vs 177.9 tok/s); the BF16 table (`--ple bf16`) also works from disk (opt-in) but decoded about 11 % slower than from RAM (155.1 vs 173.9 tok/s, one stream, 4K) on a host whose page cache was busy, and it needs about 38 GiB of free page cache to stay warm (the launcher warns below that); also on `merlin serve` |
 | `--from-source` | compile the engine (about 1.5 h on 8 cores) instead of taking the release wheel |
@@ -340,11 +353,11 @@ question; a saved re-run asks nothing). An unknown size is shown as unknown, nev
 - the engine wheel from the GitHub release `merlin-v<version>` named by `release/merlin-wheel.sha256`, verified against
   that sha256 (a wrong file is deleted, not installed); `curl -C -` resumes a partial download; the asset name with
   `+`, its `%2B` form and the `.` form GitHub may rename it to are all tried;
-- the Python packages of `release/requirements-0.33.lock` (223 pins with hashes), fetched by uv and cached, so a
+- the Python packages of `release/requirements-0.35.lock` (224 pins with hashes), fetched by uv and cached, so a
   reinstall takes them from the cache;
 - the checkpoint, by the venv's `hf download` (resumable), pinned to one revision: the one `checkpoint.sha256` or
-  `release/download-sizes.json` records. A checkpoint whose Hugging Face repository is not public yet
-  (none in this release) is served from a local copy only
+  `release/download-sizes.json` records. A checkpoint whose Hugging Face revision is not public yet
+  (a pack waiting for its upload step) is served from a local copy only
   (`--models-dir`); nothing is downloaded from a moving `main`.
 
 Checkpoint sizes come from the Hugging Face API, or from `release/download-sizes.json` when it is unreachable.
@@ -412,7 +425,7 @@ Delete:
 - the models folder (`~/models/<model>` by default, or your `--models-dir`);
 - with `--ple int6`: the INT6 PLE overlay next to it (`<folder>-int6`) and the INT6 PLE pack beside it
   (`flash-next-ple-int6`, unless `MERLIN_PLE_PACK_DIR` pointed at your own copy);
-- with `--spec dflash2`, or on the two Qwen4-35B-A3B rows whose default drafter it is (`qwen4-35b-a3b-dflash2` beside the checkpoint folder): the DFlash2 drafter (`flash-next-dflash2` beside the models folder, plus
+- with `--spec dflash2`, or on any Qwen4-35B-A3B row (DFlash2 is the default drafter there) (`qwen4-35b-a3b-dflash2` beside the checkpoint folder): the DFlash2 drafter (`flash-next-dflash2` beside the models folder, plus
   `~/models/flash-next-dflash2` if an earlier release put it there, or the folder `DFLASH2_MODEL` names);
 - `~/models` itself once it is empty;
 - uv's package cache, `~/.cache/uv` (`$UV_CACHE_DIR`, or `$XDG_CACHE_HOME/uv`, when set), if you do not use uv

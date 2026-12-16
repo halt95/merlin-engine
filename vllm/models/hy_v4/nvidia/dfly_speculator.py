@@ -3,7 +3,10 @@
 # Modified by the Merlin project; see NOTICE.
 """The DFly2 proposer for Hy4 Flash on the V2 GPU model runner.
 
-Adapted from #68296 ``vllm/models/hy_v4/nvidia/dfly_speculator.py:1-587``.
+Merlin replaces upstream #68296 ``hy_v4/nvidia/dfly_speculator.py`` with this
+proposer for the Flash-target draft (see the converge map, DFly2 rows); it is
+on the 0.35 ``DraftModelSpeculator`` API (six-argument ``set_attn``, the base
+``sample_draft`` with the draft-logits row mapping).
 
 One query block per request per step: the bonus token fused with the
 target's final hidden state at slot 0, then ``num_speculative_tokens`` mask
@@ -12,10 +15,9 @@ storage) through the indices built from the target's top-k snapshots, and
 each draft token comes from the hidden state of its query slot corrected
 with the previous draft token's embedding.
 
-Differences from upstream, for this tree's runner (Merlin 0.33):
-- ``DraftModelSpeculator`` here has no ``max_model_len_gpu``, no draft-logits
-  row mapping and a 5-argument ``set_attn``; sampling goes through the base
-  ``sample_draft`` (greedy argmax or Gumbel with the draft logits cache).
+Differences from upstream:
+- Sampling goes through the base ``sample_draft`` (greedy argmax or Gumbel
+  with the draft logits cache), not a local copy of it.
 - Query-block slots come from ``BlockTables.compute_slot_mappings``, which is
   DCP-aware (see ``dfly_inputs``); upstream's own slot kernel assumes DCP 1.
 - Eager by default. ``MERLIN_HY4_DFLY_GRAPHS=1``
@@ -63,13 +65,14 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm.merlin import hy4_dfly_head_batch
 
-from .dfly import HYV4DFlyForCausalLM, run_dfly_query
-from .dfly_inputs import (
+from ..common.dfly_inputs import (
     clear_unused_draft_idx_mapping,
     dfly_skip_unused_clear_requested,
     prepare_dfly_inputs,
 )
-from .dfly_target_reuse import HYV4DFlyTargetReuse
+from ..common.dfly_target_reuse import HYV4DFlyTargetReuse
+from .attention import HYV4MLAAttention
+from .dfly import HYV4DFlyForCausalLM, run_dfly_query
 
 logger = init_logger(__name__)
 
@@ -265,7 +268,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         draft.lm_head = head
         if hasattr(draft.logits_processor, "head_dtype"):
             draft.logits_processor.head_dtype = self.vllm_config.model_config.head_dtype
-        self.reuse = HYV4DFlyTargetReuse(target_model, draft, self.vllm_config, config)
+        self.reuse = HYV4DFlyTargetReuse(
+            target_model, draft, self.vllm_config, HYV4MLAAttention, config
+        )
         logger.info(
             "HYV4 DFly: %d layers, N=%d, TP=%d, DCP=%d, target index/KV=%s/%s, "
             "KV cache %s (aliased, not replicated), draft quantization=%s %s, "
@@ -292,6 +297,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         block_tables: BlockTables,
         target_input_buffers: InputBuffers,
         target_attn_groups: list[list[AttentionGroup]],
+        kernel_block_sizes: list[int],
     ) -> None:
         super().set_attn(
             model_state,
@@ -299,6 +305,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             block_tables,
             target_input_buffers,
             target_attn_groups,
+            kernel_block_sizes,
         )
         assert self.reuse is not None
         self.reuse.validate_groups(kv_cache_config)
@@ -332,7 +339,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             self.vllm_config,
             self.device,
             mode,
-            decode_query_len=self.num_query_per_req,
+            # 0.35 keys the manager by query
+            # length -> the most requests it has.
+            decode_query_lens={self.num_query_per_req: self.max_num_reqs},
         )
         # Plain info: the draft lives on the last PP stage, which never holds the
         # (local) first rank that info_once and the capture progress bar need.

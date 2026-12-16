@@ -15,10 +15,7 @@ use std::fmt::Write as _;
 use serde_json::{Map, Value};
 use vllm_text::Prompt;
 
-use super::{
-    InklingChatRenderer, MAX_REASONING_EFFORT, compact_json, resolve_reasoning_effort,
-    tool_call_arguments_or_empty,
-};
+use super::{InklingChatRenderer, MAX_REASONING_EFFORT, compact_json, resolve_reasoning_effort};
 use crate::error::{Error, Result};
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
@@ -208,8 +205,6 @@ impl InklingChatRenderer {
             ChatContent::Parts(parts) => {
                 for part in parts {
                     match part {
-                        // Serving expands tool references to "Tool reference: <name>"
-                        // text before constructing this fork's ChatContent.
                         ChatContentPart::Text { text } => {
                             self.write_text_block(out, role_token_id, author_name, text)?;
                         }
@@ -224,6 +219,9 @@ impl InklingChatRenderer {
                         }
                         ChatContentPart::VideoUrl { .. } => {
                             return Err(Error::UnsupportedMultimodalContent("video_url"));
+                        }
+                        ChatContentPart::ToolReference { .. } => {
+                            return Err(Error::UnsupportedContentPart("tool_reference"));
                         }
                     }
                 }
@@ -303,13 +301,10 @@ fn inkling2_declared_tools(request: &ChatRequest) -> Vec<&ChatTool> {
             .filter_map(ChatMessage::declared_tools)
             .flatten()
             .collect(),
-        ChatToolChoice::Function { name } => request
-            .tools()
-            .iter()
-            .find(|tool| tool.name == *name)
-            .into_iter()
-            .collect(),
-        ChatToolChoice::Auto | ChatToolChoice::Required => request.tools().iter().collect(),
+        ChatToolChoice::Function { name } => request.tool(name).into_iter().collect(),
+        ChatToolChoice::Auto | ChatToolChoice::Required | ChatToolChoice::AllowedTools { .. } => {
+            request.tools().iter().collect()
+        }
     }
 }
 
@@ -318,7 +313,10 @@ fn tool_choice_instruction(
     parallel_tool_calls: bool,
 ) -> Option<String> {
     match tool_choice {
-        ChatToolChoice::None => None,
+        // Inkling2's reference renderer defines no prompt instruction for
+        // `allowed_tools`; leaving the system prompt untouched also keeps the
+        // prompt prefix fixed across allowed subsets.
+        ChatToolChoice::None | ChatToolChoice::AllowedTools { .. } => None,
         ChatToolChoice::Auto if parallel_tool_calls => None,
         ChatToolChoice::Auto => Some(
             "If you call a function, call at most one function in your next response.".to_string(),
@@ -435,6 +433,27 @@ fn tml_float(value: f64, legacy_floats: bool) -> String {
         format!("{int}.{frac}")
     };
     format!("{}{body}", if negative { "-" } else { "" })
+}
+
+// Preserve the 0.33 frontend's rejection of malformed/non-object arguments.
+// Upstream 0.35 coerces them to an empty object (`renderer::tool_call_arguments_or_empty`,
+// still used by the first-generation renderer); the Inkling2 renderer keeps the strict
+// behavior it shipped with.
+fn tool_call_arguments_or_empty(arguments: &str) -> Result<Map<String, Value>> {
+    if arguments.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let value: Value = serde_json::from_str(arguments).map_err(|error| {
+        Error::ChatTemplate(format!(
+            "Inkling tool call arguments must decode to a JSON object: {error}"
+        ))
+    })?;
+    match value {
+        Value::Object(arguments) => Ok(arguments),
+        _ => Err(Error::ChatTemplate(
+            "Inkling tool call arguments must decode to a JSON object".to_string(),
+        )),
+    }
 }
 
 #[cfg(test)]

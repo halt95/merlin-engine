@@ -1,0 +1,20 @@
+Qwen4-35B-A3B-abliterated-W4A16-Merlin: notice for the Qwen4-35B-A3B-abliterated checkpoint
+
+The Qwen4-35B-A3B-abliterated lane (tools/merlin/launch.py, tools/merlin/profiles/flash-next.json, the
+fn-qwen4-35b-abliterated-* rows and models/qwen4-35b-a3b-abliterated/) serves the checkpoint
+halt95/Qwen4-35B-A3B-abliterated-W4A16-Merlin. This file covers that checkpoint; the engine and the rest of the
+repository are covered by NOTICE and LICENSE at the root.
+
+That checkpoint is a quantised derivative of huihui-ai/Huihui-Qwen4-35B-A3B-abliterated (Apache-2.0 per its model card), an
+abliterated fine-tune of Qwen4-35B-A3B by the Qwen team (Qwen/Qwen4-35B-A3B on Hugging Face), quantised with
+Merlin's own (original) rotated-GPTQ W4A16 recipe, built on the published GPTQ, YAQA, QuaRot and SpinQuant methods (routed experts INT4, group size 128, symmetric, solved by sequential GPTQ after an
+expert-internal Hadamard rotation; see ../../qwen4-35b-a3b/licenses/Qwen4-NOTICE). The pack's MTP head is Qwen's 2026-12-07 head
+(its 31 mtp.* tensors equal those of the Qwen4-35B-A3B pack). Pinned source revision: ab982bc91941d8fb1404683ba9e8d3baef3ebe39
+(2026-12-10). LICENSE-Apache-2.0-Qwen.txt next to this file is the LICENSE file of the huihui-ai repository at that revision ("Copyright 2026
+Alibaba Cloud", 11,544 bytes, read anonymously from the Hub on 2026-12-14, byte-identical to the Qwen/Qwen4-35B-A3B LICENSE); the Apache-2.0 terms apply to the quantised checkpoint as a derivative work. The pack is not
+published yet; its Hub revision is recorded at publication.
+
+The default DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2) is licensed Apache-2.0 (LICENSE added to its Hugging Face
+repository on 2026-12-07, commit e2d573467f835d61d460885e34eb2b0fdd52f187; the download pin cb9d9b2187 predates that commit and has byte-identical serving files); it is downloaded from RadixArk by setup and merlin pull, not redistributed; --spec mtp opts out.
+
+"Qwen", "Alibaba Cloud" and "huihui-ai" are their owners' names, used here only to describe the origin of the weights.

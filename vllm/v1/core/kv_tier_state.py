@@ -204,6 +204,10 @@ class BlockTierState:
         self.listener: TierBlockListener | None = None
         # Restore-dependency predicate; None = every eligible page.
         self.retains_fn: Callable[[KVCacheBlock], bool] | None = None
+        # Rule-A policy-dropped unit-less block predicate (set by
+        # WriteBack.bind); True means the block was deliberately declined to
+        # spare published host units, so its reclaim is not a missed-copy loss.
+        self.rule_a_dropped_fn: Callable[[KVCacheBlock], bool] | None = None
         self.counters = TierBlockCounters()
         # Twin shadow (``shadowed_twin``): off unless
         # MERLIN_KV_TIER_TWIN_SHADOW=1. Not yet proven lookup-equivalent and
@@ -698,8 +702,15 @@ class BlockTierState:
             if st is BlockState.DIRTY:
                 if self.shadowed_twin(block):
                     c.reclaimed_twin += 1
+                elif self.rule_a_dropped_fn is not None and self.rule_a_dropped_fn(block):
+                    c.reclaimed_free += 1
                 else:
                     c.reclaimed_dirty += 1
+                    # Loss diag (by kind,
+                    # per unit); optional, looked up by name.
+                    hook = getattr(self.listener, "on_gpu_dirty_reclaim", None)
+                    if hook is not None:
+                        hook(block)
             elif self.is_eligible(block) and self.host_backs(block):
                 c.reclaimed_backed += 1
             else:

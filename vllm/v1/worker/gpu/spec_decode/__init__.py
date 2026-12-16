@@ -1,130 +1,80 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Modified by the Merlin project; see NOTICE.
-from typing import TYPE_CHECKING
+import inspect
+from collections.abc import Callable
+from typing import TYPE_CHECKING, cast
 
 import torch
 
-from vllm.config import VllmConfig
-from vllm.config.speculative import XPRESS_ARCHITECTURES
+from vllm.utils.import_utils import resolve_obj_by_qualname
 
+# Keep this light: vllm.config imports the speculator configs in this package.
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
     from vllm.v1.worker.gpu.states import RequestState
 
 
 def init_speculator(
-    vllm_config: VllmConfig,
+    vllm_config: "VllmConfig",
     device: torch.device,
     req_states: "RequestState",
 ):
-    """Build the speculator for this config."""
+    """Build the speculator named by `speculative_config.speculator_config`.
+
+    The speculator is constructed with `(vllm_config, device)`, plus
+    `req_states` if its constructor accepts it.
+    """
+    from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
-    if speculative_config.method == "extract_hidden_states":
-        from vllm.v1.worker.gpu.spec_decode.extract_hidden_states import (
-            ExtractHiddenStatesSpeculator,
+    speculator_config = speculative_config.speculator_config
+    qualname = _merlin_speculator_override(
+        vllm_config, speculator_config.speculator_class
+    )
+    if qualname is None:
+        raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
+    speculator_cls = resolve_obj_by_qualname(qualname)
+    if not (
+        isinstance(speculator_cls, type) and issubclass(speculator_cls, BaseSpeculator)
+    ):
+        raise TypeError(
+            f"speculator_class '{qualname}' of {type(speculator_config).__name__} "
+            f"must be a subclass of {BaseSpeculator.__module__}."
+            f"{BaseSpeculator.__qualname__}."
         )
+    # BaseSpeculator doesn't define the constructor signature.
+    factory = cast(Callable[..., "BaseSpeculator"], speculator_cls)
+    if "req_states" in inspect.signature(factory).parameters:
+        return factory(vllm_config, device, req_states=req_states)
+    return factory(vllm_config, device)
 
-        return ExtractHiddenStatesSpeculator(vllm_config, device)
-    elif speculative_config.method == "dflash":
-        architectures = speculative_config.draft_model_config.architectures
-        if any(arch in XPRESS_ARCHITECTURES for arch in architectures):
-            from vllm.v1.worker.gpu.spec_decode.xpress.speculator import (
-                XPressSpeculator,
-            )
 
-            return XPressSpeculator(vllm_config, device)
-        if "LiLiCorrDraftModel" in architectures:
-            from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import (
-                LiLiCorrSpeculator,
-            )
+# r3025-rc runtime speculator swaps, re-expressed on the 0.35 speculator_class
+# resolution: each swaps in a subclass of the configured speculator.
+_DFLASH2 = "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator"
+_HY4_DFLY = "vllm.models.hy_v4.HYV4DFlySpeculator"
+_INKLING2_DSPARK = "vllm.models.inkling2.speculator.Inkling2DSparkSpeculator"
 
-            return LiLiCorrSpeculator(vllm_config, device)
-        if {"DFlash2DraftModel", "DFlash2BeamDraftModel"}.intersection(architectures):
-            # Suffix steps beside DFlash2.
-            from vllm.merlin import qwen4_suffix_draft
 
-            if qwen4_suffix_draft.active(vllm_config):
-                from vllm.merlin.qwen4_suffix_speculator import (
-                    Qwen4SuffixDFlash2Speculator,
-                )
+def _merlin_speculator_override(vllm_config, qualname: str | None) -> str | None:
+    if qualname == _DFLASH2:
+        # Suffix steps beside DFlash2.
+        from vllm.merlin import qwen4_suffix_draft
 
-                return Qwen4SuffixDFlash2Speculator(vllm_config, device, req_states)
-            from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
-                DFlash2Speculator,
-            )
-
-            return DFlash2Speculator(vllm_config, device)
-        from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
-            DFlashSpeculator,
-        )
-
-        return DFlashSpeculator(vllm_config, device)
-    elif speculative_config.method == "dfly":
-        from vllm.models.hy_v4.nvidia.dfly_speculator import HYV4DFlySpeculator
-
+        if qwen4_suffix_draft.active(vllm_config):
+            return "vllm.merlin.qwen4_suffix_speculator.Qwen4SuffixDFlash2Speculator"
+    elif qualname == _HY4_DFLY:
 
         import vllm.envs as envs
 
         if envs.MERLIN_HY4_ACCEPT_LOG or envs.MERLIN_HY4_DFLY_LOOKUP:
-            from vllm.merlin.hy4_accept_runtime import HY4AcceptanceSpeculator
+            return "vllm.merlin.hy4_accept_runtime.HY4AcceptanceSpeculator"
+    elif qualname == _INKLING2_DSPARK:
 
-            return HY4AcceptanceSpeculator(vllm_config, device, req_states)
-        return HYV4DFlySpeculator(vllm_config, device)
-    elif speculative_config.method == "dspark":
+        import vllm.envs as envs
 
-        if (
-            speculative_config.draft_model_config.hf_config.model_type
-            == "inkling2_dspark"
-        ):
-
-            import vllm.envs as envs
-
-            if envs.MERLIN_INKLING2_DRAFT != "off":
-                from vllm.merlin.inkling2_draft import Inkling2SpeedSpeculator
-
-                return Inkling2SpeedSpeculator(vllm_config, device, req_states)
-            from vllm.models.inkling2.speculator import Inkling2DSparkSpeculator
-
-            return Inkling2DSparkSpeculator(vllm_config, device)
-        from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
-            DSparkSpeculator,
-        )
-
-        return DSparkSpeculator(vllm_config, device)
-    elif speculative_config.use_gemma4_mtp():
-        from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import (
-            Gemma4Speculator,
-        )
-
-        return Gemma4Speculator(vllm_config, device)
-    elif speculative_config.use_multi_module_mtp():
-        from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
-            MultiModuleMTPSpeculator,
-        )
-
-        return MultiModuleMTPSpeculator(vllm_config, device)
-    elif speculative_config.method == "mtp":
-        from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
-
-        return MTPSpeculator(vllm_config, device)
-    elif speculative_config.use_eagle():
-        from vllm.v1.worker.gpu.spec_decode.eagle.speculator import (
-            EagleSpeculator,
-        )
-
-        return EagleSpeculator(vllm_config, device)
-    elif speculative_config.uses_draft_model():
-        from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import (
-            StandaloneARSpeculator,
-        )
-
-        return StandaloneARSpeculator(vllm_config, device)
-    elif speculative_config.use_ngram():
-        from vllm.v1.worker.gpu.spec_decode.ngram.speculator import (
-            NgramGPUSpeculator,
-        )
-
-        return NgramGPUSpeculator(vllm_config, device, req_states)
-    else:
-        raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
+        if envs.MERLIN_INKLING2_DRAFT != "off":
+            return "vllm.merlin.inkling2_draft.Inkling2SpeedSpeculator"
+    return qualname

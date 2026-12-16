@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-# Apply the FlashInfer 0.7.2.post1 sm_86 FP8 small-q verify tile to an existing venv.
+# Apply the FlashInfer 0.7.6.post1 sm_86 FP8 small-q verify tile to an existing venv.
 # Installs the release's version-specific tile patch without enabling it.
 # The launcher must set FLASHINFER_SM8X_FP8_SMALLQ=cta32 to select the 32-row tile.
 #
 #   release/apply-flashinfer-patch.sh <venv-path>
 #
-# Fails closed unless: flashinfer-python is exactly 0.7.2.post1 and installed in the venv's
+# Fails closed unless: flashinfer-python is exactly 0.7.6.post1 and installed in the venv's
 # purelib; flashinfer-jit-cache is NOT installed (its prebuilt kernels would stand in for the
-# patched JIT build); all five touched files are byte-identical to the 0.7.2.post1 wheel on PyPI (whole-file
+# patched JIT build); all five touched files are byte-identical to the 0.7.6.post1 wheel on PyPI (whole-file
 # sha256) or byte-identical to the result of this patch. A tree that already carries exactly this patch
-# (hashes, marker _sm8x_smallq_072_v1, patch cleanly reversible) is left alone, exit 0. The five files are
+# (hashes, marker _sm8x076v1, patch cleanly reversible) is left alone, exit 0. The five files are
 # checked before anything is changed and again after the patch is applied.
-# Anything else (including the rev-1 _sm8x_smallq_v5 port, a half-applied or edited tree) is an error:
+# Anything else (including the 0.7.4 _sm8x074v1 port, a half-applied or edited tree) is an error:
 # reinstall flashinfer-python and run again. The package Python actually imports must be the one
 # patched: `import flashinfer` in the venv's python, with a clean environment (`env -i`, `-I`: no
 # PYTHONPATH, no user site, no working directory on sys.path) and with the caller's environment
@@ -24,9 +24,9 @@ set -euo pipefail
 
 VENV="${1:?usage: apply-flashinfer-patch.sh <venv-path>}"
 RELEASE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PATCH="$RELEASE/patches/flashinfer-0.7.2.post1/0001-sm8x-fp8-smallq-verify-tile-072.patch"
-WANT_VERSION="0.7.2.post1"
-MARKER="_sm8x_smallq_072_v1"
+PATCH="$RELEASE/patches/flashinfer-0.7.6.post1/0001-sm8x-fp8-smallq-verify-tile-076.patch"
+WANT_VERSION="0.7.6.post1"
+MARKER="_sm8x076v1"
 # every file the patch touches, relative to the flashinfer package directory
 TARGETS=(
   data/csrc/batch_prefill.cu
@@ -35,22 +35,22 @@ TARGETS=(
   data/include/flashinfer/attention/scheduler.cuh
   jit/attention/modules.py
 )
-# sha256 of every touched file, in TARGETS order: PRISTINE_SHA = the files in flashinfer-python 0.7.2.post1 from PyPI
-# (wheel sha256 bfdc18b9e1e4d8d0730fe4343dc0e284cd0c160086de80f99888bc4867922d49);
+# sha256 of every touched file, in TARGETS order: PRISTINE_SHA = the files in flashinfer-python 0.7.6.post1 from PyPI
+# (wheel sha256 f5b75b707a27f4efd876ea3557d82411110d376acca1d0239355553b7d6c3608);
 # PATCHED_SHA = the same files after `patch -p1 --fuzz=0` with this release's patch.
 PRISTINE_SHA=(
-  02264092de3836b9e75cb76533d820b3a8998417f83001216b368f394b250838
-  1e41a0ea9795847272674c1058a9d72f220facf296037cbf1f95ce6b77225a63
-  ad8be30492fb04131edc25b539ae77e911177af8647c7e2007cf172a4a69d029
-  b1fb27078084262158ed070e220ad317467306d1f0b32e0d9624bf85e6ef97ce
-  5d0e9d9d104699ddb45b35d3e12319c909aedfa6c3b06af9d250f4010e2996fa
+  17721dcc167508162ab7abfd258709a3a399a3c1b8e58998625e7b20e17cd8f9
+  e75cd7f367e95c4a8a208b35766c31491c6c0e60e36c2037ad4acccbb005e7c1
+  30b27d0b237ee155e25990b11893d5a5b026c86e7f02cf476d6ab5c621d22f72
+  8e276a004d1c0615e0956c77544ced8aa4f7f1be33dd93bea537f3f8c43ff328
+  d55b5005b722a94bc666d11b0baf7b7f89c72c89abd25e90125b3cae4d778937
 )
 PATCHED_SHA=(
-  6f3a7033af4426889585e6a5ab2fb959c4a965a98e106072c175631ed4d3a68e
-  500fcecb03e267e6c7bd85c1240ba34581e5e1f9b1c82dd671f1a669f740e041
-  4e371ab99e5170f6c76d9556f48cd8297e85254ce35c43edfa6cebdc0f401062
-  f45a12be6583888bb23a6fe4fed5d192c67757dbb58e9d209e8efd3a8f59ba5b
-  36127818bd5c0ef66947105248398810c30c4c1999c4eb3dd0c0cfd98e75c4f4
+  f6d410970940692cc0cedd7def50b1748abe8a6d6e41a62bd65bd3dadd2dfc1e
+  3fbbcab540c6be8db45aeb68fa3d0229e69025e506653e50fa2b7b71ea2a601d
+  c3388c516cc6321089842c12049518921e3c336bfc6c7522b5749faf37c4dab4
+  664da8d68913333bb174395b08e7826f7de15207a8a38ff5bc9388478eeb1eb2
+  e841e0d5b1017f15c45bc85bf7048f381a5a3ede4a40602ddd581da10362773d
 )
 
 die() { echo "apply-flashinfer-patch: FAIL: $*" >&2; exit 1; }

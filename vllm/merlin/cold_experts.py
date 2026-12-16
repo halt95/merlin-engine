@@ -68,6 +68,15 @@ EXTRA_MARKERS = ("zero_point", "bias", "global_scale")
 # top-k, never by the expert GEMMs, so the split leaves them where they are. Mirrors the
 # non-expert names RoutedExperts keeps out of EPLB.
 ROUTER_SIDE = ("e_score_correction_bias",)
+# Speculative drafters stay resident and never run through target cold-expert offload.
+_DRAFT_MODEL_TAGS = frozenset({
+    "dflash_head",
+    "dspark_head",
+    "eagle_head",
+    "draft_model",
+    "extract_hidden_states",
+})
+_DRAFT_SUBMODULE_PREFIXES = ("mtp", "draft_model")
 
 _REG: dict[int, "ColdSplit"] = {}
 _ROWS: dict[tuple, torch.Tensor] = {}
@@ -544,6 +553,42 @@ def _hint_tokens() -> int:
         return 0
 
 
+def _current_model_tag() -> str | None:
+    try:
+        from vllm.compilation import backends as _comp_backends
+
+        return getattr(_comp_backends, "model_tag", None)
+    except Exception:
+        return None
+
+
+def _draft_skip_reason(model: torch.nn.Module) -> str | None:
+    """Return a short reason when ``model`` is a speculative drafter, else ``None``.
+
+    Cold-expert offload applies to target MoE expert modules only. Speculative
+    drafters (dense DFlash2 drafters, Eagle/DSpark/standalone AR drafters, MTP
+    heads) also pass through ``process_weights_after_loading`` with their own
+    checkpoint directory and often no MoE experts; skipping them before the
+    checkpoint SHA check avoids hashing the drafter's ``config.json`` against
+    the target profile and keeps any drafter experts resident.
+    """
+    if "MTP" in type(model).__name__:  # the drafter's experts stay resident
+        return "MTP model class"
+    tag = _current_model_tag()
+    if tag in _DRAFT_MODEL_TAGS:
+        return f"draft model tag {tag!r}"
+    if getattr(type(model), "speculator_config_class", None) is not None:
+        return "SpeculativeDraftModel"
+    cls_name = type(model).__name__
+    if "DFlash" in cls_name or "DraftModel" in cls_name:
+        return "draft model class"
+    return None
+
+
+def _is_cuda_param(t: torch.Tensor) -> bool:
+    return t.device.type == "cuda"
+
+
 def split_layer(name: str, layer: int, params: dict, expert_map, global_experts: int,
                 ranking: list[int], hot_frac: float, pin_and_view=_pin_and_view) -> ColdSplit:
     """Split one layer's parameters in place (``params``: name -> nn.Parameter) and
@@ -627,7 +672,13 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
             logger.warning("cold experts: %s set but %s is off (unset, blank or 0): ignored",
                            " and ".join(ignored), P.ENV_PROFILE)
         return 0
-    if "MTP" in type(model).__name__:  # the drafter's experts stay resident
+    skip_reason = _draft_skip_reason(model)
+    if skip_reason is not None:
+        logger.info(
+            "cold experts: skipping drafter %s (%s); offload applies to target MoE modules only",
+            type(model).__name__,
+            skip_reason,
+        )
         return 0
     status = P.check_checkpoint(st.profile, checkpoint_dir)
     if status != "ok":
@@ -640,6 +691,12 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
     for name, mod in model.named_modules():
         own = dict(mod.named_parameters(recurse=False))
         if not all(k in own for k in WEIGHT_NAMES + SCALE_NAMES):
+            continue
+        if name.split(".", 1)[0] in _DRAFT_SUBMODULE_PREFIXES:
+            logger.info(
+                "cold experts: skipping draft submodule %s; offload applies to target MoE modules only",
+                name,
+            )
             continue
         layer = _layer_index(name)
         if layer is None or layer not in wanted:
@@ -657,7 +714,7 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
             raise RuntimeError(f"cold experts: {name} has EPLB on, which moves experts at runtime")
         if any(getattr(own[k], "_vllm_is_uva_offloaded", False) for k in WEIGHT_NAMES):
             raise RuntimeError(f"cold experts: {name} is already UVA-offloaded (--cpu-offload-params)")
-        if own[WEIGHT_NAMES[0]].device.type != "cuda":
+        if not _is_cuda_param(own[WEIGHT_NAMES[0]]):
             raise RuntimeError(f"cold experts: {name} is not on a CUDA device")
         G = int(getattr(mod, "global_num_experts", E))
         if G != E:
@@ -668,7 +725,8 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
     if done:
         _STATE["hint_tokens"] = max(_STATE["hint_tokens"], _hint_tokens())
         _cold_stage.preallocate_for_splits(done, environ)
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         from vllm.merlin import pinned_uva
 
         pinned_uva.trim_host_heap()

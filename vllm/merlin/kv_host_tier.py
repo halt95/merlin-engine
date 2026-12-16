@@ -126,23 +126,6 @@ def is_active(vllm_config: "VllmConfig") -> bool:
     )
 
 
-def refuse_model_runner_v1(vllm_config: "VllmConfig") -> None:
-    """Refuse a real engine boot whose worker resolves to Model Runner V1 with
-    the tier active. Only MRV2 starts the writer tracker;
-    MRV1 would acknowledge step zero forever, so no published content could
-    become ready for write-back. Called from the GPU worker's init, where the
-    runner is actually chosen and before any arena is allocated; config
-    construction and scheduler/connector unit tests never pick a runner and
-    are not affected."""
-    if is_active(vllm_config) and not vllm_config.use_v2_model_runner:
-        raise ValueError(
-            f"{KNOB} requires Model Runner V2: Model Runner V1 does not "
-            "advance the host-tier commit tracker. Set "
-            "VLLM_USE_V2_MODEL_RUNNER=1 and remove features that force V1, "
-            f"or set {KNOB}=0."
-        )
-
-
 def validate_hy4_kv_transfer(vllm_config: "VllmConfig") -> None:
     """Hy4 Flash's LoRA / KV-transfer gate.
 
@@ -175,7 +158,7 @@ def refuse_prefix_replay(kv_cache_config) -> None:
     worker allocates the arena, so it fails before any host memory is
     allocated."""
     groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
-    if any(g.kv_cache_spec.prefix_replay_tokens > 0 for g in groups):
+    if any(g.prefix_replay_tokens > 0 for g in groups):
         raise ValueError(
             f"{KNOB} does not support bounded prefix replay (DeepSeek-V4.1 "
             f"sliding-window layouts): set {KNOB}=0 for this model."
@@ -1127,16 +1110,15 @@ def recoverssm_allows(vllm_config: "VllmConfig") -> bool:
     """Whether ``--use-replayssm`` may run with the configured connector.
 
     Only the tier, only RecoverSSM (spec decode on; plain ReplaySSM keeps its
-    replay buffer and writes the pool checkpoint back on flush), only align
-    mode on Model Runner V2, only the Flash-Next and Qwen3.5 GDN (dense 27B,
-    MoE Ornith) architectures.
+    replay buffer and writes the pool checkpoint back on flush), only Mamba
+    prefix caching (the former align mode, vllm#63830),
+    only the Flash-Next and Qwen3.5 GDN (dense 27B, MoE Ornith) architectures.
     """
     model_config = vllm_config.model_config
     return (
         is_active(vllm_config)
         and vllm_config.cache_config.use_recoverssm
-        and vllm_config.cache_config.mamba_cache_mode == "align"
-        and vllm_config.use_v2_model_runner
+        and vllm_config.cache_config.enable_prefix_caching
         and model_config is not None
         and model_config.architecture in _qualified_archs()
     )

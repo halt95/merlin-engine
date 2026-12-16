@@ -88,7 +88,7 @@
    ],
    "notes": [
     "Checkpoint: Ornith-1.5-122B-A10B-W4A16-Merlin (INT4 g128 routed experts, INT4 MTP experts, INT8 GDN projections, FP8 KV scales from calibration).",
-    "RecoverSSM is --use-replayssm with --mamba-backend triton on Model Runner V2; prefix caching runs with --mamba-cache-mode align, block 4608 (the engine minimum at fp32 SSM state is 4,512) and prefix-match unit 64.",
+    "RecoverSSM is --use-replayssm with --mamba-backend triton on Model Runner V2; prefix caching runs with --enable-prefix-caching, block 4608 (the engine minimum at fp32 SSM state is 4,512) and prefix-match unit 64.",
     "MERLIN_MOE_UNIFORM_VERIFY=1 (UV; set UV=0 to turn it off) runs the MTP verify batch through one MoE graph, on the reference host.",
     "Layer partition 25,23 (VLLM_PP_LAYER_PARTITION, PP_PARTITION) puts the MTP layer's stage at 23 decoder layers."
    ],

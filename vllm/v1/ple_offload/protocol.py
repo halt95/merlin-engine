@@ -32,6 +32,10 @@ class PleOffloadRegistration:
     input_ids_buf: torch.Tensor
     query_start_loc_buf: torch.Tensor
     ngram_context_buf: torch.Tensor | None
+    # MERLIN_QWEN4_PLE_GPU_READY: shared int32 word, page-locked and
+    # device-mapped by TP0; the GPU stores the request's ``ready_seq`` into
+    # element 0 after the input D2H. None when the switch is off.
+    input_ready_buf: torch.Tensor | None = None
 
 
 @dataclass
@@ -41,6 +45,10 @@ class PleOffloadRequest:
     dp_rank: int
     num_tokens: int
     num_reqs: int
+    # MERLIN_QWEN4_PLE_GPU_READY: > 0 = the request was sent before its
+    # inputs landed; read them only after ``input_ready_buf[0] == ready_seq``.
+    # 0 = the inputs were complete when the request was sent (default path).
+    ready_seq: int = 0
 
 
 _PLE_OFFLOAD_REQUEST_DECODER = msgspec.msgpack.Decoder(PleOffloadRequest)

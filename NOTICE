@@ -1,4 +1,4 @@
-NOTICE — Merlin 3.0.2.5
+NOTICE — Merlin 3.0.3.0
 Copyright 2026 halt95 (Merlin modifications)
 
 Upstream attribution
@@ -8,8 +8,8 @@ This distribution contains a modified version of vLLM:
   Copyright (c) the vLLM project contributors.
   Licensed under the Apache License, Version 2.0; see LICENSE.
 
-Upstream base: vLLM v0.33.0, commit 4ba787ec99.
-Upstream README: https://github.com/vllm-project/vllm/blob/v0.33.0/README.md
+Upstream base: vLLM v0.35.0, commit 4cc0dd4cb9.
+Upstream README: https://github.com/vllm-project/vllm/blob/v0.35.0/README.md
 Upstream documentation: https://docs.vllm.ai/
 Original copyright, patent, trademark and attribution notices in upstream and
 vendored sources remain applicable. This NOTICE is informational and does not
@@ -17,7 +17,7 @@ change any licence or imply endorsement by upstream projects.
 
 Modified-files statement (Apache-2.0 section 4(b))
 -------------------------------------------------
-Merlin changes files relative to vLLM v0.33.0. Those changes are by the Merlin
+Merlin changes files relative to vLLM v0.35.0. Those changes are by the Merlin
 project, not the upstream vLLM authors. The fork adds or changes engine code for
 FP8 QSA on sm_86, host-memory PLE offload, RecoverSSM, prefix-cache retention,
 persistent top-k, prompt-logprob workspace bounds, compatibility checks,
@@ -86,11 +86,11 @@ above describe the change scope; they are not an exhaustive per-release inventor
 added, modified, deleted and renamed file record of a checkout, fetch the upstream
 base and compare:
 
-  git fetch https://github.com/vllm-project/vllm.git v0.33.0
-  git diff --name-status --no-renames 4ba787ec99 HEAD
-  git diff 4ba787ec99 HEAD -- <path>
+  git fetch https://github.com/vllm-project/vllm.git v0.35.0
+  git diff --name-status --no-renames 4cc0dd4cb9 HEAD
+  git diff 4cc0dd4cb9 HEAD -- <path>
 
-For the published release, use the merlin-v3.0.2.5 tag in place of HEAD. Source
+For the published release, use the merlin-v3.0.3.0 tag in place of HEAD. Source
 files retain their applicable notices. Each modified upstream file, including
 CMakeLists.txt and the modified csrc/ files, carries the line "Modified by the Merlin
 project; see NOTICE." This central record supplements those notices.
@@ -160,7 +160,7 @@ of the upstream base. See upstream history for their original attribution.
 
 Additional credits: pondzikk (vLLM contributions); lucifer1004 (uniform multi-token FlashInfer decode on Ampere); brandon-nuttall
 (the YaRN past 262K report, the SEQS and MAXLEN launcher fix, LocalArgmaxMixin, the TP2 x PP4
-community rig, and for 3.0.2.5 the Hy4 Flash sparse decode and prefill kernels, GitHub #21, the EP4 Marlin MoE sweep harness, GitHub #23, and the 4 x RTX 3080 20 GB Qwen4 community bench card, GitHub #25); R-omk (the YaRN past 262K crash report and recipes); peakcrosser7 (Flash-Next
+community rig, and for 3.0.2.5 the Hy4 Flash sparse decode and prefill kernels, GitHub #21, the EP4 Marlin MoE sweep harness, GitHub #23, and the 4 x RTX 3080 20 GB Qwen4 community bench card, GitHub #25; for 3.0.3.0 the RTX 3080 MoE configs, GitHub #29, AUTO_TOPO, GitHub #20, the JIT specialisation switches, GitHub #26, GitHub #27, GitHub #34 and GitHub #35, the Hy4 Flash OCC kernels, GitHub #40, the DFlash2 step-time work, GitHub #50, and the KV RAM cache floors, GitHub #49); R-omk (the YaRN past 262K crash report and recipes); peakcrosser7 (Flash-Next
 model support and original PLE offload); CoolShades (the idle-power report and first fix behind the v2.5.2 engine fix); Jon-Nielsen (TP4 x PP2 serving kit); mgabor3141 (Swift reports and the club-3090
 discussion #1572 report); jbeemer1 (the KV RAM cache slowdown report, 3.0.2.1);
 the-crypt-keeper (the Hy4 Flash indexer kernel report, L40S measurements and the glibc floor report, 3.0.2.3); bakiburakogun (PLE pull multi-node pipeline parallelism, 3.0.2.3);
@@ -171,17 +171,17 @@ proposal and its first measurements on Merlin);
 incoai (the Qwen3.8-Flash-Next-DFlash2 drafter, Apache-2.0, downloaded by setup at a pinned revision and not shipped);
 the club-3090 community (an sm_80 FP8 KV decoder port shared in github.com/noonghunna/club-3090 discussion #1735,
 which informed the sm_80 FP8 KV opt-in; Merlin serves it through its own sm_86 byte-decoder path); DominikBucko (MTP INT4 packing
-recipe); Neiko2002, Yarikdevcom, noonghunna and tfriedel (independent work on the same hardware class); Intel (AutoRound experts); RadixArk (FP8 PLE table; the Qwen4-35B-A3B-Dflash2 drafter); Qwen, UkisAI,
+recipe); Neiko2002, Yarikdevcom, noonghunna and tfriedel (independent work on the same hardware class); Intel (AutoRound experts: the Flash-Next family and the 3.0.2.x Qwen4-35B-A3B pack only; the 3.0.3.0 Qwen4 packs use Merlin's own rotated W4A16 recipe, not AutoRound); RadixArk (FP8 PLE table; the Qwen4-35B-A3B-Dflash2 drafter); Qwen, UkisAI,
 huihui-ai, philbert, BottleCap AI, NVIDIA and ornith-ai (source models and checkpoints).
-The RadixArk Qwen4-35B-A3B-Dflash2 drafter has no stated licence and is not shipped; setup and `merlin pull` fetch it at a pinned revision by default on the two Qwen4 DFlash2 rows, and `--spec mtp` opts out.
+The RadixArk Qwen4-35B-A3B-Dflash2 drafter is licensed Apache-2.0 (LICENSE added to its Hugging Face repository on 2026-12-07, commit e2d573467f835d61d460885e34eb2b0fdd52f187; the download pin cb9d9b2187 predates that commit and has byte-identical serving files) and is not shipped; setup and `merlin pull` fetch it at a pinned revision by default on every Qwen4-35B-A3B row, the abliterated lane included, and `--spec mtp` opts out.
 
 FlashInfer and templates
 ------------------------
 FlashInfer (https://github.com/flashinfer-ai/flashinfer), Apache-2.0, is an
-external dependency. The 27B serving configuration uses FlashInfer 0.7.2.post1
+external dependency. The serving configuration uses FlashInfer 0.7.6.post1 (release/requirements-0.35.lock)
 with the Merlin sm_86 FP8 small-q verify-tile patch distributed under
-release/patches/flashinfer-0.7.2.post1/ (the 0.7.0.post1 series under
-release/patches/flashinfer-0.7.0.post1/ is kept for history). Applying that patch modifies the
+release/patches/flashinfer-0.7.6.post1/ (the 0.7.4, 0.7.2.post1 and 0.7.0.post1 series under
+release/patches/ are kept for history). Applying that patch modifies the
 installed FlashInfer files named by its diff headers; retain their original
 copyright and licence notices.
 
@@ -213,9 +213,10 @@ under models/<model>/licenses/ for its terms and provenance:
   models/hy4flash/licenses/         Tencent Hy License 1.0
   models/inkling2-mini/licenses/    Apache-2.0 and the acceptable-use policy
   models/qwen4-35b-a3b/licenses/    Apache-2.0 (Qwen4-35B-A3B)
+  models/qwen4-35b-a3b-abliterated/licenses/  Apache-2.0 (Qwen4-35B-A3B-abliterated, huihui-ai)
 
 Built with Qwen: the Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B,
-ThinkingCap, Ornith 1.5 and Qwen4-35B-A3B recipes serve checkpoints derived from Qwen models by the Qwen team
+ThinkingCap, Ornith 1.5, Qwen4-35B-A3B and Qwen4-35B-A3B-abliterated recipes serve checkpoints derived from Qwen models by the Qwen team
 (Alibaba Cloud). Qwen is a trademark of Alibaba Cloud.
 
 Required ThinkingCap notice: Copyright 2026 BottleCap AI

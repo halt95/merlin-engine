@@ -129,7 +129,7 @@
    "notes": [
     "Pins and sequence caps are the K=4 figures.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "P2P=on also sets the P2P decode settings (p2p_on_env): NCCL_PROTO=Simple, FlashInfer PCIe IPC all-reduce, the bounded draft plan, the GDN decode fast path, the shared align index and async target seq_lens (one-stream decode +16.0 % pooled, eight streams inside the run-to-run band, output identical on 28 of 28 checks)."
    ],
    "p2p_on_env": {
@@ -196,7 +196,7 @@
    "notes": [
     "Pins and sequence caps are the K=4 figures.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1."
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1."
    ],
    "launch_shape": "tp2"
   },
@@ -266,7 +266,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "P2P=on also sets four host-sync settings (p2p_on_env): the bounded draft plan, the GDN decode fast path, the shared align index and async target seq_lens (measured 2026-11-13 on 4 x RTX 3090 with the 27B checkpoint: one-stream ms per output token down 13.0 to 17.9 % on five of six cells and 11.6 % on the sixth (inside its band), eight streams inside the run-to-run band, T=0 output identical on 28 of 28 prompts, pool, 262K concurrency and image floor unchanged; the ThinkingCap checkpoint, which shares this row, was measured the same day: T=0 output identical on 28 of 28 prompts, one-stream ms per output token about 16.6 % lower with thinking on and 16.8 % lower with thinking off, pools equal, verification boot with 0 mismatches; not measured: the other TP4 rows, 16 or more streams, the earlier 28-prompt identity set, agent workloads)."
    ],
    "p2p_on_env": {
@@ -341,7 +341,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed)."
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed)."
    ],
    "launch_shape": "tp4"
   },
@@ -404,7 +404,7 @@
    ],
    "notes": [
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "20 GB sm_86 row: untested / community-validated. The 27b-tp2-3090 launch shape (seqs, chunk, block, RecoverSSM, --gpu-memory-utilization 0.96) with the earlier capture list (without size 80) and the KV pin reduced; KV_BYTES overrides the pin.",
     "Text-only maximum measured (4 x 131K, 605 blocks, KV_BYTES=10110566400), not the default: it left 897 MiB per card, too little for the 8 MP image headroom.",
     "max-num-seqs stays the shipped 16 (the exact profile): at 32K per session about 13 stay resident in this pool, so a burst of 16 x 32K can preempt.",
@@ -471,7 +471,7 @@
    ],
    "notes": [
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "20 GB sm_89 row: untested / community-validated. The 27b-tp2-3090 launch shape (seqs, chunk, block, RecoverSSM, --gpu-memory-utilization 0.96) with the earlier capture list (without size 80) and the KV pin reduced; KV_BYTES overrides the pin.",
     "Text-only maximum measured (4 x 131K, 605 blocks, KV_BYTES=10110566400), not the default: it left 897 MiB per card, too little for the 8 MP image headroom.",
     "max-num-seqs stays the shipped 16 (the exact profile): at 32K per session about 13 stay resident in this pool, so a burst of 16 x 32K can preempt.",
@@ -539,7 +539,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "20 GB sm_86 row: untested / community-validated. The 27b-tp4-3090 launch shape (seqs, chunk, block, RecoverSSM, --gpu-memory-utilization 0.96) with the earlier capture list (without sizes 80 and 120) and the KV pin reduced; KV_BYTES overrides the pin.",
     "Text-only maximum measured (6 x 262K, 1,573 blocks, KV_BYTES=14019985408), not the default: it left 395 MiB per card, too little for the 8 MP image headroom.",
     "c1 decode at 4K tokens measured 195.9 tok/s on the emulation (RTX 3090 memory bandwidth). A real 20 GB card has less memory bandwidth than the RTX 3090, so it decodes slower.",
@@ -607,7 +607,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "20 GB sm_89 row: untested / community-validated. The 27b-tp4-3090 launch shape (seqs, chunk, block, RecoverSSM, --gpu-memory-utilization 0.96) with the earlier capture list (without sizes 80 and 120) and the KV pin reduced; KV_BYTES overrides the pin.",
     "Text-only maximum measured (6 x 262K, 1,573 blocks, KV_BYTES=14019985408), not the default: it left 395 MiB per card, too little for the 8 MP image headroom.",
     "c1 decode at 4K tokens measured 195.9 tok/s on the emulation (RTX 3090 memory bandwidth). A real 20 GB card has less memory bandwidth than the RTX 3090, so it decodes slower.",
@@ -735,7 +735,7 @@
    "notes": [
     "Pins and sequence caps are the K=4 figures.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "sm_89 row: untested / community-validated. The 8 MP image floor is unchanged and never lowered; on a 24 GiB card the headroom is as thin as on the 3090 (TP2 stress minimum 506-806 MiB), and the 32 and 48 GB classes only add margin."
    ],
    "launch_shape": "tp2"
@@ -802,7 +802,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "sm_89 row: untested / community-validated. The 8 MP image floor is unchanged and never lowered; on a 24 GiB card the headroom is as thin as on the 3090 (TP2 stress minimum 506-806 MiB), and the 32 and 48 GB classes only add margin."
    ],
    "launch_shape": "tp4"
@@ -924,7 +924,7 @@
    "notes": [
     "Pins and sequence caps are the K=4 figures.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "sm_89 row: untested / community-validated. The 8 MP image floor is unchanged and never lowered; on a 24 GiB card the headroom is as thin as on the 3090 (TP2 stress minimum 506-806 MiB), and the 32 and 48 GB classes only add margin."
    ],
    "launch_shape": "tp2"
@@ -988,7 +988,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "sm_89 row: untested / community-validated. The 8 MP image floor is unchanged and never lowered; on a 24 GiB card the headroom is as thin as on the 3090 (TP2 stress minimum 506-806 MiB), and the 32 and 48 GB classes only add margin."
    ],
    "launch_shape": "tp4"
@@ -1110,7 +1110,7 @@
    "notes": [
     "Pins and sequence caps are the K=4 figures.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "sm_89 row: untested / community-validated. The 8 MP image floor is unchanged and never lowered; on a 24 GiB card the headroom is as thin as on the 3090 (TP2 stress minimum 506-806 MiB), and the 32 and 48 GB classes only add margin."
    ],
    "launch_shape": "tp2"
@@ -1174,7 +1174,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "sm_89 row: untested / community-validated. The 8 MP image floor is unchanged and never lowered; on a 24 GiB card the headroom is as thin as on the 3090 (TP2 stress minimum 506-806 MiB), and the 32 and 48 GB classes only add margin."
    ],
    "launch_shape": "tp4"
@@ -1297,7 +1297,7 @@
    "notes": [
     "Sequence caps are the K=4 figures.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 2,363-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 2,363-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "sm_86 48 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp2"
@@ -1360,7 +1360,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 4,786-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 4,786-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "sm_86 48 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp4"
@@ -1483,7 +1483,7 @@
    "notes": [
     "Sequence caps are the K=4 figures.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 883-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 883-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "sm_80 24 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp2"
@@ -1546,7 +1546,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 2,011-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 2,011-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "sm_80 24 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp4"
@@ -1669,7 +1669,7 @@
    "notes": [
     "Sequence caps are the K=4 figures.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 1,376-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 1,376-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "sm_80 32 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp2"
@@ -1732,7 +1732,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 2,936-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 2,936-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "sm_80 32 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp4"
@@ -1855,7 +1855,7 @@
    "notes": [
     "Sequence caps are the K=4 figures.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 1,869-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 1,869-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "sm_80 40 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp2"
@@ -1918,7 +1918,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 3,861-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 3,861-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "sm_80 40 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp4"
@@ -2051,7 +2051,7 @@
    "notes": [
     "Sequence cap is the 131K-session fit of the pool; the older K=3 numbers (794,351 tokens, seqs 32) belong to v1.0.x.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 3,350-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 3,350-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "sm_80 64 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp2"
@@ -2119,7 +2119,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 6,637-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 6,637-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "sm_80 64 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp4"
@@ -2242,7 +2242,7 @@
    "notes": [
     "Sequence cap is the 131K-session fit of the pool; the older K=3 numbers (794,351 tokens, seqs 32) belong to v1.0.x.",
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
-    "RecoverSSM: the TP2 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 4,337-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
+    "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block is the RecoverSSM-on K=4 figure; this row's pin is the 4,337-block estimate. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1.",
     "sm_80 80 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp2"
@@ -2305,7 +2305,7 @@
    ],
    "notes": [
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
-    "RecoverSSM: the TP4 launcher serves --use-replayssm with --mamba-cache-mode align on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 8,487-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
+    "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block is the RecoverSSM-on K=4 figure; this row's pin is the 8,487-block estimate (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed).",
     "sm_80 80 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "launch_shape": "tp4"

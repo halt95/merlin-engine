@@ -50,6 +50,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     get_group_id,
     make_block_hash_with_group_id,
+    owner_pool,
 )
 from vllm.v1.core.kv_tier_state import BlockState
 
@@ -75,16 +76,26 @@ class GroupInfo:
     block_size: int
     sliding_window: int = 0
     # Sliding window: tokens retained below a hit beyond the window
-    # (``SlidingWindowSpec.extra_retained_tokens``).
+    # (``SlidingWindowManager.Params.extra_retained_tokens``).
     extra_retained_tokens: int = 0
-    # The lookup drops one hash unit from a hit in this group (an EAGLE
-    # group, ``KVCacheCoordinator.eagle_group_ids``): the window it proves
-    # starts one unit earlier.
-    eagle: bool = False
     # The group's resolved fine-grained lookup policy
     # (``kv_restore_dependencies.fine_grained_lookup``); None only for
     # tables built without a coordinator: the page size decides then.
     fine: bool | None = None
+    # A DFlash/DSpark drafter window
+    # (``DFlashSlidingWindowManager``): its finder asks only the pages from
+    # ``L - reach`` for a request of L tokens, and its allocation backs no
+    # older page, so a unit's pages start at the request's length, not at the
+    # boundary.
+    request_bound: bool = False
+
+
+# Group kinds whose non-endpoint keys make an older unit a chain prefix of a
+# later turn when they lie on its hash chain. ``_CHAIN_KINDS_SW``: also
+# sliding-window keys, on a Qwen4 DFlash lane that keeps the EAGLE tail unit
+# (``UnitTable(chain_sliding=True)``); every other lane keeps the full-attention rule.
+_CHAIN_KINDS = frozenset((GroupKind.FULL,))
+_CHAIN_KINDS_SW = frozenset((GroupKind.FULL, GroupKind.SLIDING))
 
 
 def key_order(key: BlockHashWithGroupId) -> tuple[int, bytes]:
@@ -331,13 +342,21 @@ CLASS_IMMINENT_DUP = "imminent_dup"
 _CLASS_RANK = {CLASS_RUNNING_DUP: 0, CLASS_LRU: 1, CLASS_IMMINENT_DUP: 2}
 # The rank of a free-pool duplicate taken
 # early (``_Candidate.early``): after running-twin duplicates, before LRU.
+# Deep grace-pinned duplicates (``_Candidate.early_grace``, far from yield)
+# go ahead of free-pool duplicates (even further from GPU reclaim).
 # Between the integer ranks, so every other candidate keeps its key. Read
 # only with the switch on (``_victim_key_dup_first``).
+_EARLY_GRACE_RANK = 0.25
 _EARLY_RANK = 0.5
+# Overflowed 1-hit cohorts remembered for MRU order (oldest
+# epochs past this fall back to LRU; they drain first anyway).
+_SCAN_OVERFLOWED_MAX = 1024
 
 
 def _class_rank(c: _Candidate) -> float:
-    return _EARLY_RANK if c.early else _CLASS_RANK[c.cls]
+    if c.early:
+        return _EARLY_GRACE_RANK if c.early_grace else _EARLY_RANK
+    return _CLASS_RANK[c.cls]
 
 
 def _victim_key(c: "_Candidate") -> tuple:
@@ -357,12 +376,17 @@ def _victim_key(c: "_Candidate") -> tuple:
 def _victim_key_dup_first(c: _Candidate) -> tuple:
     """``_victim_key`` with the switch on: an imminent-twin duplicate marked
     ``early`` sorts as its own class between running-twin duplicates and LRU
-    (``_EARLY_RANK``); with no such candidate the key is ``_victim_key``'s,
-    value for value."""
-    lru = c.cls == CLASS_LRU
-    return (
-        _class_rank(c), c.rank if lru else 0, c.last_use, c.uid,
-    )
+    (``_EARLY_RANK``); inside CLASS_LRU, 1-hit units sort before reused units,
+    older 1-hit cohorts drain first, and inside a reuse-opened cohort (the
+    current one, or an older one that overflowed) eviction is
+    MRU so flood heads survive up to host capacity."""
+    if c.cls != CLASS_LRU:
+        return (_class_rank(c), 0, 0, 0, c.last_use, c.uid)
+    if c.reused:
+        return (_class_rank(c), c.rank, 1, 0, c.last_use, c.uid)
+    if c.scan_mru:
+        return (_class_rank(c), c.rank, 0, c.epoch, -c.last_use, -c.uid)
+    return (_class_rank(c), c.rank, 0, c.epoch, c.last_use, c.uid)
 
 
 def _waiting_last(
@@ -455,15 +479,21 @@ class _Candidate:
     covered: bool = False
     # An imminent-twin duplicate whose every
     # GPU twin sits in the free queue beyond the walker's reclaim reach
-    # (``UnitTable._is_early``); set by the class pass, False with the
-    # switch off.
+    # or is held solely by deep grace pins (``UnitTable._is_early``); set by
+    # the class pass, False with the switch off.
     early: bool = False
+    early_grace: bool = False
     # The queue sequence of the front-most
     # waiting request claiming one of the exclusive rows (None: unclaimed),
     # and whether it was read for this candidate's claims (the class pass
     # re-reads it for a new candidate or a marked unit).
     claim: int | None = None
     claim_ok: bool = False
+    # Reused returning session (``UnitTable.note_reuse``): inside CLASS_LRU,
+    # 1-hit scan units evict before reused units under dup_first.
+    reused: bool = False
+    epoch: int = 0
+    scan_mru: bool = False
 
 
 # Queue moves logged between two
@@ -603,12 +633,23 @@ class UnitTable:
         hash_block_size: int,
         *,
         sliding_boundary_alignment: int | None = None,
-        allow_eagle_sliding: bool = False,
+        prompt_resend_boundary: bool = False,
+        chain_sliding: bool = False,
     ) -> None:
         from vllm.merlin.envs import read_registered
 
         self.gpu_pool = gpu_pool
         self.host_pool = host_pool
+        # Set by the NVMe tier (KVD-3) only:
+        # whether a unit has a complete disk copy. None: tier off.
+        self.disk_saved: Callable[[RestoreUnit], bool] | None = None
+        self.disk_counts: dict[str, int] = {
+            "host_evicted_to_disk": 0, "lost_not_on_disk": 0,
+        }
+        # See ``manifest``: on a lane whose lookup
+        # dropped the EAGLE block on 0.34, a unit ends where a resend of the
+        # request's prompt can still hit it.
+        self.prompt_resend_boundary = prompt_resend_boundary
         # MERLIN_KV_TIER_DIAG=1: one victim line per eviction plan that takes
         # a host-only (LRU) unit, with the host row split. Debug only.
         try:
@@ -628,17 +669,21 @@ class UnitTable:
                 or sliding_boundary_alignment % hash_block_size
                 or any(
                     sliding_boundary_alignment % g.block_size
-                    or (g.eagle and not allow_eagle_sliding)
                     or g.kind is GroupKind.RECURRENT
                     for g in self.groups
                 )
             ):
                 raise ValueError("Invalid Inkling loop restore alignment")
         self._sliding_boundary_alignment = sliding_boundary_alignment
+        self.incomplete_why = ""
         self._recurrent = [g for g in self.groups if g.kind is GroupKind.RECURRENT]
         self._full = [g for g in self.groups if g.kind is GroupKind.FULL]
         assert self._full, "a restore unit needs a full-attention group"
         self._kind = {g.group_id: g.kind for g in self.groups}
+        # The Qwen4 DFlash2 SW draft group's older-turn window keys
+        # are judged on the chain (``_prefix_on_chain``); other lanes need
+        # exact containment for a sliding-window key (unchanged).
+        self._chain_kinds = _CHAIN_KINDS_SW if chain_sliding else _CHAIN_KINDS
         self._sliding = [g for g in self.groups if g.kind is GroupKind.SLIDING]
         # Host victims are chosen by class (idle -> running-twin
         # duplicates -> LRU of host use ->
@@ -731,6 +776,10 @@ class UnitTable:
         # next). Installed by the copy scheduler (SessionYield knows graces);
         # the fallback reads the ref count alone (grace pins count as running).
         self.twin_kind: Callable[[KVCacheBlock], str] | None = None
+        # Deep grace-pinned twin predicate (``CopyQueue.grace_early_twin``):
+        # True when a referenced GPU twin is held solely by grace pins past
+        # ``YOW_LOOKAHEAD`` (safe to evict early as a duplicate under dup_first).
+        self.grace_early: Callable[[KVCacheBlock], bool] | None = None
         # Backing revocation (the copy scheduler's REPAIR lane): ``apply`` calls
         # it with the GPU twins of every host row it evicts while the GPU still
         # holds the key (duplicate victims), so that GPU content is dirty again
@@ -740,6 +789,24 @@ class UnitTable:
         # ownership; the eviction candidate index is rebuilt only when it (or
         # the engine step) changes, never per call.
         self._dir_version = 0
+        # Units that served an actual prefix hit (``note_reuse``), ordered
+        # oldest-reused first and capped at 50% of host rows.
+        self._reused: OrderedDict[int, int] = OrderedDict()
+        # Cohort epoch for 1-hit scan resistance (under dup_first): bumped
+        # when a newly reused session ends a 1-hit burst so stale leftovers
+        # from earlier cycles drain by LRU before the current flood cohort.
+        self._scan_epoch = 0
+        self._epoch_has_recorded = False
+        self._unit_epoch: dict[int, int] = {}
+        self._scan_evict_epoch = -1
+        self._scan_evict_count = 0
+        # The reuse-opened 1-hit cohorts (epoch >= 1) that
+        # have lost a unit to a scan eviction. Each keeps MRU order inside it,
+        # not only the newest one: a return phase opens a new epoch per
+        # return, and the flood cohort it returns from then drained LRU, its
+        # head (the next sessions to return) first. Bounded: the oldest
+        # epochs fall back to LRU past ``_SCAN_OVERFLOWED_MAX``.
+        self._scan_overflowed: set[int] = set()
         # The index is split by what each part reads. The structure
         # (rows, owners, exclusive rows and their keys, last use, publication,
         # abandonment, admission rank) reads only this table and the HOST
@@ -836,6 +903,10 @@ class UnitTable:
         self._key_order: dict[int, list[BlockHashWithGroupId]] = {}
         self._ordered_cache: dict[int, tuple[RestoreUnit, list]] = {}
         self._key_units: dict[BlockHashWithGroupId, set[int]] = {}
+        # Loss diag (``on_gpu_dirty_reclaim``): cumulative, never reset.
+        self.missed_by_kind: dict[str, int] = {}
+        self.missed_units = 0
+        self._missed_uids: OrderedDict[int, None] = OrderedDict()
         self._published: set[int] = set()
         # Previously published rows stay visible across unit supersession.
         self._visible: set[int] = set()
@@ -896,12 +967,10 @@ class UnitTable:
     def _host_holds_other(
         self, key: BlockHashWithGroupId, block: KVCacheBlock
     ) -> bool:
-        entry = self.host_pool.cached_block_hash_to_block._cache.get(key)
-        if entry is None:
-            return False
-        if isinstance(entry, KVCacheBlock):
-            return entry is not block
-        return any(b is not block for b in entry.values())
+        return any(
+            b is not block
+            for b in self.host_pool.cached_block_hash_to_block.get_blocks(key)
+        )
 
     def _keys_of(
         self, pool: BlockPool, block: KVCacheBlock
@@ -961,7 +1030,9 @@ class UnitTable:
         singleton eviction object). Includes a published predecessor kept
         for its successor (supersede-at-publish); ``is_superseded`` tells
         them apart (touch scoping should prefer the successor)."""
-        pool = self.gpu_pool if block.pool is not self.host_pool else self.host_pool
+        pool = (
+            self.host_pool if owner_pool(block) is self.host_pool else self.gpu_pool
+        )
         seen: dict[int, RestoreUnit] = {}
         for key in self._keys_of(pool, block):
             for unit in self.units_of(key):
@@ -1015,6 +1086,14 @@ class UnitTable:
     def _find_boundary(self, block_hashes: Sequence, limit: int) -> int:
         hbs = self.hash_block_size
         anchor = self._recurrent or self._full[:1]
+        # A recurrent anchor
+        # counts only where full attention reaches too, as the hybrid lookup
+        # resolves (full attention first, the recurrent state at or below it).
+        # On 0.35 a hash-grid prompt keys its GDN state at P while full
+        # attention and the sliding window stop at the reusable prefix
+        # (get_reusable_prefix_length: P - one unit); anchored at P, every
+        # such turn was INCOMPLETE (Q4DFKV8 T: 252 of 292).
+        reach = self._full[:1] if self._recurrent else ()
 
         step = self._sliding_boundary_alignment or hbs
         limit -= limit % step
@@ -1022,6 +1101,11 @@ class UnitTable:
             if all(
                 self._present(unit_key(block_hashes, hbs, tokens, g.group_id))
                 for g in anchor
+            ) and all(
+                self._present(self._covering_key(
+                    block_hashes, tokens, g.block_size, g.group_id
+                ))
+                for g in reach
             ):
                 return tokens
         return 0
@@ -1039,7 +1123,11 @@ class UnitTable:
         exact = unit_key(block_hashes, hbs, boundary, gid)
         if self._present(exact):
             return exact
-        page_end = min((boundary // size + 1) * size, len(block_hashes) * hbs)
+        # The page holding the boundary's LAST token, as the lookup's finders
+        # read it (``(units - 1) // scale_factor``; ``_UnionView`` ``top``): at
+        # a page-aligned boundary that is the page ending at it, so nothing
+        # later substitutes and the exact key decides (audit 3.0.3.0 finding 7).
+        page_end = min(((boundary - 1) // size + 1) * size, len(block_hashes) * hbs)
         for tokens in range(page_end, boundary, -hbs):
             key = unit_key(block_hashes, hbs, tokens, gid)
             if self._present(key):
@@ -1048,19 +1136,16 @@ class UnitTable:
 
     def group_margin(self, g: GroupInfo) -> int:
         """Tokens past an accepted boundary an EAGLE group's lookup proves
-        before dropping them (0 without EAGLE): the finder's own margin."""
-        if not g.eagle:
-            return 0
-        from vllm.v1.core.kv_cache_utils import eagle_proof_margin
-
-        fine = g.fine if g.fine is not None else g.block_size > self.hash_block_size
-        return eagle_proof_margin(g.block_size, self.hash_block_size, fine)
+        before dropping them: none since vllm#66234 removed the EAGLE block
+        drop (the finders take no margin either)."""
+        return 0
 
     def _required_keys(
         self,
         block_hashes: Sequence,
         boundary: int,
         groups: Sequence[GroupInfo] | None = None,
+        request_tokens: int = 0,
     ) -> tuple[set, set, set]:
         """Every key a restore at the ACCEPTED boundary reads, from the one
         geometry capacity sizing uses (``group_dependency_pages``): FA pages
@@ -1092,6 +1177,7 @@ class UnitTable:
                 sliding_window=g.sliding_window,
                 extra_retained_tokens=g.extra_retained_tokens,
                 margin=margin,
+                request_tokens=request_tokens if g.request_bound else 0,
             )
             for page in (*data, *proof):
                 end = (page + 1) * size
@@ -1111,7 +1197,7 @@ class UnitTable:
 
 
     def _find_complete_sliding_boundary(
-        self, block_hashes: Sequence, boundary: int
+        self, block_hashes: Sequence, boundary: int, request_tokens: int = 0
     ) -> int:
         """Find an older complete tail without rescanning the full prefix.
 
@@ -1134,7 +1220,7 @@ class UnitTable:
         for candidate in range(boundary - step, 0, -step):
             for group in sliding:
                 tail, _, _ = self._required_keys(
-                    block_hashes, candidate, (group,)
+                    block_hashes, candidate, (group,), request_tokens
                 )
                 if not all(self._present(key) for key in tail):
                     break
@@ -1143,7 +1229,7 @@ class UnitTable:
         return 0
 
     def manifest(
-        self, request: Request, *, limit: int | None = None
+        self, request: Request, *, limit: int | None = None, answer: bool = False
     ) -> UnitManifest | Incomplete | None:
         """The manifest of ``request``'s deepest restore boundary as the
         directory proves it now: what ``record_finished`` records. Read-only:
@@ -1152,30 +1238,67 @@ class UnitTable:
         proof lies past the hash chain or a required key is absent."""
         block_hashes = request.block_hashes
         hbs = self.hash_block_size
+        explicit = limit is not None
         computed = request.num_computed_tokens if limit is None else limit
         limit = min(computed, len(block_hashes) * hbs)
         # An EAGLE group proves B + margin: the accepted boundary leaves room
         # for its proof inside the keyed chain.
         limit -= max((self.group_margin(g) for g in self.groups), default=0)
+        # vllm#66234 removed the EAGLE block drop,
+        # and with it the margin that kept a unit below the prompt end. A
+        # lookup caps a hit at num_tokens - 1 and a restore at B needs the
+        # window (and recurrent/sconv state) at exactly B, so a unit at the
+        # prompt end (or past it, in the output) is unreachable by a resend
+        # of the same prompt: an identical revisit restored nothing (Inkling
+        # INKHT2R3 geometry, 0 of 3). On the lanes that dropped the block on
+        # 0.34 the unit ends at the deepest boundary that resend reaches, as
+        # it did there. Explicit limits (prefill publications) are kept.
+        # ``answer``: the answer unit
+        # (kv_host_tier_answer), recorded next to the capped one.
+        if (
+            self.prompt_resend_boundary
+            and not explicit
+            and not answer
+            and request.num_prompt_tokens > 0
+        ):
+            limit = min(limit, request.num_prompt_tokens - 1)
         limit -= limit % hbs
         if limit <= 0:
             return None
         boundary = self._find_boundary(block_hashes, limit)
         if boundary == 0:
             return None
+        # The unit serves a resend or a
+        # follow-up of this prompt (a request of at least this many tokens),
+        # or, past it, a request of more than ``boundary`` tokens.
+        request_tokens = (
+            max(boundary + 1, request.num_prompt_tokens)
+            if any(g.request_bound for g in self.groups)
+            else 0
+        )
         try:
             required, endpoints, optional = self._required_keys(
-                block_hashes, boundary
+                block_hashes, boundary, None, request_tokens
             )
         except _ProofBeyondChain:
+            self.incomplete_why = f"proof beyond the hash chain at boundary {boundary}"
             return INCOMPLETE
         if not all(self._present(k) for k in required):
 
-            boundary = self._find_complete_sliding_boundary(block_hashes, boundary)
+            first_boundary = boundary
+            first_missing = self._missing_summary(required)
+            boundary = self._find_complete_sliding_boundary(
+                block_hashes, boundary, request_tokens
+            )
             if boundary == 0:
+                # Name what was absent.
+                self.incomplete_why = (
+                    f"boundary {first_boundary}: missing keys {first_missing}; "
+                    f"complete-tail alignment {self._sliding_boundary_alignment}"
+                )
                 return INCOMPLETE
             required, endpoints, optional = self._required_keys(
-                block_hashes, boundary
+                block_hashes, boundary, None, request_tokens
             )
         present_optional = [k for k in optional if self._present(k)]
         order = (*required, *(k for k in present_optional if k not in required))
@@ -1188,6 +1311,25 @@ class UnitTable:
             self._recorded_uid(required),
             order,
         )
+
+    def _missing_summary(self, required) -> str:
+        """``gid:kind:missing/required@first-missing-page-index`` per group with an absent required key."""
+        kinds = {g.group_id: g.kind.name.lower() for g in self.groups}
+        total: dict[int, int] = {}
+        absent: dict[int, int] = {}
+        first: dict[int, int] = {}
+        for key in required:
+            gid = get_group_id(key)
+            total[gid] = total.get(gid, 0) + 1
+            if not self._present(key):
+                absent[gid] = absent.get(gid, 0) + 1
+                first.setdefault(gid, total[gid] - 1)
+        parts = [
+            f"{gid}:{kinds.get(gid, '?')}:{n}/{total[gid]}@{first[gid]}"
+            for gid, n in sorted(absent.items())
+        ]
+        more = len(parts) - 8
+        return ",".join(parts[:8]) + (f",+{more} groups" if more > 0 else "")
 
     def _recorded_uid(self, required: frozenset) -> int | None:
         """The recorded unit whose required keys are exactly ``required``
@@ -1214,19 +1356,40 @@ class UnitTable:
                 recorded[boundary] = unit.uid
 
     def record_finished(
-        self, request: Request, *, limit: int | None = None
+        self,
+        request: Request,
+        *,
+        limit: int | None = None,
+        answer: bool = False,
+        keep: UnitId | None = None,
     ) -> RestoreUnit | None:
         """Record a complete boundary before its sources can be reclaimed.
 
         An explicit limit also permits registration at a prefill publication;
         all-rank writer readiness is still required before any copy or hit.
+        ``answer`` / ``keep``: the answer
+        unit, uncapped, recorded only past unit ``keep`` (the request's
+        resend unit, just recorded), which it never supersedes.
         """
         self.flush()
-        found = self.manifest(request, limit=limit)
+        found = self.manifest(request, limit=limit, answer=answer)
         if found is None:
             return None
         if isinstance(found, Incomplete):
             self.counters.units_incomplete += 1
+            # The first few, then
+            # every 64th, so the reference-host log names why units are not recorded.
+            n = self.counters.units_incomplete
+            if n <= 8 or n % 64 == 0:
+                logger.info(
+                    "host-RAM KV tier: unit INCOMPLETE #%d for %s (%s prompt "
+                    "tokens): %s", n, request.request_id,
+                    getattr(request, "num_prompt_tokens", "?"),
+                    self.incomplete_why,
+                )
+            return None
+
+        if answer and keep in self.units and found.boundary <= self.units[keep].boundary:
             return None
         # Reuse this request's early replay publication at finish. A separate
         # finished turn (including an identical retry) creates a successor.
@@ -1255,8 +1418,11 @@ class UnitTable:
         # a covering key inside that page; the next turn keys the same page
         # whole, under another key. So an older unit is also a prefix of this
         # turn when each of its non-endpoint keys this unit lacks is a
-        # full-attention key on this request's own hash chain below this
-        # boundary. Sliding-window keys still need exact containment.
+        # full-attention or sliding-window key on this request's own hash
+        # chain below this boundary. A sliding-window key of the older
+        # turn is its boundary's window, which the next turn slides past and
+        # never keys (on Qwen4 DFlash2 every turn otherwise stayed a
+        # live unit whose window pages stayed restore dependencies).
         # The deepest such prefix (the immediate predecessor) is kept, so a
         # retry, regenerate or sibling of the last turn still restores at its
         # boundary; it is superseded by the turn after.
@@ -1265,6 +1431,7 @@ class UnitTable:
         on_chain: list[RestoreUnit] = []
         inherited_use: int | None = None
         inherited_publication = False
+        inherited_reused = False
         # Landed rows the superseded units held: the successor owns them and
         # is unpublished, so their refs pass to it (else they leak).
         inherited_rows: list[KVCacheBlock] = []
@@ -1276,6 +1443,8 @@ class UnitTable:
         keep_preds: set[int] = set()
         kept: RestoreUnit | None = None
         for uid in sorted(older):
+            if uid == keep:
+                continue
             old = self.units[uid]
             rest = old.keys - old.endpoints
             if rest <= unit.keys:
@@ -1301,6 +1470,8 @@ class UnitTable:
         for old in superseded:
             # The successor keeps the newest use of what it supersedes,
             # published or not, so LRU does not age it.
+            if old.uid in self._reused:
+                inherited_reused = True
             last = self._last_use.get(old.uid)
             if last is not None:
                 inherited_use = (
@@ -1330,6 +1501,8 @@ class UnitTable:
         if kept is not None and kept.uid in self.units:
             self._covered_by.setdefault(kept.uid, set()).add(unit.uid)
             self._covers.setdefault(unit.uid, set()).add(kept.uid)
+            if kept.uid in self._reused:
+                inherited_reused = True
         # Preserve visibility only when every member was already published
         # by an older unit transaction. New rows still require publication.
         if (
@@ -1341,6 +1514,13 @@ class UnitTable:
             self._last_use[unit.uid] = max(
                 inherited_use, self._last_use.get(unit.uid, inherited_use)
             )
+        self._unit_epoch[unit.uid] = self._scan_epoch
+        if inherited_reused:
+            self._reused[unit.uid] = max(1, len(unit.required))
+            self._reused.move_to_end(unit.uid)
+            self._rebalance_reused()
+        else:
+            self._epoch_has_recorded = True
         if inherited_rows:
             self._bump("hand_over", rows=[b.block_id for b in inherited_rows])
             self._hand_over(inherited_rows, exclude=None)
@@ -1373,10 +1553,14 @@ class UnitTable:
         """``old`` is a prefix of the request ``unit`` was recorded from: a
         shorter boundary, and every non-endpoint key of ``old`` that ``unit``
         lacks is a full-attention key whose hash is on ``chain`` (that
-        request's hashes below ``unit``'s boundary)."""
+        request's hashes below ``unit``'s boundary). With
+        ``chain_sliding`` (Qwen4 DFlash2) a sliding-window key counts
+        too: it is ``old``'s boundary window, the same tokens on the chain,
+        and the successor's own window sits at its own boundary, so
+        containment would never hold for it."""
         return old.boundary < unit.boundary and all(
             k in unit.keys
-            or (self._kind.get(get_group_id(k)) is GroupKind.FULL
+            or (self._kind.get(get_group_id(k)) in self._chain_kinds
                 and get_block_hash(k) in chain)
             for k in old.keys - old.endpoints
         )
@@ -1550,6 +1734,8 @@ class UnitTable:
         self._key_order.pop(unit.uid, None)
         self._published.discard(unit.uid)
         self._last_use.pop(unit.uid, None)
+        self._reused.pop(unit.uid, None)
+        self._unit_epoch.pop(unit.uid, None)
         self._skip_cause.pop(unit.uid, None)
         self._skip_witness.pop(unit.uid, None)
         # The order first: ``ordered`` caches, so popping before it would keep
@@ -1590,6 +1776,53 @@ class UnitTable:
         # Rows no unit owns (seeded sources, non-unit copies) are not held
         # back: only a unit's own rows wait for its publication.
         return block.block_id not in self._visible and bool(self._block_owners(block))
+
+    def adopt_unit(  # (KVD-4)
+        self,
+        boundary: int,
+        order: Sequence[BlockHashWithGroupId],
+        endpoints: Iterable[BlockHashWithGroupId],
+    ) -> RestoreUnit | None:
+        """Record a unit promoted from the NVMe tier. Its members were just
+        keyed on the host by the disk fill (every rank read and verified
+        them); the caller publishes it with ``publish_unit`` once the rows'
+        fill refs drop, exactly as a demotion's landed rows are published.
+
+        Unlike ``record_finished`` there is no request chain: nothing is
+        superseded (a contained older unit stays a restore point of its own).
+        An existing unit with exactly these keys is reused. None: a key is
+        not on the host (the caller lost a row), so nothing is recorded."""
+        self.flush()
+        order = tuple(order)
+        required = frozenset(order)
+        eps = frozenset(endpoints) & required
+        if not required or any(self._host_block(k) is None for k in order):
+            return None
+        uid = self._recorded_uid(required)
+        if uid is not None:
+            return self.units[uid]
+        unit = RestoreUnit(self._next_uid, boundary, required, eps, order=order)
+        self._next_uid += 1
+        keys = self.ordered(unit)
+        self._bump("record", uids=(unit.uid,), keys=keys)
+        groups = self.host_pool.evict_groups
+        for key in keys:
+            host = self._host_block(key)
+            if host is not None and self._block_owners(host):
+                groups.leave(host)
+            self._key_units.setdefault(key, set()).add(unit.uid)
+        self.units[unit.uid] = unit
+        self.counters.units_recorded += 1
+        self._unit_epoch[unit.uid] = self._scan_epoch
+        self._epoch_has_recorded = True
+        return unit
+
+    def discard_staged(self, unit: RestoreUnit) -> None:  # (KVD-6)
+        """Drop a unit adopted by a fused disk fill that was never published
+        (the fill failed or its epoch ended). The caller un-keys its rows."""
+        if unit.uid in self._published:
+            raise RuntimeError("discard_staged on a published unit")
+        self._drop_unit(unit)
 
     def publish_unit(self, unit_id: UnitId, step: int) -> bool:
         """Publish after write-back validates the final all-rank ack and keys
@@ -1704,6 +1937,34 @@ class UnitTable:
             if host_use:
                 rows = sum(1 for _ in self.host_members(self.units[unit_id]))
                 self.policy.on_host_use(unit_id, rows)
+
+    def note_reuse(self, unit_id: UnitId) -> None:
+        """Record that ``unit_id`` served a real cache hit (GPU or host),
+        so 1-hit scan floods evict before reused sessions under dup_first.
+        Capped at 50% of host capacity (oldest reused units demote back to
+        plain LRU) so stale reused units never wedge the host arena."""
+        unit = self.units.get(unit_id)
+        if unit is None:
+            return
+        was_reused = unit_id in self._reused
+        self._reused[unit_id] = max(1, len(unit.required))
+        self._reused.move_to_end(unit_id)
+        self._rebalance_reused()
+        if not was_reused and self._epoch_has_recorded:
+            self._scan_epoch += 1
+            self._epoch_has_recorded = False
+        self._bump("touch")
+
+    def _rebalance_reused(self) -> None:
+        cap = max(0, (len(self.host_pool.blocks) - 1) // 2)
+        total = sum(self._reused.values())
+        while total > cap and len(self._reused) > 1:
+            demoted_uid, n = self._reused.popitem(last=False)
+            total -= n
+            if self._scan_epoch > 0:
+                self._unit_epoch[demoted_uid] = min(
+                    self._unit_epoch.get(demoted_uid, 0), self._scan_epoch - 1
+                )
 
     def fa_pages(self, unit_id: UnitId) -> int:
         """FA-page depth of the boundary, using the finest FA-class group.
@@ -2217,27 +2478,43 @@ class UnitTable:
     def _is_early(self, c: _Candidate, near: frozenset[int]) -> bool:
         """``c`` (an imminent-twin duplicate) may go before LRU: every GPU
         twin of its exclusive rows is in the free queue (no reference: not
-        grace-held, waiter- or transfer-pinned, nor run) and none is among
-        this step's near reclaims, so the walker meets each one in a later
-        window before the GPU can hand it out."""
+        waiter- or transfer-pinned, nor run) outside this step's near
+        reclaims, OR held solely by deep grace pins past ``YOW_LOOKAHEAD``
+        (``self.grace_early``), so the walker/grace lane covers each one
+        before the GPU can hand it out."""
         return bool(c.excl_keys) and self._keys_early(c.excl_keys, near)
 
     def _keys_early(self, row_keys, near: frozenset[int]) -> bool:
         """Every GPU twin of every key in ``row_keys`` (one key list per host
-        row) is free, in the queue and outside ``near``."""
+        row) is either free in the queue outside ``near``, or held solely by
+        deep grace pins (``self.grace_early``)."""
         get = self._gpu_block
+        grace_ok = self.grace_early
         for keys in row_keys:
             if not keys:
                 return False
             for k in keys:
                 twin = get(k)
-                if (
-                    twin is None or twin.ref_cnt != 0
-                    or twin.prev_free_block is None
-                    or twin.block_id in near
-                ):
+                if twin is None:
+                    return False
+                if twin.ref_cnt == 0:
+                    if twin.prev_free_block is None or twin.block_id in near:
+                        return False
+                elif grace_ok is None or not grace_ok(twin):
                     return False
         return True
+
+    def _keys_early_grace(self, row_keys) -> bool:
+        """Whether an early candidate has a deep grace-pinned GPU twin."""
+        if self.grace_early is None:
+            return False
+        get = self._gpu_block
+        for keys in row_keys:
+            for k in keys:
+                twin = get(k)
+                if twin is not None and twin.ref_cnt > 0:
+                    return True
+        return False
 
     def _take_early(self, take: Sequence[KVCacheBlock], step: int) -> bool:
         """The guard on the rows a take actually frees (an earlier victim
@@ -2406,7 +2683,13 @@ class UnitTable:
         classes (``_live_class``), the same sort key."""
         # The reach is part of the key (a
         # reach noted after a pass of the same step re-reads ``early``).
-        key = (self._dir_version, step, self._reach if self.dup_first else None)
+        pin_ver = (
+            getattr(getattr(self.grace_early, "__self__", None), "_pin_version", 0)
+            if self.dup_first and self.grace_early is not None else 0
+        )
+        key = (
+            self._dir_version, step, self._reach if self.dup_first else None, pin_ver
+        )
         # Claims move the order only with
         # the switch on (the census alone keeps the key and the order).
         waiting = self.waiting_last
@@ -2433,12 +2716,41 @@ class UnitTable:
                 changed = True
             if dup_first:
                 early = False
+                early_grace = False
                 if cls == CLASS_IMMINENT_DUP:
                     if near is False:
                         near = self._near_reclaim(step)
                     early = near is not None and self._is_early(c, near)
-                if early != c.early:
+                    if early:
+                        early_grace = self._keys_early_grace(c.excl_keys)
+                if early != c.early or early_grace != c.early_grace:
                     c.early = early
+                    c.early_grace = early_grace
+                    changed = True
+        if dup_first:
+            # Epoch 0 is the table before any reuse (``note_reuse`` opens
+            # epoch 1): with no reused session there is no 1-hit cohort to
+            # resist, so the order stays the plain LRU (the 3.0.2 planner,
+            # value for value). MRU applies inside a cohort that a reuse
+            # opened: the active (newest) one from its first
+            # victim on, so its head is not that victim, and an older one that
+            # has overflowed, so a return phase (each return opens an epoch)
+            # does not drain the flood it returns from head first. Older
+            # cohorts still drain first (the sort's epoch term).
+            overflowed = self._scan_overflowed
+            active_epoch = max(
+                (c.epoch for c in base if c.cls == CLASS_LRU and not c.reused),
+                default=-1,
+            )
+            for c in base:
+                mru = (
+                    c.cls == CLASS_LRU
+                    and not c.reused
+                    and c.epoch >= 1
+                    and (c.epoch in overflowed or c.epoch == active_epoch)
+                )
+                if mru != c.scan_mru:
+                    c.scan_mru = mru
                     changed = True
         if not changed:
             out = cached[1]
@@ -2839,6 +3151,8 @@ class UnitTable:
         last_use, published = self._last_use, self._published
         abandoned, rank = self._abandoned, self.policy.rank
         covered = self._is_covered
+        reused = self._reused
+        unit_epoch = self._unit_epoch
         out = []
         for uid in units:
             c = cand_of.get(uid)
@@ -2849,6 +3163,8 @@ class UnitTable:
             c.abandoned = uid in abandoned
             c.rank = rank(uid)
             c.covered = covered(uid)
+            c.reused = uid in reused
+            c.epoch = unit_epoch.get(uid, 0)
             out.append(c)
         self._struct_cache = (sv, out)
         self._synced_sv = sv
@@ -2869,6 +3185,8 @@ class UnitTable:
                     c.abandoned = uid in self._abandoned
                     c.rank = self.policy.rank(uid)
                     c.covered = self._is_covered(uid)
+                    c.reused = uid in self._reused
+                    c.epoch = self._unit_epoch.get(uid, 0)
                     full.append(c)
         finally:
             self._row_users, self._row_keys = saved
@@ -2877,7 +3195,7 @@ class UnitTable:
             return [(c.uid, tuple(b.block_id for b in c.rows), c.owners,
                      tuple(b.block_id for b in c.exclusive), c.excl_keys,
                      c.others, c.last_use, c.published, c.abandoned, c.rank,
-                     c.covered)
+                     c.covered, c.reused)
                     for c in cs]
 
         assert view(out) == view(full), "incremental structure diverged"
@@ -3102,16 +3420,29 @@ class UnitTable:
         (the shrink) and the fallback only after it. Every other unit keeps
         the plain order (class, rank, last use, uid)."""
         anchor, rank, last, behind = c.uid, c.rank, c.last_use, 0
+        reused = c.reused
+        epoch = c.epoch
+        scan_mru = c.scan_mru
         succ = self._fallback_of.get(c.uid)
         if succ is not None and succ in self.units:
             anchor, behind = succ, 1
             rank = self.policy.rank(succ)
             last = max(last, self._last_use.get(succ, 0))
-        return (
-            _class_rank(c) if self.dup_first else _CLASS_RANK[c.cls],
-            rank if c.cls == CLASS_LRU else 0,
-            last, anchor, behind,
-        )
+            reused = reused or (succ in self._reused)
+            epoch = self._unit_epoch.get(succ, epoch)
+            succ_cand = self._cand_of.get(succ)
+            scan_mru = bool(succ_cand.scan_mru) if succ_cand is not None else False
+        if not (self.dup_first and c.cls == CLASS_LRU):
+            return (
+                _class_rank(c) if self.dup_first else _CLASS_RANK[c.cls],
+                rank if c.cls == CLASS_LRU else 0,
+                0, 0, last, anchor, behind,
+            )
+        if reused:
+            return (_class_rank(c), rank, 1, 0, last, anchor, behind)
+        if scan_mru:
+            return (_class_rank(c), rank, 0, epoch, -last, -anchor, behind)
+        return (_class_rank(c), rank, 0, epoch, last, anchor, behind)
 
     def _row_free_now(self, block: KVCacheBlock) -> bool:
         return (
@@ -3564,6 +3895,23 @@ class UnitTable:
                                 pending.setdefault(k, False)
                 else:
                     self.policy.on_evict(uid, self._private_keys(unit))
+                    if (
+                        self.dup_first
+                        and uid not in self._reused
+                        and uid not in self._superseded_by
+                    ):
+                        ep = self._unit_epoch.get(uid, 0)
+                        if ep >= 1 and ep not in self._scan_overflowed:
+                            self._scan_overflowed.add(ep)
+                            if len(self._scan_overflowed) > _SCAN_OVERFLOWED_MAX:
+                                self._scan_overflowed.discard(
+                                    min(self._scan_overflowed)
+                                )
+                        if ep == self._scan_evict_epoch:
+                            self._scan_evict_count += 1
+                        elif ep > self._scan_evict_epoch:
+                            self._scan_evict_epoch = ep
+                            self._scan_evict_count = 1
                 self._published.discard(uid)
                 if unit.host_group:
                     self._ungroup_host(unit)
@@ -3581,7 +3929,10 @@ class UnitTable:
                     # never a silent supersede. GPU-backed (a duplicate): the
                     # GPU still holds it; the supersede completes now.
                     if cls == CLASS_LRU:
-                        c.units_lost += 1
+                        # A unit with an NVMe
+                        # copy is evicted to disk, not lost (KVD-3).
+                        if not self._saved_on_disk(unit):
+                            c.units_lost += 1
                         self._record_loss(unit)
                         self._drop_unit(unit)
                     else:
@@ -3630,7 +3981,9 @@ class UnitTable:
         """Units that own any key ``block`` carries (primary and aliases):
         un-keying the block destroys all of them."""
         owners: set[int] = set()
-        pool = self.gpu_pool if block.pool is not self.host_pool else self.host_pool
+        pool = (
+            self.host_pool if owner_pool(block) is self.host_pool else self.gpu_pool
+        )
         for key in self._keys_of(pool, block):
             owners |= self._key_units.get(key, set())
         return owners
@@ -3719,7 +4072,7 @@ class UnitTable:
 
     def _generation(self, block: KVCacheBlock | None) -> int | None:
         tier = getattr(self.gpu_pool, "tier", None) if block is not None else None
-        if tier is None or block.pool is self.host_pool:
+        if tier is None or owner_pool(block) is self.host_pool:
             return None
         return tier.generation[block.block_id]
 
@@ -3851,11 +4204,28 @@ class UnitTable:
             " ".join(f"{k}={v}" for k, v in split.items()),
         )
 
+    def _saved_on_disk(self, unit: RestoreUnit) -> bool:
+        """With the NVMe tier on (``disk_saved`` set, KVD-3): ``unit`` has a
+        complete copy on disk, so its host eviction counts
+        ``disk_counts["host_evicted_to_disk"]`` instead of ``units_lost``.
+        Always False with the tier off."""
+        hook = self.disk_saved
+        if hook is None:
+            return False
+        if hook(unit):
+            self.disk_counts["host_evicted_to_disk"] += 1
+            return True
+        self.disk_counts["lost_not_on_disk"] += 1
+        return False
+
     def _count_evicted(self, unit: RestoreUnit) -> None:
         """``unit`` is lost (a host eviction un-keyed it, or a lost key):
         ``units_lost``, and ``units_lost_covered_early`` when it was a
         covered kept predecessor. The miss cause is unchanged (a returning
         retry of that boundary did lose it)."""
+        # An NVMe copy saves it (KVD-3).
+        if self._saved_on_disk(unit):
+            return
         self.counters.units_lost += 1
         if self._is_covered(unit.uid):
             self.counters.units_lost_covered_early += 1
@@ -3965,6 +4335,27 @@ class UnitTable:
         self.flush()
         self._reclaiming = block.block_id
 
+    def on_gpu_dirty_reclaim(self, block: KVCacheBlock) -> None:
+        """Loss diag (counts only): a dirty reclaim (``reclaimed_dirty``,
+        the missed_running + escape rows) by its group kind, and the units
+        it hit, each counted once (``missed_units``). The per-row counts weigh
+        a 14-row DFlash2 unit against a 12-row MTP unit; these let the bar
+        be read per unit and per kind."""
+        key = block.block_hash
+        if key is None:
+            return
+        kind = self._kind.get(get_group_id(key))
+        name = kind.value if kind is not None else "other"
+        self.missed_by_kind[name] = self.missed_by_kind.get(name, 0) + 1
+        seen = self._missed_uids
+        for uid in self._key_units.get(key, ()):
+            if uid in seen:
+                continue
+            seen[uid] = None
+            self.missed_units += 1
+            if len(seen) > 65536:
+                seen.popitem(last=False)
+
     def on_gpu_reset(self) -> None:
         # Every host row stopped being a
         # duplicate; the class pass reruns even within this step.
@@ -4048,6 +4439,13 @@ class UnitTable:
         self._published.clear()
         self._visible.clear()
         self._last_use.clear()
+        self._reused.clear()
+        self._scan_epoch = 0
+        self._epoch_has_recorded = False
+        self._unit_epoch.clear()
+        self._scan_evict_epoch = -1
+        self._scan_evict_count = 0
+        self._scan_overflowed.clear()
         self._unkeying.clear()
         self._superseded_by.clear()
         self._pending_preds.clear()
@@ -4067,20 +4465,18 @@ def group_infos(
     kv_cache_config,
     group_ids: Iterable[int],
     group_block_sizes: Sequence[int],
-    eagle_group_ids: Iterable[int] = (),
     fine_group_ids: Iterable[int] | None = None,
 ) -> list[GroupInfo]:
     """The unit-relevant groups among ``group_ids`` (the tier's prefix-cacheable
-    groups). Groups of other kinds carry no restore-unit member.
-    ``eagle_group_ids``: the groups whose lookup drops one hash unit
-    (``KVCacheCoordinator.eagle_group_ids``)."""
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        MambaSpec,
-        SlidingWindowSpec,
+    groups). Groups of other kinds carry no restore-unit member. No group drops
+    a hash unit from its lookup: vllm#66234 removed the EAGLE block drop."""
+    from vllm.v1.core.kv_cache_utils import is_mamba_group
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+        FullAttentionManager,
+        SlidingWindowManager,
     )
 
-    eagle = frozenset(eagle_group_ids)
     fine = None if fine_group_ids is None else frozenset(fine_group_ids)
 
     def is_fine(gid):
@@ -4088,18 +4484,22 @@ def group_infos(
 
     out: list[GroupInfo] = []
     for gid in group_ids:
-        spec = kv_cache_config.kv_cache_groups[gid].kv_cache_spec
+        group = kv_cache_config.kv_cache_groups[gid]
+        params = group.manager_config.params
         size = group_block_sizes[gid]
-        if isinstance(spec, MambaSpec):
+        if is_mamba_group(group):
             out.append(GroupInfo(gid, GroupKind.RECURRENT, size))
-        elif isinstance(spec, SlidingWindowSpec):
+        elif isinstance(params, SlidingWindowManager.Params):
             out.append(GroupInfo(
-                gid, GroupKind.SLIDING, size, spec.sliding_window,
-                spec.extra_retained_tokens, gid in eagle, is_fine(gid),
+                gid, GroupKind.SLIDING, size, params.sliding_window,
+                params.extra_retained_tokens, fine=is_fine(gid),
+                request_bound=issubclass(
+                    group.manager_cls, DFlashSlidingWindowManager
+                ),
             ))
-        elif isinstance(spec, FullAttentionSpec):
+        elif issubclass(group.manager_cls, FullAttentionManager):
             out.append(GroupInfo(
-                gid, GroupKind.FULL, size, eagle=gid in eagle, fine=is_fine(gid)
+                gid, GroupKind.FULL, size, fine=is_fine(gid)
             ))
     return out
 
@@ -4111,18 +4511,20 @@ def mount(
     group_ids: Sequence[int],
     group_block_sizes: Sequence[int],
     hash_block_size: int,
-    eagle_group_ids: Iterable[int] = (),
     fine_group_ids: Iterable[int] | None = None,
+    prompt_resend_boundary: bool = False,
+    chain_sliding: bool = False,
 ) -> UnitTable:
     """Mount the unified tier on ``gpu_pool``: its ``BlockTierState``
-    (``gpu_pool.tier``) with the unit table as listener."""
+    (``gpu_pool.tier``) with the unit table as listener.
+    ``prompt_resend_boundary``: the lane dropped the EAGLE block on 0.34
+    (``UnitTable.manifest``)."""
     from vllm.v1.core.kv_tier_state import BlockTierState
 
 
     from vllm.merlin.inkling2_kv_groups import loop_cache_alignment
 
     alignment = loop_cache_alignment(kv_cache_config, allow_eagle=True)
-    allow_eagle_sliding = False
     if alignment is not None:
         from vllm.merlin.inkling2_sm86 import is_sm86_path
 
@@ -4130,14 +4532,15 @@ def mount(
             alignment = None
         elif set(group_ids) != set(range(len(kv_cache_config.kv_cache_groups))):
             raise ValueError("Inkling host tier must include every pass cache")
-        else:
-            allow_eagle_sliding = True
+
+    from vllm.merlin import kv_host_tier_answer
+
+    answer_units = kv_host_tier_answer.mount_flag(alignment)
     # Reuse the Inkling complete-tail policy.
     if alignment is None:
         from vllm.merlin.hy4_kv_tier import restore_alignment
 
         alignment = restore_alignment(kv_cache_config, group_block_sizes)
-        allow_eagle_sliding = alignment is not None
         if alignment is not None and set(group_ids) != set(
             kv_cache_config.prefix_cacheable_group_ids
         ):
@@ -4147,13 +4550,16 @@ def mount(
         gpu_pool,
         host_pool,
         group_infos(
-            kv_cache_config, group_ids, group_block_sizes, eagle_group_ids,
-            fine_group_ids,
+            kv_cache_config, group_ids, group_block_sizes, fine_group_ids,
         ),
         hash_block_size,
         sliding_boundary_alignment=alignment,
-        allow_eagle_sliding=allow_eagle_sliding,
+        prompt_resend_boundary=prompt_resend_boundary,
+        chain_sliding=chain_sliding,
     )
+    units.inkling_answer_units = answer_units
+    units.answer_units_recorded = 0
+    units.answer_grid = {}
     tier = BlockTierState(gpu_pool, group_ids, host_pool=host_pool)
     tier.listener = units
     if units._sliding:

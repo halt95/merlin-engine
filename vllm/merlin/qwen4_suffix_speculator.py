@@ -26,12 +26,20 @@ from typing import Any
 import numpy as np
 import torch
 
+from vllm.logger import init_logger
 from vllm.merlin import qwen4_suffix_draft as sd
 from vllm.triton_utils import triton
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
+logger = init_logger(__name__)
+
 
 class Qwen4SuffixDFlash2Speculator(DFlash2Speculator):
+    # Verify batches that mixed the two draft kinds (minority dropped), and the
+    # requests whose drafts were dropped. Class defaults; instances count up.
+    mixed_verify_steps = 0
+    mixed_dropped_reqs = 0
+
     _speculator_name = "DFlash2"
 
     def __init__(self, vllm_config: Any, device: torch.device, req_states: Any):
@@ -67,8 +75,13 @@ class Qwen4SuffixDFlash2Speculator(DFlash2Speculator):
         self._step_suffix = bool(suffix)
 
     # ------------------------------------------------------------ verify side
-    def verify_draft_logits(self, input_batch: Any, dummy: bool = False) -> Any:
-        return sd.pick_draft_logits(
+    def verify_draft_plan(
+        self, input_batch: Any, dummy: bool = False
+    ) -> tuple[Any, Any]:
+        """(draft logits, drop mask) of this verify batch. A batch that mixes
+        the two draft kinds is verified safely: the minority kind's drafts are
+        dropped (mask) and counted, never raised on."""
+        plan = sd.plan_verify(
             self.draft_logits,
             self.suffix_flags,
             self.dflash_k,
@@ -77,6 +90,19 @@ class Qwen4SuffixDFlash2Speculator(DFlash2Speculator):
             input_batch.num_reqs,
             dummy=dummy,
         )
+        if plan[1] is not None and plan[1].any():
+            self.mixed_verify_steps += 1
+            self.mixed_dropped_reqs += int(plan[1].sum())
+            if self.mixed_verify_steps == 1:
+                logger.warning(
+                    "MERLIN_QWEN4_SUFFIX_DRAFT: a verify batch mixed suffix and "
+                    "DFlash2 drafts; the minority kind's drafts were dropped "
+                    "for that step (counted in mixed_verify_steps)."
+                )
+        return plan
+
+    def verify_draft_logits(self, input_batch: Any, dummy: bool = False) -> Any:
+        return self.verify_draft_plan(input_batch, dummy=dummy)[0]
 
     # ------------------------------------------------------------ propose
     def _suffix_lookup(

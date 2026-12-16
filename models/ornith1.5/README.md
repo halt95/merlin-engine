@@ -56,7 +56,7 @@ Extra arguments go to `vllm serve` after the launcher's flags; later flags win.
 | State space | RecoverSSM: `--use-replayssm --mamba-backend triton`, Model Runner V2; SSM state fp32 |
 | Speculation | MTP, 3 draft tokens, INT4 routed experts |
 | Uniform verify | `MERLIN_MOE_UNIFORM_VERIFY=1` (`UV`) |
-| Prefix cache | `--enable-prefix-caching --mamba-cache-mode align`, `--block-size 4608 --prefix-match-unit 64` |
+| Prefix cache | `--enable-prefix-caching`, `--block-size 4608 --prefix-match-unit 64` |
 | Chunk | `--max-num-batched-tokens 1024` |
 | KV | FP8 with the checkpoint's calibrated scales; byte-pinned `--kv-cache-memory-bytes`; 3 × 262K by engine fit |
 | Interconnect | P2P: `NCCL_P2P_LEVEL=SYS NCCL_PROTO=Simple VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`; no P2P: `NCCL_P2P_DISABLE=1` |

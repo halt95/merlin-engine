@@ -52,6 +52,14 @@ logger = init_logger(__name__)
 
 METADATA_KEY = "_metadata"
 WILDCARD = "*"
+# (GitHub PR #20 by brandon-nuttall) - with
+# MERLIN_PCIE_IPC_TUNE_BUS_IDS=1 (default 0) each rank's identity carries its
+# PCI bus id, rank 0 stamps the group's ordered bus ids into the tune file, and
+# a file whose stamp differs from this group's slot order is rejected (re-tuned)
+# so a reordered group (AUTO_TOPO) never loads tactics tuned on other slots.
+# Off: identities, paths, verdicts and saved files are exactly as before.
+GROUP_BUS_IDS_KEY = "merlin_group_bus_ids"
+BUS_IDS_ENV = "MERLIN_PCIE_IPC_TUNE_BUS_IDS"
 
 ABSENT = "absent"
 ACCEPT = "accept"
@@ -62,26 +70,58 @@ TUNE = "tune"
 DISCARD = "discard"
 
 
-def device_identity(device_index: int) -> dict[str, Any]:
-    """What about one card can change the tuned choice."""
+def bus_ids_enabled() -> bool:
+    """MERLIN_PCIE_IPC_TUNE_BUS_IDS (strict 0/1, default 0)."""
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered(BUS_IDS_ENV))
+
+
+def _hardware_identity(identity: dict[str, Any]) -> dict[str, Any]:
+    """The fields that choose kernels, without the slot-specific bus id."""
+    return {k: v for k, v in identity.items() if k != "pci_bus_id"}
+
+
+def device_identity(device_index: int, bus_ids: bool | None = None) -> dict[str, Any]:
+    """What about one card can change the tuned choice (and, with
+    MERLIN_PCIE_IPC_TUNE_BUS_IDS=1, its PCIe slot)."""
     import torch
 
     props = torch.cuda.get_device_properties(device_index)
-    return {
+    ident: dict[str, Any] = {
         "name": torch.cuda.get_device_name(device_index),
         "cc": f"{props.major}.{props.minor}",
         "sms": int(props.multi_processor_count),
     }
+    if bus_ids is None:
+        bus_ids = bus_ids_enabled()
+    bus_id = getattr(props, "pci_bus_id", None) if bus_ids else None
+    if bus_id is not None:
+        domain = int(getattr(props, "pci_domain_id", 0))
+        device = int(getattr(props, "pci_device_id", 0))
+        ident["pci_bus_id"] = f"{domain:04x}:{int(bus_id):02x}:{device:02x}"
+    return ident
 
 
 def is_mixed(identities: Sequence[dict[str, Any]]) -> bool:
-    return len({json.dumps(i, sort_keys=True) for i in identities}) > 1
+    return len({json.dumps(_hardware_identity(i), sort_keys=True) for i in identities}) > 1
 
 
 def group_digest(identities: Sequence[dict[str, Any]]) -> str:
-    """Digest of the per-rank identities in group rank order."""
-    blob = json.dumps(list(identities), sort_keys=True).encode()
+    """Digest of the per-rank hardware identities in group rank order."""
+    blob = json.dumps([_hardware_identity(i) for i in identities], sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()[:12]
+
+
+def group_bus_ids(identities: Sequence[dict[str, Any]]) -> list[str] | None:
+    """Each rank's PCI bus id in group rank order; None unless every rank has one."""
+    ids: list[str] = []
+    for ident in identities:
+        bus_id = ident.get("pci_bus_id") if isinstance(ident, dict) else None
+        if not bus_id:
+            return None
+        ids.append(str(bus_id))
+    return ids or None
 
 
 def cache_path_for(base: Path, identities: Sequence[dict[str, Any]]) -> Path:
@@ -107,8 +147,12 @@ def local_verdict(
     path: Path,
     check: tuple[Callable[[], dict], Callable] | None = None,
     device_name: Callable[[], str] | None = None,
+    expected_bus_ids: Sequence[str] | None = None,
 ) -> str:
     """How this rank's ``AutoTuner.load_configs`` would treat ``path``.
+
+    ``expected_bus_ids`` (MERLIN_PCIE_IPC_TUNE_BUS_IDS=1 only): the file's
+    ``merlin_group_bus_ids`` stamp must equal it, or the file is rejected.
 
     ``check`` is FlashInfer's ``(_collect_metadata, _classify_metadata_mismatches)``;
     without it (a FlashInfer that moved them) only the per-rank ``gpu`` field
@@ -124,7 +168,11 @@ def local_verdict(
     if not isinstance(data, dict):
         return REJECT
     saved = data.get(METADATA_KEY)
-    if saved is None:
+    if expected_bus_ids is not None:
+        if not isinstance(saved, dict) or saved.get(GROUP_BUS_IDS_KEY) != list(expected_bus_ids):
+            return REJECT
+        saved = {k: v for k, v in saved.items() if k != GROUP_BUS_IDS_KEY}
+    elif saved is None:
         return ACCEPT  # FlashInfer loads a file without metadata unchecked
     if check is None:
         check = _flashinfer_metadata_check()
@@ -160,22 +208,41 @@ def set_aside(path: Path, suffix: str = ".rejected") -> Path | None:
     return dest
 
 
-def wildcard_gpu(path: Path) -> bool:
-    """Set ``_metadata.gpu`` to the wildcard, atomically; True if changed."""
+def stamp_metadata(
+    path: Path,
+    *,
+    wildcard: bool = False,
+    bus_ids: Sequence[str] | None = None,
+) -> bool:
+    """Atomically set ``_metadata.gpu`` to the wildcard and/or stamp the group's
+    ordered PCI bus ids; True if the file changed."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return False
     meta = data.get(METADATA_KEY) if isinstance(data, dict) else None
-    if not isinstance(meta, dict) or meta.get("gpu") == WILDCARD:
+    if not isinstance(meta, dict):
         return False
-    meta["gpu"] = WILDCARD
+    changed = False
+    if wildcard and meta.get("gpu") != WILDCARD:
+        meta["gpu"] = WILDCARD
+        changed = True
+    if bus_ids is not None and meta.get(GROUP_BUS_IDS_KEY) != list(bus_ids):
+        meta[GROUP_BUS_IDS_KEY] = list(bus_ids)
+        changed = True
+    if not changed:
+        return False
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
     return True
+
+
+def wildcard_gpu(path: Path) -> bool:
+    """Set ``_metadata.gpu`` to the wildcard, atomically; True if changed."""
+    return stamp_metadata(path, wildcard=True)
 
 
 def prepare(
@@ -202,6 +269,10 @@ def prepare(
     identities = gather(identity)
     mixed = is_mixed(identities)
     path = cache_path_for(base, identities)
+    # None unless every identity carries a
+    # bus id, which device_identity() adds only with the switch on.
+    bus_ids = group_bus_ids(identities)
+    _PENDING_BUS_IDS[(rank, str(path))] = bus_ids
 
     decision: PinDecision | None = None
     installed = ""
@@ -209,12 +280,12 @@ def prepare(
         decision = decide_pin(pin, identities, gather)
         if rank == 0:
             if decision.table is not None:
-                installed = install_pinned(path, decision.table)
+                installed = install_pinned(path, decision.table, bus_ids=bus_ids)
             elif decision.fresh:
                 set_aside(path, SUPERSEDED_SUFFIX)
         barrier()
     try:
-        verdict = local_verdict(path, check)
+        verdict = local_verdict(path, check, expected_bus_ids=bus_ids)
     except Exception as e:  # noqa: BLE001 -- an unreadable file is a reject
         logger.warning("PCIe IPC tune cache %s: check failed (%s)", path, e)
         verdict = REJECT
@@ -242,11 +313,15 @@ def prepare(
     return path, action, mixed
 
 
+_PENDING_BUS_IDS: dict[tuple[int, str], list[str] | None] = {}
+
+
 def finish(path: Path, rank: int, mixed: bool, barrier: Callable[[], None]) -> None:
     """Collective, after ``tune()`` (which saved on rank 0): make a mixed
-    group's file loadable by every rank."""
-    if mixed and rank == 0 and path.is_file():
-        wildcard_gpu(path)
+    group's file loadable by every rank (and, with bus ids on, stamp them)."""
+    bus_ids = _PENDING_BUS_IDS.pop((rank, str(path)), None)
+    if rank == 0 and path.is_file() and (mixed or bus_ids is not None):
+        stamp_metadata(path, wildcard=mixed, bus_ids=bus_ids)
     barrier()
 
 
@@ -414,6 +489,41 @@ def _valid_table(t: Any) -> bool:
     )
 
 
+def _valid_bus_id_list(val: Any) -> list[str] | None:
+    if not isinstance(val, list) or not val:
+        return None
+    if not all(isinstance(x, str) and x for x in val):
+        return None
+    return list(val)
+
+
+def _pinned_bus_ids(table: dict[str, Any]) -> list[str] | None:
+    """Ordered PCI bus ids recorded on a pinned table, or None if absent/invalid."""
+    if not isinstance(table, dict):
+        return None
+    fp = table.get("fingerprint")
+    tf = table.get("tune_file")
+    meta = tf.get(METADATA_KEY) if isinstance(tf, dict) else None
+    found: list[list[str]] = []
+    for raw in (
+        fp.get("bus_ids") if isinstance(fp, dict) else None,
+        fp.get(GROUP_BUS_IDS_KEY) if isinstance(fp, dict) else None,
+        meta.get(GROUP_BUS_IDS_KEY) if isinstance(meta, dict) else None,
+    ):
+        if raw is None:
+            continue
+        parsed = _valid_bus_id_list(raw)
+        if parsed is None:
+            return None
+        found.append(parsed)
+    if not found:
+        return None
+    first = found[0]
+    if any(other != first for other in found[1:]):
+        return None
+    return first
+
+
 def load_pinned_tables(data_dir: Path | None = None) -> list[dict[str, Any]]:
     """The pinned tables shipped in ``vllm/merlin/data`` (unreadable or
     malformed ones are skipped with a warning: the lane then tunes)."""
@@ -468,6 +578,11 @@ def fingerprint_mismatches(
     # every rank's card model (the identities of the existing mixed-group hook)
     names = sorted({i["name"] for i in identities})
     diff("gpu", pinned_meta.get("gpu"), names[0] if len(names) == 1 else names)
+    # With the switch on, require the pinned
+    # table to record the exact same ordered bus ids; off, live_bus_ids is None.
+    live_bus_ids = group_bus_ids(identities)
+    if live_bus_ids is not None:
+        diff("bus_ids", _pinned_bus_ids(table), live_bus_ids)
     seen: set[str] = set()
     for meta in metadatas:
         key = json.dumps(meta, sort_keys=True)
@@ -549,11 +664,22 @@ def _without_generation(data: Any) -> Any:
     return {k: v for k, v in data.items() if k != GENERATION_KEY}
 
 
-def install_pinned(path: Path, table: dict[str, Any]) -> str:
+def install_pinned(
+    path: Path, table: dict[str, Any], bus_ids: Sequence[str] | None = None
+) -> str:
     """Make ``path`` hold the pinned tune file, atomically; ``"unchanged"`` when
     it already does (FlashInfer's per-save ``_generation`` nonce is ignored).
-    A file that differs is kept once as ``<name>.replaced``. Rank 0 only."""
+    A file that differs is kept once as ``<name>.replaced``. Rank 0 only.
+    With ``bus_ids`` (MERLIN_PCIE_IPC_TUNE_BUS_IDS=1), seeds and stamps only
+    when the pinned table records the same ordered bus ids; otherwise returns
+    ``"skipped"`` without modifying ``path``."""
     want = table["tune_file"]
+    if bus_ids is not None:
+        expected = list(bus_ids)
+        if _pinned_bus_ids(table) != expected:
+            return "skipped"
+        if isinstance(want, dict) and isinstance(want.get(METADATA_KEY), dict):
+            want = {**want, METADATA_KEY: {**want[METADATA_KEY], GROUP_BUS_IDS_KEY: expected}}
     try:
         with open(path, encoding="utf-8") as f:
             have = json.load(f)

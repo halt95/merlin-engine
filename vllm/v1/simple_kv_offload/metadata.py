@@ -52,6 +52,24 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     # Content writer identity and ack feedback.
     scheduled_step: int = 0
     acked_step: int = 0
+    # (KVD-2) - NVMe tier I/O; all empty with the
+    # tier off. ``disk_init``: the store's open arguments, sent once.
+    # ``disk_spill`` / ``disk_fill``: txn -> [(host row id, (group id, block
+    # hash bytes))]. ``disk_delete``: [(rank or -1 for every rank, row key)].
+    disk_init: dict | None = None
+    disk_spill: dict[int, list[tuple[int, tuple[int, bytes]]]] = field(
+        default_factory=dict
+    )
+    disk_fill: dict[int, list[tuple[int, tuple[int, bytes]]]] = field(
+        default_factory=dict
+    )
+    disk_delete: list[tuple[int, tuple[int, bytes]]] = field(default_factory=list)
+    # (KVD-6) - a fill run as a fused restore:
+    # txn -> (load event, unit id, [(host row, row key, gpu block or -1)],
+    # [(host row, gpu block)] rows already resident). The load event named
+    # here is completed by the workers' fused op, not by a DMA.
+    disk_fused: dict[int, tuple[int, str, list[tuple[int, tuple[int, bytes], int]],
+                                list[tuple[int, int]]]] = field(default_factory=dict)
 
 
 
@@ -78,9 +96,9 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
     """Worker -> Scheduler metadata for completed store events.
 
     Each worker reports {event_idx: 1} for newly completed stores.
-    ``aggregate()`` sums counts across workers within a step.
+    `aggregate()` sums counts across workers within a step.
     The scheduler-side manager accumulates across steps and processes
-    a store completion only when count reaches ``world_size``.
+    a store completion only when count reaches `world_size`.
     """
 
     completed_store_events: dict[int, int]
@@ -104,6 +122,9 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
     load_reports: dict[tuple[int, int, int], dict[int, tuple[bool, bool]]] = (
         field(default_factory=dict)
     )
+    # (KVD-2) - per-rank NVMe tier reports
+    # (``kv_disk_tier.DiskTierWorker.report``), keyed by rank; empty off.
+    disk_reports: dict[int, dict] = field(default_factory=dict)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -125,7 +146,7 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
 
         store_reports = _merge_reports(self.store_reports, other.store_reports)
         load_reports = _merge_reports(self.load_reports, other.load_reports)
-        return SimpleCPUOffloadWorkerMetadata(
+        out = SimpleCPUOffloadWorkerMetadata(
             completed_store_events=merged,
             census=census,
             committed_steps=steps,
@@ -134,6 +155,14 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
             store_reports=store_reports,
             load_reports=load_reports,
         )
+        # Only with the NVMe tier's reports.
+        if self.disk_reports or other.disk_reports:
+            from vllm.merlin.kv_disk_tier import merge_disk_reports
+
+            out.disk_reports = merge_disk_reports(
+                self.disk_reports, other.disk_reports
+            )
+        return out
 
 
 def _merge_reports(

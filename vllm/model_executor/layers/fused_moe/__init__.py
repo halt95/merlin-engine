@@ -14,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+    RoutedScaleMode,
     RoutingMethodType,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
@@ -55,8 +56,11 @@ def override_config(config):
     global _config
     old_config = _config
     _config = config
-    yield
-    _config = old_config
+    # (gh26) - restore on an exception too
+    try:
+        yield
+    finally:
+        _config = old_config
 
 
 def get_config() -> dict[str, Any] | None:
@@ -79,6 +83,7 @@ __all__ = [
     "FusedMoEPrepareAndFinalizeModular",
     "GateLinear",
     "MoERunner",
+    "RoutedScaleMode",
     "RoutingMethodType",
     "RoutedExperts",
     "SharedExperts",

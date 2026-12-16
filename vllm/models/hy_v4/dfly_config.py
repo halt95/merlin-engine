@@ -1,44 +1,51 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Modified by the Merlin project; see NOTICE.
-"""DFly2 draft configuration and validation for HYV4-family targets.
+"""DFly draft configuration and validation for HYV4-family targets.
 
-Adapted from #68296 ``vllm/models/hy_v4/dfly_config.py:96-318`` (draft
-derivation, ``adapt_draft_model_config``, ``apply_options``) and
-``vllm/v1/worker/gpu/spec_decode/dfly/config.py:1-67`` (token count, options).
+Upstream #68296 / #68689 ``hy_v4/dfly_config.py`` on the speculator config
+API (``DFlySpeculatorConfig``), with the Merlin deltas (
+unless tagged otherwise):
 
-Differences from upstream, for this 0.33 tree:
-- No speculator plugin API: ``vllm/config/speculative.py`` calls these
-  classmethods directly through ``vllm.v1.worker.gpu.spec_decode.dfly.config``.
 - The draft runs on the Flash attention factory (the Hy4 sm_86 sparse-MLA
-  backend), so only the ``hy_v4_flash`` target is wired; the in-tree
-  ``hy_v4`` preview target (FlashMLA, sm_90+) raises.
+  backend), so the ``hy_v4_flash`` target (``HYV4FlashDFlySpeculatorConfig``)
+  is the one Merlin builds; the in-tree ``hy_v4`` preview target's draft
+  (FlashMLA, sm_90+) raises. Upstream's hy_v4 derivation stays below.
 - Checkpoint quantization goes through
-  ``vllm.merlin.hy4_quant.validate_checkpoint_quantization``, which accepts the
-  pack's ``dfly_w4a16``/``dfly_w8a16`` groups as well as
-  upstream's FP8/MXFP4.
+  ``vllm.merlin.hy4_quant.validate_checkpoint_quantization`` with the pack's
+  module names, which accepts the ``dfly_w4a16`` / ``dfly_w8a16`` draft groups
+  as well as upstream's FP8/MXFP4 (hy4-w4a16-loader).
 - Decode context parallelism is allowed (the draft reads the TP-sharded target
-  cache through the same DCP path) and pipeline
-  parallelism is allowed when every target KV/index layer sits on the last
-  stage; upstream requires PP = DCP = 1.
+  cache through the same DCP path, hy4-dcp) and pipeline parallelism is
+  allowed when every target KV/index layer sits on the last stage (hy4-pp);
+  upstream requires PP = DCP = 1.
+- ``dfly_*`` keys are read from the outer config first, then the text config
+  (the Flash config flattens a combined checkpoint's text_config).
+- The draft hf_overrides transform is a module-level partial (picklable for
+  the engine core process) and accepts the checkpoint path as model or
+  model_weights.
 """
 
+from collections.abc import Callable
 from copy import deepcopy
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:
-    from transformers import PreTrainedConfig
+from transformers import PreTrainedConfig
 
+from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.dfly.config import DFlySpeculatorConfig
+
+if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig
 
 DFLY_METHOD = "dfly"
 DFLY_MODEL_TYPE = "hy_v4_dfly"
 DFLY_ARCHITECTURE = "HYV4DFlyModel"
 DFLY_CHECKPOINT_PREFIX = "model.dfly_layers."
-# KV cache dtypes the draft may share with the target (#68296 dfly_config.py:314).
+# KV cache dtypes the draft may share with the target.
 DFLY_KV_CACHE_DTYPES = (None, "auto", "bfloat16", "fp8_ds_mla")
-# The draft keys of a combined checkpoint (#68296 dfly_config.py:121-135).
+# The draft keys of a combined checkpoint.
 _DFLY_OPTIONS = (
     "enable_ihc",
     "mtp_fusion",
@@ -53,6 +60,184 @@ _DFLY_OPTIONS = (
     "target_kv_layers",
     "hidden_correction_intermediate_size",
 )
+
+
+def _validate_checkpoint_quantization(config: object) -> None:
+    error = (
+        "HYV4 requires native blockwise FP8 or compressed-tensors FP8 "
+        "(128x128 weights, dynamic group-128 activations) and/or weight-only "
+        "MXFP4 (group-32 weights, uint8 scales), without checkpoint "
+        "kv_cache_scheme or transforms"
+    )
+    if not isinstance(config, dict) or (
+        config.get("kv_cache_scheme") is not None
+        or config.get("transform_config") is not None
+    ):
+        raise ValueError(error)
+    if config.get("quant_method") == "fp8":
+        if (
+            config.get("activation_scheme") != "dynamic"
+            or config.get("weight_block_size") != [128, 128]
+            or config.get("fmt") not in (None, "e4m3")
+            or config.get("store_dtype") not in (None, "fp8")
+            or config.get("expert_dtype") not in (None, "fp8")
+        ):
+            raise ValueError(error)
+        return
+    quant_format = config.get("format")
+    if config.get("quant_method") != "compressed-tensors" or quant_format not in (
+        "float-quantized",
+        "mxfp4-pack-quantized",
+        "mixed-precision",
+    ):
+        raise ValueError(error)
+    groups = config.get("config_groups")
+    if not isinstance(groups, dict) or not groups:
+        raise ValueError(error)
+    expected_weight = dict(
+        num_bits=8,
+        type="float",
+        strategy="block",
+        block_structure=[128, 128],
+        symmetric=True,
+        dynamic=False,
+    )
+    expected_activation = dict(
+        num_bits=8,
+        type="float",
+        strategy="group",
+        group_size=128,
+        symmetric=True,
+        dynamic=True,
+    )
+    expected_mxfp4_weight = dict(
+        num_bits=4,
+        type="float",
+        strategy="group",
+        group_size=32,
+        symmetric=True,
+        dynamic=False,
+    )
+    for group in groups.values():
+        if not isinstance(group, dict):
+            raise ValueError(error)
+        weights = group.get("weights")
+        activations = group.get("input_activations")
+        if not isinstance(weights, dict) or group.get("output_activations") is not None:
+            raise ValueError(error)
+        group_format = group.get("format") or quant_format
+        is_fp8 = (
+            group_format == "float-quantized"
+            and isinstance(activations, dict)
+            and all(weights.get(k) == v for k, v in expected_weight.items())
+            and all(activations.get(k) == v for k, v in expected_activation.items())
+        )
+        is_mxfp4 = (
+            group_format == "mxfp4-pack-quantized"
+            and activations is None
+            and all(weights.get(k) == v for k, v in expected_mxfp4_weight.items())
+            and weights.get("scale_dtype") in (None, "uint8", "torch.uint8")
+        )
+        if not (is_fp8 or is_mxfp4):
+            raise ValueError(error)
+
+
+def _validate_dfly_quantization(config: object) -> None:
+    if isinstance(config, dict) and config.get("quant_method") == "compressed-tensors":
+        # Any layer scheme works for the target; draft layers check their own.
+        # An empty transform_config means no transforms.
+        if config.get("kv_cache_scheme") is not None or config.get("transform_config"):
+            raise ValueError(
+                "DFly does not support compressed-tensors kv_cache_scheme or transforms"
+            )
+        return
+    _validate_checkpoint_quantization(config)
+
+
+def _derive_dfly_config(
+    hf_config: PreTrainedConfig,
+    *,
+    target_config: PreTrainedConfig,
+    target_model_type: str = "hy_v4",
+) -> PreTrainedConfig:
+    """Derive HYV4's text-only draft without changing the target configuration."""
+    if hf_config.model_type.startswith("dummy_"):
+        return hf_config
+    config = deepcopy(target_config.get_text_config())
+    if config.model_type != target_model_type:
+        raise ValueError(f"DFly requires a {target_model_type} target model")
+    num_layers = getattr(target_config, "dfly_num_hidden_layers", None)
+    if type(num_layers) is not int or num_layers < 1:
+        raise ValueError("DFly requires a positive dfly_num_hidden_layers")
+    config.target_num_hidden_layers = config.num_hidden_layers
+    config.target_hidden_size = config.hidden_size
+    config.dfly_intermediate_size = getattr(
+        target_config, "dfly_intermediate_size", None
+    )
+    if config.dfly_intermediate_size is not None and (
+        type(config.dfly_intermediate_size) is not int
+        or config.dfly_intermediate_size < 1
+    ):
+        raise ValueError("DFly intermediate size must be positive")
+    for name, default in (
+        ("enable_ihc", False),
+        ("mtp_fusion", "slot0"),
+        ("target_index_topk", config.index_topk),
+        ("context_local_window", None),
+        ("enable_hidden_correction", True),
+        ("mlp_type", "dense"),
+        ("intermediate_size", config.intermediate_size),
+        ("attn_post_proj_norm", None),
+        ("mask_token_id", None),
+        ("target_index_layer", None),
+        ("target_kv_layers", None),
+        ("hidden_correction_intermediate_size", config.hidden_size),
+    ):
+        setattr(config, name, deepcopy(getattr(target_config, f"dfly_{name}", default)))
+    if (
+        config.attn_post_proj_norm is not None
+        and type(config.attn_post_proj_norm) is not bool
+    ):
+        raise ValueError("DFly attention post-projection norm must be boolean")
+    if config.mlp_type != "dense" or config.enable_ihc is not False:
+        raise ValueError("DFly requires dense FFNs and dfly_enable_ihc=false")
+    if getattr(target_config, "dfly_attn_causal", True) is not True:
+        raise ValueError("DFly requires causal MLA attention")
+    if config.mtp_fusion != "slot0" or config.enable_hidden_correction is not True:
+        raise ValueError("DFly requires slot0 fusion and hidden correction")
+    if type(config.mask_token_id) is not int or not (
+        0 <= config.mask_token_id < config.vocab_size
+    ):
+        raise ValueError("DFly dfly_mask_token_id is outside the vocabulary")
+    if (
+        type(config.target_index_topk) is not int
+        or config.target_index_topk <= 0
+        or (
+            config.context_local_window is not None
+            and (
+                type(config.context_local_window) is not int
+                or config.context_local_window < 0
+            )
+        )
+    ):
+        raise ValueError("DFly needs positive target top-k and nonnegative window")
+    if (
+        type(config.hidden_correction_intermediate_size) is not int
+        or config.hidden_correction_intermediate_size <= 0
+    ):
+        raise ValueError("DFly hidden correction intermediate size must be positive")
+    config.model_type = "hy_v4_dfly"
+    config.architectures = ["HYV4DFlyModel"]
+    config.num_hidden_layers = num_layers
+    config.n_routed_experts = 0
+    config.n_shared_experts = 0
+    config.num_experts = 0
+    config.num_nextn_predict_layers = 0
+    config.n_predict = 0
+    config.mlp_layer_types = ["dense"] * num_layers
+    config.layer_types = ["deepseek_sparse_attention"] * num_layers
+    config.indexer_types = ["full"] * num_layers
+    return config
 
 
 def _dfly_option(target_config, text_config, name: str, default: Any) -> Any:
@@ -72,29 +257,36 @@ def last_stage_first_layer(num_layers: int, pp_size: int) -> int:
     return get_pp_indices(num_layers, pp_size - 1, pp_size)[0]
 
 
-class HYV4DFlySpeculatorConfig:
-    """Method ``dfly`` for HYV4-family targets. Subclasses set the target family."""
+def _strip_mrope(rope: dict | None) -> dict:
+    """Text positions are equal on every M-RoPE axis, so the sections are inert."""
+    rope = deepcopy(rope or {})
+    for value in [rope, *[v for v in rope.values() if isinstance(v, dict)]]:
+        value.pop("mrope_section", None)
+        value.pop("mrope_interleaved", None)
+    return rope
 
-    base_method = DFLY_METHOD
+
+class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
+    """HYV4's configuration and implementation of DFly speculative decoding."""
+
+    # Resolved per platform by the `vllm.models.hy_v4` entry point.
+    speculator_class = "vllm.models.hy_v4.HYV4DFlySpeculator"
     target_model_type = "hy_v4"
-    # Upstream DFlySpeculatorConfig (#68296 spec_decode/dfly/config.py:22-25).
-    uses_target_hidden_states = True
-    shares_target_positions = False
-    parallel_drafting = True
 
-    # ---------------------------------------------------------------- derivation
     @classmethod
-    def derive_draft_hf_config(
-        cls, hf_config: "PreTrainedConfig", *, target_config: "PreTrainedConfig"
-    ) -> "PreTrainedConfig":
+    def derive_draft_hf_config(cls, hf_config, *, target_config):
+        # The Merlin draft model is built by the Flash
+        # attention factory; upstream's hy_v4 draft (_derive_dfly_config, FlashMLA
+        # sm_90+) is not wired on this engine.
         raise NotImplementedError(
             "DFly is ported for the hy_v4_flash target only; the hy_v4 preview "
             "target's attention (FlashMLA) does not run on sm_86"
         )
 
     @classmethod
-    def collect_options(cls, target_config: "PreTrainedConfig") -> dict[str, Any]:
-        """Read and check the dfly_* keys (#68296 dfly_config.py:96-167)."""
+    def collect_options(cls, target_config: PreTrainedConfig) -> dict[str, Any]:
+        """read and check the dfly_* keys (upstream's
+        _derive_dfly_config checks, with the outer-then-text lookup)."""
         text = target_config.get_text_config()
         if text.model_type != cls.target_model_type:
             raise ValueError(f"DFly requires a {cls.target_model_type} target model")
@@ -173,59 +365,14 @@ class HYV4DFlySpeculatorConfig:
         return options
 
     @classmethod
-    def draft_hf_overrides(cls, spec: "SpeculativeConfig"):
-        """The picklable transform that turns the target config into the draft's."""
-        target = spec.target_model_config
-        if spec.model not in (target.model, target.model_weights):
-            raise ValueError("DFly weights must be in the target checkpoint")
-        return partial(
-            derive_dfly_hf_config,
-            config_cls=cls,
-            target_config=deepcopy(target.hf_config),
-        )
+    def target_rope_parameters(cls, target_text_config, draft_config):
+        return target_text_config.rope_parameters
 
-    @classmethod
-    def target_rope_parameters(cls, target_text_config, draft_config) -> dict:
-        return deepcopy(target_text_config.rope_parameters)
-
-    # ------------------------------------------------------------ token count
-    @classmethod
-    def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
-        """#68296 spec_decode/dfly/config.py:44-56: dfly_block_size - 1, or as given."""
-        n = spec.num_speculative_tokens
-        if n is None:
-            block_size = getattr(
-                spec.target_model_config.hf_config, "dfly_block_size", None
-            )
-            if type(block_size) is not int or not 2 <= block_size <= 17:
-                raise ValueError(
-                    "DFly needs num_speculative_tokens (5 for Hy4 Flash) or "
-                    "dfly_block_size in [2, 17]"
-                )
-            # The checkpoint block includes the separate anchor query.
-            n = block_size - 1
-        if type(n) is not int or not 1 <= n <= 16:
-            raise ValueError("DFly requires num_speculative_tokens in [1, 16]")
-        spec.num_speculative_tokens = n
-
-    # ---------------------------------------------------------------- options
-    @classmethod
-    def apply_options(cls, spec: "SpeculativeConfig") -> None:
-        """#68296 dfly_config.py:312-318 and spec_decode/dfly/config.py:58-62."""
-        if spec.kv_cache_dtype not in DFLY_KV_CACHE_DTYPES:
-            raise ValueError("DFly requires BF16 or fp8_ds_mla draft MLA KV cache")
-        if spec.attention_backend is not None:
-            raise ValueError("DFly does not support a draft attention backend override")
-        if spec.enable_adaptive_verification:
-            raise ValueError("DFly does not support adaptive verification")
-        if spec.rejection_sample_method != "standard":
-            raise ValueError("DFly requires standard target verification")
-        if getattr(spec, "use_heterogeneous_vocab", False):
-            raise ValueError("DFly shares the target vocabulary")
-
-    # ---------------------------------------------------------------- parallel
     @classmethod
     def verify_target_parallel_config(cls, spec: "SpeculativeConfig") -> None:
+        # hy4-pp - DCP at the target's size (the draft reads
+        # the sharded target cache) and PP with every source layer on the last
+        # stage; upstream requires PP = PCP = DCP = 1.
         parallel = spec.target_parallel_config
         if parallel.prefill_context_parallel_size != 1:
             raise ValueError("DFly requires prefill_context_parallel_size=1")
@@ -245,10 +392,26 @@ class HYV4DFlySpeculatorConfig:
                     f"pipeline stage (layers {first}-{layers - 1})"
                 )
 
-    # ------------------------------------------------------------ validation
+    @classmethod
+    def draft_hf_overrides(
+        cls, spec: "SpeculativeConfig"
+    ) -> Callable[[PreTrainedConfig], PreTrainedConfig]:
+        target = spec.target_model_config
+        # The checkpoint path may be model or model_weights
+        if spec.model not in (target.model, target.model_weights):
+            raise ValueError("DFly weights must be in the target checkpoint")
+        # A module-level partial (picklable)
+        return partial(
+            derive_dfly_hf_config,
+            config_cls=cls,
+            target_config=deepcopy(target.hf_config),
+        )
+
     @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
-        """#68296 dfly_config.py:222-310, adapted (see the module docstring)."""
+        # hy4-w4a16-loader - upstream's checks with the
+        # pack validator (module names from the checkpoint) and M-RoPE-free RoPE
+        # comparison; the target layer lists were checked in collect_options.
         from vllm.merlin.hy4_quant import validate_checkpoint_quantization
         from vllm.models.hy_v4.checkpoint import checkpoint_module_names
 
@@ -264,8 +427,8 @@ class HYV4DFlySpeculatorConfig:
         if str(target.dtype) != "torch.bfloat16":
             raise ValueError("DFly requires a BF16 target dtype")
         if target.quantization in ("fp8", "compressed-tensors"):
-            # A pack is resolved against the checkpoint's module
-            # names (the draft reads the target checkpoint, so the same names).
+            # A pack is resolved against the checkpoint's module names (the
+            # draft reads the target checkpoint, so the same names).
             module_names = (
                 checkpoint_module_names(target)
                 if target.quantization == "compressed-tensors"
@@ -318,31 +481,65 @@ class HYV4DFlySpeculatorConfig:
             raise ValueError("DFly and target must use identical RoPE parameters")
         if config.target_num_hidden_layers != text.num_hidden_layers:
             raise ValueError("DFly target_num_hidden_layers disagrees with the target")
+        super().adapt_draft_model_config(spec)
 
+    @classmethod
+    def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
+        """Upstream's rule (dfly_block_size - 1, or as given) with the Hy4 Flash
+        default in the message."""
+        n = spec.num_speculative_tokens
+        if n is None:
+            block_size = getattr(
+                spec.target_model_config.hf_config, "dfly_block_size", None
+            )
+            if type(block_size) is not int or not 2 <= block_size <= 17:
+                raise ValueError(
+                    "DFly needs num_speculative_tokens (5 for Hy4 Flash) or "
+                    "dfly_block_size in [2, 17]"
+                )
+            # The checkpoint block includes the separate anchor query.
+            n = block_size - 1
+        if type(n) is not int or not 1 <= n <= 16:
+            raise ValueError("DFly requires num_speculative_tokens in [1, 16]")
+        spec.num_speculative_tokens = n
 
-def _strip_mrope(rope: dict | None) -> dict:
-    """Text positions are equal on every M-RoPE axis, so the sections are inert."""
-    rope = deepcopy(rope or {})
-    for value in [rope, *[v for v in rope.values() if isinstance(v, dict)]]:
-        value.pop("mrope_section", None)
-        value.pop("mrope_interleaved", None)
-    return rope
+    @classmethod
+    def verify_platform(cls, spec: "SpeculativeConfig") -> None:
+        if not current_platform.is_rocm():
+            return
+        from vllm.platforms.rocm import on_gfx950
+
+        if not on_gfx950():
+            raise NotImplementedError("HYV4 DFly on ROCm requires gfx950")
+
+    @classmethod
+    def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        cls.verify_platform(spec)
+        if spec.kv_cache_dtype not in DFLY_KV_CACHE_DTYPES:
+            raise ValueError("DFly requires BF16 or fp8_ds_mla draft MLA KV cache")
+        if spec.attention_backend is not None:
+            raise ValueError("DFly does not support a draft attention backend override")
+        if getattr(spec, "use_heterogeneous_vocab", False):
+            raise ValueError("DFly shares the target vocabulary")
+        super().apply_options(spec)
 
 
 def derive_dfly_hf_config(
-    hf_config: "PreTrainedConfig",
+    hf_config: PreTrainedConfig,
     *,
     config_cls: type[HYV4DFlySpeculatorConfig],
-    target_config: "PreTrainedConfig",
-) -> "PreTrainedConfig":
-    """Module-level (picklable) entry for the draft ModelConfig's hf_overrides."""
+    target_config: PreTrainedConfig,
+) -> PreTrainedConfig:
+    """module-level (picklable) entry for the draft
+    ModelConfig's hf_overrides."""
     if hf_config.model_type.startswith("dummy_"):
         return hf_config
     return config_cls.derive_draft_hf_config(hf_config, target_config=target_config)
 
 
 def dfly_config_class(target_model_type: str) -> type[HYV4DFlySpeculatorConfig]:
-    """The DFly configuration class for a target text model type."""
+    """the DFly configuration class for a target text
+    model type (the same table as upstream's speculator_config registry)."""
     if target_model_type == "hy_v4_flash":
         from vllm.models.hy_v4_flash.dfly_config import HYV4FlashDFlySpeculatorConfig
 

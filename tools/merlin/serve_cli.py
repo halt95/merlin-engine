@@ -3,9 +3,12 @@
 """``merlin``: one front end over the profile registry, preflight and the one launcher.
 
     merlin serve [checkpoint] [path] [--profile ID | --tp N] [--instances N] [--kv-ram-cache SIZE] [--swarm]
+                 [--kv-disk-cache SIZE --kv-disk-dir PATH [--kv-disk-persist on|off] [--kv-disk-mode rw|ro] [--kv-disk-write-budget SIZE]
+                  [--kv-disk-write-rate-max SIZE/s] [--kv-disk-cache-prune] [--kv-disk-probe] [--kv-disk-assume-nvme]]
                  [--ple fp8|int6] [--ple-store ram|disk] [--spec mtp|dflash2] [--dry-run] [-- extra vllm args]
     merlin verify <dir> [--checkpoint NAME] [--ple fp8|int6]
     merlin list
+    merlin kv-disk check DIR [--size SIZE] [--ranks N] [--probe [MIB]] [--assume-nvme]
     merlin doctor [preflight.py args]
     merlin doctor --report [FILE] [--log FILE] [--lines N] [preflight.py args]
 
@@ -42,6 +45,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hy4_setup as H  # noqa: E402
+import kv_disk as KD  # noqa: E402
 import launch as L  # noqa: E402
 import preflight as pf  # noqa: E402
 import registry as R  # noqa: E402
@@ -83,8 +87,13 @@ NO_P2P_THROUGHPUT_NOTE = (
 
 
 class CliError(Exception):
-    def __init__(self, msg: str, code: int = 2):
-        super().__init__(msg)
+    """A refusal or failure of ``merlin``. The default code is L.EXIT_CONFIG_REFUSED (78): a deliberate refusal of the
+    command line, the environment or the plan (nothing started), which repeats on every retry, so the message says
+    restarting will not help. A transient failure passes its own code (2: a port, a file, a lock; 1: a verification;
+    3: no profile for this hardware)."""
+
+    def __init__(self, msg: str, code: int = L.EXIT_CONFIG_REFUSED):
+        super().__init__(L.refusal_text(msg) if code == L.EXIT_CONFIG_REFUSED else msg)
         self.code = code
 
 
@@ -422,13 +431,19 @@ def _pick_ipc_subset(
     return first if first is not None else sorted(idx[:need])
 
 
-def _p2p_request(env_in: Mapping[str, str]) -> str:
-    """The P2P mode profile selection checks: ``ipc`` when asked for, else ``auto``.
+def _p2p_request(env_in: Mapping[str, str], profile: str | None = None) -> str:
+    """The P2P mode profile selection checks: ``ipc`` when asked for, ``on`` / ``off`` when asked for AND a profile is
+    named, else ``auto``.
 
-    ipc's TP-group checks then run at selection. P2P=on / off keep their meaning:
-    the caller's value replaces the derived P2P.
+    ipc's TP-group checks then run at selection. A forced ``P2P=on`` / ``off`` reaches preflight only with ``--profile``:
+    the named row's p2p is then checked against it (``P2P=off --profile fn-...-nop2p`` is accepted on a host whose
+    driver reports peer access). Without a named profile the automatic selection stays as it was (a forced mode never
+    steers it; ``merlin serve`` refuses a caller P2P that mismatches the row it selected).
     """
-    return "ipc" if (env_in.get("P2P") or "").strip() == "ipc" else "auto"
+    want = (env_in.get("P2P") or "").strip()
+    if want == "ipc" or (profile and want in ("on", "off")):
+        return want
+    return "auto"
 
 
 def _no_p2p_twin(p: dict[str, Any]) -> bool:
@@ -765,16 +780,17 @@ def resolve(
     ckpt = path or env_in.get("MERLIN_CHECKPOINT_DIR") or PLACEHOLDER
     inv, emulation = _emulate_vram_class(inv, env_in)
     # the RAM gates count the KV host tier this launch asks for and the PLE table this checkpoint carries (INT6 g32)
-    inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), ple_table_gib=pf.ple_table_gib_of(ckpt, inv.ple_table_gib, env_in.get("PLE_STORE")))
+    inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), spec=(env_in.get("SPEC") or "").strip() or None,
+                  ple_table_gib=pf.ple_table_gib_of(ckpt, inv.ple_table_gib, env_in.get("PLE_STORE")))
     inv = _with_hy4_tables(reg, inv, env_in, None if ckpt == PLACEHOLDER else ckpt)
     if not (repo / LAUNCHER).is_file():
-        raise CliError(f"{LAUNCHER} is not in this tree ({repo}); nothing started.")
+        raise CliError(f"{LAUNCHER} is not in this tree ({repo}); nothing started.", 2)
     sel = _gpu_selection(env_in)
     ids = [p["id"] for p in _profiles_for(name, reg)]
     if profile and profile not in ids:
         raise CliError(f"--profile {profile!r} does not belong to {name}; its profiles: {', '.join(ids)}")
     notes: list[str] = [emulation] if emulation else []
-    p2p = _p2p_request(env_in)  # P2P=ipc is checked at selection, else auto
+    p2p = _p2p_request(env_in, profile)  # P2P=ipc, or on|off with --profile, is checked at selection, else auto
     if sel is not None:
         # GPUS / CUDA_VISIBLE_DEVICES: exactly those cards (preflight checks the set it is given)
         picked = [g for g in inv.gpus if g.index in sel]
@@ -889,14 +905,14 @@ def _plan_from_report(
     if check_live_ram and model == "flash-next" and inv.source == "probe":
         avail = _mem_available_mib()
         if avail is not None and pf._gib(avail) < pf.ram_floor_gib(len(cards), inv.kv_tier_gib, inv.ple_table_gib):
-            raise CliError(pf.ram_available_text(len(cards), avail, inv.kv_tier_gib, inv.ple_table_gib) + ". Nothing started.")
+            raise CliError(pf.ram_available_text(len(cards), avail, inv.kv_tier_gib, inv.ple_table_gib) + ". Nothing started.", 1)  # live RAM: transient
     if check_live_ram and model == HY4 and inv.source == "probe":
         avail = _mem_available_mib()
         if avail is not None:  # what the host has left now, against this row (hy4_setup.ram_check, the installer's gate)
             for level, code, text, _fix in pf.hy4_host_problems(
                     replace(inv, gpus=rep.inventory.gpus), p, pf._gib(avail), "host memory available now (MemAvailable, capped by the cgroup)"):
                 if level == "FAIL" and code == "ram":
-                    raise CliError(text + ". Nothing started.")
+                    raise CliError(text + ". Nothing started.", 1)  # live RAM: transient
     if model in ("27b", "svl"):
         if p["match"]["cards"] > 1 and p["match"]["p2p"] == "on" and rep.effective_p2p != "on":
             raise CliError(
@@ -927,14 +943,26 @@ def _plan_from_report(
         q4dfl = p["serve"].get("qwen4_dflash2") if model == "flash-next" and spec == "dflash2" and name in L.QWEN4_CHECKPOINTS else None
         if dfl:  # the derivation is from the MTP pin: lower the DFlash2 pin by the same bytes, in its whole blocks
             lowered = p["serve"]["kv_cache_memory"] - pin
-            bpb = R.DFLASH2_KV_BLOCK_BYTES  # the pin is a round byte figure, not a whole number of blocks
+            bpb = dfl["kv_block_bytes"]  # the pin is a round byte figure, not a whole number of blocks
             pin = max(0, (dfl["kv_cache_memory"] - lowered) // bpb * bpb)
             notes.append(f"SPEC=dflash2: the DFlash2 KV pin is lowered by the same {lowered:,} B for these cards, in whole "
                          f"blocks: KV_BYTES={pin} (in testing: DFlash2 is validated at the qualified pin only)")
         elif q4dfl:  # a Qwen4-35B-A3B row keeps its DFlash2 pin in serve.qwen4_dflash2, 600 MB under the MTP pin
             lowered = p["serve"]["kv_cache_memory"] - pin
+            blocks = q4dfl.get("kv_blocks")  # the row's pin is a whole number of its binding worker's blocks
+            bpb = q4dfl["kv_cache_memory"] // blocks if blocks and q4dfl["kv_cache_memory"] % blocks == 0 else None
             pin = max(0, q4dfl["kv_cache_memory"] - lowered)
-            notes.append(f"SPEC=dflash2: the DFlash2 KV pin is lowered by the same {lowered:,} B for these cards: "
+            if bpb:  # round the lowered pin down to whole blocks and show the DFlash2 pool, not the MTP one
+                pin = pin // bpb * bpb
+                pool = q4dfl["pool_tokens"] * (pin // bpb) // blocks
+                fit262 = q4dfl["fit_262k"] * (pin // bpb) // blocks
+                if pool >= pf.CTX_262K:
+                    fit262 = max(fit262, 1)
+                shown = (f", in whole blocks ({pin // bpb:,} of {blocks:,}): ~{pool:,} tokens = ~{fit262} x 262K resident "
+                         f"(ESTIMATE from the row's DFlash2 sizing)")
+            else:
+                shown = ""
+            notes.append(f"SPEC=dflash2: the DFlash2 KV pin is lowered by the same {lowered:,} B for these cards{shown}: "
                          f"KV_BYTES={pin} (in testing: DFlash2 is validated at the qualified pin only)")
         env["KV_BYTES"] = str(pin)
         maxlen = reg.get("launch", {}).get("max_model_len")
@@ -1127,7 +1155,8 @@ def plan_instances(
         raise CliError(str(e)) from None
     inv = _emulate_vram_class(inv, env_in)[0]  # each instance's resolve notes it
     # every instance gets the same KV host tier and PLE table (the checkpoint's: INT6 g32 with --ple int6)
-    inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), ple_table_gib=pf.ple_table_gib_of(path or env_in.get("MERLIN_CHECKPOINT_DIR"), inv.ple_table_gib, env_in.get("PLE_STORE")))
+    inv = replace(inv, kv_tier_gib=pf.kv_host_tier_gib(env_in), spec=(env_in.get("SPEC") or "").strip() or None,
+                  ple_table_gib=pf.ple_table_gib_of(path or env_in.get("MERLIN_CHECKPOINT_DIR"), inv.ple_table_gib, env_in.get("PLE_STORE")))
     inv = _with_hy4_tables(reg, inv, env_in, path or env_in.get("MERLIN_CHECKPOINT_DIR"))
     if _gpu_selection(env_in) is not None:
         raise CliError("--instances partitions the host itself; unset GPUS / CUDA_VISIBLE_DEVICES (or start the instances by hand)")
@@ -1220,7 +1249,8 @@ def plan_instances(
                     f"{what} {have:.0f} GiB cannot hold {n} Flash-Next instance(s){beside}: each {pf.ple_pin_text(inv.ple_table_gib)} "
                     f"and needs {per} GiB resident ({FN_RAM_FLOOR_GIB:.0f} GiB at four workers plus "
                     f"{pf.RAM_PER_EXTRA_WORKER_GIB:.0f} GiB per worker above four{tier_s}; ~{need_gib:.0f} GiB for {count}; "
-                    f"{FN_RAM_WARN_GIB:.0f} GiB per instance is the qualified allocation). Start fewer instances."
+                    f"{FN_RAM_WARN_GIB:.0f} GiB per instance is the qualified allocation). Start fewer instances.",
+                    1 if what.startswith("host memory available now") else L.EXIT_CONFIG_REFUSED,  # live RAM is transient
                 )
             # The Qwen 4 BF16 table (PLE_TABLE=bf16) warns below its whole size
             ple_dir = path or env_in.get("MERLIN_CHECKPOINT_DIR")
@@ -1265,7 +1295,9 @@ def _check_kv_host_tier_instances(reg: dict, inv: pf.Inventory, env: dict[str, s
     if gib <= 0:
         return
     rank_counts = [len(cards) for _, cards in sets]
-    minimum = max(pf.min_restore_unit_gib_per_rank(ranks, reg["model"], prof) for (prof, _), ranks in zip(sets, rank_counts))
+    spec = (env.get("SPEC") or "").strip() or None
+    minimum = max(pf.min_restore_unit_gib_per_rank(ranks, reg["model"], prof, spec=spec)
+                  for (prof, _), ranks in zip(sets, rank_counts))
     if gib < minimum:
         raise CliError(
             f"{KV_HOST_TIER_ENV}={gib} GiB per rank cannot hold one 262K restore unit "
@@ -1476,7 +1508,7 @@ def _identify(args: argparse.Namespace) -> tuple[str, str | None, list[str]]:
 
 # --spec: the drafter. mtp (the default everywhere) or dflash2, incoai's DFlash2 block-diffusion drafter for the
 # Flash-Next family on the rows with a qualified DFlash2 geometry (+5-18 % decode vs MTP on 4 x 3090; its pool, see
-# dflash2_why(): 3 x 262K, not 6 x 131K). The launcher's SPEC=none (no drafter, a reference setting) is not offered here.
+# dflash2_why(): fewer, longer sessions than MTP's pool). The launcher's SPEC=none (no drafter, a reference setting) is not offered here.
 SPEC_CHOICES = ("mtp", "dflash2")
 DFLASH2_REPO = "incoai/Qwen3.8-Flash-Next-DFlash2"
 # The drafter's folder name, beside the checkpoint folder (like the INT6 PLE pack).
@@ -1508,11 +1540,14 @@ def dflash2_why(strict: bool = True, model: str | None = None) -> str:
                 "quad 3090 rows (--spec mtp selects the MTP head, K=3), an opt-in elsewhere")
     try:
         pool = f"{R.dflash2_pool_tokens():,}-token "
+        sessions = R.dflash2_fit_262k()
+        holds = f"holds {sessions} x 262K, fewer sessions than the MTP pool (its prefill and drafter window blocks)"
     except (R.ProfileError, OSError, ValueError):
         if strict:
             raise
         pool = ""
-    return f"+5-18 % decode vs MTP on 4 x 3090; its {pool}pool holds 3 x 262K, not 6 x 131K"
+        holds = "holds fewer sessions than the MTP pool"
+    return f"+5-18 % decode vs MTP on 4 x 3090; its {pool}pool {holds}"
 
 
 def dflash2_location(
@@ -1622,10 +1657,15 @@ def swarm_cache_set_text(total: int, need: int, ranks: int, cap: int) -> str:
             f"ranks), the size the {cap}-session cap was tested at; --kv-ram-cache SIZE sets another size (at least {total}g)")
 
 
-def _restore_unit_minimum(plans: list[Plan]) -> int:
-    """GiB per rank one 262K restore unit needs on every planned server (each row's own host row size)."""
+def _restore_unit_minimum(plans: list[Plan], spec: str | None = None) -> int:
+    """GiB per rank one 262K restore unit needs on every planned server (each row's own host row size, on the drafter's
+    KV geometry: ``spec``, else each plan's caller SPEC; GitHub #49)."""
+    def _spec(p: Plan) -> str | None:
+        if spec:
+            return spec
+        return ((p.vllm.caller_env.get("SPEC") or "").strip() or None) if p.vllm else None
     return max(pf.min_restore_unit_gib_per_rank(len(p.cards), p.vllm.model if p.vllm else None,
-                                                p.vllm.profile if p.vllm else None) for p in plans)
+                                                p.vllm.profile if p.vllm else None, spec=_spec(p)) for p in plans)
 
 
 def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], total: int | None,
@@ -1639,15 +1679,19 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
     env = {**os.environ, **(base or {}), KV_HOST_TIER_ENV: "0"}  # the flag wins over an exported knob
     env.pop(L.SWARM_ENV, None)  # the layout (and its ranks) is learned at the default cap
     # knobs that need the tier on are left out of the tier-off layout pass and checked in the sized pass below
-    needs_tier = {k: env.pop(k) for k in L.FN_KV_HOST_TIER_NEEDS_ON if k in env}
+    # (the NVMe KV cache knobs too: the disk level needs the RAM level, so it is checked in the sized pass)
+    needs_tier = {k: env.pop(k) for k in (*L.FN_KV_HOST_TIER_NEEDS_ON, *KD.KNOWN) if k in env}
     plans = plan(env)
     ranks = [len(p.cards) for p in plans]
+    spec_req = (env.get("SPEC") or "").strip() or None  # GitHub #49: the drafter sizes the restore unit
     swarm_note = None
     if swarm:
         prof = plans[0].vllm.profile
         gate = L.swarm_gate(prof)
         if not gate:
             raise CliError(L.swarm_not_qualified(plans[0].profile_id) + ". Nothing started.")
+        if spec_req == "dflash2" and not L.swarm_dflash2_ok(prof):
+            raise CliError(L.swarm_dflash2_refusal(prof) + ". Nothing started.")
         sizes = sorted(set(ranks))
         if len(sizes) != 1:
             raise CliError(f"--swarm: these servers have different rank counts ({' / '.join(map(str, sizes))}), so one KV RAM "
@@ -1662,7 +1706,7 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
             raise CliError(L.swarm_cache_refusal(prof, total // sizes[0]) + ". Nothing started.")
         env[L.SWARM_ENV] = "1"
     assert total is not None
-    per = kv_ram_cache_per_rank(total, ranks, _restore_unit_minimum(plans))
+    per = kv_ram_cache_per_rank(total, ranks, _restore_unit_minimum(plans, spec=spec_req))
     env.update(needs_tier)
     if per or needs_tier:  # with --kv-ram-cache 0 those knobs are refused as the launcher refuses them
         env[KV_HOST_TIER_ENV] = str(per)
@@ -1681,6 +1725,74 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
     return plans
 
 
+def _kv_disk_flags(args: argparse.Namespace, name: str) -> KD.Flags | None:
+    """The ``--kv-disk-*`` flags (KVD-5), refused before anything resolves when they cannot apply; None when none was given."""
+    try:
+        f = KD.flags_from_args(args)
+        if f is not None:
+            KD.check_flags(f, CHECKPOINTS[name])
+    except KD.KvDiskError as e:
+        raise CliError(str(e)) from None
+    return f
+
+
+def _apply_kv_disk(f: KD.Flags, name: str, plans: list[Plan], dry_run: bool = False) -> None:
+    """Map ``--kv-disk-*`` onto each server's engine environment (the size split over its ranks, like ``--kv-ram-cache``), checked as the
+    launcher checks it: the RAM level must be on, the folder must be local NVMe with room and a working O_DIRECT. A flag wins over an
+    exported ``MERLIN_KV_DISK_TIER*`` of the same name. Raises CliError (nothing started) with the fix."""
+    model = CHECKPOINTS[name]
+    if f.size_gib == 0:
+        for p in plans:
+            p.env[KD.GIB_ENV] = "0"
+        plans[0].notes.append("KV disk cache: off (--kv-disk-cache 0)")
+        return
+    inherited = {k: v for k, v in os.environ.items() if k.startswith(KD.PREFIX)}
+    resolved: list[KD.Resolved] = []
+    for i, p in enumerate(plans):
+        ranks = len(p.cards)
+        try:
+            per = KD.per_rank(int(f.size_gib or 0), ranks)
+            env = KD.env_from_flags(f, per)
+            res = KD.validate_env({**inherited, **env}, model=model, ranks=ranks, ram_gib_per_rank=_kv_host_tier_gib({**os.environ, **p.env}))
+            assert res is not None
+            rep = KD.host_check(res, dry_run=dry_run)
+        except KD.KvDiskError as e:
+            raise CliError(f"{e}. Nothing started." if not str(e).endswith("Nothing started.") else str(e)) from None
+        if rep.failures:
+            raise CliError("--kv-disk-cache: " + " | ".join(rep.failures) + ". Nothing started.")
+        p.env.update(res.engine_env)
+        resolved.append(res)
+        if len(plans) > 1:
+            # --instances N: one folder per server (two engines on one folder delete each other's rows as orphans, and
+            # --kv-disk-persist off wipes them). The shared folder was checked above; the server's own is made here (not on --dry-run).
+            sub = KD.instance_dir(res.dir, i)
+            if not dry_run:
+                try:
+                    os.makedirs(sub, exist_ok=True)
+                except OSError as e:
+                    raise CliError(f"--kv-disk-dir: cannot make {sub} for instance {i}: {e}. Nothing started.", 2) from None
+            p.env[KD.DIR_ENV] = sub
+        if res.assume_nvme:
+            p.env[KD.ASSUME_NVME_ENV] = "1"  # the launcher repeats the check and must hear it
+        if i == 0:
+            for n in res.notes:
+                if n.startswith("WARNING: "):
+                    plans[0].warnings.append(n.removeprefix("WARNING: "))
+                else:
+                    plans[0].notes.append(n.removeprefix("note: "))
+            if f.size_gib != res.total_gib:
+                plans[0].notes.append(f"--kv-disk-cache {f.size_gib}g rounds down to {res.total_gib}g ({per} GiB per rank x {ranks} ranks)")
+            plans[0].warnings.extend(rep.warnings)
+            plans[0].notes.extend(rep.notes)
+    if len(plans) > 1 and resolved:
+        fails = KD.combined_space_failures(resolved, probes=KD.HostProbes())
+        if fails:
+            raise CliError("--kv-disk-cache: " + " | ".join(fails) + ". Nothing started.")
+        plans[0].notes.append(
+            f"KV disk cache: --instances {len(plans)} gives each server its own folder under {resolved[0].dir} (instance-0 to "
+            f"instance-{len(plans) - 1}); --kv-disk-cache is the size of each server, {sum(r.total_gib for r in resolved)} GiB together")
+
+
 def _swarm_env(args: argparse.Namespace, name: str) -> dict[str, str]:
     """The one swarm decision as the launcher's environment: ``--swarm`` or an exported SWARM=1 gives SWARM=1 (the plan, the
     cache sizing and the hand-over to the launcher all read this and nothing else); otherwise {}. A bad exported value is
@@ -1688,7 +1800,7 @@ def _swarm_env(args: argparse.Namespace, name: str) -> dict[str, str]:
     swarm family without one is refused by the launcher, which knows the row)."""
     count = getattr(args, "swarm", False)
     if type(count) is int and (count != 24 or CHECKPOINTS[name] != "inkling2-mini"):
-        raise CliError("--swarm=24 is the Inkling comparison cap; use --swarm for other lanes", 2)
+        raise CliError("--swarm=24 is the Inkling comparison cap; use --swarm for other lanes")
     try:
         wanted = bool(count) or L.swarm_requested(os.environ)
     except L.LaunchError as e:
@@ -1821,7 +1933,7 @@ def cmd_verify(args: argparse.Namespace, out: Any) -> int:
     try:
         path = Path(args.directory)
         if not path.is_dir():
-            raise CliError(f"checkpoint directory {str(path)!r} is not a directory")
+            raise CliError(f"checkpoint directory {str(path)!r} is not a directory", 2)
         name = args.checkpoint
         if name is None:
             name, notes = L.identify_checkpoint(str(path), REPO)
@@ -1853,19 +1965,20 @@ def cmd_verify(args: argparse.Namespace, out: Any) -> int:
 
 def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
     if args.simulate and not args.dry_run:
-        print("merlin: --simulate only works with --dry-run (it never launches on fabricated hardware)", file=sys.stderr)
-        return 2
+        print(L.refusal_text("merlin: --simulate only works with --dry-run (it never launches on fabricated hardware)"), file=sys.stderr)
+        return L.EXIT_CONFIG_REFUSED
     if args.profile and args.tp is not None:
-        print("merlin: give --profile or --tp, not both", file=sys.stderr)
-        return 2
+        print(L.refusal_text("merlin: give --profile or --tp, not both"), file=sys.stderr)
+        return L.EXIT_CONFIG_REFUSED
     try:
         extra = L.C.context_args(getattr(args, "context", None), extra, L._flag_values(extra))
         name, path, id_notes = _identify(args)
         if path is not None and not Path(path).is_dir():
-            raise CliError(f"checkpoint directory {path!r} is not a directory")
+            raise CliError(f"checkpoint directory {path!r} is not a directory", 2)
         if path is None and not os.environ.get("MERLIN_CHECKPOINT_DIR"):
             id_notes.append("no checkpoint directory given: the command below shows " + PLACEHOLDER + " (dry-run only)")
         tier = _serve_flags(args, name, path or os.environ.get("MERLIN_CHECKPOINT_DIR"))  # the folder that will be served
+        kv_disk = _kv_disk_flags(args, name)  # (KVD-5): None unless a --kv-disk-* flag was given
         swarm_env = _swarm_env(args, name)
         ckpt = path or os.environ.get("MERLIN_CHECKPOINT_DIR")
         hint = verification_hint(name, ckpt, args.ple) if ckpt else None
@@ -1879,7 +1992,13 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
             launch_env[L.SWARM_ENV] = "0"  # decided off: the plan and the launcher read the same 0 whatever the export spelt
         inv = pf.simulate(args.simulate) if args.simulate else pf.probe(pf.default_runner)
 
+        # --kv-disk-*: the flags are checked once the layout is known (_apply_kv_disk), so an exported MERLIN_KV_DISK_TIER* they replace
+        # is blanked (= unset) for planning
+        scrub = {k: "" for k in KD.KNOWN} if kv_disk is not None else {}
+
         def plan(environ: dict[str, str] | None) -> list[Plan]:
+            if scrub:
+                environ = {**(os.environ if environ is None else environ), **scrub}
             if args.instances is not None and args.instances != 1:
                 return plan_instances(name, path, args.profile, inv, extra, args.instances, repo=REPO, environ=environ,
                                       tp=args.tp, served_suffix=args.served_suffix)
@@ -1893,7 +2012,8 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
             plans = plan({**os.environ, **launch_env} if launch_env else None)
             inherited_tier = _kv_host_tier_gib({**os.environ, **launch_env})
             if inherited_tier > 0:
-                minimum = _restore_unit_minimum(plans)
+                minimum = _restore_unit_minimum(
+                    plans, spec=((launch_env or {}).get("SPEC") or os.environ.get("SPEC") or "").strip() or None)
                 if inherited_tier < minimum:
                     raise CliError(
                         f"{KV_HOST_TIER_ENV}={inherited_tier} GiB per rank cannot hold one "
@@ -1907,6 +2027,8 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
             plans[0].notes.append(KV_TIER_UNTESTED[CHECKPOINTS[name]])
         for p in plans:
             p.env.update(launch_env)
+        if kv_disk is not None:  # (KVD-5)
+            _apply_kv_disk(kv_disk, name, plans, dry_run=args.dry_run)
         # The row's own default drafter is DFlash2 when no --spec named one
         row_default = (not spec_env and not (os.environ.get("SPEC") or "").strip()  # an exported SPEC=dflash2 is the caller's choice
                        and plans[0].vllm is not None and name in L.QWEN4_CHECKPOINTS
@@ -1942,8 +2064,8 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
         return 0
     for plan in plans:
         if PLACEHOLDER in plan.argv:
-            print("merlin: give the checkpoint directory (positional, or MERLIN_CHECKPOINT_DIR)", file=sys.stderr)
-            return 2
+            print(L.refusal_text("merlin: give the checkpoint directory (positional, or MERLIN_CHECKPOINT_DIR)"), file=sys.stderr)
+            return L.EXIT_CONFIG_REFUSED
         gone = missing_resources(plan, os.environ)
         if gone:
             print("merlin: missing launch resources, nothing started:\n  " + "\n  ".join(gone), file=sys.stderr)
@@ -2386,6 +2508,11 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
     if argv[:1] == ["doctor"]:  # transparent forwarding to preflight (options included)
         rest = argv[1:]
         return pf.main(rest[1:] if rest[:1] == ["--"] else rest, stdout=out)
+    if argv[:1] == ["kv-disk"]:  # the NVMe KV cache folder check (KVD-5)
+        if argv[1:2] != ["check"]:
+            print("merlin: kv-disk needs a subcommand: merlin kv-disk check DIR [--size SIZE] [--ranks N] [--probe [MIB]]", file=sys.stderr)
+            return 2
+        return KD.check_main(argv[2:], out)
     if argv[:1] == ["pull"]:  # download + verify a checkpoint (setup_cli does it; the engine is installed first when missing)
         import setup_cli
 
@@ -2413,11 +2540,12 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
     s.add_argument("--ple-store", choices=("ram", "disk"), default=None, help="Flash-Next: where the PLE table lives, ram (the default) or "
                    "disk (experimental: read from the checkpoint's own files, on NVMe; frees the table's host RAM, but first reads are much "
                    "slower; see docs/how-to-serve.md). Other storage warns and runs")
-    s.add_argument("--spec", choices=SPEC_CHOICES, help="the drafter: mtp (default; dflash2 on the Qwen4-35B-A3B 2 x 3090 and quad 3090 rows) or dflash2 (Flash-Next family, rows "
-                   f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}, the default on its 2 x 3090 and quad 3090 rows, where --spec mtp selects the MTP head)")
-    s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only), 27B (experimental) and Ornith 1.5: a host-RAM cache for prefix KV blocks the GPU pool evicts "
-                   "(restored instead of recomputed; adds no context and does not change the session cap (--swarm does); RAM only, never disk; ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = host RAM per "
+    s.add_argument("--spec", choices=SPEC_CHOICES, help="the drafter: mtp (default; dflash2 on every Qwen4-35B-A3B row) or dflash2 (Flash-Next family, rows "
+                   f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}, the default on every one of its rows, where --spec mtp selects the MTP head)")
+    s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only; with --spec dflash2 only on a Qwen 4 row qualified for it, at its qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini and Hy4 Flash: a host-RAM cache for prefix KV blocks the GPU pool evicts "
+                   "(restored instead of recomputed; adds no context and does not change the session cap (--swarm does); host RAM; an optional NVMe level can sit under it (--kv-disk-cache); ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = host RAM per "
                    f"server (24g, 24gib or 24 = GiB; 0 = off), split over its TP x PP ranks into {KV_HOST_TIER_ENV} (rounded down to whole GiB per rank)")
+    KD.add_flags(s)  # (KVD-5)
     s.add_argument("--context", metavar="SIZE", help="context in tokens or binary k/m (512k = 524288); "
                    "auto-YaRN past native, checked against the resolved KV pool; explicit --hf-overrides wins")
     s.add_argument("--swarm", action="store_true", help="the row's tested high-concurrency cap instead of its default (experimental): "
@@ -2435,6 +2563,8 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
     ls.add_argument("--arch", help="only rows for this arch (sm_80, sm_86, sm_89)")
     ls.add_argument("--cards", type=int, help="only rows of this card count")
     ls.add_argument("--vram", type=int, help="only rows of this VRAM class (GB)")
+    sub.add_parser("kv-disk", help="merlin kv-disk check DIR [--size SIZE] [--ranks N] [--probe [MIB]]: check a folder for --kv-disk-dir "
+                   "(NVMe, free space, O_DIRECT, drive class; experimental)")
     sub.add_parser("doctor", help="run tools/merlin/preflight.py (all following args pass through); --report [FILE] writes a "
                    "redacted bug-report file (preflight, the serve plan, the server log's last lines)")
     sub.add_parser("pull", help="download and verify a checkpoint: merlin pull <checkpoint> [--models-dir DIR] [--ple int6|bf16] [--spec mtp|dflash2] "

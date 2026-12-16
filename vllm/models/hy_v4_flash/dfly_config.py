@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Modified by the Merlin project; see NOTICE.
-"""Flash target policy for the HYV4 DFly2 draft.
+"""Flash target policy for the existing HYV4 DFly draft and weight layout.
 
-Adapted from #68296 ``vllm/models/hy_v4_flash/dfly_config.py:1-63``: the
-selected target layers must be sparse (not SWA) and share one RoPE, which the
-draft adopts. The draft config is a Flash config (model type ``hy_v4_dfly``)
-so the draft layers can be built by the same attention factory as the
-target's sparse layers.
+Upstream #68296: the selected target layers must be sparse (not SWA) and share
+one RoPE, which the draft adopts; the target's own parallel checks apply.
+Merlin: the draft config is a Flash config (model type
+``hy_v4_dfly``, ``HYV4FlashDFlyConfig``) built from the checked ``dfly_*``
+options, so the draft layers are built by the same attention factory as the
+target's sparse layers (the Hy4 sm_86 backend); upstream derives a plain HYV4
+config for its FlashMLA draft. RoPE is compared without the inert M-RoPE keys.
 """
 
 from copy import deepcopy
@@ -40,8 +42,18 @@ class HYV4FlashDFlySpeculatorConfig(HYV4DFlySpeculatorConfig):
     target_model_type = "hy_v4_flash"
 
     @classmethod
+    def verify_target_parallel_config(cls, spec):
+        # Upstream: the Flash target's own parallel checks (which on Merlin
+        # admit PP and DCP), then the DFly2 placement rules.
+        verify = getattr(
+            spec.target_model_config.hf_text_config, "verify_parallel_config", None
+        )
+        if verify is not None:
+            verify(spec.target_parallel_config)
+        super().verify_target_parallel_config(spec)
+
+    @classmethod
     def derive_draft_hf_config(cls, hf_config, *, target_config):
-        """#68296 hy_v4/dfly_config.py:96-179 + hy_v4_flash/dfly_config.py:20-31."""
         options = cls.collect_options(target_config)
         text = target_config.get_text_config()
         num_layers = options["num_hidden_layers"]

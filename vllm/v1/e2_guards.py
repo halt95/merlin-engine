@@ -10,8 +10,9 @@ NVIDIA Qwen4Exp path (reverting vLLM #55272) and removes Qwen4Exp from
 ``DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES``. The ONE qualified profile is the
 production one:
 
-  * ``VLLM_USE_BREAKABLE_CUDAGRAPH`` explicitly pinned to exactly ``0``, and
-    resolved OFF;
+  * ``VLLM_USE_BREAKABLE_CUDAGRAPH`` pinned to exactly ``0`` (unset is
+    defaulted to ``0`` with a log line when the engine resolved it OFF, so a
+    plain ``vllm serve`` boots; any other value fails), and resolved OFF;
   * ``CompilationMode.VLLM_COMPILE``;
   * ``CUDAGraphMode.FULL_AND_PIECEWISE``;
   * every Qwen4Exp request-dependent custom op in ``splitting_ops``
@@ -36,6 +37,16 @@ from vllm import flashnext_family
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+#: Every guard below refuses a configuration that never changes between retries: a supervisor that restarts the server
+#: (systemd Restart=on-failure) only repeats the refusal. The launcher's own refusals exit 78 for that
+#: (tools/merlin/launch.py EXIT_CONFIG_REFUSED); this guard runs in the engine, after the launcher has exec'd vllm, so
+#: it can only say so in its message.
+REFUSAL_NOTE = "this is a configuration refusal; restarting will not help"
+
+
+def _refusal(message: str) -> str:
+    return f"{message} ({REFUSAL_NOTE})"
 
 BREAKABLE_ENV = "VLLM_USE_BREAKABLE_CUDAGRAPH"
 
@@ -132,25 +143,47 @@ def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> 
     #    to DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES cannot flip it silently.
     raw_breakable = os.environ.get(BREAKABLE_ENV)
     if raw_breakable is None:
-        raise RuntimeError(
-            f"e2-guard[{role}]: {BREAKABLE_ENV} is not set. Pin it in the "
-            f"launcher: export {BREAKABLE_ENV}=0."
+        # Plain `vllm serve` has no launcher to
+        # export the pin. Unset behaves as the safe value "0" when the engine
+        # also resolved breakable OFF (the qualified profile); logged. The
+        # "0" is local to this guard: os.environ stays unset, because setting
+        # it would turn off the architecture-based default (Inkling2,
+        # DeepSeek V4) of any later engine in the same process. A resolved-ON
+        # engine with the variable unset (e.g. a config that auto-enabled it)
+        # still fails below.
+        if breakable_resolved() or getattr(
+            vllm_config.compilation_config, "use_breakable_cudagraph", False
+        ):
+            raise RuntimeError(
+                _refusal(f"e2-guard[{role}]: {BREAKABLE_ENV} is not set and breakable "
+                f"cudagraphs resolved ON ({detail}). The qualified profile is "
+                f"breakable-off. Export {BREAKABLE_ENV}=0.")
+            )
+        raw_breakable = PRODUCTION_BREAKABLE_PIN
+        logger.info_once(
+            "e2-guard[%s]: %s was not set; treating it as %s, the qualified "
+            "production pin for Qwen4Exp (breakable capture off, "
+            "VLLM_COMPILE + FULL_AND_PIECEWISE), without setting it in the "
+            "process environment. Set it explicitly to silence this line.",
+            role,
+            BREAKABLE_ENV,
+            PRODUCTION_BREAKABLE_PIN,
         )
 
     # 2. Breakable capture is not the qualified identity.
     if raw_breakable == "1" or breakable_resolved():
         raise RuntimeError(
-            f"e2-guard[{role}]: {BREAKABLE_ENV} resolved ON ({detail}). The "
+            _refusal(f"e2-guard[{role}]: {BREAKABLE_ENV} resolved ON ({detail}). The "
             "qualified profile is breakable-off VLLM_COMPILE + "
-            f"FULL_AND_PIECEWISE. Export {BREAKABLE_ENV}=0."
+            f"FULL_AND_PIECEWISE. Export {BREAKABLE_ENV}=0.")
         )
 
     if raw_breakable != PRODUCTION_BREAKABLE_PIN:
         raise RuntimeError(
-            f"e2-guard[{role}]: {BREAKABLE_ENV}={raw_breakable!r} is not the "
+            _refusal(f"e2-guard[{role}]: {BREAKABLE_ENV}={raw_breakable!r} is not the "
             f"production pin; it must be exactly {PRODUCTION_BREAKABLE_PIN!r}. "
             "Upstream would read it as off, but the launch profile does not "
-            f"say what was meant. Export {BREAKABLE_ENV}=0."
+            f"say what was meant. Export {BREAKABLE_ENV}=0.")
         )
 
     # 3. The profile itself: mode AND cudagraph mode, by name.
@@ -159,25 +192,25 @@ def assert_graph_profile_is_executable(vllm_config, *, role: str = "target") -> 
         or _name(cudagraph_mode) != REQUIRED_CUDAGRAPH_MODE_NAME
     ):
         raise RuntimeError(
-            f"e2-guard[{role}]: resolved compilation_mode={_name(mode)} "
+            _refusal(f"e2-guard[{role}]: resolved compilation_mode={_name(mode)} "
             f"cudagraph_mode={_name(cudagraph_mode)}; the qualified profile is "
             f"compilation_mode={REQUIRED_COMPILATION_MODE_NAME} "
             f"cudagraph_mode={REQUIRED_CUDAGRAPH_MODE_NAME} (compile-profile guard). Check "
-            "-O / --compilation-config / --enforce-eager / TORCH_COMPILE_DISABLE."
+            "-O / --compilation-config / --enforce-eager / TORCH_COMPILE_DISABLE.")
         )
 
     # 4. The graph breaks that make PIECEWISE correct on this model.
     if splitting_ops is None:
         raise RuntimeError(
-            f"e2-guard[{role}]: compilation_config.splitting_ops is unresolved; "
-            "cannot confirm the Qwen4Exp graph breaks."
+            _refusal(f"e2-guard[{role}]: compilation_config.splitting_ops is unresolved; "
+            "cannot confirm the Qwen4Exp graph breaks.")
         )
     missing = [op for op in REQUIRED_SPLITTING_OPS if op not in splitting_ops]
     if missing:
         raise RuntimeError(
-            f"e2-guard[{role}]: splitting_ops is missing {missing}. Each of "
+            _refusal(f"e2-guard[{role}]: splitting_ops is missing {missing}. Each of "
             "these reads per-step request metadata (or forks/joins a side "
-            "stream) and would be frozen into a piecewise CUDA graph."
+            "stream) and would be frozen into a piecewise CUDA graph.")
         )
 
     logger.info(
@@ -212,10 +245,10 @@ def assert_compiled_submodule(module, vllm_config, *, role: str = "target") -> N
         f"do_not_compile={getattr(module, 'do_not_compile', '<absent>')}"
     )
     raise RuntimeError(
-        f"e2-guard[{role}]: {detail}: no live torch.compile wrapper, so "
+        _refusal(f"e2-guard[{role}]: {detail}: no live torch.compile wrapper, so "
         "PIECEWISE capture would raise in has_compiled_submodule "
         "(gpu/cudagraph_utils.py). The "
-        "@support_torch_compile decorator (compile-profile guard) is missing or disabled."
+        "@support_torch_compile decorator (compile-profile guard) is missing or disabled.")
     )
 
 
@@ -284,11 +317,11 @@ def assert_resolved_cudagraph_modes(
     if wrong:
         expected = {key: EXPECTED_RESOLVED_MODES.get(key, "<none>") for key in wrong}
         raise RuntimeError(
-            f"e2-guard[runtime]: resolved cudagraph modes {wrong} differ from "
+            _refusal(f"e2-guard[runtime]: resolved cudagraph modes {wrong} differ from "
             f"the qualified profile {expected} ({detail}). The V2 runner's "
             "resolver downgraded the graph identity after the construction "
             "guard passed (attention CG support, spec-decode uniform batch, "
-            "or no compiled submodule); see the resolver's warning above."
+            "or no compiled submodule); see the resolver's warning above.")
         )
     logger.info(
         "e2-guard[runtime]: resolved cudagraph modes before capture: %s.", detail
@@ -311,17 +344,17 @@ def check_upstream_uva_env_against_pull() -> None:
         return
     if raw == "1":
         raise RuntimeError(
-            f"e2-guard: PLE pull transport and {UPSTREAM_UVA_ENV}=1. On "
+            _refusal(f"e2-guard: PLE pull transport and {UPSTREAM_UVA_ENV}=1. On "
             f"upstream vLLM {UPSTREAM_UVA_ENV} is UPSTREAM's switch for the "
             "pinned-host UVA PLE backend (default on), not the E2 pull "
             "transport, so this launch asks for both transports at once. Unset "
             f"{UPSTREAM_UVA_ENV} or export {UPSTREAM_UVA_ENV}=0 "
-            "(the pull transport replaces that switch)."
+            "(the pull transport replaces that switch).")
         )
     raise ValueError(
-        f"e2-guard: PLE pull transport and {UPSTREAM_UVA_ENV}={raw!r}. "
+        _refusal(f"e2-guard: PLE pull transport and {UPSTREAM_UVA_ENV}={raw!r}. "
         f'With the pull transport, {UPSTREAM_UVA_ENV} must be unset or '
-        'exactly "0"; any other value is refused rather than guessed.'
+        'exactly "0"; any other value is refused rather than guessed.')
     )
 
 
@@ -356,10 +389,10 @@ def verify_engram_against_pull(engram_config) -> None:
     check_upstream_uva_env_against_pull()
     if engram_config is not None and bool(engram_config.cpu_offload):
         raise RuntimeError(
-            "e2-guard: PLE pull transport but the resolved EngramConfig "
+            _refusal("e2-guard: PLE pull transport but the resolved EngramConfig "
             "has cpu_offload=True (upstream's pinned-host UVA PLE backend). "
             "Both transports would own the PLE table. Drop cpu_offload from "
-            "--engram-config (or set it false)."
+            "--engram-config (or set it false).")
         )
 
 
@@ -377,9 +410,9 @@ def resolve_ple_mode(vllm_config) -> str:
     engram_config = getattr(vllm_config, "engram_config", None)
     if engram_config is not None and bool(engram_config.cpu_offload):
         raise RuntimeError(
-            "e2-guard: PLE pull transport with a resolved Engram "
+            _refusal("e2-guard: PLE pull transport with a resolved Engram "
             "cpu_offload=True: the pull transport and upstream's UVA "
-            "backend would both own the PLE table."
+            "backend would both own the PLE table.")
         )
     return PLE_MODE_PULL
 

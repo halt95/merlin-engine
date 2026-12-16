@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+from copy import copy
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -52,6 +53,8 @@ _VLLM_TOKENIZERS = {
     "deepseek_v4": ("deepseek_v4", "DeepseekV4Tokenizer"),
     "deepseek_v41": ("deepseek_v41", "DeepseekV41Tokenizer"),
     "hf": ("hf", "CachedHfTokenizer"),
+    "glm5_next": ("hf", "CachedHfTokenizer"),
+    "hy_v4": ("hf", "CachedHfTokenizer"),
     "kimi_audio": ("kimi_audio", "KimiAudioTokenizer"),
     "kimi_k3": ("hf", "CachedHfTokenizer"),
     "mistral": ("mistral", "MistralTokenizer"),
@@ -110,6 +113,9 @@ def resolve_tokenizer_args(
 ):
     revision: str | None = kwargs.get("revision")
     download_dir: str | None = kwargs.get("download_dir")
+    # The name as given, before the ModelScope or
+    # Hugging Face snapshot resolution replaces it with a local path.
+    requested_tokenizer_name = tokenizer_name
 
     if envs.VLLM_USE_MODELSCOPE:
         # download model from ModelScope hub,
@@ -176,6 +182,20 @@ def resolve_tokenizer_args(
                 cache_dir=download_dir,
                 token=kwargs.get("token"),
             )
+        # A Qwen4 pack's custom tokenizer class
+        # needs remote code; without --trust-remote-code use its shipped
+        # tokenizer-compat/ (same vocabulary, stock fast tokenizer); only for a local
+        # directory the operator named, never a Hub id.
+        from vllm.merlin.qwen4_tokenizer_compat import resolve_tokenizer_path
+
+        tokenizer_name = resolve_tokenizer_path(
+            requested_tokenizer_name,
+            tokenizer_name,
+            trust_remote_code=bool(kwargs.get("trust_remote_code")),
+            explicit_loader_options=bool(
+                kwargs.get("tokenizer_type") or kwargs.get("subfolder")
+            ),
+        )
 
     if tokenizer_mode == "mistral":
         # MistralCommonBackend rejects HF-only keyword arguments, even None.
@@ -295,6 +315,10 @@ def get_tokenizer(
         tokenizer_cls_ = TokenizersBackend
 
     if config is not None and tokenizer_cls_ is CachedHfTokenizer:
+        if not envs.VLLM_USE_MODELSCOPE and str(tokenizer_name) != requested_name:
+            # AutoTokenizer selects some tokenizer classes by Hub ID
+            config = copy(config)
+            config._name_or_path = requested_name
         # AutoTokenizer otherwise reloads config.json internally. Reuse the
         # config that get_config just loaded successfully so a concurrent Hub
         # cache refresh cannot invalidate the file between the two reads.

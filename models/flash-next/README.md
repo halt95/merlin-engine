@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next on 4× RTX 3090
 
-Qwen3.8-Flash-Next at its full 262K context on four RTX 3090s, with vision, tool calls and cached agent follow-ups, behind one OpenAI-compatible endpoint. Recipe 3.0.0 on vLLM 0.33.0.
+Qwen3.8-Flash-Next at its full 262K context on four RTX 3090s, with vision, tool calls and cached agent follow-ups, behind one OpenAI-compatible endpoint. Recipe 3.0.0; Merlin 3.0.3.0 serves it on vLLM 0.35.0.
 
 - **Hardware:** four headless RTX 3090s (24 GB) with PCIe peer-to-peer. Other cards: see the [hardware matrix](../../docs/merlin/hardware-matrix.md).
 - **Checkpoint:** [halt95/Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Qwen3.8-Flash-Next-W4A16-Merlin) (about 115 GiB).
@@ -22,13 +22,13 @@ Merlin 3.0.2.3, 4× RTX 3090 (220 W, PCIe Gen4), thinking on at reasoning effort
 | Decode, 4K / 131K / 262K prompt | 178 / 196 / 204 tok/s |
 | Cold prefill, 10K / 100K / 262K prompt | 6,605 / 7,013 / 6,818 tok/s |
 | 8 agents × 16K conversations, thinking on | 606 tok/s |
-| KV pool | 924,993 tokens |
+| KV pool | 886,980 tokens printed at boot (924,993 on 3.0.2.5; the pool is the same size, see below) |
 
 Earlier cards: [2026-11-12](benchmarks/2026-11-12/BENCH-CARD.md) (3.0.2.1), [2026-11-04](benchmarks/2026-11-04/BENCH-CARD.md) (3.0.2), [2026-11-02](benchmarks/2026-11-02/BENCH-CARD.md) (3.0.1), [2026-10-20](benchmarks/2026-10-20/BENCH-CARD.md) (3.0.0).
 
 ## Quick start
 
-Build with the shared 0.33 installer ([release/README.md](../../release/README.md)), then from the repository root:
+Build with the shared 0.35 installer ([release/README.md](../../release/README.md)), then from the repository root:
 
 ```bash
 venv/bin/hf download halt95/Qwen3.8-Flash-Next-W4A16-Merlin --revision cec53e9f90e5995b81691604ec0b32191debf797 --local-dir ~/models/Flash-Next-Merlin
@@ -36,7 +36,7 @@ TREE="$PWD" VENV="$PWD/venv" CACHE_ROOT="$PWD/.vllm-cache" \
   models/flash-next/serve.sh ~/models/Flash-Next-Merlin
 ```
 
-Wait for `Application startup complete` and check `GPU KV cache size: 924,993 tokens`. The endpoint defaults to `127.0.0.1:8000`; set `VLLM_API_KEY` if exposing it with `HOST=0.0.0.0`. See [health checks](docs/reference.md#check-its-working) and [troubleshooting](docs/reference.md#troubleshooting).
+Wait for `Application startup complete` and check `GPU KV cache size: 886,980 tokens` (3.0.2.5 printed 924,993: vLLM 0.35 charges each of the three GDN groups one more prefill-checkpoint block per request, 73 blocks instead of 70, so the printed figure falls 4.1 % while the pool of 247 usable blocks per worker and its usage percentages are unchanged). The endpoint defaults to `127.0.0.1:8000`; set `VLLM_API_KEY` if exposing it with `HOST=0.0.0.0`. See [health checks](docs/reference.md#check-its-working) and [troubleshooting](docs/reference.md#troubleshooting).
 
 The host needs about 96 GB RAM (the checkpoint carries a host-resident n-gram embedding table) and at least 1 GB `/dev/shm`.
 
@@ -47,7 +47,7 @@ The host needs about 96 GB RAM (the checkpoint carries a host-resident n-gram em
 | Layout | TP2 × PP2 with expert parallel |
 | Context | 262,144 tokens |
 | Speculative decoding | MTP K=3 |
-| KV | FP8, pool of 924,993 tokens |
+| KV | FP8, pool of 886,980 tokens as printed (924,993 on 3.0.2.5, same pool) |
 | Vision | 8 MP per image (`IMG_CAP_PX=8388608`), up to 42 images; a served default, not an enforced limit |
 | Prefix checkpoint | on (`--enable-mamba-shared-prefix-checkpoint`) |
 | Template | Froggeric's [`froggeric-qwen-v22.5.jinja`](../qwen38-27b/templates/froggeric-qwen-v22.5.jinja) |
@@ -56,8 +56,10 @@ The host needs about 96 GB RAM (the checkpoint carries a host-resident n-gram em
 
 | Option | Effect |
 |---|---|
-| `--spec dflash2` | DFlash2 instead of MTP on the three qualified 4 × 3090 P2P rows; +5-18 % decode, 815,203-token pool (run `./setup.sh --model flash-next --spec dflash2` first) |
-| `--kv-ram-cache 64g` | experimental host-RAM tier for evicted prefix KV; MTP only; smallest size on 4 × 3090 is `8g` |
+| `--spec dflash2` | DFlash2 instead of MTP on the three qualified 4 × 3090 P2P rows (run `./setup.sh --model flash-next --spec dflash2` first; it prints the resolved pool). Decode speed is not re-measured on 3.0.2.3; the +5-18 % recorded earlier was against the MTP row before the four-card draft head |
+| `--profile fn-quad-3090-seats16` | opt-in 16-seat row on the 4 × 3090 quad, named only, same pool (886,980 tokens as printed); FNS16 (2026-11-30) measured +35.2 % throughput at 16 streams, tokcmp MATCH. The 8-seat `fn-quad-3090` stays the default |
+| Restore points (`fn-quad-3090` row) | a restore point every 16,384 tokens, set by the row (`--prefix-cache-retention-interval 16384`, not a flag). Measured on 4 × 3090: an edited turn at about 125K tokens answers in 2.09 s instead of 18.67 s, append turns unchanged, pool loss 0.00 %. Host-cache eviction has no retention interval |
+| `--kv-ram-cache 64g` | experimental host-RAM tier for evicted prefix KV; with MTP the smallest size on 4 × 3090 is `8g`; with `--spec dflash2` it is accepted on the qualified quad row `fn-quad-3090` (with or without `--swarm`) at `48g` or more |
 | `--swarm` | experimental: up to 24 sessions instead of 8; needs the cache at 48g or more |
 | `--ple-store disk` | experimental: embedding table read from NVMe, frees about 47.7 GiB host RAM for about 2 % slower decode |
 | `--ple int6` | INT6 PLE table: 38.74 GiB host RAM instead of 47.68 GiB (`./setup.sh --model flash-next --ple int6`) |

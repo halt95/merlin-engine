@@ -98,14 +98,12 @@ def sampler_admission_error(
     return None
 
 
-def check_engine_admission(
-    use_v2_model_runner: bool, sampling_params: "SamplingParams | None"
-) -> None:
-    """Raise ``VLLMValidationError`` for a request the V2 worker would refuse.
+def check_engine_admission(sampling_params: "SamplingParams | None") -> None:
+    """Raise ``VLLMValidationError`` for a request the worker would refuse.
 
-    Only the V2 model runner has these limits; V1 and pooling requests pass.
+    Pooling requests pass.
     """
-    if sampling_params is None or not use_v2_model_runner:
+    if sampling_params is None:
         return
     error = sampler_admission_error(sampling_params)
     if error is None:

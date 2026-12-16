@@ -12,14 +12,30 @@ Merlin parser engine.
 - Like the checkpoint's `parse_assistant_response_ids`, a tool call opens only
   on the `<tool_call>` control token, so ordinary text spelling a call (e.g.
   echoed user content) stays content.
+- A call also ends only on a control token (`</tool_call>`, or the next
+  `<tool_call>`): inside a call `<function=NAME>` and `</function>` are plain
+  text, so a parameter value that quotes a call (a heredoc, a doc) cannot end
+  the call early or forge a nested one (qwen4-toolparse;
+  upstream vllm-project/vllm#73349 and #73109).
 """
 
 import dataclasses
 import functools
 from typing import TYPE_CHECKING
 
-from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
-from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
+from vllm.parser.engine.events import EventType
+from vllm.parser.engine.parser_engine_config import (
+    ParserEngineConfig,
+    ParserState,
+    Transition,
+)
+from vllm.parser.qwen3 import (
+    FUNC_END,
+    Qwen3Parser,
+    _qwen3_arg_converter,
+    _qwen3_arg_value_extender,
+    qwen3_config,
+)
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -67,6 +83,45 @@ def qwen4_template_kwargs(chat_template_kwargs: dict | None) -> dict:
     return kwargs
 
 
+# `</function>` is value text to the engine now,
+# so the call's own closer reaches the argument text. The Qwen3 converter reads
+# arguments that end at the last parameter; cut the call closer off first.
+def _strip_call_closer(raw_args: str) -> str:
+    body = raw_args.rstrip()
+    return body[: -len(FUNC_END)] if body.endswith(FUNC_END) else raw_args
+
+
+def _qwen4_arg_converter(raw_args: str, partial: bool) -> str:
+    return _qwen3_arg_converter(_strip_call_closer(raw_args), partial)
+
+
+def _closer_prefix(text: str) -> str:
+    """The suffix of *text* that may still grow into a call closer."""
+    cut = text.rfind("<")
+    return text[cut:] if cut != -1 and FUNC_END.startswith(text[cut:]) else ""
+
+
+def _qwen4_arg_value_extender(raw_args: str):
+    # The converter cuts a trailing call closer off, so an extender made for
+    # text that ends in one (or in the start of one) would drift from it.
+    tail = _closer_prefix(raw_args)
+    if tail or raw_args.rstrip().endswith(FUNC_END):
+        return None
+    inner = _qwen3_arg_value_extender(raw_args)
+    if inner is None:
+        return None
+
+    def extend(delta: str) -> str | None:
+        # A call closer (or the start of one) is not value text yet: stop, and
+        # the engine reconverts the whole text, which cuts it off.
+        text = delta
+        if FUNC_END in text or _closer_prefix(text):
+            return None
+        return inner(delta)
+
+    return extend
+
+
 @functools.cache
 def qwen4_config(thinking: bool) -> ParserEngineConfig:
     config = qwen3_config(
@@ -77,7 +132,24 @@ def qwen4_config(thinking: bool) -> ParserEngineConfig:
     # Drop Qwen3's bare `<function=` fallback outside a `<tool_call>` block.
     transitions = dict(config.transitions)
     del transitions[(ParserState.CONTENT, "FUNC_PREFIX")]
-    return dataclasses.replace(config, transitions=transitions)
+    # Inside a call `<function=` and `</function>`
+    # are text; only the control tokens end it (upstream #73349, #73109).
+    del transitions[(ParserState.TOOL_ARGS, "FUNC_PREFIX")]
+    del transitions[(ParserState.TOOL_ARGS, "FUNC_END")]
+    transitions[(ParserState.TOOL_ARGS, "TOOL_END")] = Transition(
+        ParserState.CONTENT,
+        (EventType.TOOL_CALL_END,),
+    )
+    transitions[(ParserState.TOOL_ARGS, "TOOL_START")] = Transition(
+        ParserState.TOOL_PREAMBLE,
+        (EventType.TOOL_CALL_END, EventType.TOOL_CALL_START),
+    )
+    return dataclasses.replace(
+        config,
+        transitions=transitions,
+        arg_converter=_qwen4_arg_converter,
+        arg_value_extender=_qwen4_arg_value_extender,
+    )
 
 
 class Qwen4Parser(Qwen3Parser):

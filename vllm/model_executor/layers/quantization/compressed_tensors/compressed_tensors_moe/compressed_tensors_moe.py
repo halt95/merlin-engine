@@ -137,11 +137,17 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
             )
 
             logger.info_once("Using CompressedTensorsWNA16MoEMethod")
-            return CompressedTensorsWNA16MoEMethod(
+
+            method = CompressedTensorsWNA16MoEMethod(
                 weight_quant,
                 input_quant,
                 layer.moe_config,
             )
+            # The pack's rotation record for this layer
+            from vllm.merlin import moe_rotation
+
+            method.set_moe_rotation(moe_rotation.resolve(quant_config.config, layer_name))
+            return method
         elif quant_config._is_nvfp4_format(weight_quant):
             from .compressed_tensors_moe_w4a4_nvfp4 import (
                 CompressedTensorsW4A4Nvfp4MoEMethod,

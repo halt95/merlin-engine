@@ -1,0 +1,48 @@
+# Merlin 3.0.3.0 / vLLM 0.35 (upstream v0.35.0 4cc0dd4cb9) release lock input. Engine requirements:
+-r ../requirements/cuda.txt
+#
+# Target (explicit; 3.0.2.2 used the same): torch 2.14.0 from PyPI, whose Linux x86_64 wheel is the cu130 build
+# (reports 2.14.0+cu130), with the CUDA 13.0 runtime (nvidia-cuda-runtime 13.0.96) and NVRTC 13.0
+# (nvidia-cuda-nvrtc 13.0.88, pinned below rather than left to torch's metadata). FlashInfer 0.7.6
+# (flashinfer-python==0.7.6.post1 from requirements/cuda.txt) JIT- and AOT-compiles its patched sm_86 modules with the
+# locked CUDA 13.0 compiler wheels below, at CUDA_HOME=<venv purelib>/nvidia/cu13, never with a system toolkit:
+# a system CUDA 13.3 toolkit's nvcc beside torch's 13.0 runtime headers is the mixed-version CCCL case install-env.sh
+# warns about. Upstream CI's cu132 test lock does not apply.
+#
+# Regenerate the hashed lock on the CPU build host, seeded with the 0.33 lock as the output file so every
+# 0.33 pin that still satisfies 0.35 is kept:
+#   cp release/requirements-0.33.lock release/requirements-0.35.lock
+#   uv pip compile release/requirements-0.35.in --generate-hashes --python-version 3.13 \
+#     --python-platform x86_64-manylinux_2_28 --no-header --no-annotate -o release/requirements-0.35.lock
+# Then list every changed pin in the lock header, as the 0.33 lock does.
+# rc0 re-lock (12-02): same command, seeded with the previous 0.35 lock instead of the 0.33
+# lock, so only the pins v0.35.0rc0 itself moves change: flashinfer-python 0.7.4 -> 0.7.6, nvidia-cudnn-frontend
+# 1.32.3 -> 1.33.0, + portalocker 4.4.2 (a flashinfer-python 0.7.6 dependency), - lm-format-enforcer and interegular.
+# v0.35.0 final re-lock (12-08): same command, seeded with the rc0 0.35 lock; the only pin that
+# moves is flashinfer-python 0.7.6 -> 0.7.6.post1 (vllm#71868). transformers stays 5.20.2 (upstream's cap is now < 5.26).
+#
+# CUDA 13.0 compiler toolkit for the native build and the FlashInfer JIT/AOT build, one release with the cu130 runtime
+nvidia-cuda-nvcc==13.0.88
+nvidia-cuda-crt==13.0.88
+nvidia-nvvm==13.0.88
+nvidia-nvjitlink==13.0.88
+nvidia-cuda-cccl==13.0.85
+nvidia-cuda-nvrtc==13.0.88
+nvidia-cuda-runtime==13.0.96
+# Build and test tooling carried from the previous release lock
+accelerate
+build
+cmake
+hypothesis
+pytest
+pytest-asyncio
+pytest-forked
+pytest-mock
+pytest-rerunfailures
+pytest-timeout
+scikit-learn
+sentence-transformers
+setuptools-rust
+setuptools-scm
+tblib
+wheel

@@ -277,6 +277,9 @@ class TierPlans:
         # and the miss is settled once at admission (``_settle_miss``).
         # Cleared on admission / forget / reset.
         self._looked_up: set[str] = set()
+        # (KVD-6): host rows of a fused disk fill that
+        # the plan being resolved or handed off may see before the unit is published.
+        self._fused_rows: frozenset[int] = frozenset()
         # Restore admissions refused for GPU room, until their admission.
         self._refused: set[str] = set()
         # Restore progress: +1 per credit batch resolved on every rank and per
@@ -351,6 +354,7 @@ class TierPlans:
         if (
             units is not None
             and pool is self.sched.cpu_block_pool
+            and block.block_id not in self._fused_rows  # (KVD-6)
             and units.is_staged(block)
         ):
             return None
@@ -460,15 +464,15 @@ class TierPlans:
                 kv_cache_config=s.kv_cache_config,
                 max_model_len=cfg.model_config.max_model_len,
                 max_in_flight_tokens=cfg.max_in_flight_tokens,
-                use_eagle=spec is not None and spec.use_eagle_block_drop(),
+                # No EAGLE drop since vllm#66234; the hashes carry the
+                # lookahead, as on the scheduler's own coordinator.
+                num_hash_lookahead_tokens=cfg.num_hash_lookahead_tokens,
                 enable_caching=True,
                 enable_kv_cache_events=False,
                 dcp_world_size=s.cp_world_size,
-                pcp_world_size=1,
                 scheduler_block_size=s.block_size,
                 hash_block_size=s.hash_block_size,
                 allow_partial_hash_hits=src.enable_partial_hash_hits,
-                num_prefill_lookahead=cfg.num_prefill_lookahead_tokens,
                 causal_sliding_window_kv=sliding_window_context_kv_is_causal(spec),
                 keep_eagle_tail_unit=spec is not None and spec.dflash_no_block_drop(),
             )
@@ -517,12 +521,16 @@ class TierPlans:
             request, level, max_tokens
         ):
             return None
-        from vllm.v1.core.kv_cache_utils import get_block_hash
-
-        for log, position in zip(self._key_logs(), entry.positions):
+        logs = self._key_logs()
+        ends = tuple(log.end for log in logs)
+        for log, position in zip(logs, entry.positions):
             keys = log.since(position)
-            if keys is None or any(get_block_hash(k) in entry.hashes for k in keys):
+            if keys is None or log.holds_any(keys, entry.hashes):
                 return None
+        # A key that is not of this request can never lengthen its plan:
+        # the next check starts where this one ended, so a waiter's check
+        # costs the keys inserted since the last step, not since its plan.
+        entry.positions = ends
         return entry.plan
 
     def _remember(
@@ -547,7 +555,7 @@ class TierPlans:
     def lookup_enabled(self, request: Request) -> bool:
         if self.kv_cache_manager is not None:
             return self.kv_cache_manager.prefix_cache_lookup_enabled(request)
-        return not request.skip_reading_prefix_cache
+        return request.prefix_cache_hit_limit != 0  # 0.35: the manager's rule
 
     def resolve(
         self, request: Request, max_tokens: int | None = None, *, gpu_only=False
@@ -563,6 +571,7 @@ class TierPlans:
             None if gpu_only else self.sched.cpu_block_pool,
             version=self.version,
             epoch=self._epoch(),
+            num_request_tokens=request.num_tokens,
         )
 
     def restore_slots(self, plan: PrefixHitPlan) -> tuple[PrefixSlot, ...]:
@@ -719,6 +728,9 @@ class TierPlans:
                         and b <= chain
                         and b % hbs == 0
                         and any(
+                            # 0.35: no EAGLE proof key at b + hbs (vllm#66234
+                            # removed the drop; the 0.33 proof-key arm is
+                            # not ported).
                             unit_key(hashes, hbs, b, g.group_id) in unit.required
                             for g in full
                         )
@@ -729,6 +741,9 @@ class TierPlans:
                     # The unit table's ``touch``: a host restore is host use; a GPU-only
                     # hit refreshes the LRU position only.
                     units.touch(unit.uid, step, host_use=unit.uid in host_uids)
+                    note_reuse = getattr(units, "note_reuse", None)
+                    if note_reuse is not None:
+                        note_reuse(unit.uid)
                     self.counters.touch_scoped += 1
 
     # -- restore-cap wait -----------------------------------------------------
@@ -874,6 +889,8 @@ class TierPlans:
             reusable=reusable, cap_fallback=cap_age is not None,
         )
         self._settle_miss(request, 0, cap_age, reusable)
+        if self.sched.tier_runtime is not None:
+            self.sched.tier_runtime.note_return(req_id, 0, 0)
 
     def admit(
         self, request: Request, max_tokens: int | None = None
@@ -885,8 +902,18 @@ class TierPlans:
         sliced."""
         t0 = time.perf_counter()
         try:
+            # (KVD-4) - wait while this request's
+            # deepest NVMe unit is promoted into host rows; the plan below
+            # then restores it like any host unit.
+            disk = getattr(self.sched, "disk_tier", None)
+            if disk is not None:
+                if disk.hold(request, self.sched._sched_step):
+                    return None
+                # KVD-6: a fused fill's staged rows are visible to its owner only.
+                self._fused_rows = disk.visible_rows(request.request_id)
             return self._admit(request, max_tokens)
         finally:
+            self._fused_rows = frozenset()
             self.lookup_seconds += time.perf_counter() - t0
 
     def _admit(
@@ -1125,6 +1152,14 @@ class TierPlans:
     def on_admitted(self, request: Request, blocks) -> bool:
         """``update_state_after_alloc`` for a plan admission. False: not a
         plan admission."""
+        disk = getattr(self.sched, "disk_tier", None)  # (KVD-6)
+        self._fused_rows = disk.visible_rows(request.request_id) if disk is not None else frozenset()
+        try:
+            return self._on_admitted(request, blocks)
+        finally:
+            self._fused_rows = frozenset()
+
+    def _on_admitted(self, request: Request, blocks) -> bool:
         req_id = request.request_id
         level = self.fallback.pop(req_id, UNION)
         self._plans.pop(req_id, None)
@@ -1187,7 +1222,8 @@ class TierPlans:
             # that was handed off, like ``hit_tokens``: a refused hand-off
             # books no hit.
             s.tier_runtime.on_admission(
-                req_id, external, hit_tokens=external if handed else 0
+                req_id, external, hit_tokens=external if handed else 0,
+                local_tokens=plan.gpu_boundary,
             )
         self._admissions += 1
         admission = (plan.epoch, req_id, self._admissions)
@@ -1399,6 +1435,9 @@ class TierPlans:
             return None
         budget = self._tick_budget
         n = min(len(pending), max(0, budget))
+        disk = getattr(self.sched, "disk_tier", None)  # (KVD-6)
+        if n and disk is not None and disk.fused_owner(request_id):
+            n = len(pending)  # one transfer, one event: the fused op runs it whole
         if n == 0:
             return [], []
         batch, self._unissued[request_id] = pending[:n], pending[n:]
@@ -1536,24 +1575,24 @@ class TierPlans:
         from a later, page-end FA key, whose destination is then
         published under that full-page key."""
         from vllm.v1.core.kv_cache_utils import get_group_id
-        from vllm.v1.kv_cache_interface import MambaSpec
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
         manager = self.coordinator().single_type_managers[get_group_id(member.key)]
         return (
             member.private
-            or isinstance(manager.kv_cache_spec, MambaSpec)
+            or isinstance(manager, MambaManager)
             or member.num_tokens % manager.block_size != 0
         )
 
     def _slot_needs_private(self, slot: PrefixSlot) -> bool:
         """``_needs_private`` of the member this host slot becomes."""
-        from vllm.v1.kv_cache_interface import MambaSpec
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
         manager = self.coordinator().single_type_managers[slot.group_id]
         tokens = slot.source.block.block_hash_num_tokens
         return (
             slot.private_tail
-            or isinstance(manager.kv_cache_spec, MambaSpec)
+            or isinstance(manager, MambaManager)
             or (tokens is not None and tokens % manager.block_size != 0)
         )
 
@@ -1589,8 +1628,7 @@ class TierPlans:
         block. Returns (privatized destination ids, closed): ``closed`` when
         some tail could not be privatized (not published, no followers)."""
         from vllm.v1.core.kv_cache_utils import get_group_id
-
-        from vllm.v1.kv_cache_interface import MambaSpec
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
         need = [m for m in state.lease.members if self._needs_private(m)]
         kvm = self.kv_cache_manager
@@ -1618,7 +1656,7 @@ class TierPlans:
             table[index] = private
             manager._pending_cow_copies.append((staged, private))
             private.ref_cnt += 1
-            if isinstance(manager.kv_cache_spec, MambaSpec):
+            if isinstance(manager, MambaManager):
                 # The staged block holds the state's key at B; the private
                 # continuation is never keyed there nor CoW'd from.
                 manager.restored_private_tails[request_id] = member.num_tokens

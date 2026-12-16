@@ -1,11 +1,11 @@
-# Merlin 3.0.2.5 install and release tooling
+# Merlin 3.0.3.0 install and release tooling
 
-Merlin 3.0.2.5 builds this checkout on **vLLM 0.33.0**. All recipes under
+Merlin 3.0.3.0 builds this checkout on **vLLM 0.35.0**. All recipes under
 [`models/`](../models/README.md) share one environment installer and dependency
 lock. Engine bundles and per-model engine patch series are historical artifacts.
 
 **The installer and the dependency lock are integrated.**
-[`requirements-0.33.lock`](requirements-0.33.lock) holds the exact versions of the
+[`requirements-0.35.lock`](requirements-0.35.lock) holds the exact versions of the
 qualified environment with artifact SHA-256 hashes; the closure resolves on
 CPython 3.13 / Linux x86_64 with glibc 2.31 or newer (llguidance 1.7.6 ships its x86_64 wheel
 only as manylinux_2_31; every other locked wheel needs glibc 2.28 or older). The lock alone needs 2.31; the release engine
@@ -13,11 +13,11 @@ wheel's compiled libraries need glibc 2.34, so running Merlin from the wheel nee
 
 | Files | Current behavior |
 |---|---|
-| [`install-env.sh`](install-env.sh), [`install-0.33.md`](install-0.33.md) | Creates a Python 3.13 venv with uv, installs the hash lock and the FlashInfer tile patch, and installs this checkout with the engine from the release wheel (`MERLIN_WHEEL`) or built for sm_80, sm_86 and sm_89. Checks versions and hashes. `--verify` checks an existing install; `--check` adds a tile check from a server log. |
-| [`requirements-0.33.lock`](requirements-0.33.lock) | Exact pins with SHA-256 hashes (torch 2.14.0, triton 3.8.0, FlashInfer 0.7.2.post1, Transformers 5.20.2 and others) for CPython 3.13 / Linux x86_64. Excludes vllm itself and flashinfer-jit-cache. |
+| [`install-env.sh`](install-env.sh), [`install-0.35.md`](install-0.35.md) | Creates a Python 3.13 venv with uv, installs the hash lock and the FlashInfer tile patch, and installs this checkout with the engine from the release wheel (`MERLIN_WHEEL`) or built for sm_80, sm_86 and sm_89. Checks versions and hashes. `--verify` checks an existing install; `--check` adds a tile check from a server log. |
+| [`requirements-0.35.lock`](requirements-0.35.lock) | Exact pins with SHA-256 hashes (torch 2.14.0, triton 3.8.0, FlashInfer 0.7.6.post1, Transformers 5.20.2 and others) for CPython 3.13 / Linux x86_64. Excludes vllm itself and flashinfer-jit-cache. |
 | [`build-wheel.sh`](build-wheel.sh), [`wheel.py`](wheel.py), `merlin-wheel.sha256` | Builds the engine wheel for sm_80, sm_86 and sm_89 from a clean checkout. `merlin-wheel.sha256` names the one wheel a checkout accepts; `install-env.sh` refuses any other. |
-| [`apply-flashinfer-patch.sh`](apply-flashinfer-patch.sh), [`check-tile-proof.sh`](check-tile-proof.sh), [`patches/flashinfer-0.7.2.post1/`](patches/flashinfer-0.7.2.post1/README.md) | The FlashInfer 0.7.2.post1 small-query FP8 verify tile. Off after install; launchers select it with `FLASHINFER_SM8X_FP8_SMALLQ=cta32`. The checker confirms every TP rank selected it. |
-| [`apply-flashinfer-workload-patch.py`](apply-flashinfer-workload-patch.py) | Opt-in, 27B only, default off: with `MERLIN_FLASHINFER_WORKLOAD_TILE=1`, `install-env.sh` applies FlashInfer patch 0002 (workload-aware tile) after 0001; see the [patch notes](patches/flashinfer-0.7.2.post1/README.md) |
+| [`apply-flashinfer-patch.sh`](apply-flashinfer-patch.sh), [`check-tile-proof.sh`](check-tile-proof.sh), [`patches/flashinfer-0.7.6.post1/`](patches/flashinfer-0.7.6.post1/README.md) | The FlashInfer 0.7.6.post1 small-query FP8 verify tile. Off after install; launchers select it with `FLASHINFER_SM8X_FP8_SMALLQ=cta32`. The checker confirms every TP rank selected it. |
+| [`apply-flashinfer-workload-patch.py`](apply-flashinfer-workload-patch.py) | Opt-in, 27B only, default off: with `MERLIN_FLASHINFER_WORKLOAD_TILE=1`, `install-env.sh` applies FlashInfer patch 0002 (workload-aware tile) after 0001; see the [patch notes](patches/flashinfer-0.7.6.post1/README.md) |
 
 Use Linux x86_64, uv and Git (a clean checkout; a shallow clone is fine for installing and for building
 the wheel, which is named after the checkout's commit).
@@ -31,14 +31,14 @@ apply to sm_80, sm_86 and sm_89; native SASS coverage remains kernel-specific.
 The lock pins the CUDA CRT, nvcc, nvJitLink and NVVM wheels to **13.0.88** (CCCL 13.0.85),
 matching torch's CUDA 13.0 build.
 Other CUDA 13.x drivers (R580 or later) are expected to work through CUDA minor-version compatibility.
-See the [installation requirements](install-0.33.md).
+See the [installation requirements](install-0.35.md).
 
-The lock is complete: 223 exact pins with SHA-256 hashes, resolved with uv, and
+The lock is complete: 224 exact pins with SHA-256 hashes, resolved with uv, and
 a dry-run `--require-hashes` install resolves. From the repository root:
 
 ```bash
-curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.2.5/vllm-0.33.0+merlin3.0.2.5.ed77c70e36-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.33.0+merlin3.0.2.5.ed77c70e36-cp313-cp313-linux_x86_64.whl"   bash release/install-env.sh "$PWD/venv"
+curl -LO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.0/vllm-0.35.0+merlin3.0.3.0.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.0.89ebf9e7a9-cp313-cp313-linux_x86_64.whl"   bash release/install-env.sh "$PWD/venv"
 bash release/install-env.sh --verify "$PWD/venv"
 ```
 
@@ -69,7 +69,7 @@ every start: stale native code may fail or serve incorrectly. Build-product
 checksum checks remain enabled. Unset the variable after repairing provenance
 or rebuilding in a usable Git checkout.
 
-The container image is not yet qualified. See [install-0.33.md](install-0.33.md) for the full procedure.
+The container image is not yet qualified. See [install-0.35.md](install-0.35.md) for the full procedure.
 
 Checkpoint checksum lists live at `models/<model>/checkpoint.sha256`. Run
 `sha256sum -c /path/to/checkout/models/<model>/checkpoint.sha256` inside the

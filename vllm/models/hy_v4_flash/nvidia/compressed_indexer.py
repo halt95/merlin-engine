@@ -1,26 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 # Modified by the Merlin project; see NOTICE.
-"""Flash coarse-only gated IndexPool with bounded paged FP8 scoring, on sm_86.
+"""Flash coarse-only gated IndexPool with bounded paged FP8 scoring.
 
-Adapted from #68296 ``hy_v4_flash/nvidia/compressed_indexer.py:1-210``. The
-module, its parameter names and dtypes (``key_value_projection``,
-``key_gate_projection``, ``key_norm`` and ``intra_group_ape`` in FP32, :68-74)
-and the step order are upstream's. Substitutions:
-
-- DeepGEMM paged MQA scoring -> the Hy4 ``paged_mqa_logits`` (sm_80+, software
-  E4M3 decode); no head padding to 32/64, no MX-scale conversion;
-- native-FP8 ``fwht_quantize`` -> the Hy4 byte-returning one (same rounding);
-- upstream ``write_pool`` -> the Hy4 ``write_index_pool`` on physical group slots.
-
-Under DCP (``decode_context_parallel_size > 1``) the pool is sharded: only the
-owner rank writes a group, each rank scores its local groups and the global
-top-k comes from ``vllm.merlin.hy4_kvshard.sharded_select_groups``. Output
-indices are global per-request token positions on every rank.
+Merlin sm_86 path (below compute capability 9
+or on the CPU gate): ``select`` keeps upstream's module, parameter names and
+step order with three substitutions: DeepGEMM paged MQA scoring -> the Hy4
+``paged_mqa_logits`` (sm_80+, software E4M3 decode; no head padding, no MX
+scales), and ``write_pool`` -> the Hy4 ``write_index_pool`` on physical group
+slots. Under DCP (hy4-dcp) the pool is sharded: only the owner rank writes a
+group, each rank scores its local groups and the global top-k comes from
+``vllm.merlin.hy4_kvshard.sharded_select_groups``; output indices are global
+per-request token positions on every rank. Upstream's DeepGEMM forward stays
+for Hopper/Blackwell.
 """
 
+import os
+
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from vllm import envs
@@ -35,16 +33,29 @@ from vllm.merlin.hy4_group_select import (
     scoring_chunk_rows,
     select_fused_requested,
 )
+
 from vllm.merlin.hy4_kvshard import (
+    _SELECT_FUSED,  # (GitHub PR #40)
     Hy4ShardLayout,
     local_group_slots,
     shard_pool_writes,
     sharded_select_groups,
 )
+from vllm.merlin.envs import read_registered as envs_merlin_read
 from vllm.merlin.kv_host_tier import is_active as host_tier_active
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.platforms import current_platform
+from vllm.utils.deep_gemm import (
+    fp8_fp4_paged_mqa_logits,
+    get_paged_mqa_logits_metadata,
+    has_deep_gemm,
+    mqa_logits_mx_inputs,
+    mqa_logits_use_mx_scales,
+)
+from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import num_compute_units
 
-from .indexpool_cache import IndexPoolCache, IndexPoolMetadata
+from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolCache, IndexPoolMetadata
 from .indexpool_ops import (
     INDEX_DIM,
     expand_groups,
@@ -54,6 +65,7 @@ from .indexpool_ops import (
     rotate_indexer,
     select_groups,
     write_index_pool,
+    write_pool,
 )
 from .indexpool_prepare import prepare_groups, write_tails
 from .swa import invalidate_topk_buffer
@@ -64,8 +76,6 @@ from .swa import invalidate_topk_buffer
 # tiles past each row's bound (same scores), stable expansion and RoPE.
 # Unset/blank/0 = stock. FAST2 independently enables experimental pooling.
 def indexer_fast_requested(environ=None, *, name="MERLIN_HY4_INDEXER_FAST") -> bool:
-    import os
-
     raw = ((os.environ if environ is None else environ).get(name, "") or "").strip()
     if raw in ("", "0"):
         return False
@@ -75,6 +85,8 @@ def indexer_fast_requested(environ=None, *, name="MERLIN_HY4_INDEXER_FAST") -> b
 
 
 _INDEXER_FAST = indexer_fast_requested()
+# (GitHub PR #40) - MERLIN_HY4_OCC_KERNELS, read once.
+_HY4_OCC_KERNELS = bool(envs_merlin_read("MERLIN_HY4_OCC_KERNELS"))
 # FAST2: the pooling reduction order needs
 # separate bitwise qualification; default off.
 _INDEXER_FAST2 = indexer_fast_requested(name="MERLIN_HY4_INDEXER_FAST2")
@@ -89,8 +101,9 @@ def _quantize(vectors):
     return fwht_quantize(vectors)
 
 
-def shard_layout_for(vllm_config, ratio: int) -> Hy4ShardLayout:
-    """This rank's IndexPool placement over its DCP group (DCP 1: unsharded)."""
+def shard_layout_for(vllm_config, ratio: int):
+    """this rank's IndexPool placement over its DCP group
+    (DCP 1: unsharded)."""
     parallel = vllm_config.parallel_config
     size = getattr(parallel, "decode_context_parallel_size", 1) or 1
     if size == 1:
@@ -113,11 +126,17 @@ class FlashCompressedIndexer(nn.Module):
         topk_indices_buffer,
         prefix,
         *,
-        layout: Hy4ShardLayout | None = None,
+        layout=None,
         all_gather=None,
         rope_parameters=None,
     ):
         super().__init__()
+        from .attention import merlin_ampere_path
+
+        # Below sm_90 the Hy4 kernels score.
+        self.merlin_ampere = merlin_ampere_path()
+        if not self.merlin_ampere and not has_deep_gemm():
+            raise RuntimeError("Flash IndexPool requires DeepGEMM paged MQA")
         # Frozen before graph capture.
         from vllm.merlin.envs import read_registered
 
@@ -134,8 +153,8 @@ class FlashCompressedIndexer(nn.Module):
                 f"is {topk_indices_buffer.shape[1]} wide"
             )
         self.rope_dim = config.qk_rope_head_dim
-        # Upstream deep-copies the config to set the layer's rope (attention.py
-        # :38-39); the factory passes config.rope_for_layer(layer_idx) instead.
+        # The Merlin factory passes config.rope_for_layer(layer_idx); upstream's
+        # attention passes a config copy with the layer's rope set.
         self.rope_parameters = (
             config.rope_parameters if rope_parameters is None else rope_parameters
         )
@@ -178,9 +197,9 @@ class FlashCompressedIndexer(nn.Module):
             int(getattr(vllm_config, "num_speculative_tokens", 0) or 0), 0
         )
         for name, input_size, output_size in (
-            ("query_projection", config.q_lora_rank, self.num_heads * INDEX_DIM),
+            ("query_projection", config.q_lora_rank, self.num_heads * 128),
             ("head_weight_projection", config.hidden_size, self.num_heads),
-            ("token_key_projection", config.hidden_size, INDEX_DIM),
+            ("token_key_projection", config.hidden_size, 128),
         ):
             setattr(
                 self,
@@ -193,16 +212,12 @@ class FlashCompressedIndexer(nn.Module):
                     prefix=f"{prefix}.{name}",
                 ),
             )
-        self.token_key_norm = nn.RMSNorm(INDEX_DIM, eps=self.eps)
-        self.key_value_projection = nn.Linear(
-            INDEX_DIM, INDEX_DIM, bias=False, dtype=torch.float32
-        )
-        self.key_gate_projection = nn.Linear(
-            INDEX_DIM, INDEX_DIM, bias=False, dtype=torch.float32
-        )
-        self.key_norm = nn.RMSNorm(INDEX_DIM, eps=self.eps, dtype=torch.float32)
+        self.token_key_norm = nn.RMSNorm(128, eps=self.eps)
+        self.key_value_projection = nn.Linear(128, 128, bias=False, dtype=torch.float32)
+        self.key_gate_projection = nn.Linear(128, 128, bias=False, dtype=torch.float32)
+        self.key_norm = nn.RMSNorm(128, eps=self.eps, dtype=torch.float32)
         self.intra_group_ape = nn.Parameter(
-            torch.empty(self.ratio, INDEX_DIM, dtype=torch.float32)
+            torch.empty(self.ratio, 128, dtype=torch.float32)
         )
         self.k_cache = IndexPoolCache(
             f"{prefix}.k_cache", vllm_config.cache_config, self.ratio
@@ -213,53 +228,60 @@ class FlashCompressedIndexer(nn.Module):
             self.ratio,
             tail=True,
         )
-        self.layout = (
-            layout if layout is not None else shard_layout_for(vllm_config, self.ratio)
-        )
-        if self.layout.ratio != self.ratio:
-            raise ValueError("IndexPool shard layout has a different ratio")
-        # None: the runtime DCP all-gather (tests inject a fake one).
-        self.all_gather = all_gather
-        # MERLIN_HY4_DCP_IPC_INDEXER=1: the candidate
-        # gather on peer buffers (vllm/merlin/hy4_dcp_ipc.py), built here, before
-        # the KV profile and graph capture; off = stock.
-        self._hy4_ipc_gather = None
-        self._hy4_ipc_max_tokens = 0
-        from vllm.merlin.hy4_dcp_ipc import install_indexer
+        if self.merlin_ampere:
 
-        install_indexer(self, vllm_config, topk_indices_buffer.device)
-        # Pre-reserve write-once radix workspace
-        # before KV profiling and CUDA graph capture (zero A2 imports when off).
-        if (
-            topk_indices_buffer.is_cuda
-            and self.layout.sharded
-            and bool(read_registered("MERLIN_HY4_INDEXER_RADIX_SELECT"))
-        ):
-            from vllm.merlin.hy4_indexer_a2 import (
-                maybe_reserve_indexer_radix_workspace,
+            self.layout = (
+                layout
+                if layout is not None
+                else shard_layout_for(vllm_config, self.ratio)
             )
+            if self.layout.ratio != self.ratio:
+                raise ValueError("IndexPool shard layout has a different ratio")
+            # None: the runtime DCP all-gather (tests inject a fake one).
+            self.all_gather = all_gather
+            # MERLIN_HY4_DCP_IPC_INDEXER=1: the candidate
+            # gather on peer buffers (vllm/merlin/hy4_dcp_ipc.py), built here, before
+            # the KV profile and graph capture; off = stock.
+            self._hy4_ipc_gather = None
+            self._hy4_ipc_max_tokens = 0
+            from vllm.merlin.hy4_dcp_ipc import install_indexer
 
-            maybe_reserve_indexer_radix_workspace(
-                topk_indices_buffer, self.layout, self.group_budget, vllm_config
-            )
-        # Reserve and bound scoring on tier boots only.
-        self._tier_active = topk_indices_buffer.is_cuda and host_tier_active(vllm_config)
-        self.candidate_rows = None
-        if (
-            self._tier_active
-            and self.layout.sharded
-            and select_fused_requested()
-        ):
-            self.candidate_rows = candidate_rows_for(
-                vllm_config.scheduler_config.max_num_seqs,
-                vllm_config.num_speculative_tokens,
-                vllm_config.compilation_config.cudagraph_capture_sizes,
-            )
-            reserve_candidate_workspace(
-                topk_indices_buffer.device,
-                self.candidate_rows,
-                self.layout.local_scoring_width(self.max_model_len),
-            )
+            install_indexer(self, vllm_config, topk_indices_buffer.device)
+            # Pre-reserve write-once radix workspace
+            # before KV profiling and CUDA graph capture (zero A2 imports when off).
+            if (
+                topk_indices_buffer.is_cuda
+                and self.layout.sharded
+                and bool(read_registered("MERLIN_HY4_INDEXER_RADIX_SELECT"))
+            ):
+                from vllm.merlin.hy4_indexer_a2 import (
+                    maybe_reserve_indexer_radix_workspace,
+                )
+
+                maybe_reserve_indexer_radix_workspace(
+                    topk_indices_buffer, self.layout, self.group_budget, vllm_config
+                )
+            # Reserve and bound scoring on tier boots only.
+            self._tier_active = topk_indices_buffer.is_cuda and host_tier_active(vllm_config)
+            self.candidate_rows = None
+            if (
+                self._tier_active
+                and self.layout.sharded
+                and select_fused_requested()
+            ):
+                self.candidate_rows = candidate_rows_for(
+                    vllm_config.scheduler_config.max_num_seqs,
+                    vllm_config.num_speculative_tokens,
+                    vllm_config.compilation_config.cudagraph_capture_sizes,
+                )
+                reserve_candidate_workspace(
+                    topk_indices_buffer.device,
+                    self.candidate_rows,
+                    self.layout.local_scoring_width(self.max_model_len),
+                )
+            return
+        self.num_sms = num_compute_units()
+        self.varlen = current_platform.is_device_capability_family(100)
 
     def _ready_indexer_inverse(self, device: torch.device) -> torch.Tensor | None:
         inv = self._indexer_inverse
@@ -288,8 +310,119 @@ class FlashCompressedIndexer(nn.Module):
             tm, IndexPoolMetadata
         ):
             raise TypeError("IndexPool cache metadata has an incompatible type")
-        full_graph = context.cudagraph_runtime_mode == CUDAGraphMode.FULL
-        return self.select(hidden_states, q_c, positions, km, tm, output, full_graph)
+        if self.merlin_ampere:
+            full_graph = context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+            return self.select(hidden_states, q_c, positions, km, tm, output, full_graph)
+        tokens = km.num_actual_tokens
+        if tokens == 0 or km.seq_lens.numel() == 0:
+            return output
+        keys = self.token_key_norm(
+            self.token_key_projection(hidden_states)[0]
+        ).bfloat16()
+        cache, tail = self.k_cache.kv_cache, self.tail_cache.kv_cache
+        (
+            raw,
+            group_positions,
+            group_owner,
+            groups,
+            group_live,
+            owner,
+            logical,
+            upper,
+            live,
+        ) = prepare_groups(
+            keys,
+            positions,
+            tail,
+            tm.block_table,
+            km.query_start_loc,
+            km.seq_lens,
+            tokens,
+            self.ratio,
+        )
+        if raw.shape[0]:
+            values = self.key_value_projection(raw.float())
+            gates = self.key_gate_projection(raw.float())
+            pooled = gated_pool(
+                values, gates, self.intra_group_ape, self.key_norm.weight, self.eps
+            ).bfloat16()
+            quant, scales = fwht_quantize(
+                rotate_indexer(
+                    pooled, group_positions, self.rope_dim, self.rope_parameters
+                )
+            )
+            if mqa_logits_use_mx_scales():
+                scales = (scales.view(torch.int32) >> 23) * 0x01010101
+            write_pool(
+                cache, km.block_table, group_owner, groups, group_live, quant, scales
+            )
+        write_tails(
+            keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens
+        )
+        query = self.query_projection(q_c)[0][:tokens].reshape(
+            tokens, self.num_heads, 128
+        )
+        query = rotate_indexer(
+            query, positions[..., :tokens], self.rope_dim, self.rope_parameters
+        )
+        quant_q, scales_q = fwht_quantize(query.reshape(-1, 128).bfloat16())
+        heads = 32 if self.num_heads <= 32 else 64
+        quant_q = F.pad(
+            quant_q.view(torch.uint8).reshape(tokens, self.num_heads, 128),
+            (0, 0, 0, heads - self.num_heads),
+        ).view(torch.float8_e4m3fn)
+        weights = self.head_weight_projection(hidden_states)[0][:tokens].float()
+        weights = weights * (self.num_heads**-0.5 * 128**-0.5)
+        weights = F.pad(
+            weights * scales_q.reshape(tokens, self.num_heads),
+            (0, heads - self.num_heads),
+        )
+        quant_q = quant_q[:, None]
+        mx_scales, weights = mqa_logits_mx_inputs(quant_q, None, weights, torch.float32)
+        max_seq_len = (
+            self.max_model_len
+            if context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+            else km.max_seq_len
+        )
+        width = max(
+            POOL_PAGE_SIZE,
+            cdiv(max_seq_len, self.ratio * POOL_PAGE_SIZE) * POOL_PAGE_SIZE,
+        )
+        if self.logits_budget < width:
+            raise ValueError("IndexPool logits budget cannot hold a single scoring row")
+        chunk = max(1, self.logits_budget // width)
+        for begin in range(0, tokens, chunk):
+            end = min(tokens, begin + chunk)
+            bounds = upper[begin:end]
+            lengths = bounds.clamp_min(1).int()[:, None].contiguous()
+            indices = owner[begin:end].int().contiguous() if self.varlen else None
+            schedule = get_paged_mqa_logits_metadata(
+                lengths, POOL_PAGE_SIZE, self.num_sms, indices=indices
+            )
+            table = km.block_table[owner[begin:end]]
+            logits = fp8_fp4_paged_mqa_logits(
+                (
+                    quant_q[begin:end],
+                    mx_scales[begin:end] if mx_scales is not None else None,
+                ),
+                cache.unsqueeze(2),
+                weights[begin:end],
+                lengths,
+                table,
+                schedule,
+                max_model_len=width,
+                indices=indices,
+            )
+            recalled = select_groups(logits, bounds, self.group_budget)
+            output[begin:end].copy_(
+                expand_groups(
+                    recalled,
+                    logical[begin:end],
+                    self.ratio,
+                    active=live[begin:end],
+                )
+            )
+        return output
 
     def select(self, hidden_states, q_c, positions, km, tm, output, full_graph=False):
         """One IndexPool step on bound caches; unwritten rows are filled with -1."""
@@ -403,6 +536,15 @@ class FlashCompressedIndexer(nn.Module):
                 and tokens
                 > km.seq_lens.numel() * getattr(self, "_decode_tokens_per_req", 4)
             )
+            # (GitHub PR #40) - the sharded fused
+            # select reads [0, max_col) only, so the scorer may skip OOB tiles.
+            skip_oob = (
+                _HY4_OCC_KERNELS
+                and _INDEXER_FAST
+                and not _chain_fuse.INDEXER
+                and self.layout.sharded
+                and _SELECT_FUSED
+            )
             logits = paged_mqa_logits(
                 quant_q[begin:end],
                 cache,
@@ -414,6 +556,7 @@ class FlashCompressedIndexer(nn.Module):
                 early_exit=_INDEXER_FAST,
                 out=scratch,
                 tiled=use_tiled,
+                skip_oob=skip_oob,
             )
             if _chain_fuse.INDEXER and self.layout.sharded:
                 _chain_fuse.select_expand(

@@ -1,9 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Modified by the Merlin project; see NOTICE.
-"""Adapted from #68296 nvidia/model.py:1-472 for Merlin's 0.33 interfaces."""
+"""HYV4 Flash backbone using the public HYV4 checkpoint contract.
+
+Upstream #68296 / #69026 ``hy_v4_flash/nvidia/model.py`` with the Merlin
+deltas tagged inline: pipeline parallelism with stage-local Engram (hy4-pp),
+decode context parallelism checks (hy4-dcp, hy4-checkpoint-and-dcp), the
+torch Engram hash on global positions with live-batch lookback rows
+(hy4-engram-lookback), the W4A16 / FP8 pack loader and its checkpoint-name
+rules in ``vllm.models.hy_v4_flash.weights`` (hy4-w4a16-loader), and the
+opt-in fused iHC boundaries (hy4-fuse-ihc).
+"""
 
 from collections.abc import Iterable
+from contextlib import contextmanager
+from typing import Any
 
 import regex as re
 import torch
@@ -12,6 +23,7 @@ from torch import nn
 import vllm.envs as envs
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -34,6 +46,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    copy_pp_buffers,
     is_pp_missing_parameter,
 )
 from vllm.models.hy_v4.checkpoint import (
@@ -46,6 +59,7 @@ from vllm.models.hy_v4.nvidia.model import (
     HYV4ForCausalLM,
     HYV4Model,
 )
+from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 from vllm.models.hy_v4_flash.hashing import (
     FlashNgramHashState,
     batch_lookback_rows,
@@ -63,22 +77,31 @@ from vllm.models.hy_v4_flash.weights import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from .attention import HYV4FlashAttention
+from .attention import merlin_ampere_path
 from .engram import FlashEngram, dummy_table_dtype
 from .moe import HYV4FlashFeedForward, HYV4FlashMoE
 from .swa import topk_writer_scope
 
 
-def validate_runtime(vllm_config):
+def validate_platform() -> None:
+    """Upstream's platform gate (the VL model calls it, #69013/#69193); the full
+    Merlin checks run in ``validate_runtime`` from the text model's init."""
+    if not current_platform.is_cuda():
+        raise NotImplementedError("HYV4 Flash requires NVIDIA CUDA")
+
+
+def validate_runtime(vllm_config: VllmConfig) -> None:
     config = vllm_config.model_config.hf_text_config
     config.validate_flash_config()
     config.verify_parallel_config(vllm_config.parallel_config)
     # The quantization validator resolves a pack's
-    # groups against the checkpoint's module names (safetensors headers).
+    # groups (W4A16 experts, FP8 attention, dfly_* draft groups) against the
+    # checkpoint's module names (safetensors headers).
     validate_hy4_checkpoint_quantization(
         getattr(config, "quantization_config", None), vllm_config.model_config
     )
     parallel = vllm_config.parallel_config
+    # The TP-sharded latent / IndexPool cache layout.
     validate_hy4_dcp(
         tp_size=parallel.tensor_parallel_size,
         dcp_size=parallel.decode_context_parallel_size,
@@ -90,54 +113,102 @@ def validate_runtime(vllm_config):
         swa_num_heads=config.swa_num_attention_heads,
     )
     if not current_platform.is_cuda():
-        raise NotImplementedError("HYV4 Flash serving requires NVIDIA CUDA")
+        raise NotImplementedError("HYV4 Flash requires NVIDIA CUDA")
     if vllm_config.model_config.dtype != torch.bfloat16:
         raise ValueError("HYV4 Flash requires bfloat16 compute")
-    # LoRA and KV transfer stay refused; the host-RAM KV
-    # tier's own connector also supports the DFly2 target-KV aliases.
-    from vllm.merlin.kv_host_tier import validate_hy4_kv_transfer
+    if vllm_config.lora_config is not None:
+        raise ValueError("HYV4 Flash does not support LoRA")
+    kv_transfer = vllm_config.kv_transfer_config
+    if merlin_ampere_path():
+        # hy4-kvtier - HiSparse (#69026) drives
+        # the FlashMLA backends; the Hy4 Triton backends have no HiSparse path.
+        # The sm_86 path accepts only the host-RAM KV tier's own connector
+        # (which also covers the DFly2 target-KV aliases).
+        from vllm.merlin.kv_host_tier import validate_hy4_kv_transfer
 
-    validate_hy4_kv_transfer(vllm_config)
-    speculative = vllm_config.speculative_config
-    # DFly2 is the one speculative method wired for Flash.
-    if speculative is not None and speculative.method != "dfly":
-        raise NotImplementedError(
-            "HYV4 Flash supports speculative method 'dfly' only, "
-            f"got {speculative.method!r}"
-        )
-    if speculative is not None:
+        validate_hy4_kv_transfer(vllm_config)
+    elif kv_transfer is not None and kv_transfer.kv_connector != "HiSparseConnector":
+        raise ValueError("HYV4 Flash supports only the HiSparseConnector KV connector")
+    spec = vllm_config.speculative_config
+    if spec is not None and spec.method != "dfly":
+        raise ValueError("HYV4 Flash supports only DFly speculative decoding")
+    if spec is not None:
         # The DFly2 source layers must be on the last stage.
         check_dfly_stage(vllm_config)
-    if vllm_config.model_config.quantization not in (None, "fp8", "compressed-tensors"):
-        raise ValueError("Flash supports BF16, FP8, or the compressed-tensors pack")
+    if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16", "fp8_ds_mla"):
+        raise ValueError("HYV4 Flash requires BF16 or fp8_ds_mla KV storage")
     if config.index_topk % 128 or config.index_topk < config.sliding_window:
         raise ValueError("index_topk must be 128-aligned and cover sliding_window")
+    if config.engram_layer_ids and not config.enable_ihc:
+        raise ValueError("Flash Engram requires the iHC residual stream")
     if config.engram_layer_ids:
+        # Private TP-local pinned host tables
+        # (upstream checks these in FlashEngram).
         storage = vllm_config.engram_config
         if not storage.cpu_offload:
             raise ValueError(
                 "Flash Engram requires --engram-config "
                 '\'{"cpu_offload":true,"dp_shared_memory":false}\''
             )
-        if storage.embedding_across_dp or storage.dp_shared_memory or storage.use_thp:
-            raise ValueError("Flash currently uses private TP-local pinned host tables")
+        if (
+            storage.disk_offload
+            or storage.embedding_across_dp
+            or storage.dp_shared_memory
+            or storage.use_thp
+        ):
+            raise ValueError(
+                "Flash Engram uses private TP-local pinned host tables; DP "
+                "sharing, cross-DP sharding, THP and disk offload are unsupported"
+            )
+    quantization = vllm_config.model_config.quantization
+    if quantization == "compressed-tensors":
+        # Validated above against the checkpoint's module names (
+        # hy4-integ): FP8 block / MXFP4 as upstream, plus the W4A16 pack.
+        pass
+    elif quantization == "fp8":
+        fp8_quant = vllm_config.quant_config
+        if list(getattr(fp8_quant, "weight_block_size", None) or []) != [128, 128]:
+            raise ValueError("HYV4 Flash requires FP8 128x128 weight blocks")
+    elif quantization == "online":
+        from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kFp8Static128BlockSym,
+        )
+
+        quant = vllm_config.model_config.quantization_config
+        if isinstance(quant, dict):
+            quant = QuantizationConfigArgs(**quant)
+        if quant != QuantizationConfigArgs(moe=QuantSpec(weight=kFp8Static128BlockSym)):
+            raise ValueError(
+                "Flash online quantization requires MoE-only fp8_per_block"
+            )
+    elif quantization is not None:
+        raise ValueError(
+            "HYV4 Flash supports blockwise FP8, the compressed-tensors MXFP4 / "
+            "W4A16 packs or online MoE FP8"
+        )
 
 
 class HYV4FlashDecoderLayer(HYV4DecoderLayer):
     def __init__(
         self,
-        config,
-        vllm_config,
+        config: HYV4FlashConfig,
+        vllm_config: VllmConfig,
         cache_config=None,
         quant_config=None,
-        prefix="",
-        topk_indices_buffer=None,
-    ):
+        prefix: str = "",
+        topk_indices_buffer: torch.Tensor | None = None,
+        ihc_sequence_parallel: bool = False,
+    ) -> None:
+        from .attention import HYV4FlashAttention
+
         nn.Module.__init__(self)
         self.config = config
         self.hidden_size = config.hidden_size
         self.layer_idx = int(prefix.rsplit(".", 1)[1])
         self.enable_ihc = config.enable_ihc
+        assert not ihc_sequence_parallel
+        self.defer_reduction = False
         self.self_attn = HYV4FlashAttention(
             vllm_config,
             config,
@@ -147,10 +218,9 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        dense = config.mlp_layer_types[self.layer_idx] == "dense"
-        self.mlp = (HYV4FlashFeedForward if dense else HYV4FlashMoE)(
-            config, quant_config, f"{prefix}.mlp"
-        )
+        dense = (config.mlp_layer_types or ())[self.layer_idx] == "dense"
+        mlp_cls = HYV4FlashFeedForward if dense else HYV4FlashMoE
+        self.mlp = mlp_cls(config, quant_config, f"{prefix}.mlp")
         self.block_type = "feedforward" if dense else "moe"
         self.hc_attn_layer = HYV4HCLayer(
             config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer"
@@ -158,11 +228,14 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         self.hc_mlp_layer = HYV4HCLayer(
             config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer"
         )
+        # Upstream #68770/#69780: the native SM90+ iHC boundary op (None when the
+        # op is not built, as on sm_86; HYV4Model.uses_fused_ihc reads it).
+        self.init_ihc_boundaries()
 
     # MERLIN_HY4_FUSE_IHC=1: the fused iHC boundaries
     # (vllm/merlin/hy4_ihc_fuse.py, bit-identical); anything they do not cover
     # takes the stock forward.
-    def forward(self, positions, hidden_states, residual):
+    def forward(self, positions, hidden_states, residual, *args, **kwargs):
         from vllm.merlin import hy4_ihc_fuse
 
         if _chain_fuse.IHC and hidden_states.is_cuda:
@@ -174,20 +247,21 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
             x3 = self.hc_attn_layer.prepare_input(hidden_states)
             if hy4_ihc_fuse.layer_supported(self, x3):
                 return hy4_ihc_fuse.forward_layer(self, positions, x3)
-        return super().forward(positions, hidden_states, residual)
+        return super().forward(positions, hidden_states, residual, *args, **kwargs)
 
 
 class HYV4FlashModel(HYV4Model):
     decoder_layer_cls = HYV4FlashDecoderLayer
+    supports_ihc_sequence_parallel = False
 
-    def __init__(self, *, vllm_config, prefix=""):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self.loaded_parts = {}
+        self.loaded_parts: dict[str, set[Any]] = {}
         self.engram_hash = None
         # Stage-local Engram: (one-based layer ID,
         # checkpoint-global hash row) for this stage's Engram layers only. A
         # stage with none builds no hash state and hashes nothing.
-        self.engram_rows = ()
+        self.engram_rows: tuple[tuple[int, int], ...] = ()
         if self.config.engram_layer_ids:
             self.engram_rows = local_engram_hash_rows(
                 self.config.engram_layer_ids,
@@ -214,7 +288,7 @@ class HYV4FlashModel(HYV4Model):
                 self.config, dummy=dummy, rows=[row for _, row in self.engram_rows]
             )
             # Dummy tables take the config's table
-            # dtype, as in #68296 engram.py:367-371 (FP8 when engram_fp8_embedding).
+            # dtype, as upstream's FlashEngram (FP8 when engram_fp8_embedding).
             for layer_id, _ in self.engram_rows:
                 layer = self.layers[layer_id - 1]
                 table = None
@@ -235,7 +309,7 @@ class HYV4FlashModel(HYV4Model):
                     layer_id,
                     tp_size=get_tensor_model_parallel_world_size(),
                     rank=get_tensor_model_parallel_rank(),
-                    cpu_offload=True,
+                    cpu_offload=True,  # validate_runtime requires it
                     dummy_dtype=dummy_table_dtype(self.config) if dummy else None,
                     disk_table=table,
                     max_tokens=max_tokens,
@@ -258,25 +332,16 @@ class HYV4FlashModel(HYV4Model):
                         len(self.engram_rows),
                         hy4_engram_early.staged_token_cap(vllm_config),
                     )
-        # #68296 hy_v4/nvidia/model.py:268-271
-        speculative = vllm_config.speculative_config
-        self.dfly_enabled = speculative is not None and speculative.method == "dfly"
         # Alias byte-identical inv_freq
         # buffers across layers so per-invocation reuse keys on buffer identity.
         share_hy4_rope_inv_freq(self)
 
-    def embed_input_ids(self, input_ids):
-        # #68296 hy_v4/nvidia/model.py:389-392. A draft
-        # the speculator marks -1 (inactive request) reaches the verify batch;
-        # the sampler still sees -1 and rejects it, the embedding reads row 0.
-        # The clamp also covers the host table (F.embedding on a UVA view has no
-        # bounds check at TP 1; at TP > 1 the vocab mask already zeroes it).
-        if self.dfly_enabled:
-            input_ids = input_ids.clamp_min(0)
-        return super().embed_input_ids(input_ids)
-
     @eager_break_during_capture
     def _prepare_hashes(self, input_ids, positions, lookback, layer_name, output):
+        # Replaces upstream's
+        # prepare_hashes_with_output: global 1-D positions, not the
+        # metadata's seq_lens (under DCP the first local layer's metadata may
+        # carry rank-local lengths), and the live batch's lookback rows.
         metadata = get_forward_context().attn_metadata
         metadata = metadata.get(layer_name) if isinstance(metadata, dict) else None
         if metadata is None or metadata.num_actual_tokens == 0:
@@ -284,15 +349,13 @@ class HYV4FlashModel(HYV4Model):
             return
         if lookback is None:
             raise ValueError("Flash Engram requires V2 lookback_token_ids")
-        # Global 1-D positions, not metadata.seq_lens: under DCP the first
-        # local layer's metadata may carry rank-local lengths.
         output.copy_(
             self.engram_hash(
                 input_ids,
-                # The model state hands the whole
-                # persistent (max_num_reqs, depth) buffer, and a breakable graph's
-                # replay calls this with the capture-time arguments but the live
-                # metadata: take the rows of the live batch here, from that buffer.
+                # The model state hands the whole persistent (max_num_reqs,
+                # depth) buffer, and a breakable graph's replay calls this with
+                # the capture-time arguments but the live metadata: take the
+                # rows of the live batch here, from that buffer.
                 batch_lookback_rows(lookback, metadata.query_start_loc),
                 metadata.query_start_loc,
                 positions,
@@ -302,12 +365,12 @@ class HYV4FlashModel(HYV4Model):
 
     def forward(
         self,
-        input_ids,
-        positions,
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        lookback_token_ids=None,
-    ):
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        lookback_token_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
         # Scope RoPE cos/sin reuse and SWA
         # last-writer copy skipping to this model invocation.
         with rope_forward_scope(positions), topk_writer_scope():
@@ -321,18 +384,19 @@ class HYV4FlashModel(HYV4Model):
 
     def _forward_impl(
         self,
-        input_ids,
-        positions,
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        lookback_token_ids=None,
-    ):
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        lookback_token_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
         if self.engram_hash is None:
             return super().forward(
                 input_ids, positions, intermediate_tensors, inputs_embeds
             )
         if input_ids is None:
             raise ValueError("Flash Engram requires original input token IDs")
+        # Stage input and output as the base model's PP path
         if get_pp_group().is_first_rank:
             hidden = (
                 inputs_embeds
@@ -343,6 +407,7 @@ class HYV4FlashModel(HYV4Model):
             if intermediate_tensors is None:
                 raise ValueError("Missing Flash pipeline intermediate tensors")
             hidden = intermediate_tensors["hidden_states"]
+            copy_pp_buffers(intermediate_tensors, self.pp_buffers)
         # A FULL graph captured for a decode
         # batch reads the hashes, key norms and value signals the stage wrote
         # before the PP receive; every other pass runs the stock code below.
@@ -387,7 +452,8 @@ class HYV4FlashModel(HYV4Model):
                     hidden = layer.engram_layer(hidden, hashes[slot])
             hidden, _ = layer(positions, hidden, None)
         if not get_pp_group().is_last_rank:
-            return IntermediateTensors({"hidden_states": hidden.flatten(1)})
+            buffers = {k: v[: positions.shape[0]] for k, v in self.pp_buffers.items()}
+            return IntermediateTensors({"hidden_states": hidden.flatten(1), **buffers})
         return self.norm(self.hc_head(hidden))
 
 
@@ -433,15 +499,15 @@ class HYV4FlashModel(HYV4Model):
             keys, signal = engram.prepare(hashes[slot], early.keys[slot].dtype)
             early.store(slot, tokens, keys, signal)
 
-    def _record_part(self, name, part):
+    def _record_part(self, name: str, part: Any) -> None:
         parts = self.loaded_parts.setdefault(name, set())
-        if part in parts or None in parts or (part is None and parts):
+        if part in parts or (None in parts) or (part is None and parts):
             raise ValueError(f"Duplicate Flash checkpoint weight or shard: {name}")
         parts.add(part)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         parameters = dict(self.named_parameters())
-        loaded = set()
+        loaded: set[str] = set()
         for name, value in weights:
             if is_pp_missing_parameter(name, self):
                 continue
@@ -449,8 +515,9 @@ class HYV4FlashModel(HYV4Model):
             if engram is not None:
                 layer_number, leaf = engram.groups()
                 layer = self.layers[int(layer_number)]
+                # This stage's Engram layers only
                 if not hasattr(layer, "engram_layer"):
-                    raise ValueError(f"Undeclared Engram weight: {name}")
+                    raise ValueError(f"Undeclared Engram checkpoint weight: {name}")
                 if leaf == "lookup_table":
                     self._record_part(name, None)
                     self.engram_hash.load_lookup(value)
@@ -463,6 +530,9 @@ class HYV4FlashModel(HYV4Model):
                     layer.engram_layer.multi_head_embedding.load_weight(tail, value)
                     loaded.add(name)
                     continue
+            # Expert names, the pack's
+            # weight_packed / weight_scale / weight_shape / zero-point leaves
+            # and the wrapped (base_layer) routed experts.
             expert = EXPERT_WEIGHT.fullmatch(name)
             if expert is not None:
                 prefix, expert_id, projection, suffix, target = expert_target(expert)
@@ -520,27 +590,25 @@ class HYV4FlashModel(HYV4Model):
                 head, leaf = suffix.split(".", 1)
                 embedding = self.get_submodule(prefix).multi_head_embedding
                 if not head.isdigit() or not 0 <= int(head) < embedding.n_hash_cols:
-                    raise ValueError(f"Invalid Engram hash-head weight: {name}")
+                    raise ValueError(f"Invalid Engram hash head weight: {name}")
                 if not embedding.head_start <= int(head) < embedding.head_end:
                     continue
-                name = (
-                    f"{prefix}.lookup_per_head_norms."
-                    f"{int(head) - embedding.head_start}.{leaf}"
-                )
+                local_head = int(head) - embedding.head_start
+                name = f"{prefix}.lookup_per_head_norms.{local_head}.{leaf}"
             if name not in parameters:
                 raise ValueError(f"Unknown Flash checkpoint weight: {name}")
             parameter = parameters[name]
-            shard = getattr(value, "shard_id", None)
-            self._record_part(name, shard)
-            loader = getattr(parameter, "weight_loader", default_weight_loader)
-            if shard is None:
+            weight_shard = getattr(value, "shard_id", None)
+            self._record_part(name, weight_shard)
+            loader: Any = getattr(parameter, "weight_loader", default_weight_loader)
+            if weight_shard is None:
                 loader(parameter, value)
             else:
-                loader(parameter, value, shard)
+                loader(parameter, value, weight_shard)
             loaded.add(name)
         return loaded
 
-    def verify_loaded_parts(self):
+    def verify_loaded_parts(self) -> None:
         for layer_id in self.config.engram_layer_ids or ():
             layer = self.layers[layer_id - 1]
             if isinstance(layer, PPMissingLayer):
@@ -550,7 +618,8 @@ class HYV4FlashModel(HYV4Model):
                 prefix + "lookup_table",
                 prefix + "multi_head_embedding.embedding.weight",
             }
-            if layer.engram_layer.multi_head_embedding.fp8:
+            embedding = layer.engram_layer.multi_head_embedding
+            if embedding.fp8:
                 required.add(prefix + "multi_head_embedding.embedding.weight_scale_inv")
             missing = required - self.loaded_parts.keys()
             if missing:
@@ -562,15 +631,16 @@ class HYV4FlashModel(HYV4Model):
                 continue
             module_name, _, leaf = name.rpartition(".")
             module = self.get_submodule(module_name)
+            expected: set[Any]
             if leaf.startswith(("w13_weight", "w2_weight")):
-                mapping = module.expert_map_manager.expert_map
-                local = (
+                expert_map = module.expert_map_manager.expert_map
+                local_ids = (
                     range(self.config.num_experts)
-                    if mapping is None
-                    else (mapping >= 0).nonzero().flatten().tolist()
+                    if expert_map is None
+                    else (expert_map >= 0).nonzero().flatten().tolist()
                 )
                 shards = ("w1", "w3") if leaf.startswith("w13_") else ("w2",)
-                expected = {(index, shard) for index in local for shard in shards}
+                expected = {(i, s) for i in local_ids for s in shards}
             else:
                 expected = set(range(len(module.output_sizes)))
             if parts != expected:
@@ -579,17 +649,23 @@ class HYV4FlashModel(HYV4Model):
 
 class HYV4FlashForCausalLM(HYV4ForCausalLM):
     model_cls = HYV4FlashModel
-    supports_lora = False
+    supports_lora = False  # type: ignore[assignment]
     supports_pp = True
     requires_raw_input_tokens = True
     vocab_parallel_argmax_env = "MERLIN_HY4_TARGET_ARGMAX"
+    # The gate.wg rename and the FP8 pack's
+    # VL-prefixed ignore list (vllm/models/hy_v4_flash/weights.py)
     packed_modules_mapping = PACKED_MODULES_MAPPING
     hf_to_vllm_mapper = HF_TO_VLLM_MAPPER
 
-    def __init__(self, *, vllm_config, prefix=""):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         validate_runtime(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.token_lookback_depth = self.model.token_lookback_depth
+        self._weight_loading_depth = 0
+        self._seen_weights: set[str] = set()
+        self._loaded_weights: set[str] = set()
+        self._load_config = vllm_config.load_config
 
     @staticmethod
     def get_model_state_cls():
@@ -624,6 +700,41 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
             lookback_token_ids,
         )
 
+    @contextmanager
+    def weight_loading_session(self):
+        """Audit the complete stream, including interleaved VL tower weights."""
+        outermost = self._weight_loading_depth == 0
+        if outermost:
+            self.model.loaded_parts.clear()
+            self._seen_weights.clear()
+            self._loaded_weights.clear()
+        self._weight_loading_depth += 1
+        try:
+            yield
+            if outermost:
+                from vllm.model_executor.model_loader.default_loader import (
+                    DefaultModelLoader,
+                )
+
+                # Every parameter except the
+                # attention-cache defaults (scales a quant method may create
+                # with no checkpoint value), as in 3.0.2.2.
+                required = required_parameter_names(self.named_parameters())
+                missing = required - self._loaded_weights
+                if missing:
+                    raise ValueError(
+                        f"Missing Flash checkpoint weights: {sorted(missing)}"
+                    )
+                DefaultModelLoader(self._load_config).track_weights_loading(
+                    self, self._loaded_weights.copy(), quantized=True
+                )
+                self.model.verify_loaded_parts()
+        finally:
+            self._weight_loading_depth -= 1
+            if outermost:
+                self._seen_weights.clear()
+                self._loaded_weights.clear()
+
     # TP-sharded greedy argmax on the
     # target lm_head (opt-in behind MERLIN_HY4_TARGET_ARGMAX=1 when TP > 1).
     def compute_greedy_tokens(
@@ -646,23 +757,20 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
         return vocab_parallel_argmax(logits, self.config.vocab_size, nan_mode)
 
     def _target_weights(self, weights):
-        seen = set()
         for name, value in weights:
-            if name in seen:
+            if name in self._seen_weights:
                 raise ValueError(f"Duplicate Flash checkpoint weight: {name}")
-            seen.add(name)
+            self._seen_weights.add(name)
+            # Engram renames, MTP / DFly2 /
+            # vision skips and a tied LM head (vllm/models/hy_v4_flash/weights.py)
             target = target_weight_name(self.config, name)
             if target is not None:
                 yield target, value
 
-    def load_weights(self, weights):
-        self.model.loaded_parts.clear()
-        loaded = AutoWeightsLoader(self).load_weights(
-            self._target_weights(weights), mapper=self.hf_to_vllm_mapper
-        )
-        required = required_parameter_names(self.named_parameters())
-        missing = required - loaded
-        if missing:
-            raise ValueError(f"Missing Flash checkpoint weights: {sorted(missing)}")
-        self.model.verify_loaded_parts()
-        return loaded
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        with self.weight_loading_session():
+            loaded = AutoWeightsLoader(self).load_weights(
+                self._target_weights(weights), mapper=self.hf_to_vllm_mapper
+            )
+            self._loaded_weights.update(loaded)
+            return loaded

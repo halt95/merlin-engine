@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """PLE pull transport: which multi-node layouts a PLE-owning rank may use.
 
-Port of GitHub halt95/merlin-engine PR #15 by @bakiburakogun. Kept
+Port of GitHub PR #15 (halt95/merlin-engine) by @bakiburakogun. Kept
 here, not in vllm/v1/worker/gpu_worker.py, so the upstream file carries one
 marked hook line.
 """

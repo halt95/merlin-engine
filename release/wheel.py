@@ -10,7 +10,7 @@
   wheel.py flashinfer-ids PURELIB v1|v2        verified installed patch targets
 
 The wheel's local version names the commit it was built from, and the release when the
-build was given one (0.33.0+merlin3.0.2.2.<commit>; 0.33.0+merlin.<commit> without);
+build was given one (0.35.0+merlin3.0.3.0.<commit>; 0.35.0+merlin.<commit> without);
 RECORD (release/merlin-wheel.sha256) holds "<sha256>  <filename>" for the one wheel
 this checkout accepts. release/merlin-wheel.native, next to RECORD, holds one
 "<git object id>  <path>" line per NATIVE_SOURCES path, taken at that commit:
@@ -40,7 +40,7 @@ from typing import NamedTuple
 # merlin<release>.<commit>: the release is optional (dotted digits, no leading dot);
 # merlin.<commit> is the form the wheels before 3.0.2.2 carry and stays valid.
 NAME_RE = re.compile(
-    r"vllm-0\.33\.0\+merlin(?P<release>[0-9]+(?:\.[0-9]+)*)?\.(?P<commit>[0-9a-f]{10})"
+    r"vllm-0\.35\.0\+merlin(?P<release>[0-9]+(?:\.[0-9]+)*)?\.(?P<commit>[0-9a-f]{10})"
     r"-cp313-cp313-linux_x86_64\.whl"
 )
 REQUIRED = (
@@ -121,7 +121,7 @@ def parse_name(wheel: Path) -> WheelName:
     if not m:
         raise WheelError(
             f"{wheel.name} is not a Merlin engine wheel name "
-            "(vllm-0.33.0+merlin[<release>].<commit>-cp313-cp313-linux_x86_64.whl)"
+            "(vllm-0.35.0+merlin[<release>].<commit>-cp313-cp313-linux_x86_64.whl)"
         )
     return WheelName(m["commit"], m["release"])
 
@@ -135,7 +135,7 @@ def members(wheel: Path) -> list[zipfile.ZipInfo]:
 
 
 def version(commit: str, release: str | None = None) -> str:
-    return f"0.33.0+merlin{release or ''}.{commit}"
+    return f"0.35.0+merlin{release or ''}.{commit}"
 
 
 def is_native(name: str) -> bool:

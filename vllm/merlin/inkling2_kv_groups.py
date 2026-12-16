@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Inkling 2 fixed-loop cache geometry for the vLLM 0.33 backport."""
+"""Inkling 2 fixed-loop cache geometry.
+
+on vLLM 0.35 (vllm#61452: no SlidingWindowSpec) a
+layer's window and sconv tail live on its manager policy, so the helpers here
+build and read ``KVCacheLayerConfig`` (AttentionSpec + FullAttentionManager /
+SlidingWindowManager / InklingSconvTailManager) instead of window specs.
+"""
 
 from collections.abc import Mapping
-from dataclasses import replace
 from math import lcm
 import re
 
@@ -11,12 +16,27 @@ import torch
 
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
+    KVCacheLayerConfig,
+    get_block_table_width,
 )
+
+
+def _managers():
+    # Lazy: single_type_kv_cache_manager imports kv_cache_interface.
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        InklingSconvTailManager,
+        SlidingWindowManager,
+    )
+
+    return FullAttentionManager, SlidingWindowManager, InklingSconvTailManager
+
+
+def _window_managers():
+    _, swa, sconv = _managers()
+    return (swa, sconv)
 
 _MISSING = object()
 _CACHE_NAME = re.compile(
@@ -85,9 +105,10 @@ def attention_spec(
     num_kv_heads: int,
     head_dim: int,
     sliding_window: int | None,
-) -> KVCacheSpec:
-    """Equivalent of upstream's layer_config in the 0.33 spec API."""
-    kwargs = dict(
+) -> KVCacheLayerConfig:
+    """Upstream's layer_config for one Inkling attention layer (0.35 API)."""
+    full, swa, _ = _managers()
+    spec = AttentionSpec(
         block_size=vllm_config.cache_config.block_size,
         num_kv_heads=num_kv_heads,
         head_size=head_dim,
@@ -96,8 +117,8 @@ def attention_spec(
         ),
     )
     if sliding_window is not None:
-        return SlidingWindowSpec(**kwargs, sliding_window=sliding_window)
-    return FullAttentionSpec(**kwargs)
+        return swa.layer_config(spec, sliding_window=sliding_window)
+    return full.layer_config(spec)
 
 
 def layer_specs(
@@ -108,12 +129,15 @@ def layer_specs(
     block_size: int = 64,
     prefix: str = "model.layers",
     conv_block_size: int | None = None,
-) -> dict[str, KVCacheSpec]:
-    """Expected per-layer specs before planner padding or grouping.
+) -> dict[str, KVCacheLayerConfig]:
+    """Expected per-layer configs before planner padding or grouping.
 
     Conv uses replicated hidden streams, BF16, and a zero-width V plane.
     Main FP8 specs describe byte storage; encoding and scales are separate.
+    0.35: each entry is a layer config (spec + window manager policy); the
+    conv entry is a plain SlidingWindowManager window (no sconv tail).
     """
+    full, swa, _ = _managers()
     config = _text(config)
     _positive(tp, "tp")
     _positive(block_size, "block_size")
@@ -160,35 +184,46 @@ def layer_specs(
             head_size=dim,
             dtype=dtypes[kv_dtype],
         )
+        attn = AttentionSpec(**kwargs)
         specs[f"{name}.attn{suffix}"] = (
-            SlidingWindowSpec(**kwargs, sliding_window=window)
+            swa.layer_config(attn, sliding_window=window)
             if is_local
-            else FullAttentionSpec(**kwargs)
+            else full.layer_config(attn)
         )
         raw_width = 2 * dim + 2 * (hidden // heads)
         padded_width = 1 << (raw_width - 1).bit_length()
-        specs[f"{name}.conv_state{suffix}"] = SlidingWindowSpec(
+        conv = AttentionSpec(
             block_size=conv_block_size,
             num_kv_heads=heads,
             head_size=padded_width,
             head_size_v=0,
             dtype=torch.bfloat16,
-            sliding_window=kernel,
+        )
+        specs[f"{name}.conv_state{suffix}"] = swa.layer_config(
+            conv, sliding_window=kernel
         )
     return specs
+
+
+def _geometry(layer: KVCacheLayerConfig) -> tuple:
+    """A layer's physical geometry: its spec and window, not the allocation
+    policy (an sconv tail changes the manager, not the conv layout)."""
+    window = getattr(layer.manager_config.params, "sliding_window", None)
+    return (layer.spec, window)
 
 
 def validate_layer_specs(
     config,
     tp: int,
     kv_dtype: str,
-    actual: Mapping[str, KVCacheSpec],
+    actual: Mapping[str, KVCacheLayerConfig],
     *,
     block_size: int = 64,
     prefix: str = "model.layers",
     conv_block_size: int | None = None,
 ) -> None:
-    """Validate the collected registry before the planner adjusts specs."""
+    """Validate the collected registry (layer configs) before the planner
+    adjusts specs."""
     expected = layer_specs(
         config, tp, kv_dtype, block_size=block_size, prefix=prefix,
         conv_block_size=conv_block_size,
@@ -197,13 +232,12 @@ def validate_layer_specs(
         missing = sorted(set(expected) - set(actual))
         extra = sorted(set(actual) - set(expected))
         raise ValueError(f"Inkling cache registry mismatch: {missing=}, {extra=}")
-    # Allocation policy does not change the physical conv geometry.
-    geometry = {
-        name: replace(spec, sconv_tail=None)
-        if isinstance(spec, SlidingWindowSpec) else spec
-        for name, spec in actual.items()
-    }
-    wrong = [name for name, spec in expected.items() if geometry[name] != spec]
+    # Allocation policy (an sconv tail) does not change the physical geometry.
+    wrong = [
+        name
+        for name, layer in expected.items()
+        if _geometry(actual[name]) != _geometry(layer)
+    ]
     if wrong:
         raise ValueError(f"Inkling cache geometry mismatch: {wrong}")
 
@@ -216,60 +250,68 @@ def loop_cache_alignment(
     When ``allow_eagle`` is True, ordinary paged EAGLE/DSpark draft groups are
     admitted alongside the paired target attention/conv passes and their block
     sizes are folded into the returned alignment.
+
+    0.35 (vllm#66234 removed ``is_eagle_group``): a draft group is a group none
+    of whose layer names is an Inkling target cache name; a group mixing both
+    is not the loop layout. Policies are read from the group's manager.
     """
+    full, swa, sconv = _managers()
+    paged = (full, swa, sconv)
     entries = []
     eagle_block_sizes: list[int] = []
     for group in cache_config.kv_cache_groups:
         # Non-Inkling mount callers may supply only a group's KV spec.
         # No names means no positive loop-layout identification.
-        if not getattr(group, "layer_names", ()):
+        names = list(getattr(group, "layer_names", ()) or ())
+        if not names:
             return None
-        if group.host_resident or group.slots_per_block != 1:
+        if getattr(group, "host_resident", False) or getattr(
+            group, "slots_per_block", 1
+        ) != 1:
             return None
-        if group.is_eagle_group:
-            if not allow_eagle:
+        manager_cls = getattr(group, "manager_cls", None)
+        # The DSpark draft SWA groups
+        # are DFlashSlidingWindowManager (a SlidingWindowManager subclass, 0.35
+        # vllm#64109): an exact-class test left the Inkling lane unrecognized (no
+        # complete-tail alignment, no answer units, D=64 credits).
+        cacheable = (
+            isinstance(manager_cls, type)
+            and issubclass(manager_cls, paged)
+            and group.prefix_cacheable
+        )
+        matches = [_CACHE_NAME.fullmatch(name) for name in names]
+        if not any(matches):
+            if not allow_eagle or not cacheable:
                 return None
-            for name in group.layer_names:
-                spec = group.kv_cache_spec
-                if isinstance(spec, UniformTypeKVCacheSpecs):
-                    spec = spec.kv_cache_specs[name]
-                if (
-                    type(spec) not in (FullAttentionSpec, SlidingWindowSpec)
-                    or not spec.prefix_cacheable
-                ):
-                    return None
-                eagle_block_sizes.append(spec.block_size)
+            eagle_block_sizes.append(group.block_size)
             continue
-        for name in group.layer_names:
-            match = _CACHE_NAME.fullmatch(name)
-            if match is None:
-                return None
-            spec = group.kv_cache_spec
-            if isinstance(spec, UniformTypeKVCacheSpecs):
-                spec = spec.kv_cache_specs[name]
-            entries.append((match, spec))
-    if not entries or not any(match["pass"] for match, _ in entries):
+        if not all(matches):
+            return None
+        for match, name in zip(matches, names):
+            entries.append((match, group, group.kv_cache_specs[name]))
+    if not entries or not any(match["pass"] for match, _, _ in entries):
         return None
     keys = {"attn": set(), "conv_state": set()}
     alignment = 1
-    for match, spec in entries:
+    for match, group, spec in entries:
         kind = match["kind"]
         key = (match["layer"], int(match["pass"] or 0))
         if key in keys[kind]:
             raise ValueError("Duplicate Inkling pass cache")
         keys[kind].add(key)
         if (
-            type(spec) not in (FullAttentionSpec, SlidingWindowSpec)
-            or not spec.prefix_cacheable
+            type(spec) is not AttentionSpec
+            or group.manager_cls not in paged
+            or not group.prefix_cacheable
         ):
             raise ValueError("Inkling pass caches must be ordinary paged caches")
         if kind == "conv_state" and (
-            type(spec) is not SlidingWindowSpec
+            group.manager_cls not in (swa, sconv)
             or spec.dtype != torch.bfloat16
             or spec.head_size_v != 0
         ):
             raise ValueError("Inkling conv cache must retain its BF16 packed layout")
-        alignment = lcm(alignment, spec.block_size)
+        alignment = lcm(alignment, group.block_size)
     if keys["attn"] != keys["conv_state"]:
         raise ValueError("Every Inkling attention pass needs its own conv cache")
     by_layer = {}
@@ -282,24 +324,27 @@ def loop_cache_alignment(
     return alignment
 
 
-def ring_block_table_width(spec: KVCacheSpec, vllm_config) -> int | None:
+def ring_block_table_width(group, vllm_config) -> int | None:
     """Ring block-table width of one KV cache group, or None.
 
-    Only a group whose every layer is an sconv_tail ``SlidingWindowSpec`` with
-    one common ``ring_block_table_width`` gets a ring row in the V2 worker's
-    ``BlockTables``; every other group keeps its position-indexed row.
+    Only a group managed by ``InklingSconvTailManager`` (an sconv_tail conv
+    state; 0.35 keeps the tail on the manager policy, vllm#61452) gets a ring
+    row in the V2 worker's ``BlockTables``; every other group keeps its
+    position-indexed row. The width is padded to the manager's block-table
+    token alignment, as the full row is.
     """
-    specs = (
-        list(spec.kv_cache_specs.values())
-        if isinstance(spec, UniformTypeKVCacheSpecs)
-        else [spec]
-    )
-    if not specs or not all(
-        isinstance(s, SlidingWindowSpec) and s.sconv_tail is not None for s in specs
-    ):
+    from vllm.v1.core.single_type_kv_cache_manager import sconv_tail_of
+
+    config = getattr(group, "manager_config", None)
+    if config is None or sconv_tail_of(config) is None:
         return None
-    widths = {s.ring_block_table_width(vllm_config) for s in specs}
-    return widths.pop() if len(widths) == 1 else None
+    manager_cls = config.manager_cls
+    width = manager_cls.ring_block_table_width(config, group.block_size, vllm_config)
+    return get_block_table_width(
+        width,
+        group.block_size,
+        token_alignment=manager_cls.block_table_token_alignment,
+    )
 
 
 def ring_off_reason(vllm_config, dcp_size: int) -> str | None:
@@ -328,7 +373,7 @@ def ring_boot_message(
     """The one boot line the model runner logs where it chooses the rings.
 
     "Ring block tables ON: <n> of <m> groups, group id: ring width/full width,
-    ..." or "Ring block tables OFF: <reason>". The box kit greps
+    ..." or "Ring block tables OFF: <reason>". The reference-host kit greps
     "Ring block tables".
     """
     on = [i for i, flag in enumerate(use_ring) if flag]

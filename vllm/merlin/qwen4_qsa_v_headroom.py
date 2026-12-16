@@ -72,6 +72,11 @@ QWEN4_35B_A3B_V_HEADROOM: dict[int, tuple[float, float]] = {
     35: (0.051562500000000004, 2.0),
     39: (0.026855468750000003, 2.0),
 }
+#: Qwen4-35B-A3B-abliterated (halt95/Qwen4-35B-A3B-abliterated-W4A16-Merlin, the abliterated rotated pack), same layout as the table above:
+#: QSA layer index -> (the pack's sidecar v_scale, V headroom factor). The pack ships the same qsa_kv_scales.json as the default
+#: pack (sha256 73fa53f8..., one sidecar, the V scales are bit-identical), so this lane takes the default lane's table.
+#: The factors are the default pack's 1M V peaks; no 1M V peak was measured on the abliterated weights.
+QWEN4_35B_A3B_ABLITERATED_V_HEADROOM: dict[int, tuple[float, float]] = dict(QWEN4_35B_A3B_V_HEADROOM)
 #: Relative tolerance of the sidecar match (the host copy is a Python float of
 #: the JSON value; the device tensor is fp32).
 _SCALE_RTOL = 1e-6
@@ -82,7 +87,8 @@ def _is_power_of_two(x: float) -> bool:
     return math.isfinite(x) and x > 0.0 and math.frexp(x)[0] == 0.5
 
 
-assert all(_is_power_of_two(f) and f >= 1.0 for _, f in QWEN4_35B_A3B_V_HEADROOM.values())
+assert all(_is_power_of_two(f) and f >= 1.0
+           for tab in (QWEN4_35B_A3B_V_HEADROOM, QWEN4_35B_A3B_ABLITERATED_V_HEADROOM) for _, f in tab.values())
 
 
 def switch_on() -> bool:
@@ -117,6 +123,18 @@ def v_headroom_factors(model_type: str, layers: Iterable[torch.nn.Module], names
         return {}
     wanted = set(names)
     by_name = {getattr(layer, "layer_name", None): layer for layer in layers}
+    # the release pack's table first, then the abliterated pack's (empty until its scales exist): a pack takes the first
+    # table whose V scales it matches on every layer
+    tables = [table] + ([t for t in (QWEN4_35B_A3B_ABLITERATED_V_HEADROOM,) if t] if table is QWEN4_35B_A3B_V_HEADROOM else [])
+    for tab in tables:
+        factors = _match_table(tab, wanted, by_name)
+        if factors is not None:
+            return factors
+    return {}
+
+
+def _match_table(table: Mapping[int, tuple[float, float]], wanted: set[str], by_name: Mapping) -> dict[str, float] | None:
+    """The factors of ``table`` for ``wanted`` when every layer's sidecar V scale is the table's, else None (with a log)."""
     factors: dict[str, float] = {}
     for name in sorted(wanted):
         m = _LAYER_RE.search(name)
@@ -128,7 +146,7 @@ def v_headroom_factors(model_type: str, layers: Iterable[torch.nn.Module], names
         if entry is None or not math.isclose(v, entry[0], rel_tol=_SCALE_RTOL, abs_tol=0.0):
             logger.info("%s=1: %s (v_scale %r) is not in the measured Qwen4-35B-A3B table; "
                         "every V scale stays as the sidecar sets it", SWITCH, name, v)
-            return {}
+            return None
         factors[name] = entry[1]
     return factors
 

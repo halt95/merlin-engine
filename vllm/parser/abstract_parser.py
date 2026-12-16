@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 from pydantic import TypeAdapter, ValidationError
-from xgrammar import Grammar, StructuralTag
+from xgrammar import StructuralTag
 from xgrammar.structural_tag import (
     ConstStringFormat,
     Format,
@@ -58,6 +58,7 @@ from vllm.sampling_params import (
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
 from vllm.tool_parsers.streaming import (
+    RequiredToolCallScanner,
     extract_named_tool_call_streaming,
     extract_required_tool_call_streaming,
 )
@@ -71,9 +72,9 @@ from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class StreamState:
-    """Mutable state for ``Parser.parse_delta()``. One per stream."""
+    """Mutable state for `Parser.parse_delta()`. One per stream."""
 
     reasoning_ended: bool = False
     tool_call_text_started: bool = False
@@ -86,6 +87,9 @@ class StreamState:
     # only used for "required" and "named tool" choices,
     # tracks whether function name has been fully returned in the stream yet
     function_name_returned: bool = False
+    required_tool_call_scanner: RequiredToolCallScanner = field(
+        default_factory=RequiredToolCallScanner
+    )
     engine_based: bool = False
 
     def advance(
@@ -123,6 +127,16 @@ def _ended_at_held_opener(parser: object) -> bool:
     return True
 
 
+def _set_literal_open_block(parser: object, on: bool) -> None:
+    """Whether the reasoning engine returns an opener still waiting for its
+    ``<function=NAME>`` header at the end of output as text itself
+    (Qwen3StreamingParserEngine.literal_open_block). Off when the tool pass is a
+    legacy parser: the flush hands it the held text to read."""
+    engine = getattr(getattr(parser, "_parser_engine", None), "_engine", None)
+    if engine is not None and hasattr(engine, "literal_open_block"):
+        engine.literal_open_block = on
+
+
 @contextlib.contextmanager
 def _token_aligned(parser: object, token_ids: Sequence[int] | None):
     """Hand ``token_ids`` to an engine adapter for one non-streaming call."""
@@ -136,10 +150,10 @@ def _token_aligned(parser: object, token_ids: Sequence[int] | None):
 class Parser:
     """Parse model output into reasoning, content and tool calls.
 
-    The serving layer holds one ``Parser`` per request and calls only the
-    members defined here. ``ParserEngine`` implements them over a single
-    declarative engine; ``DelegatingParser`` composes a legacy
-    ``ReasoningParser`` / ``ToolParser`` pair.
+    The serving layer holds one `Parser` per request and calls only the
+    members defined here. `ParserEngine` implements them over a single
+    declarative engine; `DelegatingParser` composes a legacy
+    `ReasoningParser` / `ToolParser` pair.
     """
 
     # Class-level parser classes for compatibility with existing patterns
@@ -181,6 +195,12 @@ class Parser:
             self._reasoning_parser is None
             or self._reasoning_parser.engine_based_streaming
         ) and (self._tool_parser is None or self._tool_parser.engine_based_streaming)
+        # Without a tool parser nothing else consumes reasoning markers, so a
+        # grammar that can open reasoning from content parses the whole stream,
+        # as the non-streaming path does, even when the prompt closed reasoning.
+        self._reasoning_engine_streams_all = self._tool_parser is None and getattr(
+            self._reasoning_parser, "opens_reasoning_in_content", False
+        )
         if (
             self._reasoning_parser is None
             and self._tool_parser is not None
@@ -325,15 +345,8 @@ def structured_outputs_to_format(params: StructuredOutputsParams) -> Format | No
     if params.grammar is not None:
         from vllm.v1.structured_output.utils import grammar_is_likely_lark
 
-        grammar = params.grammar
-        # IMPORTANT(arpera):
-        # GrammarFormat only accepts EBNF.
-        if grammar_is_likely_lark(grammar):
-            try:
-                grammar = str(Grammar.from_lark(grammar))
-            except Exception as e:
-                raise VLLMValidationError("Invalid grammar specification.") from e
-        return GrammarFormat(grammar=grammar)
+        syntax = "lark" if grammar_is_likely_lark(params.grammar) else "ebnf"
+        return GrammarFormat(grammar=params.grammar, syntax=syntax)
     if params.structural_tag is not None:
         check_json_nesting(params.structural_tag, structural_tag=True)
         s_tag = json.loads(params.structural_tag)
@@ -818,10 +831,10 @@ class DelegatingParser(Parser):
         if supports_required_and_named and request.tool_choice == "required":
             delta_message, function_name_returned = (
                 extract_required_tool_call_streaming(
-                    previous_text=previous_text,
-                    current_text=current_text,
+                    delta_text=delta_text,
                     tool_call_idx=tool_call_idx,
                     tool_call_id_type=tool_call_id_type,
+                    scanner=self._stream_state.required_tool_call_scanner,
                 )
             )
             return delta_message, function_name_returned
@@ -860,7 +873,7 @@ class DelegatingParser(Parser):
     def _in_reasoning_phase(self, state: StreamState) -> bool:
         if self._reasoning_parser is None:
             return False
-        return not state.reasoning_ended
+        return not state.reasoning_ended or self._reasoning_engine_streams_all
 
     def _in_tool_call_phase(self, state: StreamState) -> bool:
         if self._tool_parser is None:
@@ -912,7 +925,7 @@ class DelegatingParser(Parser):
         model_output_token_ids: Sequence[int] = (),
     ) -> tuple[str | None, str | None, list[FunctionCall] | None]:
         self._initialize_history_tool_call_cnt(request)
-        mark_delegates(self, request)
+        request = mark_delegates(self, request)
         # Parse with the token ids, as
         # streaming does, so a marker spelled in ordinary tokens stays text.
         ids = self._aligned_output_ids(model_output, model_output_token_ids)
@@ -1006,7 +1019,7 @@ class DelegatingParser(Parser):
         finished: bool,
     ) -> DeltaMessage | None:
         self._initialize_history_tool_call_cnt(request)
-        mark_delegates(self, request)
+        request = mark_delegates(self, request)
         state = self._stream_state
 
         if not state.prompt_reasoning_checked and prompt_token_ids is not None:
@@ -1049,7 +1062,7 @@ class DelegatingParser(Parser):
                 should_transition = self._is_reasoning_end_streaming(
                     current_token_ids, delta_token_ids
                 )
-            if should_transition:
+            if should_transition and not self._reasoning_engine_streams_all:
                 state.reasoning_ended = True
                 reasoning_transitioned = True
                 # The output closed reasoning.
@@ -1110,7 +1123,7 @@ class DelegatingParser(Parser):
                 )
             )
 
-            if reasoning_from_this_batch:
+            if reasoning_from_this_batch is not None:
                 if delta_message is None:
                     delta_message = DeltaMessage(reasoning=reasoning_from_this_batch)
                 elif not delta_message.reasoning:
@@ -1185,11 +1198,21 @@ class DelegatingParser(Parser):
             # characters from tool-call markup it saw with
             # skip_tool_parsing=True.  Flushing that would leak spurious
             # content (e.g. a stray '"'), so skip it.
-            if parser is self._reasoning_parser and reasoning_ended:
+            if (
+                parser is self._reasoning_parser
+                and reasoning_ended
+                and not self._reasoning_engine_streams_all
+            ):
                 continue
             finish = getattr(parser, "finish_streaming", None)
             if finish is None:
                 continue
+            if parser is self._reasoning_parser:
+                _set_literal_open_block(
+                    parser,
+                    self._tool_parser is None
+                    or getattr(self._tool_parser, "engine_based_streaming", False),
+                )
             flush_delta = finish()
             # A tool block held in
             # reasoning becomes a call only at the end of output; its text goes

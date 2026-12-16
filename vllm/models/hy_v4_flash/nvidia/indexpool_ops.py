@@ -1,36 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 # Modified by the Merlin project; see NOTICE.
-"""Coarse IndexPool mathematics for the sm_86 lane.
+"""Coarse IndexPool mathematics, independent of cache allocation.
 
-``rotate_indexer`` is #68296 ``hy_v4_flash/nvidia/indexpool_ops.py:37-73``
-verbatim. The quantisation, pooling, selection and expansion maths are the
-software-FP8 versions (``vllm.merlin.hy4_reference``, adapted from the same
-#68296 lines 15-107), so no native FP8 cast or DeepGEMM call is made.
-
-Scoring and the pooled-cache write use the Hy4 Triton kernels on CUDA. The torch
-versions here (``paged_mqa_logits_torch``, ``write_index_pool_torch``) run the
-same contract on CPU, for the CPU gate only.
+Merlin (sm_86 lane): ``fwht_quantize`` is the software-FP8 one from
+``vllm.merlin.hy4_reference`` (bitwise the native E4M3 cast, returned as raw
+bytes; every caller views the codes as uint8 first), ``gated_pool`` /
+``expand_groups`` / ``rotate_indexer`` take the opt-in fused Triton glue
+(hy4-indexer-glue), and the pooled-cache write and scoring have Hy4 kernel
+versions on physical group slots (``write_index_pool``, ``paged_mqa_logits``)
+with CPU twins for the CPU gate. Upstream's ``write_pool`` stays for the
+DeepGEMM (Hopper/Blackwell) path.
 """
 
 import torch
+import torch.nn.functional as F
 
-# expand_groups / gated_pool wrap the references
-from vllm.merlin.hy4_reference import (  # noqa: F401  (re-exported)
+# Re-exported references (CPU gate, sm_86 lane)
+from vllm.merlin.hy4_reference import (  # noqa: F401
     e4m3_decode,
-    expand_groups as _expand_groups_torch,
     fwht_quantize,
-    gated_pool as _gated_pool_torch,
-    select_groups,
     window_indices,
 )
+from vllm.triton_utils import tl, triton
 
 INDEX_DIM = 128
+FP8_MAX = 448.0
 POOL_ROW_BYTES = INDEX_DIM + 4
 
 
 def _apply_interleaved_rope(planes, section):
+    # Imported on use, so importing this module never loads the rotary kernels.
     from vllm.model_executor.layers.rotary_embedding.mrope import (
         apply_interleaved_rope,
     )
@@ -38,28 +38,15 @@ def _apply_interleaved_rope(planes, section):
     return apply_interleaved_rope(planes, section)
 
 
-# Fast / experimental: the Triton glue
-# (vllm/merlin/hy4_indexer_glue.py); otherwise the torch reference.
-def expand_groups(group_ids, positions, ratio, active=None, *, fast=False, out=None):
-    if ratio < 1:
-        raise ValueError("ratio must be positive")
-    if fast and group_ids.is_cuda and (group_ids.shape[1] + 1) * ratio <= 8192:
-        from vllm.merlin.hy4_indexer_glue import expand_groups_fused
-
-        return expand_groups_fused(group_ids, positions, ratio, active, out=out)
-    result = _expand_groups_torch(group_ids, positions, ratio, active)
-    if out is not None:
-        out.copy_(result)
-        return out
-    return result
-
-
 def gated_pool(values, gates, ape, norm_weight, eps, *, experimental=False):
+    # Fused path: experimental route only, CUDA, four pooled planes
     if experimental and values.is_cuda and values.shape[1] == 4:
         from vllm.merlin.hy4_indexer_glue import gated_pool_fused
 
         return gated_pool_fused(values, gates, ape, norm_weight, eps)
-    return _gated_pool_torch(values, gates, ape, norm_weight, eps)
+    probabilities = (gates.float() + ape.float()).softmax(1)
+    pooled = (values.float() * probabilities).sum(1)
+    return F.rms_norm(pooled, (INDEX_DIM,), norm_weight.float(), eps)
 
 
 def rotate_indexer(x, positions, rope_dim, parameters, *, fast=False, inverse=None):
@@ -106,6 +93,95 @@ def rotate_indexer(x, positions, rope_dim, parameters, *, fast=False, inverse=No
     return torch.cat((nope, rotated.to(x.dtype)), dim=-1)
 
 
+def expand_groups(group_ids, positions, ratio, active=None, *, fast=False, out=None):
+    if ratio < 1:
+        raise ValueError("ratio must be positive")
+    # MERLIN_HY4_INDEXER_FAST: the stable fused
+    # expansion (bitwise with this torch path), writing into ``out``.
+    if fast and group_ids.is_cuda and (group_ids.shape[1] + 1) * ratio <= 8192:
+        from vllm.merlin.hy4_indexer_glue import expand_groups_fused
+
+        return expand_groups_fused(group_ids, positions, ratio, active, out=out)
+    offsets = torch.arange(ratio, device=group_ids.device)
+    upper = positions // ratio
+    live = positions >= 0
+    if active is not None:
+        live = live & active
+    history = group_ids[..., None] * ratio + offsets
+    valid = (group_ids >= 0) & (group_ids < upper[:, None]) & live[:, None]
+    history = torch.where(valid[..., None], history, -1)
+    tail = upper[:, None] * ratio + offsets
+    tail = torch.where(live[:, None] & (tail <= positions[:, None]), tail, -1)
+    candidates = torch.cat((history.flatten(1), tail), -1).int()
+    valid = candidates >= 0
+    destinations = torch.where(
+        valid,
+        valid.long().cumsum(-1) - 1,
+        valid.sum(-1, keepdim=True) + (~valid).long().cumsum(-1) - 1,
+    )
+    result = torch.empty_like(candidates).scatter(-1, destinations, candidates)
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
+
+
+def select_groups(logits, upper, budget):
+    columns = torch.arange(logits.shape[1], device=logits.device)
+    scores = logits.masked_fill(columns[None] >= upper[:, None], -torch.inf)
+    count = min(budget, logits.shape[1])
+    values, indices = scores.topk(count, dim=-1)
+    sentinel = torch.iinfo(torch.int32).max
+    indices = torch.where(values != -torch.inf, indices, sentinel).int()
+    indices = indices.sort(dim=-1).values
+    indices.masked_fill_(indices == sentinel, -1)
+    return F.pad(indices, (0, budget - count), value=-1)
+
+
+@triton.jit
+def _scatter_rows(
+    Dst,
+    Src,
+    Offsets,
+    SRC_STRIDE: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offset = tl.load(Offsets + row)
+    if offset >= 0:
+        columns = tl.arange(0, BLOCK)
+        value = tl.load(Src + row * SRC_STRIDE + columns, columns < WIDTH, 0)
+        tl.store(Dst + offset + columns, value, columns < WIDTH)
+
+
+def write_pool(cache, table, owners, groups, active, quant, scales):
+    page_size = cache.shape[1]
+    columns = (groups // page_size).clamp(0, table.shape[1] - 1)
+    base = table[owners, columns].long() * cache.stride(0)
+    row = groups % page_size
+    if groups.numel() == 0:
+        return
+    _scatter_rows[(groups.numel(),)](
+        cache,
+        quant.view(torch.uint8),
+        torch.where(active, base + row * INDEX_DIM, -1),
+        quant.stride(0),
+        INDEX_DIM,
+        INDEX_DIM,
+    )
+    _scatter_rows[(groups.numel(),)](
+        cache,
+        scales.contiguous().view(torch.uint8),
+        torch.where(active, base + page_size * INDEX_DIM + row * 4, -1),
+        4,
+        4,
+        4,
+    )
+
+
+# The sm_86 lane's pooled-cache write and scoring:
+# Hy4 Triton kernels on CUDA, torch twins on CPU (the CPU gate).
 def _page_bytes(cache):
     # [pages, P, 132] with page-planar content: P*128 key bytes, then P*4 scales.
     pages, page_size, width = cache.shape
@@ -194,15 +270,17 @@ def paged_mqa_logits(
     *,
     out=None,
     tiled=False,
+    skip_oob=False,  # (GitHub PR #40)
 ):
     if q.is_cuda:
         from vllm.merlin.hy4_kernels import paged_mqa_logits as kernel
 
         # early_exit: same scores, skipped tiles
         # Tiled: opt-in BM=16 BN=64 prefill scorer
+        # skip_oob: persistent skip-OOB scorer
         return kernel(
             q, cache, weights, owners, upper, table, max_groups,
-            early_exit=early_exit, out=out, tiled=tiled,
+            early_exit=early_exit, out=out, tiled=tiled, skip_oob=skip_oob,
         )
     result = paged_mqa_logits_torch(q, cache, weights, owners, upper, table, max_groups)
     return result if out is None else out.copy_(result)

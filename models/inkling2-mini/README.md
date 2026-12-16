@@ -38,12 +38,13 @@ Config: BF16 activations, FP8 E4M3 KV, host embeddings, full-vocabulary DSpark d
 | `--swarm` | Experimental, off by default (8 sessions). Accepted on the two- and four-card 3090 rows only, 24 sessions, needs the KV host cache at 12 GiB per rank. Tested on four cards, stalled on two; refused on every other row |
 | `MERLIN_INKLING2_PCIE_IPC_AR=0` | Opt out of the PCIe all-reduce (on by default on the two multi-card 3090 rows); four-card greedy output is not bit-identical to NCCL, so set it when that must match |
 | `KV_SCALES=<sidecar.json>` | Calibrated per-layer FP8 KV scales from `tools/inkling2_kv_calibrate.py` (untested on hardware) |
+| `MERLIN_KV_TIER_INKLING_ANSWER_UNITS=1` | **Off by default.** With the KV RAM cache on, a finished request also stores a restore unit at the end of its answer, so a follow-up turn that extends the previous prompt and answer restores the answer tokens too. With it off the stored unit stops at the end of the prompt, so the answer of the previous turn is recomputed. Not part of a release gate |
 
 ## Known limits
 
 - No quality, residency or host-tier qualification claim; the embedding table stays in host RAM and its RAM need is unmeasured.
 - Every 48 GB Ada figure is an estimate; no Ada card has run the model.
-- See the [3.0.2.4 known limits](../../docs/CHANGELOG.md#known-limits) and the [hardware matrix](../../docs/merlin/hardware-matrix.md).
+- See the [3.0.3.0 known limits](../../docs/CHANGELOG.md#known-limits-in-3030), the [3.0.2.4 known limits](../../docs/CHANGELOG.md#known-limits) and the [hardware matrix](../../docs/merlin/hardware-matrix.md).
 
 ## Licence
 

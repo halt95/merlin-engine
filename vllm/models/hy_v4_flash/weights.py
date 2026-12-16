@@ -77,8 +77,17 @@ def is_cache_default(name: str) -> bool:
 
 
 def required_parameter_names(named_parameters) -> set[str]:
-    """Parameters a complete checkpoint must load."""
-    return {name for name, _ in named_parameters if not is_cache_default(name)}
+    """Parameters a complete checkpoint must load.
+
+    Zero-element placeholders hold no checkpoint data (e.g. the empty ``w_zp``
+    a symmetric WNA16 Marlin linear registers, vLLM 0.35 #68328), as in
+    DefaultModelLoader's own check.
+    """
+    return {
+        name
+        for name, param in named_parameters
+        if not is_cache_default(name) and param.numel() > 0
+    }
 
 
 def target_weight_name(config, name: str) -> str | None:

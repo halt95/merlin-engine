@@ -170,7 +170,7 @@ class Mamba2RecoverSSMMetadataBuilder(Mamba2AttentionMetadataBuilder):
         )
         self._ones = torch.ones(max_rows, dtype=torch.int32, device=device)
         if (
-            vllm_config.cache_config.mamba_cache_mode == "align"
+            vllm_config.cache_config.enable_prefix_caching
             and kv_cache_spec.block_size < 1 + self.num_spec_tokens
         ):
             # The commit plan needs a window to cross at most one boundary.
@@ -299,7 +299,7 @@ class Mamba2RecoverSSMMetadataBuilder(Mamba2AttentionMetadataBuilder):
             "num_accepted_tokens": self._ones[: state_indices.shape[0]],
         }
         if n > 0:
-            align = self.vllm_config.cache_config.mamba_cache_mode == "align"
+            align = self.vllm_config.cache_config.enable_prefix_caching
             extra["recoverssm_commit"] = Mamba2RecoverSSMCommitMetadata(
                 state_indices=state_indices,
                 query_start_loc=meta.query_start_loc_d,

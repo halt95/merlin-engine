@@ -15,7 +15,7 @@ from filelock import FileLock
 SCHEMA = 2
 META_FILE = "flash_next.autotune.meta.json"
 # The one qualified Triton version, matching the
-# ``triton==`` pin in release/requirements-0.33.lock. Persisted autotuning refuses
+# ``triton==`` pin in release/requirements-0.35.lock. Persisted autotuning refuses
 # any other version at worker init.
 QUALIFIED_TRITON_VERSION = "3.8.0"
 

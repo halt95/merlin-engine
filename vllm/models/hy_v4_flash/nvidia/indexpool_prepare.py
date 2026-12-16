@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
+# Modified by the Merlin project; see NOTICE.
 """Read committed carry before retaining new speculative IndexPool keys.
 
-The Triton kernels follow #68296 ``hy_v4_flash/nvidia/indexpool_prepare.py:1-291``
-(plain Triton, no FP8 or arch-specific ops, so they run on sm_86), with its
-three preparation kernels in one launch (``_prepare``) and every per-step
-size, plus the positions-plane and block-table row strides, a runtime and
-unspecialized argument. #68296 made batch, tokens and slots constexprs, so
-concurrent serving compiled a new variant almost every step (found by
-the-crypt-keeper, merlin-engine fork commit 91369a0b3e). Outputs are
-bit-identical to #68296's kernels.
-``prepare_groups`` / ``write_tails`` dispatch to them on CUDA and to the torch
-references below on CPU; the references follow the kernels line for line and
-are what the CPU gate checks.
+Merlin: the Triton kernels follow #68296
+``hy_v4_flash/nvidia/indexpool_prepare.py:1-291`` (plain Triton, no FP8 or
+arch-specific ops, so they run on sm_86), with its three preparation kernels in
+one launch (``_prepare``) and every per-step size, plus the positions-plane and
+block-table row strides, a runtime and unspecialized argument. #68296 made
+batch, tokens and slots constexprs, so concurrent serving compiled a new variant
+almost every step (found by the-crypt-keeper, merlin-engine fork commit
+91369a0b3e). Outputs are bit-identical to #68296's kernels. On CPU tensors
+``prepare_groups`` / ``write_tails`` take the torch references at the end of the
+file, which follow the kernels line for line and are what the CPU gate checks
+.
 """
 
 import torch
@@ -407,7 +407,19 @@ def _prepare_groups_triton(
     )
 
 
-def _write_tails_triton(keys, positions, tail, table, starts, lengths):
+def prepare_groups(keys, positions, tail, table, starts, lengths, tokens, ratio):
+    if not keys.is_cuda:
+        return prepare_groups_reference(
+            keys, positions, tail, table, starts, lengths, tokens, ratio
+        )
+    return _prepare_groups_triton(
+        keys, positions, tail, table, starts, lengths, tokens, ratio
+    )
+
+
+def write_tails(keys, positions, tail, table, starts, lengths):
+    if not keys.is_cuda:
+        return write_tails_reference(keys, positions, tail, table, starts, lengths)
     if lengths.numel():
         _write_tails[(lengths.numel(), tail.shape[1])](
             keys,
@@ -426,6 +438,12 @@ def _write_tails_triton(keys, positions, tail, table, starts, lengths):
             tail.stride(1),
             table.stride(0),
         )
+
+
+# The kernel entry points by their 3.0.2.2 names (the
+# GPU parity test calls them on CUDA tensors, which take the Triton kernels).
+# ``_prepare_groups_triton`` is defined above (it takes ``req_block``).
+_write_tails_triton = write_tails
 
 
 # ---------------------------------------------------------------------------
@@ -535,19 +553,3 @@ def write_tails_reference(keys, positions, tail, table, starts, lengths):
             row = tail[block, token % ring]
             row[:128] = keys[source, :128].float()
             row[128:131] = _positions_at(positions, [source], three)[:, 0].float()
-
-
-def prepare_groups(keys, positions, tail, table, starts, lengths, tokens, ratio):
-    if keys.is_cuda:
-        return _prepare_groups_triton(
-            keys, positions, tail, table, starts, lengths, tokens, ratio
-        )
-    return prepare_groups_reference(
-        keys, positions, tail, table, starts, lengths, tokens, ratio
-    )
-
-
-def write_tails(keys, positions, tail, table, starts, lengths):
-    if keys.is_cuda:
-        return _write_tails_triton(keys, positions, tail, table, starts, lengths)
-    return write_tails_reference(keys, positions, tail, table, starts, lengths)

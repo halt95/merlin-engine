@@ -39,10 +39,10 @@ What a guessed step may change, and how it is kept exact:
   skipped). Those positions are past the committed length, exactly like the
   rows of rejected drafts: nothing reads them before a real step writes them.
   On a hit the real step would write the same bytes to the same slots.
-* Ring-buffer state (``CircularBufferSpec`` groups: the compressor state ring
-  and the IndexPool tail ring, one block per request; the grouping wraps them
-  in ``UniformTypeKVCacheSpecs`` like every other group, so a group's kind is
-  read from its per-layer specs): NOT position-safe (the
+* Ring-buffer state (``CircularBufferManager`` groups: the compressor state
+  ring and the IndexPool tail ring, one block per request; on 0.35 the ring is
+  the group's manager policy, so a group's kind is read from its manager):
+  NOT position-safe (the
   ring wraps), so the request's ring block of every such layer is saved before
   the guessed forward, its guessed contents stashed after it and the saved
   contents restored. On a reused hit the stash is installed.
@@ -412,36 +412,26 @@ def _no_op_connector() -> Any:
     return NO_OP_KV_CONNECTOR
 
 
-def group_kind(spec: Any) -> str:
-    """``ring``, ``paged``, ``mamba``, ``mixed`` (ring and non-ring layers in
-    one group) or ``unmapped`` (no slot mapping and not a ring) for one KV cache
-    group spec.
+def group_kind(group: Any) -> str:
+    """``ring``, ``paged``, ``mamba`` or ``unmapped`` (no slot mapping and not a
+    ring) for one KV cache group.
 
-    The kind is read from the group's per-layer specs: the grouping wraps
-    every group of a mixed-spec model in ``UniformTypeKVCacheSpecs`` (the Hy4
-    quad's ring group is one: the six IndexPool tail rings of a stage), so an
-    ``isinstance`` on the group spec alone misses the rings.
+    0.35 (vllm#61452): a group carries one manager policy, so the ring is the
+    group's ``CircularBufferManager`` (no longer a spec type, nor a group that
+    can mix ring and paged layers). A ring group with no layer on this stage is
+    still a ring; any other empty group is paged (nothing to save).
     """
-    from vllm.v1.kv_cache_interface import (
-        CircularBufferSpec,
-        MambaSpec,
-        UniformTypeKVCacheSpecs,
-    )
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+    from vllm.v1.kv_cache_interface import MambaSpec
 
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        layer_specs = list(spec.kv_cache_specs.values())
-        if not layer_specs:
-            return "paged"  # an empty wrapper: no layer, nothing to save
-    else:
-        layer_specs = [spec]
-    rings = [isinstance(s, CircularBufferSpec) for s in layer_specs]
-    if all(rings):
+    if issubclass(group.manager_cls, CircularBufferManager):
         return "ring"
-    if any(rings):
-        return "mixed"
+    layer_specs = list(group.kv_cache_specs.values())
+    if not layer_specs:
+        return "paged"
     if any(isinstance(s, MambaSpec) for s in layer_specs):
         return "mamba"
-    if not all(getattr(s, "uses_slot_mapping", True) for s in layer_specs):
+    if not group.uses_slot_mapping:
         return "unmapped"
     return "paged"
 
@@ -455,8 +445,7 @@ def ring_layers(runner: Any) -> tuple[list[tuple[torch.Tensor, int]], list[int],
     rings: list[tuple[torch.Tensor, int]] = []
     seen: set[tuple] = set()
     for index, group in enumerate(groups):
-        spec = group.kv_cache_spec
-        kind = group_kind(spec)
+        kind = group_kind(group)
         if kind == "ring":
             if not group.layer_names:
                 continue  # no layer of this group on this stage
@@ -469,7 +458,7 @@ def ring_layers(runner: Any) -> tuple[list[tuple[torch.Tensor, int]], list[int],
                     cache = cache[0] if cache else None
                 if not isinstance(cache, torch.Tensor) or cache.dim() < 2:
                     return [], [], f"ring layer {name} has no bound cache"
-                if cache.shape[1] != spec.block_size:
+                if cache.shape[1] != group.block_size:
                     # The whole ring must be one block on dim 0 (one block id).
                     return [], [], f"ring layer {name} spans kernel blocks"
                 if cache.device != runner.device:
@@ -487,7 +476,9 @@ def ring_layers(runner: Any) -> tuple[list[tuple[torch.Tensor, int]], list[int],
         elif kind == "mixed":
             return [], [], f"group {index} mixes ring and paged layers"
         elif kind == "unmapped":
-            return [], [], f"group {index} ({type(spec).__name__}) is not slot-mapped"
+            return [], [], (
+                f"group {index} ({group.manager_cls.__name__}) is not slot-mapped"
+            )
     return rings, ring_groups, None
 
 
@@ -495,9 +486,8 @@ def boundary_granularity(runner: Any) -> int:
     """The smallest token block of any slot-mapped group (and the base block)."""
     sizes = [int(runner.cache_config.block_size)]
     for group in runner.kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        if group_kind(spec) != "ring":
-            sizes.append(int(spec.block_size))
+        if group_kind(group) != "ring":
+            sizes.append(int(group.block_size))
     return max(1, min(sizes))
 
 

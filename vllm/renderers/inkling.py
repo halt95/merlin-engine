@@ -3,13 +3,13 @@
 """Native Inkling chat renderer for the Python frontend.
 
 Mirrors the Rust frontend's native Inkling renderer
-(``rust/src/chat/src/renderer/inkling/mod.rs``): chat messages are rendered
+(`rust/src/chat/src/renderer/inkling/mod.rs`): chat messages are rendered
 directly to token ids — Inkling has no Jinja chat template and no faithful
 text form.
 
-The encoding logic lives in ``inkling_encoding.py`` behind a narrow
+The encoding logic lives in `inkling_encoding.py` behind a narrow
 "OpenAI messages + tools -> token ids" call; see the swap-point comment
-in :meth:`InklingRenderer._render` for adopting a standalone Inkling
+in `InklingRenderer._render` for adopting a standalone Inkling
 input-processing library (mistral-common style) later.
 """
 
@@ -26,7 +26,7 @@ from vllm.renderers.chat_utils import (
 from vllm.tokenizers.hf import HfTokenizer
 from vllm.utils.async_utils import make_async
 
-from .base import BaseRenderer
+from .hf import BaseHfRenderer
 from .inkling_encoding import (
     CONTENT_MODEL_END_SAMPLING,
     DEFAULT_REASONING_EFFORT,
@@ -54,7 +54,6 @@ _NAMED_REASONING_EFFORT = {
 
 def _resolve_reasoning_effort(value: object) -> float | int | None:
     if value is None:
-
         return DEFAULT_REASONING_EFFORT
     if isinstance(value, str):
         return _NAMED_REASONING_EFFORT.get(value)
@@ -104,7 +103,7 @@ class _HfBackedTmlTokenizer:
 
     Special-token ids are resolved from the tokenizer vocab at
     construction (never hardcoded), trying each known spelling — the Inkling
-    HF vocab exposes some semantic slots as ``<|unused_NNNNNN|>`` tokens.
+    HF vocab exposes some semantic slots as `<|unused_NNNNNN|>` tokens.
     """
 
 
@@ -148,7 +147,7 @@ class _HfBackedTmlTokenizer:
             raise ValueError(f"Inkling tokenizer does not define {token}") from None
 
 
-class InklingRenderer(BaseRenderer[HfTokenizer]):
+class InklingRenderer(BaseHfRenderer[HfTokenizer]):
     def __init__(
         self,
         config: VllmConfig,

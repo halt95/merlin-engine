@@ -72,7 +72,7 @@
     "kv_tier_seqs": {
      "max_num_seqs": 16,
      "min_gib_per_rank": 3,
-     "restore_unit_rows": 2589,
+     "restore_unit_rows": 2584,
      "host_row_bytes": 251904,
      "status": "untested",
      "capture_cap": 64,
@@ -183,7 +183,7 @@
    "kv_tier_seqs": {
     "max_num_seqs": 24,
     "min_gib_per_rank": 3,
-    "restore_unit_rows": 2589,
+    "restore_unit_rows": 2584,
     "host_row_bytes": 251904,
     "status": "provisional",
     "basis": "Candidate, not yet qualified on hardware: one 262K restore unit uses 2,048 latent + 512 IndexPool + 3 x 8 SWA host rows per rank. Add the resolved EAGLE proof pages at the accepted boundary. DFly2 aliases target KV; the aligned IndexPool ring is scratch. GPU KV pin and pool allocation are unchanged."
@@ -203,7 +203,7 @@
   "notes": [
    "P2P off: the same layout, partition, pin, chunk, cold experts and speed words as hy4flash-quad-3090 except the three that ride CUDA IPC peer buffers (MERLIN_LATENT_IPC, MERLIN_HY4_DCP_IPC and MERLIN_HY4_DCP_IPC_INDEXER): the LatentMoE latent all-reduce, the DCP2 query gather and combine and the indexer's candidate gather run on NCCL (NCCL_P2P_DISABLE=1), which the P2P row's notes call bit-identical, so a serial token compare against hy4flash-quad-3090 is expected to match. P2P=on on this row is refused: use the P2P row.",
    "Expect slower decode than the P2P row: the P2P row's measured decode (75.3 / 67.1 / 89.3 tok/s at 4K / 128K / 262K, K=5 boot) used the IPC exchanges this row turns off; no P2P-off reading exists.",
-   "Floor: the peer buffers of the IPC words are not allocated on this row, and NCCL without P2P stages through host memory; no reading says which wins on PP0, so the box row reads total minus used (bar 524 MiB) before the row counts.",
+   "Floor: the peer buffers of the IPC words are not allocated on this row, and NCCL without P2P stages through host memory; no reading says which wins on PP0, so a box row reads total minus used (bar 524 MiB) before the row counts.",
    "Named row (launch.py --profile hy4flash-quad-3090-nop2p): ./setup.sh --model hy4flash picks hy4flash-quad-3090 by card count and does not select this row."
   ],
   "env": {
@@ -265,7 +265,7 @@
    "cp_kv_cache_interleave_size": 64,
    "block_size": 64,
    "kv_cache_dtype": "fp8_ds_mla",
-   "kv_cache_memory": 1400000000,
+   "kv_cache_memory": 1599842304,
    "dfly_spec": {
     "use_local_argmax_reduction": true
    },
@@ -275,21 +275,21 @@
    "max_model_len": 262144
   },
   "capacity": {
-   "estimate": true,
-   "kv_blocks": 5557,
-   "pool_tokens": 533211,
-   "fit_131k": 3,
+   "estimate": false,
+   "kv_blocks": 6351,
+   "pool_tokens": 609398,
+   "fit_131k": 4,
    "fit_262k": 2,
-   "basis": "Estimate, not a boot of this row. The engine replay of this row's launch plan (max_num_seqs 16; the registry's engine-exact helper, tests/merlin_cpu/test_registry_fit_engine_replay.py) at the 1,400,000,000 B pin: 5,557 blocks of 251,904 B (1,400,000,000 // 251,904), pool 533,211 tokens, 2 x 262K and 3 x 131K requests at chunk 1,024. The replay reads the same per-request demand as at 8 seats (1,454 blocks at 131K, 2,732 at 262K: the ring and sliding-window groups are not slot-packed on this lane), so the seat cap does not change the pool at a given pin; the pin does. The shipped 8-seat pin (1,600,000,000 B, 6,351 blocks, 609,398 tokens, 4 x 131K) is lowered by 200,000,000 B for the extra CUDA graphs (see notes); the pool cost is 76,187 tokens (12.5 %) and one 131K session (4 to 3); 2 x 262K is kept. 4 x 131K needs 5,817 blocks, so the pin would have to be at least 1,465,500,000 B (1,500,000,000 in the 100,000,000 B round) to keep it."
+   "basis": "Box-checked 2026-12-13 (whole blocks): the pin is 1,599,842,304 B = 6,351 whole blocks x 251,904 B, pool 609,398 tokens (the 8-seat row's pool); decision floor 610 MiB including warm4k, a 262K probe served at 604 MiB, c16 aggregate 129.98 tok/s, bar 524 MiB. It replaces 1,400,000,000 B (5,557 blocks, pool 533,211). The engine replay of this row's launch plan (max_num_seqs 16; the registry's engine-exact helper, tests/merlin_cpu/test_registry_fit_engine_replay.py) reads the same per-request demand as at 8 seats (1,454 blocks at 131K, 2,732 at 262K: the ring and sliding-window groups are not slot-packed on this lane), so the seat cap does not change the pool at a given pin; the pin does. 4 x 131K needs 5,817 blocks and 2 x 262K is kept at this pin."
   },
   "evidence": [
-   "None for this row: no boot with max_num_seqs 16. The layout, chunk and words are hy4flash-quad-3090's (measured 2026-11-20/21 and on the 3.0.2.4 head); the 8-seat evidence does not carry over to 16 seats.",
+   "Box-checked 2026-12-13: 262K served, c16 129.98 tok/s, img floor 610 MiB. The layout, chunk and words are hy4flash-quad-3090's (measured 2026-11-20/21 and on the 3.0.2.4 head).",
    "Reference for the extra graph memory: the 24-seat swarm run on Flash-Next read +123 to +164 MiB per worker for a graph pool that reaches 64 against 32 (a different engine path; not a reading of this row)."
   ],
   "notes": [
    "Opt-in only: reached with launch.py --profile hy4flash-quad-3090-seats16 (./setup.sh --model hy4flash picks hy4flash-quad-3090, the 8-seat row, which stays the default and the tested-class row).",
    "Differs from hy4flash-quad-3090 in --max-num-seqs 16, the CUDA-graph ladder the launcher derives from the seats (1,2,3,4,6,8,12,16,24,32,40,48,64: 64 = 16 x (K+1) at DFly2 K=3, against 32 at 8 seats), the KV pin (below) and no KV RAM cache cap of its own (serve.kv_tier_seqs is left off, as on fn-quad-3090-seats16). Layout, partition, chunk, cold experts, FP8 ds_mla KV and every speed word are the 8-seat row's: the output of a request does not change with the seat cap.",
-   "KV pin 1,400,000,000 B, lowered from the 8-seat row's 1,600,000,000 B (round: 100,000,000 B) because the 16-seat CUDA-graph ladder (to 64, against 32) costs memory the 8-seat floor cannot spare. The 8-seat row's lowest total minus used is 578 MiB on PP0 (bar 524 MiB), so it has 54 MiB to give; the 24-seat swarm run on Flash-Next measured +123 to +164 MiB per worker for its graph pool (a different engine path, not a reading of this row), which does not fit in 54 MiB. 200,000,000 B is 190.7 MiB, which covers the top of that range (164 MiB) with a floor of about 605 MiB. Pool cost, engine replay at this pin: 5,557 blocks, 533,211 tokens against 609,398, 2 x 262K kept, 4 x 131K becomes 3 x 131K; the pin that keeps 4 x 131K is 1,500,000,000 B (95 MiB freed, floor 509 to 550 MiB on the same range: a pass only if the graph pool costs under about 149 MiB). Raise the pin only on a box reading.",
+   "Box pin-up 2026-12-13 (whole blocks): the pin is 1,599,842,304 B = 6,351 whole blocks x 251,904 B, pool 609,398 tokens (the 8-seat row's pool); decision floor 610 MiB including warm4k, a 262K probe served at 604 MiB, c16 aggregate 129.98 tok/s, bar 524 MiB. It replaces 1,400,000,000 B (5,557 blocks, pool 533,211).",
    "Admission: 16 sequences run at once on the one pool (capacity); a 16-agent workload of long contexts is bounded by the pool, and the scheduler preempts and recomputes when it fills."
   ],
   "env": {
@@ -359,7 +359,7 @@
     "kv_tier_seqs": {
      "max_num_seqs": 24,
      "min_gib_per_rank": 3,
-     "restore_unit_rows": 1309,
+     "restore_unit_rows": 1304,
      "host_row_bytes": 503808,
      "status": "provisional",
      "basis": "Candidate, not yet qualified on hardware: one 262K restore unit uses 1,024 latent + 256 IndexPool + 3 x 8 SWA host rows per rank. Add the resolved EAGLE proof pages at the accepted boundary. DFly2 aliases target KV; the aligned IndexPool ring is scratch. GPU KV pin and pool allocation are unchanged."
@@ -522,7 +522,7 @@
     "kv_tier_seqs": {
      "max_num_seqs": 24,
      "min_gib_per_rank": 3,
-     "restore_unit_rows": 2589,
+     "restore_unit_rows": 2584,
      "host_row_bytes": 251904,
      "status": "provisional",
      "basis": "Candidate, not yet qualified on hardware: one 262K restore unit uses 2,048 latent + 512 IndexPool + 3 x 8 SWA host rows per rank. Add the resolved EAGLE proof pages at the accepted boundary. DFly2 aliases target KV; the aligned IndexPool ring is scratch. GPU KV pin and pool allocation are unchanged."

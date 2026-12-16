@@ -14,12 +14,10 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_moe.utils import (
-    is_model_fused_shared_expert_compatible,
-)
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -77,6 +75,7 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     _merge_multimodal_embeddings,
     extract_layer_index,
+    get_fused_shared_expert_layers,
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_fuse_shared_experts,
@@ -104,6 +103,7 @@ from ..common.dense_ffn import dense_intermediate_size, is_moe_layer
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
+from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention, load_qsa_static_kv_scales
@@ -142,7 +142,7 @@ def resolve_dflash_tap(vllm_config: VllmConfig) -> str:
 def without_modelopt_fp4(
     quant_config: QuantizationConfig | None,
 ) -> QuantizationConfig | None:
-    """Return ``None`` for weights excluded from Qwen4Exp ModelOpt-FP4."""
+    """Return `None` for weights excluded from Qwen4Exp ModelOpt-FP4."""
     if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
         return None
     return quant_config
@@ -195,9 +195,9 @@ def _remap_qsa_cache_scale_name(
 ) -> str:
     """Map serialized main-cache scales onto the merged QSA owner.
 
-    Regular attention keeps cache scales below its ``attn`` child. QSA owns
+    Regular attention keeps cache scales below its `attn` child. QSA owns
     that cache directly, so only QSA layers need the final path component
-    moved to the owner's persistent ``_k_scale``/``_v_scale`` buffers.
+    moved to the owner's persistent `_k_scale`/`_v_scale` buffers.
     """
     scale_suffixes = {
         "k_proj.k_scale": "_k_scale",
@@ -363,6 +363,11 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
 
 
+def get_qsa_topk_buffer_width(config: Qwen4ExpTextConfig) -> int:
+    """Selected indices, including the open group's tail, plus a valid count."""
+    return config.indexer_budget + config.indexer_compress_ratio
+
+
 class Qwen4ExpDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -407,6 +412,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
                 reduce_results=not self.use_hc_sequence_parallel,
+                overlap_ba_proj=True,
             )
         elif layer_type in _QSA_LAYER_TYPES:
             use_qsa = getattr(config, "indexer_n_heads", None) is not None
@@ -433,9 +439,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
 
         # Dense gated MLP (gate_up/down, as upstream before vllm PR 57387) where the
-        # config selects it; MoE (Flash-Next) otherwise, built as before.
+        # config selects it; MoE (Flash-Next) otherwise, built as upstream does.
         self.is_moe_layer = is_moe_layer(config, self.layer_idx)
-        self.mlp: Qwen4ExpSparseMoeBlock | Qwen3NextMLP
+        self.mlp: Qwen4ExpSparseMoeBlock | Qwen4ExpMegaMoeBlock | Qwen3NextMLP
         if not self.is_moe_layer:
             self.mlp = Qwen3NextMLP(
                 hidden_size=config.hidden_size,
@@ -445,6 +451,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 reduce_results=not self.use_hc_sequence_parallel,
                 prefix=f"{prefix}.mlp",
             )
+        elif vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS:
+            self.mlp = Qwen4ExpMegaMoeBlock(vllm_config, prefix=f"{prefix}.mlp")
         else:
             self.mlp = Qwen4ExpSparseMoeBlock(
                 vllm_config=vllm_config,
@@ -565,7 +573,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
         example_moe = None
         for layer in layers:
             if isinstance(layer, Qwen4ExpDecoderLayer) and isinstance(
-                layer.mlp, Qwen4ExpSparseMoeBlock
+                layer.mlp, (Qwen4ExpSparseMoeBlock, Qwen4ExpMegaMoeBlock)
             ):
                 example_moe = layer.mlp
                 self.moe_mlp_layers.append(layer.mlp)
@@ -658,6 +666,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 "VLLM_HOST_EMBED_TABLE=1 is incompatible with "
                 "tie_word_embeddings=True"
             )
+        self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
         if get_pp_group().is_first_rank:
             embedding_cls = (
                 PinnedHostVocabParallelEmbedding
@@ -684,10 +693,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             self.start_layer, self.end_layer, self.layers = make_layers(
                 config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
             )
-        self.is_fused_shared_expert_enabled = is_model_fused_shared_expert_compatible(
-            self.layers,
+        self.fused_shared_expert_layers = get_fused_shared_expert_layers(
+            self,
             Qwen4ExpSparseMoeBlock,
-            "mlp",
+            enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
         intermediate_size = config.hidden_size * config.hc_count
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
@@ -731,6 +740,23 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             )
         else:
             self._mtp_hidden_buffer = None
+
+    def process_weights_after_loading(self) -> None:
+        # The target model has no model-level
+        # topk_indices_buffer (each stage's QSA layers share one via
+        # vllm/merlin/qsa_shared_index.py), so only the MTP hidden buffer is here.
+        buffers = (self._mtp_hidden_buffer,)
+        if all(buffer is None or not buffer.is_meta for buffer in buffers):
+            return
+        # A PP stage may have no resident weights. Pinned PLE tables live on CPU.
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            return
+        for buffer in buffers:
+            if buffer is not None and buffer.is_meta:
+                torch.utils.swap_tensors(
+                    buffer, torch.empty_like(buffer, device=device)
+                )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -778,8 +804,9 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                         forward_context.is_padding, hidden_states
                     )
                 hidden_states = sp_shard(hidden_states)
-            # Expand only the local token rows when SP is enabled.
-            hidden_states = hidden_states.repeat(1, self.config.hc_count)
+            # Expand only the local token rows when SP is enabled. cat hits a
+            # vectorized copy path; repeat lowers to a slow broadcast copy.
+            hidden_states = torch.cat([hidden_states] * self.config.hc_count, dim=-1)
         else:
             if intermediate_tensors is None:
                 raise ValueError("pipeline stage requires intermediate tensors")
@@ -939,6 +966,47 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             )
         super()._set_aux_hidden_state_layers(layers)
 
+    # block_input taps layer_idx in
+    # [start_layer, end_layer), so a tap at start_layer belongs to this stage
+    # (bisect_left), unlike streams_mean's (start_layer, end_layer].
+    def _cache_aux_pp_layout(self) -> None:
+        if self.dflash_tap != "block_input":
+            super()._cache_aux_pp_layout()
+            return
+        from vllm.distributed.parallel_state import (
+            get_pp_group as _get_pp_group,
+            model_parallel_is_initialized,
+        )
+        from vllm.merlin.qwen4_pp_aux import aux_boundary_index
+
+        if not model_parallel_is_initialized():
+            return
+        pp = _get_pp_group()
+        if pp.world_size < 2 or pp.is_first_rank:
+            return
+        self._aux_slot_base_cached = aux_boundary_index(
+            self.aux_hidden_state_layers, self.start_layer, block_input=True
+        )
+        self._aux_first_local_layer = self.start_layer
+
+    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if self.dflash_tap != "block_input":
+            return super().aux_hidden_state_slot_keys()
+        from vllm.distributed.parallel_state import get_pp_group as _get_pp_group
+        from vllm.merlin.qwen4_pp_aux import stage_aux_slot_keys
+
+        pp = _get_pp_group()
+        return stage_aux_slot_keys(
+            self.aux_hidden_state_layers,
+            self.start_layer,
+            self.end_layer,
+            world_size=pp.world_size,
+            is_first_rank=pp.is_first_rank,
+            is_last_rank=pp.is_last_rank,
+            block_input=True,
+            key_prefix=self.AUX_HIDDEN_STATE_KEY,
+        )
+
     def _aux_hidden_state(
         self,
         layer: "Qwen4ExpDecoderLayer",
@@ -970,7 +1038,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         )
         weights = maybe_fuse_shared_experts(
             weights,
-            enabled=self.is_fused_shared_expert_enabled,
+            fused_shared_expert_layers=self.fused_shared_expert_layers,
             n_routed_experts=getattr(self.config, "num_experts", 0) or 0,
             n_shared_experts=1,
             ckpt_prefix="mlp.shared_expert",
@@ -1016,12 +1084,10 @@ class Qwen4ExpForCausalLM(
     IsHybrid,
     SupportsReplaySSM,
 ):
+    # The QSA indexer is not listed: quant configs read this mapping before the
+    # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`
+    # into `qkv_proj` only when it is quantized like q/k/v.
     packed_modules_mapping = {
-        # Port of vllm#62318: the QSA
-        # indexer is not listed: quant configs read this mapping before the
-        # model is built, and `Qwen4ExpQSAAttention` fuses
-        # `indexer.index_qk_proj` into `qkv_proj` only when it is quantized
-        # like q/k/v.
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
         "kv_proj": ["key_proj", "value_proj"],
@@ -1043,10 +1109,6 @@ class Qwen4ExpForCausalLM(
         assert_graph_profile_is_executable(vllm_config, role="target")
         assert_ple_mode(vllm_config, role="target")
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
-
-        # Port of vllm#62318: packed_modules_mapping never lists the indexer
-        # projection; QSA fuses it into qkv_proj itself (qsa.py) only without
-        # LoRA and with a matching quant method.
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.quant_config = vllm_config.quant_config
@@ -1059,10 +1121,14 @@ class Qwen4ExpForCausalLM(
         # capture actually tests; check the same property here.
         assert_compiled_submodule(self.model, vllm_config, role="target")
         # PP ownership: logits are computed on the last stage only.
+        self.lm_head: ParallelLMHead | PPMissingLayer
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
+                # Upstream #70214 passes
+                # quant_config here so an online quantization target reaches the
+                # lm_head; ours stays unquantized (quality rule).
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
         else:
@@ -1165,6 +1231,10 @@ class Qwen4ExpForCausalLM(
                 vllm_config.model_config.dtype,
                 vllm_config.cache_config.mamba_cache_dtype,
                 vllm_config.cache_config.mamba_ssm_cache_dtype,
+                # No GDN ReplaySSM rings under
+                # RecoverSSM (it rides on --use-replayssm with its own record).
+                vllm_config.cache_config.use_replayssm
+                and not vllm_config.cache_config.use_recoverssm,
             )
         )
         if cls._uses_gdn_recoverssm(vllm_config):  # replay record, fp32
@@ -1183,6 +1253,7 @@ class Qwen4ExpForCausalLM(
             if vllm_config.speculative_config
             else 0
         )
+        cache_config = vllm_config.cache_config
         shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
             hf_config.linear_num_key_heads,
@@ -1191,6 +1262,10 @@ class Qwen4ExpForCausalLM(
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
+            # No GDN ReplaySSM rings under RecoverSSM
+            cache_config.replayssm_buffer_len
+            if cache_config.use_replayssm and not cache_config.use_recoverssm
+            else None,
         )
         if cls._uses_gdn_recoverssm(
             vllm_config
@@ -1347,10 +1422,6 @@ class Qwen4ExpForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         nn.Module.__init__(self)
         config: Qwen4ExpConfig = vllm_config.model_config.hf_config
-
-        # Port of vllm#62318: packed_modules_mapping never lists the indexer
-        # projection; QSA fuses it into qkv_proj itself (qsa.py) only without
-        # LoRA and with a matching quant method.
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
         if multimodal_config is None:
@@ -1372,13 +1443,13 @@ class Qwen4ExpForConditionalGeneration(
             self.video_pruning_rate = 0.0
             self._tokenizer = None
             self.visual = StageMissingLayer("vision_tower")
-            self._tower_model_names = []
+            self._tower_model_names = ()
         elif not self._owns_vision_tower:
             self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
             self._init_video_pruning(multimodal_config)
             self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
             self.visual = StageMissingLayer("vision_tower")
-            self._tower_model_names = []
+            self._tower_model_names = ()
         else:
             self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
             self._init_video_pruning(multimodal_config)
@@ -1439,6 +1510,13 @@ class Qwen4ExpForConditionalGeneration(
                 "len(deepstack_visual_indexes)"
             )
         self.set_moe_parameters(self.language_model.model.layers)
+
+    def process_weights_after_loading(self) -> None:
+        if self.use_deepstack and self.deepstack_input_embeds[0].is_meta:
+            self.deepstack_input_embeds = [
+                torch.zeros_like(embed, device=self.visual.device)
+                for embed in self.deepstack_input_embeds
+            ]
 
     def embed_input_ids(
         self,

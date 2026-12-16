@@ -326,8 +326,11 @@ def derive_reserve(
     block per running request per such group, so independently aligned
     requests are not rounded down to one block."""
     from vllm.merlin.inkling2_kv_groups import loop_cache_alignment
-    from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
-    from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec
+    from vllm.v1.core.kv_cache_utils import is_mamba_group, resolve_dcp_kv_block_size
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        SlidingWindowManager,
+        sconv_tail_of,
+    )
 
     # The token-budget sliding formula below is Inkling-only: every other lane
     # (Flash-Next, Hy4, 27B) keeps the base ``window + 1`` reserve.
@@ -335,25 +338,26 @@ def derive_reserve(
     reserve = 0
     align_groups = 0
     for g in kv_cache_config.prefix_cacheable_groups:
-        spec = g.kv_cache_spec
-        block_size = resolve_dcp_kv_block_size(spec, cp_world_size)
-        if isinstance(spec, MambaSpec):
+        # vllm#61452: the group's policy is its manager config.
+        params = g.manager_config.params
+        block_size = resolve_dcp_kv_block_size(g, cp_world_size)
+        if is_mamba_group(g):
             # Align-mode rotation: the running state block and its successor,
             # and a new state block per running request at a boundary.
             reserve += 2
             align_groups += 1
-        elif isinstance(spec, SlidingWindowSpec):
-            if spec.sconv_tail is not None:
-                _, rollback, lookahead = spec.sconv_tail
-                reserve += (
-                    cdiv(spec.num_retained_tokens + rollback + lookahead, block_size)
-                    + 1
-                )
+        elif isinstance(params, SlidingWindowManager.Params):
+            # The tail lives on the manager Params.
+            sconv_tail = sconv_tail_of(g.manager_config)
+            if sconv_tail is not None:
+                _, rollback, lookahead = sconv_tail
+                retained = params.sliding_window - 1 + params.extra_retained_tokens
+                reserve += cdiv(retained + rollback + lookahead, block_size) + 1
             elif not inkling:
-                reserve += cdiv(spec.sliding_window, block_size) + 1
+                reserve += cdiv(params.sliding_window, block_size) + 1
             else:
                 reserve += max(
-                    cdiv(spec.sliding_window, block_size) + 1,
+                    cdiv(params.sliding_window, block_size) + 1,
                     cdiv(max_num_batched_tokens, block_size),
                 )
             align_groups += 1
@@ -364,24 +368,21 @@ def derive_reserve(
 
 
 def _has_conv_group_without_sconv_tail(cfg: "KVCacheConfig") -> bool:
-    """Whether an Inkling conv_state group lacks ``sconv_tail``."""
-    from vllm.v1.kv_cache_interface import (
-        SlidingWindowSpec,
-        UniformTypeKVCacheSpecs,
+    """Whether an Inkling conv_state group lacks ``sconv_tail`` (0.35: a
+    sliding-window manager policy without InklingSconvTailManager's tail)."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        SlidingWindowManager,
+        sconv_tail_of,
     )
 
     for g in cfg.kv_cache_groups:
-        spec = g.kv_cache_spec
-        for name in g.layer_names:
-            if ".conv_state" not in name:
-                continue
-            one = (
-                spec.kv_cache_specs[name]
-                if isinstance(spec, UniformTypeKVCacheSpecs)
-                else spec
-            )
-            if isinstance(one, SlidingWindowSpec) and one.sconv_tail is None:
-                return True
+        if not any(".conv_state" in name for name in g.layer_names):
+            continue
+        if (
+            isinstance(g.manager_config.params, SlidingWindowManager.Params)
+            and sconv_tail_of(g.manager_config) is None
+        ):
+            return True
     return False
 
 
@@ -398,6 +399,16 @@ class WritebackCounters:
     demote_redemoted: int = 0  # mirrors TierBlockCounters.reclaimed_backed
     demote_missed_running: int = 0
     demote_missed_escape: int = 0
+    # Loss diag (mirrors ``UnitTable.on_gpu_dirty_reclaim``): the
+    # missed rows above (running + escape) by the reclaimed block's group
+    # kind, and the distinct restore units they hit. A DFlash2 unit is 14
+    # rows (FA + recurrent + SW) and an MTP unit 12, so per-row counts are
+    # not per-unit counts.
+    demote_missed_fa: int = 0
+    demote_missed_recurrent: int = 0
+    demote_missed_sw: int = 0
+    demote_missed_other: int = 0
+    demote_missed_units: int = 0
     unit_lost: int = 0  # mirrors UnitCounters.units_lost
     demote_dropped_host_full: int = 0
     # A victim met with every DMA credit taken (in-flight copies and
@@ -515,7 +526,51 @@ class DemoteTxn:
     acks: "TxnAcks | None" = None
 
 
+class _WalkUnit:
+    """One owner set's unit as the walk sees it (``WriteBack._walk_order``).
+
+    Fixed for the entry's life (``WriteBack._walk_forget`` drops it when a
+    host row it depends on is evicted): the GPU members in order, the
+    state-DIRTY ones (``dirty``), the ids of the owners' host rows, the keys
+    whose loss from the host changes any of it, how many members count as a
+    GPU row (in flight or ``_dirty``) and whether one is in flight. Kept
+    current from the walk's own logs: ``act`` (state-DIRTY, not picked, not in
+    flight: the only members ``take`` can act on, ``copies`` and ``fresh``
+    can count) and ``res_first`` (the first reserved member)."""
+
+    __slots__ = (
+        "owners", "members", "idset", "pos", "dirty", "host_ids", "ukeys",
+        "seen", "gpu_rows", "infl_any", "act", "pk_cur", "res_first", "res_cur",
+    )
+
+    def __init__(self, owners, members, dirty, host_ids, ukeys) -> None:
+        self.owners = owners
+        self.members = members
+        self.idset = {m.block_id for m in members}
+        self.pos = {m.block_id: i for i, m in enumerate(members)}
+        self.dirty = dirty
+        self.host_ids = host_ids
+        self.ukeys = ukeys
+        self.seen = False  # every member id is in the walk's ``step_seen``
+        self.gpu_rows = 0
+        self.infl_any = False
+        self.act: list = []
+        self.pk_cur = 0  # how much of the walk's ``picked`` list was read
+        self.res_first: int | None = None  # member position
+        self.res_cur = 0  # how much of the walk's reservation log was read
+
+
 class WriteBack:
+    # Per-walk unit memo:
+    # ``_select`` judged one unit's whole member list again for every victim
+    # node that maps to it but is not one of its members (a duplicate-key
+    # twin): O(victims x members) per step. On: the list is kept per owner
+    # set for the walk and only the members that can matter (state-DIRTY,
+    # reserved or in flight) are visited. Off: the walk of 3.0.3.0.
+    _unit_memo = True
+    # Tests: every memo answer is compared with the full computation.
+    _unit_memo_check = False
+
     def __init__(
         self,
         cpu_pool: "BlockPool",
@@ -648,6 +703,9 @@ class WriteBack:
         self._dirty_seen = 0
         # (block id, generation) already counted as dropped (host full).
         self._dropped: set[tuple[int, int]] = set()
+        # (block id, generation) of unit-less blocks refused by Rule A to
+        # spare published host units (policy drops, not walker misses).
+        self._dropped_rule_a: set[tuple[int, int]] = set()
         # (block id, generation) already counted as dropped (no credits).
         self._dropped_cr: set[tuple[int, int]] = set()
         # GPU members of a selected unit not copied
@@ -661,6 +719,13 @@ class WriteBack:
         self._too_large: set[tuple[int, int]] = set()
         # Per-step unit membership memo, cleared at each walk.
         self._members_memo: dict[int, list] = {}
+        # Per-walk unit memo (``_walk_order``), replaced at each walk.
+        self._walk_units: dict[tuple, _WalkUnit] = {}
+        self._walk_fp: tuple | None = None
+        self._walk_res_log: list[int] = []  # block ids reserved this walk
+        self._walk_epoch = 0  # host rows left the directory (``_alloc_rows``, ``room``)
+        self.memo_builds = 0
+        self.memo_hits = 0
         # Demotions issued or completed so far: the gate's progress signal.
         self._progress = 0
         # GPU block id -> (generation, keys the host held for it, walk
@@ -750,6 +815,7 @@ class WriteBack:
         self.gpu_pool = gpu_pool
         self.units = units
         self._dirty_seen = gpu_pool.tier.counters.reclaimed_dirty
+        gpu_pool.tier.rule_a_dropped_fn = self._is_rule_a_unitless_drop
         # cache_thrash: a yielded session's break demotes instead of
         # destroying when the session is host-backed (HostTierEviction).
         gpu_pool.evict_groups.host_tier = self
@@ -767,6 +833,8 @@ class WriteBack:
             # twins, from the copy scheduler (grace, waiter and tier pins).
             if hasattr(units, "twin_kind"):
                 units.twin_kind = self.copyq.twin_kind
+            if hasattr(units, "grace_early"):
+                units.grace_early = self.copyq.grace_early_twin
 
     def _apply_lane_defaults(self) -> None:
         cfg = self._kv_cache_config
@@ -784,7 +852,7 @@ class WriteBack:
 
     def _log_effective_credits(self) -> None:
         """One boot line with the demotion credits in force (after the lane
-        defaults and any env override), for the box kit to read."""
+        defaults and any env override), for the reference-host kit to read."""
         rows = self._d_capacity()
         logger.info(
             "host-RAM KV tier: demotion copy credits D=%d rows/step "
@@ -1056,13 +1124,15 @@ class WriteBack:
         """Data rows of the host cache (the pool's null row excluded)."""
         return self.cpu_pool.num_gpu_blocks - 1
 
-    def _unit_rows(self, units, gpu_blocks) -> int:
+    def _unit_rows(self, units, gpu_blocks, host=None) -> int:
         """Host rows ``units`` occupy once complete: their rows already on
         the host plus each GPU member not backed there (ready or not, copies
-        in flight included)."""
-        host: set[int] = set()
-        for unit in units:
-            host.update(b.block_id for b in self.units.host_members(unit))
+        in flight included). ``host``: the ids of the owners' host rows, when
+        the caller holds them already (``_WalkUnit``)."""
+        if host is None:
+            host = set()
+            for unit in units:
+                host.update(b.block_id for b in self.units.host_members(unit))
         gpu = sum(
             1 for m in gpu_blocks
             if m.block_id in self.in_flight or self._dirty(m)
@@ -1134,6 +1204,13 @@ class WriteBack:
                 min(n, self.cpu_pool.get_num_free_blocks())
             )
         rows = self.units.front_rows(n, self._guarded_skip() if guarded else None)
+        if rows and self._walk_units:
+            # The rows' keys leave the host directory: members they backed
+            # turn dirty (the walk's unit memo, ``_walk_forget``).
+            self._walk_forget(
+                [k for row in rows for k in self.units._keys_of(self.cpu_pool, row)]
+            )
+            self._walk_epoch += 1
         got = self.cpu_pool.get_new_blocks(len(rows)) if rows else []
         assert [b.block_id for b in got] == [b.block_id for b in rows]
         return got
@@ -1232,6 +1309,7 @@ class WriteBack:
         for m in members:
             todo[m.block_id] = gen[m.block_id]
             self._res_members[m.block_id] = key
+            self._walk_res_log.append(m.block_id)
         self._note_reserved()
 
     def _note_reserved(self) -> None:
@@ -1487,6 +1565,177 @@ class WriteBack:
                     out.append(member)
         return out or [block]
 
+    def _walk_order(self, node, step_seen: set, picked: list, picked_ids: set):
+        """``(order, n_order, entry, agg)`` for the met ``node``: what
+        ``_met_members`` and the walk's ``order`` give, kept per owner set.
+        ``order`` is the met block then the unit's members ``take`` can act
+        on (state-DIRTY, not picked, not in flight), in the unit's member
+        order: every other member is a no-op in ``take``, ``copies``, the
+        ``fresh`` scan and the ``again`` re-check (``dirty_order`` for the
+        two readers that also see the picked ones). ``n_order``: the true
+        length of the full order (the ``lone`` test). ``agg``: what
+        ``_start_verdict`` reads of the members it would otherwise scan
+        ``(GPU rows, first reserved key, a copy in flight)``. ``entry`` is
+        None when not memoized: ``order`` is then the full one.
+
+        A member's state changes in a walk only when a host row loses its
+        key (``_walk_forget`` from ``_alloc_rows``; ``room`` applying a plan
+        clears the memo) or when a unit is lost doing it (the table's
+        sizes). Reservations and picks are followed from the walk's logs;
+        copies in flight, landings, registrations and GPU changes are
+        outside the walk."""
+        units = self.units
+        tier = self.tier
+        owners = units.unit_of_block(node)
+        entry = None
+        if owners:
+            fp = (len(units.units), len(units._key_units))
+            memo = self._walk_units
+            if fp != self._walk_fp:
+                memo.clear()
+                self._walk_fp = fp
+            ident = tuple(u.uid for u in owners)
+            entry = memo.get(ident)
+            if entry is None:
+                entry = self._walk_build(owners, picked, picked_ids)
+                if entry is not None:
+                    memo[ident] = entry
+                    self.memo_builds += 1
+            else:
+                self.memo_hits += 1
+        if entry is None:
+            members = self._met_members(node)
+            order = [node] + [m for m in members if m is not node]
+            if len(order) > 1:
+                step_seen.update(m.block_id for m in order)
+            return order, len(order), None, None
+        idset = entry.idset
+        if entry.pk_cur < len(picked):
+            new = {
+                b.block_id for b in picked[entry.pk_cur:] if b.block_id in idset
+            }
+            entry.pk_cur = len(picked)
+            if new:
+                entry.act = [m for m in entry.act if m.block_id not in new]
+        log = self._walk_res_log
+        if entry.res_cur < len(log):
+            for b in log[entry.res_cur:]:
+                if b in idset:
+                    p = entry.pos[b]
+                    if entry.res_first is None or p < entry.res_first:
+                        entry.res_first = p
+            entry.res_cur = len(log)
+        bid = node.block_id
+        res, infl = self._res_members, self.in_flight
+        inside = bid in idset
+        order = [node] + [m for m in entry.act if m.block_id != bid]
+        n_order = len(entry.members) + (0 if inside else 1)
+        if bid in res:
+            key = res[bid]
+        elif entry.res_first is not None:
+            key = res[entry.members[entry.res_first].block_id]
+        else:
+            key = None
+        agg = (
+            entry.gpu_rows + (0 if inside else int(bid in infl or self._dirty(node))),
+            key,
+            entry.infl_any or (not inside and bid in infl),
+        )
+        if getattr(self, "shared_row_lone", False) and len(owners) > 1:
+            # ``_met_members``' lone-row test (``_unit_rows`` of the owners).
+            if len(entry.host_ids) + agg[0] > self._host_capacity():
+                self._lone_owners.update(u.uid for u in owners)
+                order, n_order = [node], 1
+        if self._unit_memo_check:
+            self._walk_check(node, order, n_order, entry, agg, picked_ids)
+        if n_order > 1:
+            if not entry.seen:
+                step_seen.update(idset)
+                entry.seen = True
+            step_seen.add(bid)
+        return order, n_order, entry, agg
+
+    def _walk_build(self, owners, picked: list, picked_ids: set):
+        """The ``_WalkUnit`` of ``owners`` now (None: none of them has a GPU
+        member, the caller takes the full path)."""
+        units, tier = self.units, self.tier
+        members: list = []
+        seen: set[int] = set()
+        for unit in owners:
+            for m in units.gpu_members(unit):
+                if m.block_id not in seen:
+                    seen.add(m.block_id)
+                    members.append(m)
+        if not members:
+            return None
+        host: set[int] = set()
+        for unit in owners:
+            host.update(b.block_id for b in units.host_members(unit))
+        entry = _WalkUnit(
+            owners, members,
+            [m for m in members if tier.state(m) is BlockState.DIRTY],
+            host, frozenset().union(*(units.ordered(u) for u in owners)),
+        )
+        infl = self.in_flight
+        rows = {b for b in infl if b in entry.idset}
+        entry.infl_any = bool(rows)
+        rows.update(m.block_id for m in entry.dirty if self._dirty(m))
+        entry.gpu_rows = len(rows)
+        entry.act = [
+            m for m in entry.dirty
+            if m.block_id not in picked_ids and m.block_id not in infl
+        ]
+        entry.pk_cur = len(picked)
+        for b in self._res_members:
+            if b in entry.idset:
+                p = entry.pos[b]
+                if entry.res_first is None or p < entry.res_first:
+                    entry.res_first = p
+        entry.res_cur = len(self._walk_res_log)
+        return entry
+
+    def _walk_check(self, node, order, n_order, entry, agg, picked_ids) -> None:
+        """Tests: the memoized answer against the full computation."""
+        tier = self.tier
+        full = self._met_members(node)
+        order_f = [node] + [m for m in full if m is not node]
+        if n_order == 1 and len(order_f) == 1:
+            return  # the lone-row branch (or a one-block unit)
+        infl, res = self.in_flight, self._res_members
+        bid = node.block_id
+        want = [bid] + [
+            m.block_id for m in order_f[1:]
+            if tier.state(m) is BlockState.DIRTY
+            and m.block_id not in picked_ids and m.block_id not in infl
+        ]
+        host: set[int] = set()
+        for u in self.units.unit_of_block(node):
+            host.update(b.block_id for b in self.units.host_members(u))
+        rows = sum(1 for m in order_f if m.block_id in infl or self._dirty(m))
+        key = next((res[m.block_id] for m in order_f if m.block_id in res), None)
+        any_infl = any(m.block_id in infl for m in order_f)
+        got = [m.block_id for m in order]
+        assert (
+            got == want and n_order == len(order_f) and host == entry.host_ids
+            and agg == (rows, key, any_infl)
+        ), (bid, got, want, n_order, len(order_f), agg, (rows, key, any_infl))
+
+    def _walk_forget(self, keys) -> None:
+        """Host rows holding ``keys`` are about to lose them: drop the memo
+        entries whose members those keys back (a GPU block carrying one) or
+        whose owners' host rows they are."""
+        memo = self._walk_units
+        if not memo or not keys:
+            return
+        keys = set(keys)
+        gpu = self.gpu_pool.cached_block_hash_to_block
+        hit = {b.block_id for k in keys for b in gpu.get_blocks(k)}
+        for ident in [
+            k for k, e in memo.items()
+            if not e.ukeys.isdisjoint(keys) or not e.idset.isdisjoint(hit)
+        ]:
+            del memo[ident]
+
     def _dirty(self, block: "KVCacheBlock") -> bool:
         """DIRTY and not a shadowed duplicate-key twin
         (``BlockTierState.shadowed_twin``): the walker's copy predicate and the
@@ -1657,7 +1906,7 @@ class WriteBack:
         for m in managers:
             # Tokens per table entry (0 = unknown: the whole table is live).
             sizes.append(getattr(m, "block_size", None) or getattr(
-                getattr(m, "kv_cache_spec", None), "block_size", 0
+                m, "group_block_size", 0
             ) or 0)
         for req in running:
             written = max(
@@ -1866,6 +2115,9 @@ class WriteBack:
         if self.units is not None:
             self.units.step = step
         self._members_memo.clear()
+        self._walk_units = {}
+        self._walk_fp = None
+        self._walk_res_log = []
         self._prune_memos(tier)
         draws, self._demand_victims = self._demand_victims, {}
         self._release_detours = {
@@ -1906,12 +2158,37 @@ class WriteBack:
             # (the window loop's ``cap`` below), for the host eviction order,
             # widened by the draws the window does not see: the larger of the
             # escapes' and restores' draws since this walk and the previous
-            # one (the next scheduler pass draws as much again).
+            # one (the next scheduler pass draws as much again). Each dirty
+            # block the lookahead meets widens it by one (up to +credits_d):
+            # an unready one does not use up the window (the window loop's
+            # own growth), and a ready one spends a demotion credit before
+            # a twin behind it can be copied again, so the GPU may hand that
+            # twin out first (the 3.0.2 ``+ credits_d`` padding, which
+            # assumed the whole budget was spent ahead). Unhashed and clean
+            # free blocks (``is_ready`` False) never widen it, so a clean
+            # queue is not swallowed by a large budget (64 on 2x Qwen4).
             extra = max(self._draws, self._last_draws)
             self._last_draws, self._draws = self._draws, 0
-            for uid in self.units.note_reclaim_reach(
-                step, window + max(self.credits_d, 0) + extra
-            ):
+            reach_n = window + extra
+            cr = max(self.credits_d, 0)
+            if reach_n > 0:
+                if cr > 0:
+                    limit = reach_n
+                    cap = reach_n + cr
+                    seen = 0
+                    q = self.gpu_pool.free_block_queue
+                    cur = q.fake_free_list_head.next_free_block
+                    tail = q.fake_free_list_tail
+                    while cur is not None and cur is not tail and seen < limit:
+                        seen += 1
+                        if self._dirty(cur):
+                            limit = min(limit + 1, cap)
+                        cur = cur.next_free_block
+                    reach_n = limit
+            elif cr > 0:
+                free_n = self.gpu_pool.get_num_free_blocks()
+                reach_n = min(cr, max(1, free_n // 4)) if free_n > 0 else 0
+            for uid in self.units.note_reclaim_reach(step, reach_n):
                 self._df_forced.setdefault(uid)
         # The admission gate judges starts against this walk's headroom.
         self._last_headroom = headroom
@@ -2002,6 +2279,8 @@ class WriteBack:
                         )
                         if plan.satisfied and not plan.empty:
                             self.units.apply(plan)
+                            self._walk_units.clear()  # rows un-keyed
+                            self._walk_epoch += 1
                             # The plan freed rows and un-keyed others: rescan.
                             fresh_ok, fresh_short = 0, None
                         elif not plan.satisfied:
@@ -2118,6 +2397,8 @@ class WriteBack:
                 if ident not in self._dropped:
                     self._dropped.add(ident)
                     c.demote_dropped_host_full += 1
+                if unitless and self.units is not None and self.units._published:
+                    self._dropped_rule_a.add(ident)
                 return True
             if block.ref_cnt == 0 and bid not in self._held_gpu:
                 # Admitted above against the same GPU count (``room`` does
@@ -2142,6 +2423,34 @@ class WriteBack:
                 and self._dirty(m)
                 and tier.is_ready(m)
             )
+
+        def dirty_of(node, entry) -> list:
+            """The met block then every state-DIRTY member of its unit (the
+            picked ones too), as the unmemoized ``order`` holds them where
+            only those count."""
+            return [node] + [m for m in entry.dirty if m is not node]
+
+        def full_of(node, entry) -> list:
+            return [node] + [m for m in entry.members if m is not node]
+
+        def take_all(node, entry, order, stop_on_false: bool) -> bool:
+            """``take`` each member of ``order``. A ``take`` may evict host
+            rows (``room``), turning members dirty that the memo's ``order``
+            does not hold: from then on the full order is walked, after the
+            member just taken."""
+            epoch0 = self._walk_epoch
+            seq, i, ok = order, 0, True
+            while i < len(seq):
+                member = seq[i]
+                i += 1
+                if not take(member, lone=False):
+                    ok = False
+                    if stop_on_false:
+                        break
+                if entry is not None and seq is order and self._walk_epoch != epoch0:
+                    seq = full_of(node, entry)
+                    i = next(j for j, m in enumerate(seq) if m is member) + 1
+            return ok
 
         stopped = False
         step_seen: set[int] = set()
@@ -2331,22 +2640,30 @@ class WriteBack:
                     continue  # its unit was already judged this step
                 if primary and not tier.is_ready(node):
                     limit = min(limit + 1, cap)
-                members = self._met_members(node)
-                # The met member first, then the rest of its unit.
-                order = [node] + [m for m in members if m is not node]
-                if len(order) > 1:
-                    step_seen.update(m.block_id for m in order)
+                entry = agg = None
+                epoch = self._walk_epoch
+                if self._unit_memo and self.units is not None and not self._diag:
+                    order, n_order, entry, agg = self._walk_order(
+                        node, step_seen, picked, picked_ids
+                    )
+                else:
+                    members = self._met_members(node)
+                    # The met member first, then the rest of its unit.
+                    order = [node] + [m for m in members if m is not node]
+                    n_order = len(order)
+                    if n_order > 1:
+                        step_seen.update(m.block_id for m in order)
                 if self._tiny(node):
                     # Too small to be worth a restore: the next eviction.
                     self._note_skip(node, "skipped_tiny")
-                    for m in order:
+                    for m in (order if entry is None else dirty_of(node, entry)):
                         ident = (m.block_id, tier.generation[m.block_id])
                         if self._dirty(m) and ident not in self._skipped:
                             self._skipped.add(ident)
                             c.demote_skipped_tiny += 1
                     continue
                 need = copies(order)
-                lone = len(order) == 1 or self.units is None
+                lone = n_order == 1 or self.units is None
                 if lone:
                     # A unit's only GPU member evicts for its row like any
                     # unit; a unit-less block's copy never evicts a
@@ -2371,6 +2688,7 @@ class WriteBack:
                     budget=budget, active=active, committed=committed,
                     head_need=self._last_head_need,
                     picked_ids=picked_ids,
+                    host=None if entry is None else entry.host_ids, agg=agg,
                 )
                 node_units, rows, key, owned, fresh, is_whole = start
                 if verdict == "never_fit":
@@ -2387,13 +2705,12 @@ class WriteBack:
                 if verdict == "credits":
                     # Every credit is taken: not started (no rows reserved,
                     # nothing pinned); a running allocation may reclaim it.
-                    drop_credits(order)
+                    drop_credits(order if entry is None else dirty_of(node, entry))
                     continue
                 if verdict == "not_ready":
                     # Nothing copyable yet: not started, judged again when
                     # met (its unready members are counted).
-                    for m in order:
-                        take(m, lone=False)
+                    take_all(node, entry, order, False)
                     continue
                 if verdict == "assembly":
                     # Finish the units in progress first.
@@ -2431,6 +2748,10 @@ class WriteBack:
                     # Belt and braces: the eviction must not have changed
                     # which members need a destination (a lost backing row
                     # turns its GPU twin dirty).
+                    if self._walk_epoch != epoch and entry is not None:
+                        # Rows left the host: members may have turned dirty
+                        # that the memo's ``order`` does not hold.
+                        order = full_of(node, entry)
                     again = [
                         m for m in order
                         if m.block_id not in picked_ids
@@ -2464,10 +2785,10 @@ class WriteBack:
                     # Started on ``_start_verdict``'s whole-unit rule;
                     # its pins skip the head floor in ``take`` as well.
                     whole.update(m.block_id for m in fresh)
-                for member in order:
-                    if not take(member, lone=False):
-                        stopped = True
-                        break
+                if self._walk_epoch != epoch and entry is not None:
+                    order = full_of(node, entry)  # ``_alloc_rows`` ran
+                if not take_all(node, entry, order, True):
+                    stopped = True
                 # The reserved members not issued now wait in the backlog,
                 # pinned (the slack check above covered every free one).
                 rest = [m for m in fresh if m.block_id not in picked_ids]
@@ -3048,6 +3369,13 @@ class WriteBack:
         if self.units is not None:
             c.unit_lost = self.units.counters.units_lost
             c.demoted_units = self.units.counters.units_host_registered
+            by_kind = getattr(self.units, "missed_by_kind", None)
+            if by_kind is not None:
+                c.demote_missed_fa = by_kind.get("full", 0)
+                c.demote_missed_recurrent = by_kind.get("recurrent", 0)
+                c.demote_missed_sw = by_kind.get("sliding", 0)
+                c.demote_missed_other = by_kind.get("other", 0)
+                c.demote_missed_units = self.units.missed_units
 
     # -- admission gate -----------------------------------------------------
     def _soon_free(self) -> int:
@@ -3198,7 +3526,7 @@ class WriteBack:
     def _start_verdict(
         self, node, order, need: int, *, gpu_free: int, headroom: int,
         budget: int, active: dict, committed: int, picked_ids=frozenset(),
-        head_need: int = 0, charged: int | None = None,
+        head_need: int = 0, charged: int | None = None, host=None, agg=None,
     ):
         """Whether the walker starts (or continues) the multi-member unit it
         meets at ``node`` now, before host rows: the ONE predicate the walk
@@ -3219,12 +3547,15 @@ class WriteBack:
         tier = self.tier
         units = self.units
         node_units = units.unit_of_block(node)
-        rows = self._unit_rows(node_units, order)
-        key = next(
-            (self._res_members[m.block_id] for m in order
-             if m.block_id in self._res_members),
-            None,
-        )
+        if agg is None:
+            rows = self._unit_rows(node_units, order, host)
+            key = next(
+                (self._res_members[m.block_id] for m in order
+                 if m.block_id in self._res_members),
+                None,
+            )
+        else:  # the memoized walk (``_walk_order``) read the unit's members
+            rows, key = len(host) + agg[0], agg[1]
         owned = key is not None or any(u.uid in active for u in node_units)
         fresh = [
             m for m in order
@@ -3239,8 +3570,9 @@ class WriteBack:
             charged = self._charged()
         if rows > self._host_capacity():
             return "never_fit", start
-        if any(units.is_abandoned(u.uid) for u in node_units) and any(
-            m.block_id in self.in_flight for m in order
+        if any(units.is_abandoned(u.uid) for u in node_units) and (
+            agg[2] if agg is not None
+            else any(m.block_id in self.in_flight for m in order)
         ):
             return "stalled", start
         if not owned:
@@ -3499,9 +3831,29 @@ class WriteBack:
             return False
         return self.units.can_reserve(1, self.step)
 
+    def _is_rule_a_unitless_drop(self, block: "KVCacheBlock") -> bool:
+        """True when ``block`` is a unit-less intermediate block refused by
+        Rule A so published host units are not evicted for it. False when no
+        published unit occupies the host (unit-less full-host tests), when
+        ``block`` belongs to a recorded unit, or when an unguarded idle host
+        row is available for it."""
+        units = self.units
+        if units is None or not units._published or block.block_hash is None:
+            return False
+        if units.unit_of_block(block):
+            return False
+        ident = (block.block_id, self.tier.generation[block.block_id])
+        if ident in self._dropped_rule_a:
+            return True
+        prev = units.lone_victims(True)
+        try:
+            return not self._unitless_row_ok()
+        finally:
+            units.lone_victims(prev)
+
     def _effective_copies(
         self, block: "KVCacheBlock", ctx: dict | None = None, why=None,
-        wait_transient: bool = False,
+        wait_transient: bool = False, row_ok: list | None = None,
     ) -> list["KVCacheBlock"]:
         """The members the walker would copy when it meets ``block`` (its
         selection, without side effects): the unit's ready dirty members, or
@@ -3512,7 +3864,10 @@ class WriteBack:
         ``wait_transient``: an admission gate that may wait (a WAITING /
         PREEMPTED allocation: waiting never stalls a running request) treats
         a unit the walker defers for a transient reason as a reason to wait,
-        as a ``gate_running`` lane does (see below)."""
+        as a ``gate_running`` lane does (see below). ``row_ok``: a one-slot
+        list that holds ``_unitless_row_ok`` for a caller that judges many
+        blocks against one unchanged state (``protected_victims``): the
+        verdict is read from the host once, not once per victim."""
         tier = self.tier
 
         def copyable(m: "KVCacheBlock") -> bool:
@@ -3545,8 +3900,14 @@ class WriteBack:
                 # ``admit`` then waits on it while a transfer is pending.
                 prev = self.units.lone_victims(True)  # rule A, as the walk
                 try:
-                    if not self._unitless_row_ok():
-                        if why is not None:
+                    if row_ok is None:
+                        fits = self._unitless_row_ok()
+                    else:
+                        if not row_ok:
+                            row_ok.append(self._unitless_row_ok())
+                        fits = row_ok[0]
+                    if not fits:
+                        if why is not None and not self.units._published:
                             why.append("host_full")
                         return []
                 finally:
@@ -3638,12 +3999,15 @@ class WriteBack:
         host_full: set[tuple] = set()
         # The walker's start inputs, read once per call (``_gate_context``).
         ctx_box: list = [None]
+        row_ok: list[bool] = []  # ``_unitless_row_ok``, once per call
 
         def judge(block: "KVCacheBlock") -> int:
             if block.block_id in counted or not self._protected(block):
                 return 0
             counted.add(block.block_id)
             if self.units is None or not mirror:
+                if self.units is not None and self._is_rule_a_unitless_drop(block):
+                    return 0
                 if victims is not None:
                     victims.append(block)
                 return 1
@@ -3657,7 +4021,7 @@ class WriteBack:
                 chosen = decided[ident] = frozenset(
                     m.block_id
                     for m in self._effective_copies(
-                        block, ctx_box[0], why, wait_transient
+                        block, ctx_box[0], why, wait_transient, row_ok
                     )
                 )
                 if why:
@@ -3992,6 +4356,7 @@ class WriteBack:
         self._escape_pending = 0
         self._escaped.clear()
         self._dropped.clear()
+        self._dropped_rule_a.clear()
         self._dropped_cr.clear()
         self._landed.clear()  # host keys are gone: any copy is a first one
         self._landed_any.clear()

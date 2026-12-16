@@ -11,6 +11,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -18,9 +19,10 @@ import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
+from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
-from vllm.config.cache import CacheConfig, CacheDType
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -41,10 +43,9 @@ from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
-    extract_layer_index,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.interface import DeviceCapability
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -55,24 +56,41 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
+    AttentionImplBase,
+    AttentionMetadata,
+    AttentionMetadataBuilder,
     AttentionType,
+    CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.attention.backends.fa_utils import is_flash_attn_varlen_func_available
-from vllm.v1.attention.backends.flash_attn import (
-    FlashAttentionBackend,
-    FlashAttentionImpl,
-    FlashAttentionMetadata,
-    FlashAttentionMetadataBuilder,
+from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
+from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.hisparse.runtime import (
+    HiSparsePrefillStagingPlan,
+    build_hisparse_prefill_staging_plan,
+    hisparse_staging_block_capacity,
 )
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
+    AttentionSpec,
+    KVCacheLayerConfig,
+    SparseCacheRole,
     get_kv_quant_mode,
 )
 
-from ..common.qsa_cache import QSAForwardMetadata
-from .indexer_qsa import QSAIndexer
+from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
+from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
+from .ops.qsa_flashinfer import (
+    GROUP_SIZE,
+    get_workspace_size,
+    is_flashinfer_qsa_supported,
+    qsa_sparse_paged_prefill,
+)
+from .qsa_indexer import QSAIndexer
 from .mtp_kv_scales import qsa_kv_scale_entries
 from .ops.qsa import qsa_e4m3_uses_native_cast
 
@@ -243,6 +261,18 @@ def _qsa_clip_count(
         torch.maximum(pk, torch.stack((k_abs.amax() / k_ceiling[0], v_abs.amax() / v_ceiling[0])), out=pk)
 
 
+def _qsa_flashinfer_prefill_supported(kv_dtype: torch.dtype, *args: int) -> bool:
+    """FlashInfer QSA prefill (Blackwell) for a BF16 cache only.
+
+    (quality rule). FlashInfer's FP8-cache plan takes
+    an FP8 query, which this fork never builds, so an FP8 cache keeps every
+    prefill row on the Triton kernel with a BF16 query.
+    """
+    return kv_dtype == torch.bfloat16 and is_flashinfer_qsa_supported(
+        kv_dtype, *args
+    )
+
+
 _QSA_FP8_CACHE_DTYPES = ("fp8", "fp8_e4m3")
 _QSA_SUPPORTED_CACHE_DTYPES = ("auto", "bfloat16", *_QSA_FP8_CACHE_DTYPES)
 
@@ -280,6 +310,24 @@ def _validated_qsa_fp8_dtype(cache_dtype: str) -> torch.dtype | None:
             f"compute capability {cap_str}."
         )
     return current_platform.fp8_dtype()
+
+
+@dataclass
+class Qwen4ExpQSAHiSparsePrefillMetadata:
+    host_staging_plan: HiSparsePrefillStagingPlan
+
+
+@dataclass(kw_only=True)
+class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
+    """The batch fields `HiSparseMLAIndexGroup` reads."""
+
+    num_reqs: int
+    num_decodes: int
+    num_decode_tokens: int
+    block_size: int
+    req_id_per_token: torch.Tensor
+    query_start_loc: torch.Tensor
+    prefill: Qwen4ExpQSAHiSparsePrefillMetadata | None
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -348,27 +396,208 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
         return super().load_weights(remap_shards())
 
 
-def qsa_kv_cache_dtype(cache_config: CacheConfig, prefix: str) -> CacheDType | str:
-    """The layer's KV cache dtype, honoring ``--kv-cache-dtype-skip-layers``."""
-    if str(extract_layer_index(prefix)) in cache_config.kv_cache_dtype_skip_layers:
-        return "auto"
-    return cache_config.cache_dtype
+class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+    """Order decodes first and add the batch fields HiSparse reads."""
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self.token_to_req_buffer = torch.empty(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            dtype=torch.int32,
+            device=device,
+        )
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> Qwen4ExpQSAHiSparseMetadata:
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
+            common_attn_metadata, decode_threshold=self.reorder_batch_threshold or 1
+        )
+        block_size = self.kv_cache_spec.block_size
+        prefill = None
+        if num_prefills:
+            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+            assert seq_lens_cpu is not None
+            prefill = Qwen4ExpQSAHiSparsePrefillMetadata(
+                build_hisparse_prefill_staging_plan(
+                    common_attn_metadata.block_table_tensor[num_decodes:],
+                    common_attn_metadata.seq_lens[num_decodes:],
+                    block_size,
+                    hisparse_staging_block_capacity(
+                        seq_lens_cpu[num_decodes:], block_size
+                    ),
+                )
+            )
+        return Qwen4ExpQSAHiSparseMetadata(
+            **vars(metadata),
+            num_reqs=common_attn_metadata.num_reqs,
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decode_tokens,
+            block_size=block_size,
+            req_id_per_token=common_attn_metadata.token_to_req_indices(
+                self.token_to_req_buffer
+            ),
+            query_start_loc=common_attn_metadata.query_start_loc,
+            prefill=prefill,
+        )
 
 
-class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
-    """Flash metadata supporting uniform decode and target-verify graphs."""
+@dataclass
+class Qwen4ExpQSAFlashInferPrefillMetadata:
+    """FlashInfer inputs for the prefill rows."""
+
+    # [num_prefills]
+    seq_lens: torch.Tensor
+    # Offsets of the routes over the prefill rows.
+    qo_indptr: torch.Tensor
+    block_size: int
+    max_seq_len_kv: int
+    # The largest step's, so the caching allocator reuses one block.
+    workspace_size: int
+
+
+@dataclass
+class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
+    num_actual_tokens: int
+    max_query_len: int
+    block_table: torch.Tensor
+    slot_mapping: torch.Tensor
+    # Decode requests lead the batch.
+    num_decodes: int
+    num_decode_tokens: int
+    flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
+
+
+class Qwen4ExpQSANvidiaMetadataBuilder(
+    AttentionMetadataBuilder[Qwen4ExpQSANvidiaMetadata]
+):
+    """Order decodes first; prefill rows run FlashInfer where supported."""
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_update_block_table = True
+    supports_draft_decode_metadata_update = True
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        text_config = vllm_config.model_config.hf_text_config
+        self.block_size = text_config.indexer_compress_ratio
+        block_topk = text_config.indexer_budget // self.block_size
+        num_heads = vllm_config.model_config.get_num_attention_heads(
+            vllm_config.parallel_config
+        )
+        self.use_flashinfer = _qsa_flashinfer_prefill_supported(
+            kv_cache_spec.dtype,
+            self.block_size,
+            block_topk,
+            kv_cache_spec.head_size,
+            num_heads,
+            kv_cache_spec.num_kv_heads,
+        )
+        if not self.use_flashinfer:
+            return
+        page_size = kv_cache_spec.block_size
+        self.max_seq_len_kv = (
+            cdiv(vllm_config.model_config.max_model_len, page_size) * page_size
+        )
+        scheduler_config = vllm_config.scheduler_config
+        self.workspace_size = get_workspace_size(
+            scheduler_config.max_num_batched_tokens,
+            scheduler_config.max_num_seqs,
+            num_heads,
+            kv_cache_spec.num_kv_heads,
+            kv_cache_spec.head_size,
+            page_size,
+            self.max_seq_len_kv,
+            self.block_size,
+            block_topk,
+            kv_cache_spec.dtype,
+            device,
+        )
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> Qwen4ExpQSANvidiaMetadata:
+        cm = common_attn_metadata
+        # Exact under adaptive verification, which trims drafts only on device.
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+            split_decodes_and_prefills(
+                cm, decode_threshold=self.reorder_batch_threshold or 1
+            )
+        )
+        metadata = Qwen4ExpQSANvidiaMetadata(
+            num_actual_tokens=cm.num_actual_tokens,
+            max_query_len=cm.max_query_len,
+            block_table=cm.block_table_tensor,
+            slot_mapping=cm.slot_mapping,
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decode_tokens,
+            flashinfer_prefill=None,
+        )
+        if not self.use_flashinfer or fast_build or num_prefills == 0:
+            return metadata
+        query_start_loc = cm.query_start_loc_cpu[num_decodes : cm.num_reqs + 1]
+        from flashinfer.attention.prims_ts import make_q_token_kv_block_sparse_qo_indptr
+
+        qo_indptr = make_q_token_kv_block_sparse_qo_indptr(
+            query_start_loc - num_decode_tokens,
+            num_prefill_tokens,
+            group_size=GROUP_SIZE,
+            device="cpu",
+        )
+        # A fresh pinned tensor per step: async scheduling builds the next step
+        # while this copy may still be in flight.
+        qo_indptr = qo_indptr.pin_memory().to(self.device, non_blocking=True)
+        return replace(
+            metadata,
+            flashinfer_prefill=Qwen4ExpQSAFlashInferPrefillMetadata(
+                seq_lens=cm.seq_lens[num_decodes : cm.num_reqs],
+                qo_indptr=qo_indptr,
+                block_size=self.block_size,
+                max_seq_len_kv=self.max_seq_len_kv,
+                workspace_size=self.workspace_size,
+            ),
+        )
+
+    def update_block_table(
+        self,
+        metadata: Qwen4ExpQSANvidiaMetadata,
+        blk_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> Qwen4ExpQSANvidiaMetadata:
+        return replace(metadata, block_table=blk_table, slot_mapping=slot_mapping)
+
+    def update_draft_decode_metadata(self, metadata: Qwen4ExpQSANvidiaMetadata) -> None:
+        """Decode batch bounds stay fixed and addresses reference runner buffers."""
 
 
-class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
-    """FullAttentionSpec backend used by the merged QSA owner."""
+class Qwen4ExpQSABackend(AttentionBackend):
+    """Full-attention backend used by the merged QSA owner."""
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
     # with the layer's per-tensor scales and dequantized on load inside the QSA
-    # Triton kernel. flash-attn never runs over this cache, so its fp8 probe
-    # does not apply (see supports_kv_cache_dtype and the impl constructor).
+    # Triton kernel.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
         "bfloat16",
@@ -376,39 +605,8 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
         "fp8_e4m3",
     ]
 
-    @classmethod
-    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
-        return kv_cache_dtype is None or kv_cache_dtype in cls.supported_kv_cache_dtypes
-
-    @classmethod
-    def supports_combination(
-        cls,
-        head_size: int,
-        dtype: torch.dtype,
-        kv_cache_dtype: CacheDType | None,
-        block_size: int | None,
-        use_mla: bool,
-        has_sink: bool,
-        use_sparse: bool,
-        use_mm_prefix: bool,
-        device_capability: DeviceCapability,
-    ) -> str | None:
-        probe_kv_cache_dtype = kv_cache_dtype
-        if probe_kv_cache_dtype is not None and _is_qsa_fp8_cache_dtype(
-            probe_kv_cache_dtype
-        ):
-            probe_kv_cache_dtype = None
-        return super().supports_combination(
-            head_size,
-            dtype,
-            probe_kv_cache_dtype,
-            block_size,
-            use_mla,
-            has_sink,
-            use_sparse,
-            use_mm_prefix,
-            device_capability,
-        )
+    # The owner writes K/V before calling the sparse attention implementation.
+    forward_includes_kv_cache_update: bool = False
 
     @staticmethod
     def get_name() -> str:
@@ -420,12 +618,12 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
         return [MultipleOf(16)]
 
     @staticmethod
-    def get_impl_cls() -> type[Qwen4ExpQSAFlashAttentionImpl]:
-        return Qwen4ExpQSAFlashAttentionImpl
+    def get_impl_cls() -> type[Qwen4ExpQSAImpl]:
+        return Qwen4ExpQSAImpl
 
     @staticmethod
-    def get_builder_cls() -> type[Qwen4ExpQSAMetadataBuilder]:
-        return Qwen4ExpQSAMetadataBuilder
+    def get_builder_cls() -> type[AttentionMetadataBuilder]:
+        return Qwen4ExpQSANvidiaMetadataBuilder
 
     @classmethod
     def is_sparse(cls) -> bool:
@@ -436,11 +634,17 @@ class Qwen4ExpQSAFlashAttentionBackend(FlashAttentionBackend):
         return False
 
 
-class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
-    """Run paged sparse GQA with the QSA Triton kernel."""
+class Qwen4ExpQSAHiSparseBackend(Qwen4ExpQSABackend):
+    @staticmethod
+    def get_builder_cls() -> type[Qwen4ExpQSAHiSparseMetadataBuilder]:
+        return Qwen4ExpQSAHiSparseMetadataBuilder
 
-    supports_dcp: bool = False
-    supports_pcp: bool = False
+
+class Qwen4ExpQSAImpl(
+    AttentionImplBase[Qwen4ExpQSANvidiaMetadata | Qwen4ExpQSAHiSparseMetadata]
+):
+    """Run paged sparse GQA with the QSA Triton kernel, or FlashInfer for
+    prefill rows on Blackwell."""
 
     def __init__(
         self,
@@ -448,85 +652,235 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         head_size: int,
         scale: float,
         num_kv_heads: int,
-        alibi_slopes: list[float] | None,
-        sliding_window: int | None,
         kv_cache_dtype: str,
-        logits_soft_cap: float | None = None,
-        attn_type: AttentionType = AttentionType.DECODER,
-        kv_sharing_target_layer_name: str | None = None,
-        sinks: torch.Tensor | None = None,
+        index_group: HiSparseMLAIndexGroup | None = None,
     ) -> None:
-        real_kv_cache_dtype = kv_cache_dtype
-        if _is_qsa_fp8_cache_dtype(kv_cache_dtype):
-            kv_cache_dtype = "auto"
-        super().__init__(
-            num_heads,
-            head_size,
-            scale,
-            num_kv_heads,
-            alibi_slopes,
-            sliding_window,
-            kv_cache_dtype,
-            logits_soft_cap,
-            attn_type,
-            kv_sharing_target_layer_name,
-            sinks,
-        )
-        self.kv_cache_dtype = real_kv_cache_dtype
-        if not is_flash_attn_varlen_func_available():
-            raise NotImplementedError("Qwen4Exp QSA requires FlashAttention")
         if self.dcp_world_size != 1:
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if self.kv_cache_dtype not in _QSA_SUPPORTED_CACHE_DTYPES:
+        if kv_cache_dtype not in _QSA_SUPPORTED_CACHE_DTYPES:
             raise NotImplementedError(
                 "Qwen4Exp QSA supports BF16 or static per-tensor E4M3 main "
-                f"KV caches, not {self.kv_cache_dtype!r}"
+                f"KV caches, not {kv_cache_dtype!r}"
             )
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.scale = float(scale)
+        self.num_kv_heads = num_kv_heads
+        self.kv_cache_dtype = kv_cache_dtype
+        self.index_group = index_group
+        # SM80/SM86 byte decoder or SM89+ native.
         self.qsa_fp8_dtype = _validated_qsa_fp8_dtype(self.kv_cache_dtype)
         self.supports_quant_query_input = False
 
-    def forward_qsa(
+    def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
+        """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
+        return rows.unflatten(-1, (self.num_kv_heads, 2 * self.head_size)).transpose(
+            1, 2
+        )
+
+    def do_kv_cache_update(
         self,
         layer: torch.nn.Module,
-        query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: FlashAttentionMetadata,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Scatter K/V using the same layout and scales as the fused writer."""
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        ops.reshape_and_cache_flash(
+            key,
+            value,
+            key_cache,
+            value_cache,
+            slot_mapping,
+            self.kv_cache_dtype,
+            layer._k_scale,
+            layer._v_scale,
+        )
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: Qwen4ExpQSANvidiaMetadata | Qwen4ExpQSAHiSparseMetadata,
         output: torch.Tensor,
+        *,
         token_to_req: torch.Tensor,
         use_prefill_config: bool,
         output_gate: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-        num_decode_tokens: int = 0,
+        block_indices: torch.Tensor,
+        positions: torch.Tensor,
     ) -> torch.Tensor:
-        del key, value
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError("QSA does not support fused output quantization")
-        if self.alibi_slopes is not None or self.sinks is not None:
-            raise NotImplementedError("QSA does not support ALiBi or attention sinks")
-        if self.sliding_window != (-1, -1):
-            raise NotImplementedError("QSA does not support sliding-window attention")
-
+        """Run sparse attention over the owner's indexer-selected K/V rows."""
         num_tokens = attn_metadata.num_actual_tokens
-        # MERLIN_QWEN4_QSA_PAD_ZERO: padding rows only
+        # MERLIN_QWEN4_QSA_PAD_ZERO: padding rows only.
+        # 0.35 drops the zero fill (the stock kernel writes every actual row); the
+        # fork keeps its qualified fill until a tokcmp row proves no-fill on sm86.
         from vllm.merlin.qwen4_sm86_kernels import qsa_zero_output
 
         qsa_zero_output(output, num_tokens)
         if num_tokens == 0:
             return output
-
         topk_buffer = getattr(layer, "topk_indices_buffer", None)
         if topk_buffer is None:
             raise RuntimeError("QSA owner did not provide its top-k buffer")
-        logical_indices = topk_buffer[:num_tokens]
+        selected = topk_buffer[:num_tokens]
+        query = query[:num_tokens]
         token_to_req = token_to_req[:num_tokens]
+        out = output[:num_tokens]
+        output_gate = output_gate[:num_tokens]
+        if self.index_group is None:
+            nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
+            num_decode_tokens = nvidia_metadata.num_decode_tokens
+            self.attend(
+                layer,
+                query[:num_decode_tokens],
+                kv_cache,
+                selected[:num_decode_tokens],
+                nvidia_metadata.block_table,
+                token_to_req[:num_decode_tokens],
+                False,
+                out[:num_decode_tokens],
+                output_gate[:num_decode_tokens],
+            )
+            if num_decode_tokens == num_tokens:
+                return output
+            prefill_rows = slice(num_decode_tokens, num_tokens)
+            flashinfer_prefill = nvidia_metadata.flashinfer_prefill
+            if flashinfer_prefill is None:
+                # The grouped-row kernel
+                # serves the genuine prefill rows only (decode and spec-verify rows
+                # lead the batch and took the stock call above); the switch off, or
+                # a prefill tail below the grouped minimum, keeps the stock kernel
+                # (compress_ratio None) and never reads the grouped state.
+                split = _qsa_grouped_split(
+                    layer, True, num_tokens, num_decode_tokens
+                )
+                self.attend(
+                    layer,
+                    query[prefill_rows],
+                    kv_cache,
+                    selected[prefill_rows],
+                    nvidia_metadata.block_table,
+                    token_to_req[prefill_rows],
+                    True,
+                    out[prefill_rows],
+                    output_gate[prefill_rows],
+                    compress_ratio=None if split is None else split[0],
+                )
+            else:
+                k_scale = v_scale = 1.0
+                if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                    k_scale = cast(float, layer._k_scale_float)
+                    v_scale = cast(float, layer._v_scale_float)
+                qsa_sparse_paged_prefill(
+                    query[prefill_rows],
+                    kv_cache,
+                    nvidia_metadata.block_table,
+                    nvidia_metadata.num_decodes,
+                    flashinfer_prefill.seq_lens,
+                    block_indices[prefill_rows],
+                    token_to_req[prefill_rows],
+                    positions[prefill_rows],
+                    flashinfer_prefill.qo_indptr,
+                    flashinfer_prefill.block_size,
+                    flashinfer_prefill.max_seq_len_kv,
+                    flashinfer_prefill.workspace_size,
+                    self.scale,
+                    output_gate[prefill_rows],
+                    out[prefill_rows],
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                )
+            return output
+
+        group = self.index_group
+        metadata = cast(Qwen4ExpQSAHiSparseMetadata, attn_metadata)
+        cache = group.cache(0)
+        num_decode_tokens = metadata.num_decode_tokens
+        if cache.all_context_pages_resident and num_decode_tokens < num_tokens:
+            # The kernel resolves logical indices against the resident view.
+            state_indices = cache.runtime.request_state_indices
+            assert cache.view is not None and cache.block_table is not None
+            assert state_indices is not None
+            self.attend(
+                layer,
+                query,
+                self.kv_view(cache.view.cache),
+                selected,
+                cache.block_table,
+                state_indices[token_to_req],
+                use_prefill_config,
+                out,
+                output_gate,
+            )
+            return output
+        if num_decode_tokens:
+            physical = group.convert_logical_to_physical_topk(
+                0,
+                selected[:num_decode_tokens, :-1],
+                metadata,
+                block_stride_rows=None,
+                return_valid_counts=False,
+            )
+            assert isinstance(physical, torch.Tensor)
+            self.attend(
+                layer,
+                query[:num_decode_tokens],
+                self.kv_view(group.physical_kv_cache(0)),
+                physical,
+                metadata.block_table,
+                token_to_req[:num_decode_tokens],
+                use_prefill_config,
+                out[:num_decode_tokens],
+                output_gate[:num_decode_tokens],
+                valid_counts=selected[:num_decode_tokens, -1],
+            )
+        if num_decode_tokens < num_tokens:
+            host_rows = cache.runtime.host_cache.view(
+                -1, metadata.block_size, cache.runtime.row_width
+            )
+            staged_cache, block_table, req_ids = group.stage_prefill_rows(
+                0, host_rows, metadata
+            )
+            self.attend(
+                layer,
+                query[num_decode_tokens:],
+                self.kv_view(staged_cache),
+                selected[num_decode_tokens:],
+                block_table,
+                req_ids,
+                use_prefill_config,
+                out[num_decode_tokens:],
+                output_gate[num_decode_tokens:],
+            )
+        return output
+
+    def attend(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        selected_indices: torch.Tensor,
+        block_table: torch.Tensor,
+        token_to_req: torch.Tensor,
+        use_prefill_config: bool,
+        output: torch.Tensor,
+        output_gate: torch.Tensor,
+        valid_counts: torch.Tensor | None = None,
+        compress_ratio: int | None = None,
+    ) -> None:
+        if query.shape[0] == 0:
+            return
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         # Layer-side cache dtype checks for the
         # byte-decode path.
+        # (quality rule) - the query is BF16 for every
+        # cache dtype (upstream #70349 checks against an FP8 layer.q_dtype).
         if query.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA requires a BF16 query")
         if key_cache.dtype != value_cache.dtype:
@@ -559,50 +913,24 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 else "  (DEFAULT 1.0 -- no static calibration loaded)",
             )
 
-        # The grouped-row kernel serves
-        # genuine prefill rows only. The side metadata's decode/prefill split
-        # (decode and spec-verify requests lead the batch) routes the first
-        # num_decode_tokens rows through the stock call exactly as with the
-        # switch off; a batch with no prefill, or the switch off, never reads
-        # the grouped state (compress_ratio stays None).
-        compress_ratio = None
-        decode_rows = 0
-        split = _qsa_grouped_split(
-            layer, use_prefill_config, num_tokens, num_decode_tokens
-        )
-        if split is not None:
-            compress_ratio, decode_rows = split
-        if decode_rows:
-            qsa_sparse_paged_attention(
-                query[:decode_rows],
-                key_cache,
-                value_cache,
-                logical_indices[:decode_rows],
-                attn_metadata.block_table,
-                token_to_req[:decode_rows],
-                use_prefill_config,
-                out=output[:decode_rows],
-                k_scale=layer._k_scale,
-                v_scale=layer._v_scale,
-                output_gate=output_gate[:decode_rows],
-            )
         qsa_sparse_paged_attention(
-            query[decode_rows:num_tokens],
+            query,
             key_cache,
             value_cache,
-            logical_indices[decode_rows:],
-            attn_metadata.block_table,
-            token_to_req[decode_rows:],
+            selected_indices,
+            block_table,
+            token_to_req,
             use_prefill_config,
-            out=output[decode_rows:num_tokens],
+            output,
+            # Scalar float32 scale tensors.
             k_scale=layer._k_scale,
             v_scale=layer._v_scale,
-            output_gate=output_gate[decode_rows:num_tokens],
+            output_gate=output_gate,
+            valid_counts=valid_counts,
             # The grouped-row prefill
             # kernel needs the indexer's compress ratio (None keeps stock).
             compress_ratio=compress_ratio,
         )
-        return output
 
 
 _QWEN4_OFFICIAL_TEXT_TYPES = frozenset(
@@ -648,7 +976,7 @@ def _qsa_grouped_compress_ratio(layer: torch.nn.Module) -> int | None:
 
 
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
-    """Merged Qwen full-attention owner with a QSA index side branch."""
+    """Merged Qwen full-attention owner with a QSA indexer branch."""
 
     supports_dcp = False
 
@@ -721,11 +1049,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
-        self.dual_chunk_attention_config = getattr(
-            config, "dual_chunk_attention_config", None
-        )
-        if self.dual_chunk_attention_config is not None:
-            raise NotImplementedError("Qwen4Exp QSA does not support dual-chunk RoPE")
         # Qwen4Exp full-attention checkpoints always pack a sigmoid output
         # gate next to Q, even when an inherited config default says otherwise.
         self.attn_output_gate = True
@@ -760,8 +1083,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
-        mm_config = model_config.multimodal_config
-        text_only = mm_config is None or mm_config.language_model_only
         mrope_section = getattr(self.rotary_emb, "mrope_section", None)
         supports_mrope = bool(
             type(self.rotary_emb) is MRotaryEmbedding
@@ -779,7 +1100,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and getattr(self.rotary_emb, "is_neox_style", False)
             and current_platform.is_cuda()
             and supports_dtype
-            and (text_only or supports_mrope)
+            and (not mrope_section or supports_mrope)
         )
 
         self.layer_name = f"{prefix}.attn"
@@ -809,19 +1130,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             str(getattr(config, "model_type", "") or "") in _QWEN4_OFFICIAL_TEXT_TYPES
         )
 
-        self.attn_backend = Qwen4ExpQSAFlashAttentionBackend
-        self.impl = Qwen4ExpQSAFlashAttentionImpl(
-            self.num_heads,
-            self.head_dim,
-            self.scaling,
-            self.num_kv_heads,
-            None,
-            None,
-            self.kv_cache_dtype,
-            None,
-            AttentionType.DECODER,
-            None,
-        )
         self.indexer = QSAIndexer(
             vllm_config=vllm_config,
             config=config,
@@ -830,6 +1138,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
+        self.block_topk = self.indexer.token_topk // self.indexer.compress_ratio
+        # (quality rule) - upstream #70349 picks FP8 Q
+        # whenever the cache is FP8 (uint8 storage). Ours keeps QSA queries BF16
+        # for every cache dtype; FP8 KV itself stays on. sm_86 has no FP8 MMA.
+        self.q_dtype = torch.bfloat16
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels.
@@ -844,17 +1157,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and (not fp8_layer or qsa_e4m3_uses_native_cast())
             and not (fp8_layer and _qsa_clip_interval > 0.0)
         )
-        self.fuse_indexer_projection = vllm_config.lora_config is None
-        # Port of vllm#62318: without a
-        # quant config here (BF16, or ModelOpt FP4, which keeps attention in
-        # BF16) the fused layer is unquantized. Otherwise the indexer shares
-        # the q/k/v GEMM only if it uses the same quant method.
+        # Without a quant config here (BF16, or ModelOpt FP4, which keeps
+        # attention in BF16) the fused layer is unquantized. Otherwise the
+        # indexer shares the q/k/v GEMM only if it uses the same quant method.
         fused_quant_config = model.without_modelopt_fp4(quant_config)
         projection_method = type(self.qkv_proj.quant_method)
-        if fused_quant_config is not None and projection_method is not type(
-            self.indexer.index_qk_proj.quant_method
-        ):
-            self.fuse_indexer_projection = False
+        self.fuse_indexer_projection = vllm_config.lora_config is None and (
+            fused_quant_config is None
+            or projection_method is type(self.indexer.index_qk_proj.quant_method)
+        )
         if self.fuse_indexer_projection:
             self.index_qk_size = self.indexer.index_qk_proj.output_size
             self.qkv_proj = Qwen4ExpQSAQKVIndexerLinear(
@@ -883,10 +1194,52 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             persistent=False,
         )
 
+        index_group: HiSparseMLAIndexGroup | None = None
+        if vllm_config.attention_config.hisparse_config is not None:
+            group, _ = SparseMLAIndexGroupBuilder(
+                self.topk_indices_buffer[:, :-1],
+                get_sparse_mla_index_group_max_rows(vllm_config),
+            ).register_layer(
+                True,
+                vllm_config,
+                row_width=self.num_kv_heads * 2 * self.head_dim,
+                kv_cache_dtype=self.kv_cache_dtype,
+            )
+            assert isinstance(group, HiSparseMLAIndexGroup)
+            index_group = group
+        self.index_group = index_group
+        self.hisparse_cache = index_group.cache(0) if index_group else None
+        self.attn_backend = (
+            Qwen4ExpQSAHiSparseBackend if index_group else Qwen4ExpQSABackend
+        )
+        self.impl: Qwen4ExpQSAImpl = Qwen4ExpQSAImpl(  # type: ignore[assignment]
+            self.num_heads,
+            self.head_dim,
+            self.scaling,
+            self.num_kv_heads,
+            self.kv_cache_dtype,
+            index_group=index_group,
+        )
+        # Placed after index_group exists (built later here than upstream).
+        self.flashinfer_qsa_supported = index_group is None and (
+            _qsa_flashinfer_prefill_supported(
+                self.kv_cache_torch_dtype,
+                self.indexer.compress_ratio,
+                self.block_topk,
+                self.head_dim,
+                self.num_heads,
+                self.num_kv_heads,
+            )
+        )
+
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
+
+    def process_weights_after_loading(self) -> None:
+        self._k_scale_float = self._k_scale.item()
+        self._v_scale_float = self._v_scale.item()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = None
@@ -901,15 +1254,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        return FullAttentionSpec(
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        spec = AttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             head_size_v=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            cache_role=SparseCacheRole.SPARSE,
+            topk_buffer_width=self.indexer.output_width,
+            is_index_group_leader=True,
         )
+        return FullAttentionManager.layer_config(spec)
 
     @eager_break_during_capture
     def _run_qsa(
@@ -933,26 +1290,65 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # reaches the indexer, so touch its on-demand
             # selection scratch here (VLLM_MERLIN_QSA_SCRATCH; off by default).
             self.indexer.reserve_profile_scratch(output.device)
+            # Upstream's FlashInfer prefill workspace (Blackwell, BF16 cache
+            # only here) is still touched for the memory profiler.
+            cfg = get_current_vllm_config_or_none()
+            if self.flashinfer_qsa_supported and cfg is not None:
+                block_size = cfg.cache_config.block_size
+                _ = torch.empty(
+                    get_workspace_size(
+                        cfg.scheduler_config.max_num_batched_tokens,
+                        cfg.scheduler_config.max_num_seqs,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        block_size,
+                        cdiv(cfg.model_config.max_model_len, block_size) * block_size,
+                        self.indexer.compress_ratio,
+                        self.block_topk,
+                        self.kv_cache_torch_dtype,
+                        output.device,
+                    ),
+                    dtype=torch.uint8,
+                    device=output.device,
+                )
             output.zero_()
             return
-        main_metadata = cast(FlashAttentionMetadata, metadata[self.layer_name])
+        main_metadata = cast(
+            Qwen4ExpQSANvidiaMetadata | Qwen4ExpQSAHiSparseMetadata,
+            metadata[self.layer_name],
+        )
         if self.kv_cache.numel() == 0:
             raise RuntimeError("QSA main K/V cache is not bound")
 
         num_tokens = main_metadata.num_actual_tokens
-        side_metadata = cast(
-            QSAForwardMetadata,
+        indexer_metadata = cast(
+            QSAIndexerMetadata,
             metadata[self.indexer.raw_key_cache.prefix],
         )
-        if side_metadata.num_actual_tokens != num_tokens:
-            raise RuntimeError("QSA main and side metadata token counts disagree")
+        main_kv_cache = self.kv_cache
+        slot_mapping = main_metadata.slot_mapping
+        block_indices = torch.empty(
+            num_tokens,
+            self.block_topk,
+            dtype=torch.int32,
+            device=projected_qk.device,
+        )
+        if self.index_group is not None:
+            self.index_group.prepare_for_batch(0, main_metadata)
+            resident, slot_mapping, _ = self.index_group.cache(0).write_target(
+                num_tokens, slot_mapping.shape[0]
+            )
+            main_kv_cache = self.impl.kv_view(resident)
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,
             self.topk_indices_buffer[:num_tokens],
             attn=self,
             qkv=qkv,
-            slot_mapping=main_metadata.slot_mapping,
+            slot_mapping=slot_mapping,
+            main_kv_cache=main_kv_cache,
+            block_indices=block_indices,
         )
         if selected.shape != (num_tokens, self.indexer.packed_output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -962,32 +1358,34 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # The clip counter keeps E4M3 layers off the fused prepare.
             assert key is not None and value is not None
             _qsa_clip_count(self, key, value, main_metadata.slot_mapping)
-        impl = cast(Qwen4ExpQSAFlashAttentionImpl, self.impl)
+        if self.index_group is not None:
+            self.index_group.set_logical_topk_ready(0)
         if main_outputs is None:
             assert key is not None and value is not None
-            impl.do_kv_cache_update(
-                self,
-                key,
-                value,
-                self.kv_cache,
-                main_metadata.slot_mapping,
+            num_rows = slot_mapping.shape[0]
+            self.impl.do_kv_cache_update(
+                self, key[:num_rows], value[:num_rows], main_kv_cache, slot_mapping
             )
+            assert query is not None
+            if query.dtype != self.q_dtype:
+                # Unit scale, as in qsa_prepare.
+                query = query[:num_tokens].to(self.q_dtype)
         else:
             query, output_gate = main_outputs
+        if self.index_group is not None:
+            self.index_group.cache(0).finish_kv_update()
         assert query is not None and output_gate is not None
-        impl.forward_qsa(
+        self.impl.forward(
             self,
             query,
-            key,
-            value,
             self.kv_cache,
             main_metadata,
             output,
-            token_to_req=side_metadata.token_to_req,
+            token_to_req=indexer_metadata.token_to_req,
             use_prefill_config=main_metadata.max_query_len > self._max_decode_query_len,
             output_gate=output_gate,
-            # Leading decode/verify rows.
-            num_decode_tokens=side_metadata.num_decode_tokens,
+            block_indices=block_indices,
+            positions=indexer_metadata.logical_positions,
         )
 
     def forward(
@@ -1250,8 +1648,8 @@ direct_register_custom_op(
 __all__ = [
     "QSAIndexer",
     "Qwen4ExpQSAAttention",
-    "Qwen4ExpQSAFlashAttentionBackend",
-    "Qwen4ExpQSAFlashAttentionImpl",
+    "Qwen4ExpQSABackend",
+    "Qwen4ExpQSAImpl",
     "load_qsa_static_kv_scales",
     "qwen4_exp_qsa_with_output",
 ]

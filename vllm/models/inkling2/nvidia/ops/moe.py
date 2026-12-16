@@ -12,7 +12,7 @@ from vllm.merlin.inkling2_pdl import (
     pdl_supported,
     pdl_wait,
 )
-
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 
 from .block_scales import _scale_offsets
@@ -1074,7 +1074,9 @@ def _combine_kernel(
     LAUNCH_DEPENDENTS: tl.constexpr,
     PUSH: tl.constexpr,
     HALO_ROWS: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
+    # Local gates (vllm/merlin/inkling2_pdl.py)
     pdl_wait()
     if LAUNCH_DEPENDENTS:
         pdl_launch_dependents()

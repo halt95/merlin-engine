@@ -1,6 +1,6 @@
-# Swift1.5-Huihui · Merlin 3.0.2.4
+# Swift1.5-Huihui · Merlin 3.0.3.0
 
-The abliterated Swift 1.5 W4A16 checkpoint on the Merlin engine (vLLM 0.33.0), intended to reduce refusals.
+The abliterated Swift 1.5 W4A16 checkpoint on the Merlin engine (vLLM 0.35.0), intended to reduce refusals.
 
 - **Hardware:** 4× RTX 3090 24 GB with P2P.
 - **Checkpoint:** [halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin).
@@ -16,7 +16,7 @@ Merlin 3.0.2.1 ([bench card, 2026-11-12](benchmarks/2026-11-12/BENCH-CARD.md)), 
 | Cold prefill, 10K / 100K / 262K prompt | 6,720 / 7,076 / 6,893 tok/s |
 | 8 agents × 16K conversations, thinking on / off | 719 / 668 tok/s |
 | GSM8K-200, thinking on at medium / off | 198 / 197 |
-| KV pool | 924,993 tokens |
+| KV pool | 886,980 tokens |
 
 Earlier cards: [2026-11-05](benchmarks/2026-11-05/BENCH-CARD.md) (3.0.2), [2026-11-02](benchmarks/2026-11-02/BENCH-CARD.md) (3.0.1), [2026-10-20](benchmarks/2026-10-20/BENCH-CARD.md) (3.0.0).
 
@@ -44,11 +44,11 @@ TREE="$PWD" VENV="$PWD/venv" CACHE_ROOT="$PWD/.vllm-cache" \
   bash models/swift1.5-huihui/serve.sh "$PWD/ckpt-swift-huihui"
 ```
 
-Set `VENV` to the environment in which this checkout was installed. Driver requirements: [install-0.33.md](../../release/install-0.33.md). The launcher requires `EDITED_TENSORS.txt` in the checkpoint directory. Requests use `flash-next-swift-huihui` or `flash-next-abliterated`; `MODEL_NAME` overrides those names.
+Set `VENV` to the environment in which this checkout was installed. Driver requirements: [install-0.35.md](../../release/install-0.35.md). The launcher requires `EDITED_TENSORS.txt` in the checkpoint directory. Requests use `flash-next-swift-huihui` or `flash-next-abliterated`; `MODEL_NAME` overrides those names.
 
 ## Launcher defaults
 
-Same as [Swift](../swift1.5/README.md#launcher-defaults): TP2 × PP2 + EP (25,23), 262,144-token context, 8 sequences, FP8 E4M3 KV at 4.1e9 bytes per card, 42 images with an 8 MP cap, MTP K=3 with full-vocabulary head (`DRAFT_HEAD` default `bf16`), FGPC on, thinking `medium` (`xhigh` per request). Reduced draft vocabulary was removed in 3.0.1: `REDUCED_DRAFT_VOCAB` or `DRAFT_VOCAB` set in the environment stops the launch.
+Same as [Swift](../swift1.5/README.md#launcher-defaults): TP2 × PP2 + EP (25,23), 262,144-token context, 8 sequences, FP8 E4M3 KV at 4.1e9 bytes per card, 42 images with an 8 MP cap, MTP K=3 with a full-vocabulary BF16 head, FGPC on, thinking `medium` (`xhigh` per request). Reduced draft vocabulary was removed in 3.0.1: `REDUCED_DRAFT_VOCAB` or `DRAFT_VOCAB` set in the environment stops the launch.
 
 | Difference from Swift | Value |
 |---|---|

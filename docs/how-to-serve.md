@@ -48,15 +48,16 @@ Commands run from the checkout as `venv/bin/merlin`.
 | `--instances N` | N servers on separate cards and consecutive ports, in the foreground |
 | `--wait-ready SECONDS` | with `--instances`: wait until every instance answers `/health` |
 | `--context SIZE` | tokens per request (`512k` = 524,288); past 262K adds YaRN ([below](#longer-context-with-yarn-flash-next)) |
-| `--spec mtp\|dflash2` | drafter; DFlash2 is the default on the 2× and 4× RTX 3090 Qwen4 rows |
+| `--spec mtp\|dflash2` | drafter; DFlash2 is the default on every Qwen4 row (`--spec dflash2 --swarm` is also an opt-in on four RTX 3090 Flash-Next) |
 | `--swarm` | experimental: more concurrent requests where the model page lists it (KV RAM cache) |
 | `--kv-ram-cache SIZE` | experimental: keep evicted prefixes in host RAM (for example `24g`) |
+| `--kv-disk-cache SIZE --kv-disk-dir PATH` | experimental, untested until gated: a third level on local NVMe under the RAM cache ([NVMe KV cache](merlin/kv-disk-cache.md)) |
 | `--ple fp8\|int6` | Flash-Next and Swift1.5 embedding table; `int6` saves about 9 GiB of host RAM |
 | `--ple-store ram\|disk` | experimental: keep the Flash-Next table on NVMe ([below](#the-ple-table-on-nvme-experimental)) |
 | `-- <vLLM args>` | pass anything after `--` straight to vLLM |
 
-Setup takes the same flags (plus `--model`, `--models-dir`, `--host`, `--api-key`, `--port`, `--yes`, `--reconfigure`).
-Per-model limits of each flag are on the [model pages](../models/README.md); every flag and environment variable is in the [CHANGELOG](CHANGELOG.md#new-flags-and-environment-variables).
+Setup takes `--tp`, `--instances`, `--context`, `--spec`, `--swarm`, `--kv-ram-cache`, `--ple` and `--ple-store` like `merlin serve` (plus `--model`, `--models-dir`, `--host`, `--api-key`, `--port`, `--yes`, `--reconfigure`); it has no `--profile`, `--wait-ready` or `-- <vLLM args>`: use `merlin serve` for those.
+Per-model limits of each flag are on the [model pages](../models/README.md); every flag and environment variable is in the [CHANGELOG](CHANGELOG.md#3030-new-flags-and-environment-variables) (the newest table; earlier releases have their own).
 
 Common environment variables:
 
@@ -64,6 +65,14 @@ Common environment variables:
 - `HOST=0.0.0.0` with `VLLM_API_KEY` serves on your network.
 - `SEQS` and `MAXLEN` override the session cap and context length; `P2P=on` or `P2P=off` picks the P2P row.
 - `PLE_TABLE=bf16` serves the Qwen4 BF16 table pack (`merlin serve` has no `--ple bf16`).
+
+#### Hosts with more than one NUMA node
+
+On a host where more than one NUMA node holds memory (a two-socket board, or cards on different sockets) the launcher starts the engine under `numactl --interleave=all`, so the host-RAM tables (PLE, n-gram) spread over every memory controller instead of sitting on one. A community run on a cross-NUMA 2× A30 host measured +2 to +7 % decode with prefill unchanged ([discussion #56](https://github.com/halt95/merlin-engine/discussions/56) by [privat](https://github.com/privat)). The plan notes say `NUMA: N nodes, engine memory interleaved`, and `merlin doctor` prints the node count, each card's node and whether interleave will be used. A single-node host is not touched.
+
+- Needs `numactl` on `PATH` (`sudo apt install numactl`). Without it, or where it cannot run (a container whose seccomp profile blocks `set_mempolicy` needs `--cap-add SYS_NICE`), the launcher prints one warning and starts the engine as before.
+- `MERLIN_NUMA_INTERLEAVE=0` turns it off; `=1` forces it on (also on a one-node host) and refuses to start when `numactl` is missing.
+- A `numactl` or `taskset` you started the launcher under (a memory policy or a narrower CPU set) is kept and nothing is wrapped around it; so is the placement the `AUTO_TOPO` selector picks.
 
 #### The PLE table on NVMe (experimental)
 
@@ -103,6 +112,7 @@ The server speaks the OpenAI API at `http://127.0.0.1:8000/v1`, and `/v1/message
 | Ornith 1.5 | `ornith1.5` | `ornith` | 8000 |
 | Hy4 Flash | `hy4flash` | `hy4flash` | 8000 |
 | Qwen4-35B-A3B | `qwen4-35b-a3b` | `qwen4-35b-a3b` (alias `qwen4`) | 8000 |
+| Qwen4-35B-A3B-abliterated | `qwen4-35b-a3b-abliterated` | `qwen4-35b-a3b-abliterated` (alias `qwen4-abliterated`) | 8000 |
 | Inkling 2 Mini (experimental) | `inkling2-mini` | `inkling2-mini` | 8000 |
 
 ```bash
@@ -125,6 +135,8 @@ Coding agents and chat clients (opencode, Cline/Roo, Aider, Continue): [Connect 
 - **Health.** `/health` returns 503 when the engine completes no step for 120 s with requests in flight (`VLLM_MERLIN_HEALTH_STALL_S` changes it, `0` turns it off).
 
 Thinking is on by default; a short `max_tokens` can end inside the reasoning with empty `content`.
+
+Since 3.0.3.0 (vLLM 0.35): a chat request with no tools keeps tool-call markup as literal text on the Qwen and Flash-Next models, and Inkling 2 Mini parses it. `stop_token_ids` takes at most 128 ids per request.
 
 | Model | Turn thinking off per request |
 |---|---|
@@ -159,6 +171,7 @@ venv/bin/merlin serve ~/models/flash-next --dry-run                 # print the 
 
 - **`GPUS=`** (or `CUDA_VISIBLE_DEVICES=`) uses exactly those cards; the layout follows the count.
 - **`--instances N`** runs in the foreground; if one instance exits, all stop (exit 1).
+- **`AUTO_TOPO=1`** (opt-in) orders any multi-GPU group by PCIe topology; with `MERLIN_PCIE_IPC_TUNE_BUS_IDS=1` the tuned IPC cache records the PCI bus order and re-tunes when it changes. `AUTO_TOPO=strict` refuses to start instead of guessing.
 - **Without P2P,** run several one-GPU 27B servers: `merlin serve` prints the `--tp 1 --instances N` command.
 - **Optional RTX 3090 upgrades:** PCIe P2P and Zagitta's GPU unlock both speed Merlin up and neither is required; see [the unlock](merlin/hardware-matrix.md#optional-host-upgrade-gpu-unlock-geforce-ga102).
 
@@ -173,12 +186,12 @@ Full 262K-token conversations held at once; `merlin serve` and `./setup.sh` pick
 | Setup | Flash-Next, Swift1.5, Huihui | Qwen3.8-27B, ThinkingCap | Ornith 1.5 | Qwen4-35B-A3B |
 |---|---|---|---|---|
 | 1× RTX 3090 | needs 4 cards | 🟢 1 | needs 4 cards | no row |
-| 2× RTX 3090 | needs 4 cards | 🟢 3 | needs 4 cards | ⚫ 6 |
-| 4× RTX 3090 | 🟢 3 | 🟢 7 | 🟢 3 | ⚫ 18 |
-| 8× RTX 3090 | ⚫ 17 | 🟢 2 servers × 7 | 🟢 2 servers × 3 | ⚫ ~37 (`--profile`) |
+| 2× RTX 3090 | needs 4 cards | 🟢 3 | needs 4 cards | 🟢 4 |
+| 4× RTX 3090 | 🟢 3 | 🟢 7 | 🟢 3 | 🟢 15 |
+| 8× RTX 3090 | ⚫ 16 | 🟢 2 servers × 7 | 🟢 2 servers × 3 | ⚫ ~20 (`--profile`; ~35 with `--spec mtp`) |
 
 Without P2P the same layouts run with P2P off (the 2-card Qwen4 row needs P2P).
-Qwen4 TP4 (`--tp 4`, expert parallelism off) is opt-in, tested on 4× RTX 3090; TP4 with expert parallelism, and TP above 4, are refused.
+Qwen4 TP4 (`--tp 4`, expert parallelism off) is opt-in, tested on 4× RTX 3090; TP4 with expert parallelism and TP above 4 are refused.
 Other cards and models: [hardware matrix](merlin/hardware-matrix.md).
 
 ## 7. Switch or add a model

@@ -83,6 +83,23 @@ def schedules(token_limit, batch_limit, query_limit):
             if rows not in seen:
                 seen.add(rows)
                 yield rows
+    # (gh26, GitHub PR #26) - mixed verify +
+    # prefill batches (a verify row of query_limit tokens beside a prefill
+    # row longer than it, with and without a decode row in front).
+    from vllm.merlin.spec_jit_nospec import on as _spec_nospec_on
+
+    if _spec_nospec_on() and query_limit > 1 and batch_limit >= 2:
+        prefill_min = query_limit + 1
+        if query_limit + prefill_min <= token_limit:
+            for p_len in sorted(
+                {prefill_min, min(token_limit - query_limit, max(prefill_min, 64))}
+            ):
+                for rows in ((query_limit, p_len), (1, query_limit, p_len)):
+                    if len(rows) > batch_limit or sum(rows) > token_limit:
+                        continue
+                    if rows not in seen:
+                        seen.add(rows)
+                        yield rows
 
 
 def shape_dummy(batch, rows, query_limit, context_len, prefill):
@@ -153,6 +170,25 @@ def run_schedule(runner, rows, context_len, query_limit=1, prefill=None):
         )
 
 
+def _is_standalone_ar(speculator) -> bool:
+    """Whether ``speculator`` drafts with the standalone AR expanded prefill.
+
+    3.0.2.5 (vLLM 0.33) flagged it with ``num_extra_query_per_req = 1``; vLLM 0.35
+    removed that attribute, so a ``getattr`` on it reads 0 for every speculator and
+    the guard never fired. The class is the signal now (the attribute still counts
+    for a speculator that carries it).
+    """
+    if speculator is None:
+        return False
+    if getattr(speculator, "num_extra_query_per_req", 0):
+        return True
+    from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import (
+        StandaloneARSpeculator,
+    )
+
+    return isinstance(speculator, StandaloneARSpeculator)
+
+
 def warm_runner(runner):
     import torch
 
@@ -163,8 +199,7 @@ def warm_runner(runner):
     query = 1 + (spec.num_speculative_tokens if spec is not None else 0)
     # These profiles are target-dependent (MTP/DSpark), with no correction
     # slots. Reject standalone AR instead of silently warming clipped shapes.
-    if getattr(getattr(runner, "speculator", None),
-               "num_extra_query_per_req", 0):
+    if _is_standalone_ar(getattr(runner, "speculator", None)):
         raise RuntimeError("standalone AR needs its own serving warmup schedule")
     limit = config.scheduler_config.max_num_batched_tokens
     draft_queries = 1

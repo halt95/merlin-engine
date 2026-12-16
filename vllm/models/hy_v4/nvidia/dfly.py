@@ -3,9 +3,13 @@
 # Modified by the Merlin project; see NOTICE.
 """HYV4 DFly2 draft model for the Hy4 Flash target.
 
-Adapted from #68296 ``vllm/models/hy_v4/nvidia/dfly.py:1-492``.
+Upstream #68296 ``vllm/models/hy_v4/nvidia/dfly.py`` builds the draft for the
+hy_v4 FlashMLA target (sm_90+). Merlin replaces it with the Flash-target draft
+below (see the converge map, DFly2 rows); the fusion and hidden-correction
+blocks are upstream's, unchanged. ``HYV4DFlyForCausalLM`` declares upstream's
+``speculator_config_class``.
 
-Differences from upstream:
+Differences from upstream (unless tagged otherwise):
 - Attention: each draft layer is a ``HYV4FlashAttention`` built by the same
   factory as the target's sparse layers (``hy_v4_flash.backend``), with
   ``dfly_external_topk`` so it builds no indexer and reads the indices the
@@ -62,12 +66,16 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.models.hy_v4.dfly_config import DFLY_CHECKPOINT_PREFIX, DFLY_MODEL_TYPE
+from vllm.models.hy_v4.dfly_config import (
+    DFLY_CHECKPOINT_PREFIX,
+    DFLY_MODEL_TYPE,
+    HYV4DFlySpeculatorConfig,
+)
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
 from vllm.models.hy_v4_flash.nvidia.attention import HYV4FlashAttention
 from vllm.utils.torch_utils import set_default_torch_dtype
 
-from .dfly_inputs import dfly_topk_width
+from ..common.dfly_inputs import dfly_topk_width
 
 # Backend placeholders with no checkpoint tensor (no KV scheme is supported).
 _CACHE_DEFAULTS = frozenset(
@@ -507,6 +515,7 @@ def validate_dfly_quantization(
 class HYV4DFlyForCausalLM(nn.Module):
     """``HYV4DFlyModel`` architecture: the DFly2 draft of a Hy4 Flash checkpoint."""
 
+    speculator_config_class = HYV4DFlySpeculatorConfig
     checkpoint_prefix = DFLY_CHECKPOINT_PREFIX
     fall_back_to_pt_during_load = False
     allow_patterns_overrides = ["*.safetensors"]
@@ -661,8 +670,11 @@ class HYV4DFlyForCausalLM(nn.Module):
         optional = self.model.resolve_post_proj_norm(seen)
         required = {
             name
-            for name, _ in self.named_parameters()
-            if not (".mla_attn." in name and name.rsplit(".", 1)[-1] in _CACHE_DEFAULTS)
+            # Zero-element params (the empty
+            # w_zp of symmetric WNA16 on Marlin, #68328) hold no checkpoint data.
+            for name, param in self.named_parameters()
+            if param.numel() > 0
+            and not (".mla_attn." in name and name.rsplit(".", 1)[-1] in _CACHE_DEFAULTS)
             and name != "model.embed_tokens.weight"
         }
         missing = required - loaded - optional

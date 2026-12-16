@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Modified by the Merlin project; see NOTICE.
 
 from vllm.tool_parsers.abstract_tool_parser import (
     ToolParser,
@@ -83,6 +82,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "granite4_tool_parser",
         "Granite4ToolParser",
     ),
+    "granite_toolcall_parser": (
+        "granite_toolcall_parser",
+        "GraniteToolCallToolParser",
+    ),
     "hermes": (
         "hermes_tool_parser",
         "Hermes2ProToolParser",
@@ -108,16 +111,12 @@ _TOOL_PARSERS_TO_REGISTER = {
         "HYV3ToolParser",
     ),
     "hy_v4": (
-        "hy_v4_flash_tool_parser",
+        "hy_v4_tool_parser",
         "HYV4ToolParser",
     ),
     "internlm": (
         "internlm2_tool_parser",
         "Internlm2ToolParser",
-    ),
-    "jamba": (
-        "jamba_tool_parser",
-        "JambaToolParser",
     ),
     "lfm2": (
         "lfm2_tool_parser",
@@ -136,12 +135,12 @@ _TOOL_PARSERS_TO_REGISTER = {
         "K2HorizonToolParser",
     ),
     "llama3_json": (
-        "llama_tool_parser",
-        "Llama3JsonToolParser",
+        "llama_json_engine_tool_parser",
+        "LlamaJsonEngineToolParser",
     ),
     "llama4_json": (
-        "llama_tool_parser",
-        "Llama3JsonToolParser",
+        "llama_json_engine_tool_parser",
+        "LlamaJsonEngineToolParser",
     ),
     "llama4_pythonic": (
         "llama4_pythonic_tool_parser",
@@ -180,17 +179,17 @@ _TOOL_PARSERS_TO_REGISTER = {
         "Plamo3EngineToolParser",
     ),
     "muse": (
-        "muse_tool_parser",
-        "MuseToolParser",
+        "muse_engine_tool_parser",
+        "MuseEngineToolParser",
     ),
     "muse_glimmer": (
         "muse_glimmer_tool_parser",
         "MuseGlimmerToolParser",
     ),
     # Alias of "muse".
-    "musespark1x": (
-        "muse_tool_parser",
-        "MuseToolParser",
+    "musespark": (
+        "muse_engine_tool_parser",
+        "MuseEngineToolParser",
     ),
     "openai": (
         "gptoss_tool_parser",
@@ -223,6 +222,10 @@ _TOOL_PARSERS_TO_REGISTER = {
     "qwen3_xml": (
         "qwen3_engine_tool_parser",
         "Qwen3EngineToolParser",
+    ),
+    "ripple": (
+        "ripple_engine_tool_parser",
+        "RippleEngineToolParser",
     ),
     "seed_oss": (
         "seed_oss_engine_tool_parser",
@@ -263,6 +266,15 @@ _TOOL_PARSERS_TO_REGISTER = {
     "apertus": (
         "apertus_tool_parser",
         "ApertusToolParser",
+    ),
+    "zaya": (
+        "zaya_engine_tool_parser",
+        "ZayaEngineToolParser",
+    ),
+    # Alias of "zaya", the name Zyphra's model cards use.
+    "zaya_xml": (
+        "zaya_engine_tool_parser",
+        "ZayaEngineToolParser",
     ),
 }
 

@@ -4,10 +4,10 @@
 """Fused Qwen4Exp PLE kernels.
 
 N-gram IDs hash each suffix with
-``offset[h] + (xor_i(token[t-i] * multiplier[i]) % size[h])``. The gate computes
-``d = dot(RMSNorm(key), RMSNorm(query)) / sqrt(H)`` and
-``g = sigmoid(sign(d) * sqrt(max(abs(d), 1e-6)))``. Short convolution adds
-``silu(sum_k weight[k] * history[t + k * dilation])`` to the gated output and
+`offset[h] + (xor_i(token[t-i] * multiplier[i]) % size[h])`. The gate computes
+`d = dot(RMSNorm(key), RMSNorm(query)) / sqrt(H)` and
+`g = sigmoid(sign(d) * sqrt(max(abs(d), 1e-6)))`. Short convolution adds
+`silu(sum_k weight[k] * history[t + k * dilation])` to the gated output and
 updates its persistent history.
 """
 
@@ -200,7 +200,6 @@ def _ple_gate_kernel(
     BLOCK_H: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
-    # Widen before stride products.
     t = tl.program_id(0).to(tl.int64)
     s = tl.program_id(1)
     # Inductor types a Python float argument
@@ -286,8 +285,39 @@ def ple_gate(
     return gated, normed
 
 
+# (gh27, GitHub PR #27 by brandon-nuttall) - with
+# MERLIN_QWEN4_PLE_CONV_NOSPEC=1 state_idx_stride is not specialised either.
+def _ple_stride_nospec() -> list[str]:
+    from vllm import envs
+
+    return ["state_idx_stride"] if envs.MERLIN_QWEN4_PLE_CONV_NOSPEC else []
+
+
+# (GitHub PR #35 by brandon-nuttall, PLE-conv hunk
+# only) - with the same switch on, the sliced metadata pointers of a mixed
+# prefill + decode batch are not specialised on 16-byte alignment either, so an
+# odd slice offset never JIT-compiles a variant mid-serve. Index loads only;
+# same math and order.
+_PLE_CONV_NO_ALIGN = (
+    "state_idx_ptr",
+    "qsl_ptr",
+    "num_acc_ptr",
+    "has_init_ptr",
+    "token_idx_ptr",
+)
+
+
+def _ple_align_nospec() -> list[str]:
+    from vllm import envs
+
+    return list(_PLE_CONV_NO_ALIGN) if envs.MERLIN_QWEN4_PLE_CONV_NOSPEC else []
+
+
 # Dilated short convolution
-@triton.jit(do_not_specialize=["num_reqs", "bs_iters", "has_token_map"])
+@triton.jit(
+    do_not_specialize=["num_reqs", "bs_iters", "has_token_map", *_ple_stride_nospec()],
+    do_not_specialize_on_alignment=_ple_align_nospec(),
+)
 def _ple_conv_kernel(
     x_ptr,
     state_ptr,
@@ -460,7 +490,10 @@ def _ple_conv_kernel(
 
 
 # Prefill and spec write back separately so every token reads the old state.
-@triton.jit(do_not_specialize=["has_token_map"])
+@triton.jit(
+    do_not_specialize=["has_token_map", *_ple_stride_nospec()],
+    do_not_specialize_on_alignment=_ple_align_nospec(),
+)
 def _ple_conv_writeback_kernel(
     x_ptr,
     state_ptr,

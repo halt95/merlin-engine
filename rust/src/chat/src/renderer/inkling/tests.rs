@@ -13,8 +13,9 @@ use crate::EffortValue;
 use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
 
 use super::{
-    CONTENT_IMAGE, CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT, CONTENT_THINKING, CONTENT_XML, END_MESSAGE,
-    InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM, MESSAGE_TOOL, MESSAGE_USER,
+    AUDIO_END, CONTENT_AUDIO_INPUT, CONTENT_IMAGE, CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT,
+    CONTENT_THINKING, CONTENT_XML, END_MESSAGE, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM,
+    MESSAGE_TOOL, MESSAGE_USER,
 };
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
@@ -57,7 +58,9 @@ impl Tokenizer for FixtureTokenizer {
             "<|content_model_end_sampling|>" => Some(200006),
             "<|content_thinking|>" => Some(200008),
             "<|end_message|>" => Some(200010),
+            "<|content_audio_input|>" => Some(200020),
             CONTENT_XML => Some(200024),
+            "<|audio_end|>" => Some(200043),
             "<|content_invoke_tool_json|>" => Some(200049),
             _ => None,
         }
@@ -74,7 +77,9 @@ impl Tokenizer for FixtureTokenizer {
             200006 => "<|content_model_end_sampling|>",
             200008 => "<|content_thinking|>",
             200010 => "<|end_message|>",
+            200020 => "<|content_audio_input|>",
             200024 => CONTENT_XML,
+            200043 => "<|audio_end|>",
             200049 => "<|content_invoke_tool_json|>",
             _ => return None,
         };
@@ -149,7 +154,7 @@ fn flush_text_bytes(out: &mut String, text_bytes: &mut Vec<u8>) {
     text_bytes.clear();
 }
 
-fn symbolic_tokens() -> [(&'static str, u32); 11] {
+fn symbolic_tokens() -> [(&'static str, u32); 13] {
     [
         (MESSAGE_USER, 200000),
         (MESSAGE_MODEL, 200001),
@@ -160,7 +165,9 @@ fn symbolic_tokens() -> [(&'static str, u32); 11] {
         (super::CONTENT_MODEL_END_SAMPLING, 200006),
         (CONTENT_THINKING, 200008),
         (END_MESSAGE, 200010),
+        (CONTENT_AUDIO_INPUT, 200020),
         (CONTENT_XML, 200024),
+        (AUDIO_END, 200043),
         (CONTENT_INVOKE_TOOL_JSON, 200049),
     ]
 }
@@ -174,25 +181,11 @@ fn renders_text_and_image_as_inkling_tokens() {
 }
 
 #[test]
-fn rejects_audio_content() {
-    for renderer in [
-        renderer(),
-        InklingChatRenderer::new_inkling2(Arc::new(FixtureTokenizer), Default::default()).unwrap(),
-    ] {
-        for (part, expected) in [
-            (ChatContentPart::input_audio("", None), "input_audio"),
-            (ChatContentPart::audio_url("data:audio/wav;base64,"), "audio_url"),
-        ] {
-            let request = ChatRequest {
-                messages: vec![ChatMessage::user(vec![part])],
-                ..ChatRequest::for_test()
-            };
-            assert!(matches!(
-                renderer.render(&request),
-                Err(Error::UnsupportedMultimodalContent(kind)) if kind == expected
-            ));
-        }
-    }
+fn renders_audio_marker_only_blocks() {
+    assert_fixture(
+        "text_audio_input.json",
+        expect_file!["fixtures/text_audio_output.txt"],
+    );
 }
 
 #[test]
@@ -200,6 +193,31 @@ fn renders_reasoning_text_tool_call_and_tool_response() {
     assert_fixture(
         "tool_round_trip_input.json",
         expect_file!["fixtures/tool_round_trip_output.txt"],
+    );
+}
+
+#[test]
+fn renders_tool_response_media_and_coalesces_text_parts() {
+    assert_fixture(
+        "tool_media_input.json",
+        expect_file!["fixtures/tool_media_output.txt"],
+    );
+}
+
+#[test]
+fn rejects_tool_response_video() {
+    let request = ChatRequest {
+        messages: vec![ChatMessage::tool_response(
+            vec![ChatContentPart::video_url("data:video/mp4;base64,")],
+            "call_1",
+        )],
+        ..ChatRequest::for_test()
+    };
+    let error = renderer().render(&request).unwrap_err();
+    assert!(
+        matches!(error, Error::UnsupportedMultimodalContent("video_url")),
+        "{}",
+        error.as_report()
     );
 }
 
@@ -385,7 +403,16 @@ fn rejects_continue_final_message() {
     };
 
     let error = renderer().render(&request).unwrap_err();
-    assert!(matches!(error, Error::ChatTemplate(_)));
+    assert!(matches!(
+        error,
+        Error::UnsupportedContinueFinalMessage {
+            renderer: "Inkling"
+        }
+    ));
+    assert_eq!(
+        error.kind(),
+        crate::ErrorKind::invalid_param("continue_final_message")
+    );
     assert!(error.as_report().to_string().contains("continue_final_message"));
 }
 
@@ -405,18 +432,32 @@ fn renders_developer_messages_as_system() {
 }
 
 #[test]
-fn rejects_non_object_tool_call_arguments() {
-    let request = ChatRequest {
-        messages: vec![ChatMessage::assistant_blocks(vec![
-            AssistantContentBlock::ToolCall(AssistantToolCall {
-                id: "call_1".to_string(),
-                name: "get_weather".to_string(),
-                arguments: "[]".to_string(),
-            }),
-        ])],
-        ..ChatRequest::for_test()
+fn coerces_tool_call_arguments_that_are_not_an_object_to_empty() {
+    let render_arguments = |arguments: &str| {
+        let request = ChatRequest {
+            messages: vec![ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::ToolCall(AssistantToolCall {
+                    id: "call_1".to_string(),
+                    name: "get_weather".to_string(),
+                    arguments: arguments.to_string(),
+                }),
+            ])],
+            ..ChatRequest::for_test()
+        };
+        renderer().render(&request).unwrap().prompt
     };
 
-    let error = renderer().render(&request).unwrap_err();
-    assert!(error.as_report().to_string().contains("JSON object"));
+    let empty = render_arguments("{}");
+    for arguments in [
+        r#"{"city": "Par"#,
+        "   ",
+        "[]",
+        "42",
+        "true",
+        r#""hello""#,
+        "null",
+    ] {
+        assert_eq!(render_arguments(arguments), empty, "{arguments:?}");
+    }
+    assert_ne!(render_arguments(r#"{"city":"Paris"}"#), empty);
 }

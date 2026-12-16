@@ -5,7 +5,10 @@ import numpy as np
 import torch
 
 from vllm.sampling_params import SamplingParams
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+from vllm.v1.sample.ops.topk_topp_sampler import (
+    apply_top_k_top_p,
+    exact_sampled_verify_enabled,
+)
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
@@ -128,9 +131,53 @@ class SamplingStates:
         if top_k is None and top_p is None:
             return logits
 
-        if sampled_verify and not self.any_greedy(idx_mapping_np):
-            return apply_top_k_top_p(logits, top_k, top_p, sampled_verify=True)
+        if sampled_verify:
+            return self._apply_sampled_verify_top_k_top_p(
+                logits, expanded_idx_mapping, idx_mapping_np, top_k, top_p
+            )
         return apply_top_k_top_p(logits, top_k, top_p)
+
+    def _apply_sampled_verify_top_k_top_p(
+        self,
+        logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Sampled-verify masking: non-greedy rows always take the exact kernel,
+        so a seeded row's mask does not depend on whether a greedy row shares
+        the batch (the default split kernel's result can depend on the batch,
+        vLLM #71701). Greedy rows keep the default kernel and their own k/p;
+        each kernel sees the other group's rows as no-ops (k = vocab, p = 1)."""
+        greedy_req = self.temperature.np[idx_mapping_np] == 0.0
+        if not greedy_req.any():
+            return apply_top_k_top_p(logits, top_k, top_p, sampled_verify=True)
+        if greedy_req.all() or not exact_sampled_verify_enabled():
+            return apply_top_k_top_p(logits, top_k, top_p)
+        greedy_row = self.temperature.gpu[expanded_idx_mapping] == 0.0
+        for rows_np, rows, sampled in (
+            (~greedy_req, ~greedy_row, True),
+            (greedy_req, greedy_row, False),
+        ):
+            idx = idx_mapping_np[rows_np]
+            k = p = None
+            if top_k is not None and np.any(self.top_k.np[idx] != self.vocab_size):
+                k = torch.where(rows, top_k, self.vocab_size)
+            if top_p is not None and np.any(self.top_p.np[idx] != 1.0):
+                p = torch.where(rows, top_p, 1.0)
+            if k is not None or p is not None:
+                logits = apply_top_k_top_p(logits, k, p, sampled_verify=sampled)
+        return logits
+
+    def masks_logits(self, req_idx: int) -> bool:
+        """Whether min-p, top-k or top-p can set some of this request's logits
+        to -inf."""
+        return self.temperature.np[req_idx] != 0.0 and (
+            self.min_p.np[req_idx] != 0.0
+            or self.top_k.np[req_idx] != self.vocab_size
+            or self.top_p.np[req_idx] != 1.0
+        )
 
     def any_greedy(self, idx_mapping_np: np.ndarray) -> bool:
         return bool(np.any(self.temperature.np[idx_mapping_np] == 0.0))

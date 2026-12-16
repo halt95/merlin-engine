@@ -1,14 +1,14 @@
-# Merlin 3.0.2.5: build this checkout on vLLM 0.33.0.
+# Merlin 3.0.3.0: build this checkout on vLLM 0.35.0.
 # Community-qualified on 8 x RTX 3090 at P2P=off (octo, TP4xPP2), on the 3.0.1 image; not qualified on a
-# 3.0.2, 3.0.2.1, 3.0.2.2, 3.0.2.3, 3.0.2.4 or 3.0.2.5 image build. See container/README.md.
+# 3.0.2, 3.0.2.1, 3.0.2.2, 3.0.2.3, 3.0.2.4, 3.0.2.5 or 3.0.3.0 image build. See container/README.md.
 # Build from the repository root, using the source ref as the image tag:
-#   SOURCE_REF=merlin-v3.0.2.5
+#   SOURCE_REF=merlin-v3.0.3.0
 #   docker build -f container/Dockerfile --build-arg SOURCE_REF="$SOURCE_REF" -t "merlin-engine:$SOURCE_REF" .
 # Base index digest: Docker Hub library/python, 3.13-slim-trixie, read 2026-10-15.
 FROM python:3.13-slim-trixie@sha256:70729b46c69b4f1e97c4822c1af3df53a1476cf5ddc6c087c0c10bc3a5678c2f
 ARG UV_VERSION=0.12.13
 ARG SOURCE_URL=https://github.com/halt95/merlin-engine.git
-ARG SOURCE_REF=merlin-v3.0.2.5
+ARG SOURCE_REF=merlin-v3.0.3.0
 ARG MAX_JOBS=4
 ARG TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9"
 # Optional: install the release wheel instead of compiling (the installer checks it against release/merlin-wheel.sha256).
@@ -52,7 +52,7 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-in
     && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none \
     && rm /tmp/rustup-init.sh \
     && rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
-# The shared installer owns the 0.33 lock, CUDA toolkit, native build and FlashInfer tile patch.
+# The shared installer owns the 0.35 lock, CUDA toolkit, native build and FlashInfer tile patch.
 # Incomplete pins or missing tile tooling must fail the build; there is no legacy bundle fallback.
 # Fetch public source history to verify the copied checkout's commit and tree identity.
 # Besides tracked files, the check fails on ignored build products (native libraries, rust/target,
@@ -77,7 +77,7 @@ RUN git init --quiet \
        MERLIN_LIBCUDA=/opt/cuda-stubs/libcuda.so \
        bash release/install-env.sh /opt/venv \
     && { [ -z "$MERLIN_WHEEL" ] || rm -f "$MERLIN_WHEEL"; } \
-    && /opt/venv/bin/python -c 'from importlib.metadata import version; from packaging.version import Version; assert Version(version("vllm")).base_version == "0.33.0" and Version(version("vllm")).pre is None, version("vllm"); assert version("flashinfer-python") == "0.7.2.post1"; assert version("humming-kernels") == "0.1.19"; assert Version(version("instanttensor")) >= Version("0.2.2")' \
+    && /opt/venv/bin/python -c 'from importlib.metadata import version; from packaging.version import Version; assert Version(version("vllm")).base_version == "0.35.0" and Version(version("vllm")).pre is None, version("vllm"); assert version("flashinfer-python") == "0.7.6.post1"; assert version("humming-kernels") == "0.1.20"; assert Version(version("instanttensor")) >= Version("0.2.2")' \
     && rm -rf "$HOME/.cache"
 ENV TREE=/opt/merlin VENV=/opt/venv HOST=0.0.0.0 PORT=8000 CACHE_ROOT=/cache \
     MERLIN_MODEL=flash-next CHECKPOINT_DIR=/models/checkpoint \

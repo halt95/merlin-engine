@@ -12,6 +12,9 @@ dist
 *.bak-*
 .env
 .env.*
+# setup.sh's private state, including the API key (.merlin/api-key), never belongs in the image.
+.merlin
+**/.merlin
 # Downloaded checkpoints and legacy assets never belong in the image.
 **/*.safetensors
 **/pytorch_model*.bin

@@ -3,7 +3,10 @@
 """The logic behind ``./setup.sh``: host checks, a few questions, the download plan, install, checkpoint, start.
 
     setup.sh [--yes] [--model M] [--models-dir D] [--host H] [--api-key K] [--port P] [--tp N] [--instances N]
-             [--ple fp8|int6|bf16] [--kv-ram-cache SIZE] [--swarm | --no-swarm] [--spec mtp|dflash2] [--engram fp8|bf16]
+             [--ple fp8|int6|bf16] [--kv-ram-cache SIZE] [--swarm | --no-swarm]
+             [--kv-disk-cache SIZE --kv-disk-dir PATH [--kv-disk-persist on|off] [--kv-disk-mode rw|ro] [--kv-disk-write-budget SIZE]
+              [--kv-disk-write-rate-max SIZE/s] [--kv-disk-cache-prune] [--kv-disk-probe] [--kv-disk-assume-nvme]]
+             [--spec mtp|dflash2] [--engram fp8|bf16]
              [--from-source] [--no-start] [--dry-run] [--reconfigure] [--rehash] [--simulate SPEC]
     merlin pull <model> [--models-dir D] [--rehash]        (download + verify only; no GPU needed)
 
@@ -40,6 +43,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hy4_setup as H  # noqa: E402
+import kv_disk as KD  # noqa: E402
 import launch as L  # noqa: E402
 import ple_pack as PP  # noqa: E402
 import ple_store as PS  # noqa: E402
@@ -49,21 +53,22 @@ import serve_cli as S  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 # The release dependency lock install-env.sh installs (release/install-env.sh REQ).
-RELEASE_LOCK = "requirements-0.33.lock"
+RELEASE_LOCK = "requirements-0.35.lock"
 # Checkpoints the launcher serves that setup cannot install or verify yet: no checkpoint.sha256 in the engine (it is written
 # when the checkpoint is staged for publication). `merlin serve <name> <dir>` still serves a local copy. None in this release.
 SETUP_WITHHELD: dict[str, str] = {}
 # The Qwen4-35B-A3B pack is installable like every other checkpoint: its two checksum lists ship (checkpoint.sha256 for the
 # FP8 PLE default, checkpoint-bf16ple.sha256 for the BF16 opt-in), and release/download-sizes.json carries one entry per
-# pack. Until the publish step records a pack's pinned revision (and drops its pending_publication marker) setup takes a
+# pack. A pack whose revision is not yet pinned (pending_publication) installs from a
 # local copy only (--models-dir) and never downloads from a moving main; the copy is verified against its list.
-# flash-next, swift1.5, swift1.5-huihui, 27b, 27b-thinkingcap, nemotron-super-vl, ornith1.5, inkling2-mini, qwen4-35b-a3b
+# flash-next, swift1.5, swift1.5-huihui, 27b, 27b-thinkingcap, nemotron-super-vl, ornith1.5, inkling2-mini, qwen4-35b-a3b,
+# qwen4-35b-a3b-abliterated (a clone of the Qwen4 pack, huihui-ai's model on the rotated W4A16 recipe; its Hub revision is pinned in release/download-sizes.json since the 2026-12-16 upload)
 MODELS = [m for m in L.CHECKPOINTS if m not in SETUP_WITHHELD]
 # The models setup offers: MODELS, then Hy4 Flash, which launch.py serves by its row
 # (hy4_setup.py: its own row choice, host checks and verified pack download; merlin
 # serve, doctor, verify and pull take it by name through serve_cli.CHECKPOINTS)
 # The Qwen 4 pack is listed last (after Hy4 Flash) so the menu numbers of the shipped lanes stay as they were.
-MENU_LAST = ("qwen4-35b-a3b",)
+MENU_LAST = ("qwen4-35b-a3b", "qwen4-35b-a3b-abliterated")
 CHOICES = [m for m in MODELS if m not in MENU_LAST] + [H.MODEL] + [m for m in MODELS if m in MENU_LAST]
 FAMILY = {k: v[0] for k, v in L.CHECKPOINTS.items()}
 RECIPE = {k: v[1] for k, v in L.CHECKPOINTS.items()}
@@ -78,6 +83,7 @@ TITLE = {
     "ornith1.5": "Ornith 1.5 122B-A10B W4A16 (4 x 24 GB; with or without P2P)",
     "inkling2-mini": "Inkling 2 Mini (official NVFP4/MXFP8; 1, 2 or 4 x 3090 testing, 48 GB Ada untested)",
     "qwen4-35b-a3b": "Qwen4-35B-A3B Merlin pack (official Qwen 4 MoE; FP8 PLE default, --ple bf16 for the BF16 PLE pack; tested on 4 x and 2 x RTX 3090; other rows untested)",
+    "qwen4-35b-a3b-abliterated": "Qwen4-35B-A3B-abliterated Merlin pack (huihui-ai's abliterated Qwen4-35B-A3B on Merlin's rotated W4A16 recipe; FP8 PLE default, --ple bf16 for the BF16 PLE pack; the vanilla lane's rows and statuses, by identity)",
 }
 WHEEL_RELEASE_URL = "https://github.com/halt95/merlin-engine/releases/download/merlin-v{version}/{wheel}"
 SETUP_JSON = "setup.json"
@@ -140,8 +146,8 @@ KV_TIER_ENV = L.FN_KV_HOST_TIER
 # The drafter: MTP by default; --spec dflash2 (or the one Drafter question, asked only on
 # Flash-Next rows with a qualified DFlash2 geometry) downloads incoai's DFlash2 drafter and serves with it.
 SPEC_DEFAULT = "mtp"
-DFLASH2_TITLES = {"mtp": "MTP (recommended): bigger pool: 6x131K or 3x262K",
-                  "dflash2": "DFlash2: +5-18 % decode, 3x262K only; downloads the drafter"}
+DFLASH2_TITLES = {"mtp": "MTP (recommended): bigger pool: 5x131K or 3x262K",
+                  "dflash2": "DFlash2: +5-18 % decode, 1x262K (2x131K) only; downloads the drafter"}
 # Qwen4-35B-A3B: the drafter's two tested 3090 rows, measured on both in the 3.0.2.5 bench. Both carry
 # serve.default_spec = dflash2: it is the recommended choice there.
 DFLASH2_TITLES_QWEN4 = {"mtp": "MTP: the K=3 head drafter (--spec mtp)",
@@ -219,8 +225,8 @@ def release_version(repo: Path = REPO) -> str:
     """The release the banner and the wheel download name (GitHub release tag ``merlin-v<version>``).
 
     ``MERLIN_RELEASE_VERSION`` overrides. Otherwise the release carried by the wheel this checkout accepts
-    (``vllm-0.33.0+merlin<release>.<commit>``, release/merlin-wheel.sha256): the tag must be the one the wheel was
-    uploaded to, and a changelog heading ("## Unreleased (3.0.2.5)" until the cut renames it) can lag behind it.
+    (``vllm-0.35.0+merlin<release>.<commit>``, release/merlin-wheel.sha256): the tag must be the one the wheel was
+    uploaded to, and a changelog heading ("## Unreleased (3.0.3.0)" until the cut renames it) can lag behind it.
     A wheel name without a release (the old ``merlin.<commit>`` form) or no record falls back to the release line
     of docs/CHANGELOG.md (``## Merlin <version>``)."""
     env = os.environ.get("MERLIN_RELEASE_VERSION")
@@ -411,6 +417,7 @@ def int6_checkpoint_reason(ckpt_dir: Path) -> str | None:
     return None
 
 
+LIST_PLACEHOLDER = "REV_PENDING"  # the header word of a placeholder checksum list (a pack not built yet ships one with all-zero hashes; the Qwen4 abliterated lists are real hash lists)
 CHECKSUM_LINE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 
 
@@ -439,6 +446,9 @@ def checksum_list_problem(path: Path) -> str | None:
         return f"{path} has {len(bad)} line(s) that are not '<sha256>  <file>' (first: {bad[0][:60]!r})"
     if not lines:
         return f"{path} lists no files"
+    if any(l.startswith("#") and LIST_PLACEHOLDER in l for l in path.read_text(encoding="utf-8").splitlines()):
+        return (f"{path} is a placeholder list ({LIST_PLACEHOLDER} in its header): the pack it names is not built yet, so "
+                "nothing can verify against it (it is filled at publication)")
     return None
 
 
@@ -591,6 +601,7 @@ class Answers:
     ple_table: str | None = None  # Flash-Next family: fp8, int6 with --ple int6, bf16 with --ple bf16 (Qwen 4 only; None elsewhere)
     ple_store: str | None = None  # Flash-Next family: ram, or disk with --ple-store disk (None elsewhere)
     kv_ram_cache_gib: int | None = None  # Flash-Next, 27B, Ornith: --kv-ram-cache, GiB per server, 0 = off (else None)
+    kv_disk_argv: list[str] = field(default_factory=list)  # (KVD-5): the --kv-disk-* flags of this run; never saved
     spec: str | None = None  # Flash-Next family: the drafter, mtp / dflash2 (None elsewhere: their MTP head)
     swarm: bool | None = None  # Flash-Next, 27B: --swarm, the row's tested high-concurrency cap (False = the default cap; else None)
 
@@ -655,9 +666,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Flash-Next: where the PLE table lives, ram (the default) or disk (experimental: read from the checkpoint's own files, "
                     "which frees the table's host RAM, but first reads are much slower). Asked after the models folder when it is on local NVMe. "
                     "hy4flash: the same for the Engram tables (PLE_STORE for launch.py; never asked, the default is ram)")
-    ap.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only), 27B (experimental), Ornith 1.5 and Inkling 2 Mini (untested): a host-RAM cache for prefix KV blocks the GPU pool "
-                    "evicts (restored instead of recomputed; adds no context and does not change the session cap (--swarm does); RAM only, never disk; ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = "
+    ap.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental, MTP only; with --spec dflash2 only on a Qwen 4 row qualified for it, at its qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini and Hy4 Flash (untested): a host-RAM cache for prefix KV blocks the GPU pool "
+                    "evicts (restored instead of recomputed; adds no context and does not change the session cap (--swarm does); host RAM; an optional NVMe level can sit under it (--kv-disk-cache); ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = "
                     "host RAM per server (24g, 24gib or 24 = GiB; 0 = off, the default), split over its TP x PP ranks (rounded down to whole GiB per rank)")
+    KD.add_flags(ap)  # (KVD-5): this run only, never saved
     ap.add_argument("--context", type=L.C.parse_size, metavar="SIZE",
                     help="tokens or binary k/m (512k = 524288); default native, auto-YaRN past native")
     ap.add_argument("--swarm", action=argparse.BooleanOptionalAction, default=None,
@@ -667,7 +679,7 @@ def build_parser() -> argparse.ArgumentParser:
                     "default no, on rows that have a swarm cap; --no-swarm turns a saved one off. An exported SEQS still wins over every cap")
     ap.add_argument("--swarm=24", dest="swarm", action="store_const", const=24,
                     default=argparse.SUPPRESS, help="Inkling: untested 24-session swarm cap")
-    ap.add_argument("--spec", choices=S.SPEC_CHOICES, help="Flash-Next: the drafter, mtp (default; bigger pool: 6 x 131K or "
+    ap.add_argument("--spec", choices=S.SPEC_CHOICES, help="Flash-Next: the drafter, mtp (default; bigger pool: 5 x 131K or "
                     f"3 x 262K) or dflash2 ({S.dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; downloads {S.DFLASH2_REPO}; Qwen4-35B-A3B on its two "
                     f"tested RTX 3090 rows: {S.QWEN4_DFLASH2_REPO}, the default there (--spec mtp keeps the MTP head), measured on the reference host; see docs/merlin/qwen4.md)")
     ap.add_argument("--engram", choices=list(H.ENGRAMS), default=None,
@@ -731,6 +743,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise SetupError(f"--ple bf16 applies to the Qwen 4 pack ({', '.join(sorted(L.QWEN4_CHECKPOINTS))}) only, not {args.model}", 2)
     if args.model and not fn_family(args.model) and args.model != H.MODEL and args.ple_store == "disk":
         raise SetupError(f"--ple-store disk applies to the Flash-Next family and {H.MODEL} only, not {args.model}", 2)
+    try:  # (KVD-5)
+        KD.refuse_parked(os.environ)  # 3.0.3.0: fused NVMe restore and GDN compaction knobs arrive in 3.0.3.1
+        kv_disk =KD.flags_from_args(args)
+        if kv_disk is not None:
+            KD.check_flags(kv_disk, S.CHECKPOINTS.get(args.model or "", ""))
+            if kv_disk.size_gib and args.kv_ram_cache_gib == 0:
+                raise KD.KvDiskError("--kv-disk-cache needs the KV RAM cache; --kv-ram-cache 0 turns it off")
+    except KD.KvDiskError as e:
+        raise SetupError(str(e).removesuffix(" Nothing started."), 2) from None
     no_tier = args.model and args.model != H.MODEL and not tier_family(args.model)
     if no_tier and args.kv_ram_cache_gib:
         raise SetupError(f"--kv-ram-cache applies to the Flash-Next family, the 27B, Ornith 1.5, Inkling 2 Mini and "
@@ -747,11 +768,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _swarm_dflash2_model(model: str | None) -> bool:
-    """True when ``model`` is Qwen 4 and a row of it has been qualified for --swarm with
-    --spec dflash2 (the row decides again, once the layout is known)."""
-    if not model or model not in L.QWEN4_CHECKPOINTS:
+    """True when a row of ``model`` (a Qwen 4 pack, or the Flash-Next checkpoint itself:
+    serve.dflash2.swarm, GitHub #51) has been qualified for --swarm with --spec dflash2 (the row decides again, once the layout is
+    known)."""
+    if not fn_family(model):
         return False
-    return any(L.swarm_dflash2_ok(p) for p in R.load_registry("flash-next")["profiles"] if p.get("checkpoint") == model)
+    return any(L.swarm_dflash2_ok(p) for p in R.load_registry("flash-next")["profiles"]
+               if (p.get("checkpoint") or "flash-next") == model)
 
 
 def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
@@ -811,7 +834,24 @@ def merge_answers(saved: dict[str, Any] | None, args: argparse.Namespace, key: s
             setattr(a, k, v)
     if args.from_source:
         a.from_source = True
+    a.kv_disk_argv = kv_disk_argv(args)
     return normalize_fn(a)
+
+
+def kv_disk_argv(args: argparse.Namespace) -> list[str]:
+    """The ``--kv-disk-*`` flags of this run as ``merlin serve`` spells them (empty when none was given)."""
+    out: list[str] = []
+    for attr, flag in (("kv_disk_cache", "--kv-disk-cache"), ("kv_disk_dir", "--kv-disk-dir"), ("kv_disk_persist", "--kv-disk-persist"),
+                       ("kv_disk_mode", "--kv-disk-mode"), ("kv_disk_write_budget", "--kv-disk-write-budget"),
+                       ("kv_disk_write_rate_max", "--kv-disk-write-rate-max")):
+        v = getattr(args, attr, None)
+        if v is not None:
+            out += [flag, str(v)]
+    for attr, flag in (("kv_disk_cache_prune", "--kv-disk-cache-prune"), ("kv_disk_probe", "--kv-disk-probe"),
+                       ("kv_disk_assume_nvme", "--kv-disk-assume-nvme")):
+        if getattr(args, attr, None):
+            out.append(flag)
+    return out
 
 
 def saved_block(a: Answers) -> dict[str, Any]:
@@ -995,6 +1035,17 @@ def source_moved(repo: Path, run: Callable[[list[str]], str | None], env: dict[s
         return f"the checkout moved from {planned} to {now} while setup waited"
     problem = git_problem(repo, run, env)
     return problem.text if problem else None
+
+
+def install_tool_problems(env: dict[str, str] | None = None) -> list[Problem]:
+    """GNU ``patch`` and ``flock`` (util-linux): release/apply-flashinfer-patch.sh needs both, and it runs only after the
+    dependencies are installed, so a minimal host would fail after several GB of downloads. Checked here, before any."""
+    out = []
+    if which("patch", env) is None:
+        out.append(Problem("FAIL", "patch", "GNU patch is missing (the FlashInfer tile patch needs it)", f"{APT} patch"))
+    if which("flock", env) is None:
+        out.append(Problem("FAIL", "flock", "flock is missing (the FlashInfer tile patch needs it)", f"{APT} util-linux"))
+    return out
 
 
 def driver_problem(inv: pf.Inventory) -> Problem | None:
@@ -1281,7 +1332,7 @@ def serve_plan(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[S.Plan]
     # the layout is resolved with the KV host tier off: ram_problem counts the tier (and the table) itself and names the
     # fixes, which serve's tier-aware RAM gates would otherwise pre-empt with a bare layout refusal
     env.pop(KV_TIER_ENV, None)
-    for k in L.FN_KV_HOST_TIER_NEEDS_ON:  # refused with the tier off; serve checks them against the real size
+    for k in (*L.FN_KV_HOST_TIER_NEEDS_ON, *KD.KNOWN):  # refused with the tier off; serve checks them against the real size
         env.pop(k, None)
 
     def resolve() -> list[S.Plan]:
@@ -1337,7 +1388,9 @@ def doctor_argv(a: Answers, plans: list[S.Plan]) -> list[str]:
     layout launches (serve's own default pick may be another row); the default layout leaves the pick to doctor, which
     makes the same one."""
     argv = ["doctor", "--model", FAMILY[a.model]]
-    if (a.tp or a.instances) and plans:
+    # A Qwen 4 pack lives on the Flash-Next registry, and doctor's own pick over that registry is Flash-Next's, which does not
+    # fit two 24 GB cards although the Qwen 4 rows do: name the row the install serves, so the checks judge the installed model.
+    if ((a.tp or a.instances) or qwen4_model(a.model)) and plans:
         argv += ["--profile", plans[0].profile_id]
     return argv
 
@@ -1354,6 +1407,7 @@ def serve_argv(a: Answers, repo: Path = REPO) -> list[str]:
         argv += ["--ple-store", "disk"]
     if tier_family(a.model) and a.kv_ram_cache_gib:
         argv += ["--kv-ram-cache", f"{a.kv_ram_cache_gib}g"]
+    argv += a.kv_disk_argv  # (KVD-5)
     if a.context is not None:
         argv += ["--context", str(a.context)]
     if swarm_family(a.model) and a.swarm:
@@ -1534,7 +1588,7 @@ def local_qwen4_kind(ckpt_dir: Path, model: str | None, repo: Path = REPO) -> st
     PR 51678 names, launch.official_qwen4_kind) and ``model`` is flash-next, the recipe that serves it, or qwen4-35b-a3b.
     No release checksum list can name such a folder: setup takes it as a local copy, as is (nothing downloaded or hashed).
     A Merlin Qwen4-35B-A3B pack (either PLE variant) is not one: it is verified against its shipped list."""
-    if model not in ("flash-next", "qwen4-35b-a3b"):
+    if model not in ("flash-next", *L.QWEN4_CHECKPOINTS):
         return None
     cfg = read_json(Path(ckpt_dir) / "config.json")
     if cfg is None or is_qwen4_pack(ckpt_dir, model, repo):
@@ -1924,7 +1978,7 @@ def dflash2_default_row_ids(model: str | None) -> list[str]:
 
 def default_spec_for(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> str:
     """The drafter these answers get when --spec names none: dflash2 when every server row of the layout defaults to it
-    (serve.default_spec; the Qwen4-35B-A3B 2 x 3090 and quad 3090 rows), else mtp. Pure apart from reading the layout."""
+    (serve.default_spec; every Qwen4-35B-A3B row), else mtp. Pure apart from reading the layout."""
     rows = set(dflash2_default_row_ids(a.model))
     if not rows:
         return SPEC_DEFAULT
@@ -2828,9 +2882,9 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
         return rows + swarm_rows
     spec = "DFlash2" if a.spec == "dflash2" else "MTP"
     if a.spec == "dflash2":
-        spec_hint = "--spec mtp for the bigger pool (6x131K)"
+        spec_hint = "--spec mtp for the bigger pool (5x131K)"
     else:
-        spec_hint = "--spec dflash2 for faster decode (3x262K)" if dflash2_qualified(a, inv, repo) else ""
+        spec_hint = "--spec dflash2 for faster decode (1x262K)" if dflash2_qualified(a, inv, repo) else ""
     if a.kv_ram_cache_gib:
         cache = f"{a.kv_ram_cache_gib}g per server" + (f" (untested \u26ab above {S.KV_RAM_CACHE_TESTED_GIB}g)"
                                                       if S.kv_ram_cache_untested(a.kv_ram_cache_gib) else " (experimental)")
@@ -2838,8 +2892,14 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
     elif a.swarm:
         cache, cache_hint = "sized by --swarm", "--kv-ram-cache SIZE to set another size"
     else:
-        # The cache is qualified with MTP only: no hint to turn it on beside DFlash2.
-        cache, cache_hint = "off", "" if a.spec == "dflash2" else "--kv-ram-cache 24g to keep evicted prefixes in RAM"
+        # The cache is qualified with MTP only: no hint to turn it on beside DFlash2, except a Qwen 4 row a qualification run
+        # covered, which names its qualified size
+        hint = "--kv-ram-cache 24g to keep evicted prefixes in RAM"
+        if a.spec == "dflash2":
+            row = swarm_row(a, inv, repo)
+            hint = (f"--kv-ram-cache {L.dflash2_tier_min_gib(row[0]) * int(row[0]['match']['cards'])}g or more to keep evicted prefixes in RAM"
+                    if row and fn_family(a.model) and L.dflash2_tier_min_gib(row[0]) is not None else "")
+        cache, cache_hint = "off", hint
     ple = "INT6 g32" if is_variant(a.ple_table) else "BF16" if a.ple_table == "bf16" else "FP8"
     store = ("NVMe (experimental)", "--ple-store ram") if a.ple_store == "disk" else ("RAM", "--ple-store disk")
     return [("Drafter", spec, spec_hint), ("KV RAM cache", cache, cache_hint), *swarm_rows,
@@ -3027,12 +3087,13 @@ def kv_ram_cache_per_rank(a: Answers, sizes: list[int], rows: list[str] | None =
     if not tier_family(a.model) or not a.kv_ram_cache_gib:
         return 0
     try:
-        return S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes))
+        return S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes, spec=a.spec))
     except S.CliError:
         return 0
 
 
-def restore_unit_minimum(model: str | None, rows: list[str] | None, sizes: list[int]) -> int | None:
+def restore_unit_minimum(model: str | None, rows: list[str] | None, sizes: list[int],
+                         spec: str | None = None) -> int | None:
     """GiB per rank one 262K restore unit needs on every row (profile id) the layout starts, on the KV dtype serve will
     use (an exported KV_DTYPE=fp8 swaps in the row's FP8 capacity, as serve_plan does); None (serve's 4 GiB per server
     rule) when the rows are not known."""
@@ -3041,9 +3102,21 @@ def restore_unit_minimum(model: str | None, rows: list[str] | None, sizes: list[
         return None
     try:
         reg = R.with_kv_dtype(R.load_registry(family), os.environ.get("KV_DTYPE"))
-        return max(R.restore_unit_min_gib_per_rank(family, R.get_profile(reg, pid), n) for pid, n in zip(rows, sizes))
+        return max(R.restore_unit_min_gib_per_rank(family, R.get_profile(reg, pid), n, spec=spec)
+                   for pid, n in zip(rows, sizes))
     except (R.ProfileError, OSError, ValueError):
         return None
+
+
+def dflash2_tier_rows(model: str | None, rows: list[str] | None) -> list[dict[str, Any]]:
+    """the profiles of ``rows`` (the layout's server rows) when the model is a Flash-Next family
+    pack and every one has been qualified for DFlash2 with the KV RAM cache (L.dflash2_tier_min_gib: a Qwen 4 row, or the
+    Flash-Next row with a serve.dflash2.swarm block, GitHub #51); [] otherwise (the cache stays MTP-only)."""
+    if not rows or not fn_family(model):
+        return []
+    by_id = {q["id"]: q for q in R.load_registry("flash-next")["profiles"]}
+    profs = [by_id.get(r) for r in rows]
+    return [] if any(q is None or L.dflash2_tier_min_gib(q) is None for q in profs) else profs  # type: ignore[arg-type]
 
 
 DFLASH2_TIER_FIX = "--kv-ram-cache 0 (off; it also drops a saved size), or --spec mtp (the default)"
@@ -3073,7 +3146,7 @@ def ple_tier_problems(a: Answers, args: argparse.Namespace, repo: Path, table: d
             return out
         if a.kv_ram_cache_gib:
             try:
-                S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes))
+                S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes, spec=a.spec))
             except S.CliError as e:
                 out.append(Problem("FAIL", "kv-tier", str(e).removesuffix(" Nothing started."),
                                    "give a larger size, or --kv-ram-cache 0 (off)"))
@@ -3091,13 +3164,51 @@ def ple_tier_problems(a: Answers, args: argparse.Namespace, repo: Path, table: d
         out.append(Problem("FAIL", "spec", f"--spec dflash2: {', '.join(rows or [])} has no qualified DFlash2 geometry (its KV pin "
                            f"is the MTP one); DFlash2 rows: {', '.join(qualified)}", "--spec mtp (the default) on this hardware"))
     if a.spec == "dflash2" and a.kv_ram_cache_gib:
-        out.append(Problem("FAIL", "kv-tier", dflash2_tier_text(a, args), DFLASH2_TIER_FIX))
+        # A Qwen 4 row a qualification run covered takes the cache with DFlash2 at the size it
+        # was qualified with or more; every other row keeps the refusal
+        q4rows = dflash2_tier_rows(a.model, rows)
+        if not q4rows:
+            out.append(Problem("FAIL", "kv-tier", dflash2_tier_text(a, args), DFLASH2_TIER_FIX))
+        elif len(set(sizes)) == 1:
+            for pr in q4rows:
+                if a.kv_ram_cache_gib // sizes[0] < L.dflash2_tier_min_gib(pr):
+                    need = L.dflash2_tier_min_gib(pr)
+                    out.append(Problem("FAIL", "kv-tier", L.dflash2_tier_refusal(pr, a.kv_ram_cache_gib // sizes[0]),
+                                       f"--kv-ram-cache {need * sizes[0]}g or more, --kv-ram-cache 0 (off), or --spec mtp"))
+                    break
     if a.kv_ram_cache_gib:
         try:
-            S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes))
+            S.kv_ram_cache_per_rank(a.kv_ram_cache_gib, sizes, restore_unit_minimum(a.model, rows, sizes, spec=a.spec))
         except S.CliError as e:
             out.append(Problem("FAIL", "kv-tier", str(e).removesuffix(" Nothing started."),
                                "give a larger size, or --kv-ram-cache 0 (off)"))
+    return out
+
+
+def kv_disk_problems(a: Answers, args: argparse.Namespace, sizes: list[int]) -> list[Problem]:
+    """(KVD-5). ``--kv-disk-cache`` (this run's flags) refused before anything downloads: no KV RAM cache
+    under it, a refused lane, or a folder that is not local NVMe with room and a working O_DIRECT. Never offered unasked: the NVMe
+    KV cache is experimental and stays a flag."""
+    try:
+        f = KD.flags_from_args(args)
+    except KD.KvDiskError as e:
+        return [Problem("FAIL", "kv-disk", str(e), "")]
+    if f is None or not f.size_gib:
+        return []
+    model = S.CHECKPOINTS.get(a.model or "", "")
+    if not a.kv_ram_cache_gib:
+        return [Problem("FAIL", "kv-disk", "--kv-disk-cache sits under the KV RAM cache and there is none", "add --kv-ram-cache SIZE, or drop --kv-disk-cache")]
+    out: list[Problem] = []
+    try:
+        per = KD.per_rank(f.size_gib, sizes[0])
+        res = KD.validate_env({**{k: v for k, v in os.environ.items() if k.startswith(KD.PREFIX)}, **KD.env_from_flags(f, per)},
+                              model=model, ranks=sizes[0], ram_gib_per_rank=max(1, a.kv_ram_cache_gib // sizes[0]))
+        assert res is not None
+    except KD.KvDiskError as e:
+        return [Problem("FAIL", "kv-disk", str(e).removesuffix(" Nothing started."), "")]
+    rep = KD.host_check(res, dry_run=bool(getattr(args, "dry_run", False)))
+    out += [Problem("FAIL", "kv-disk", why, "a folder on a local NVMe drive (--kv-disk-dir), or drop --kv-disk-cache") for why in rep.failures]
+    out += [Problem("WARN", "kv-disk", why) for why in rep.warnings]
     return out
 
 
@@ -3225,6 +3336,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     # Host checks that cost no download.
     env = dict(os.environ)
     problems = [p for p in (git_problem(repo, run, env, require_clean=False), glibc_problem(a), gcc_problem(run, env, a), driver_problem(inv)) if p]
+    problems += install_tool_problems(env)
     if a.from_source:
         problems += source_build_problems(run, env)
     if report_problems(problems, ui):
@@ -3280,6 +3392,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     a_run = effective_answers(a, plans, sizes, args)  # --swarm without --kv-ram-cache: the cache sized for the cap
     swarm_probs = swarm_problems(a, plans, sizes, args)
     flag_problems = ple_tier_problems(a, args, repo, table, sizes, [p.profile_id for p in plans]) + swarm_probs
+    flag_problems += kv_disk_problems(a, args, sizes)  # (KVD-5)
     per_rank = kv_ram_cache_per_rank(a_run, sizes, [p.profile_id for p in plans])
     ram = ram_problem(a.model, inv, cards, a.ple_table, per_rank, sizes,
                       int6_why=int6_reason(a.model, repo, table) if fn_family(a.model) else None,
@@ -3288,7 +3401,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         ram = replace(ram, fix=SWARM_RAM_FIX)  # the cache is the one --swarm sized: a smaller one would not serve the swarm cap
     # which session cap applies and why (default / --swarm), as the launcher says it at boot
     cap_said = [] if plans[0].vllm is None or any(p.code == "swarm" for p in swarm_probs) else \
-        L.cap_report(plans[0].vllm.profile, bool(a.swarm), "", per_rank)[1]
+        L.cap_report(plans[0].vllm.profile, bool(a.swarm), "", per_rank, spec=a.spec)[1]
     more = ([ram] if ram else []) + flag_problems + [Problem("WARN", "swarm", n.removeprefix("WARNING: ")) for n in cap_said
                                                       if n.startswith("WARNING: ")]
     for w in dict.fromkeys(w for p in plans for w in p.warnings):  # once each: instances repeat their row's warnings
@@ -3780,8 +3893,8 @@ def pull_main(args: argparse.Namespace, a: Answers, repo: Path, table: dict[str,
     the folder is this model's unless --models-dir names another."""
     if not a.model:
         raise SetupError("merlin pull needs a model name", 2)
-    # Merlin pull has no hardware to read, and the Qwen4-35B-A3B 2 x 3090 and quad 3090
-    # rows serve DFlash2 by default (merlin serve refuses them without the drafter): it fetches the 0.79 GB drafter beside the
+    # Merlin pull has no hardware to read, and every Qwen4-35B-A3B
+    # row serves DFlash2 by default (merlin serve refuses them without the drafter): it fetches the 0.79 GB drafter beside the
     # checkpoint unless --spec mtp says the MTP head is wanted (a saved answer of an earlier release does not say so).
     if qwen4_model(a.model) and args.spec is None and dflash2_default_row_ids(a.model):
         a.spec = "dflash2"

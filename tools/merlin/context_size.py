@@ -156,7 +156,7 @@ def resolved_pool(plan, flags: dict) -> int:
         # The DFlash2 pin is a round byte figure, not whole blocks: the engine keeps pin // block bytes blocks, and
         # its pool follows from the block count (the registry's measured formula, prefill runs on).
         import registry as R
-        pool = R._dflash2_pool(pin // R.DFLASH2_KV_BLOCK_BYTES)
+        pool = R._dflash2_pool(pin // dfl["kv_block_bytes"], dfl["blocks_per_262k"])
     elif blocks:
         resolved_blocks = pin * blocks // reference
         pool = pool * resolved_blocks // blocks

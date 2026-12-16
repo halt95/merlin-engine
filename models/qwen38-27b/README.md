@@ -1,6 +1,6 @@
 # Qwen3.8-27B and ThinkingCap on 1, 2 or 4× RTX 3090
 
-Qwen3.8-27B and its ThinkingCap fine-tune (W4A16, AWQ int4 body) at full 262K context with vision, tools, FP8 E4M3 KV and MTP K=4, on the Merlin engine (vLLM 0.33.0), recipe 3.0.0.
+Qwen3.8-27B and its ThinkingCap fine-tune (W4A16, AWQ int4 body) at full 262K context with vision, tools, FP8 E4M3 KV and MTP K=4, on the Merlin engine (vLLM 0.35.0), recipe 3.0.0.
 
 - **Hardware:** 2× or 4× RTX 3090 24 GB with P2P (measured); one card takes 4 MP images.
 - **Checkpoints:** [halt95/Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/Qwen3.8-27B-W4A16-Merlin) (Apache-2.0) and [halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin) (BottleCap AI's reasoning fine-tune; [weights licence](#license); an independent quantised derivative, not published, reviewed or endorsed by BottleCap AI or Qwen).
@@ -27,7 +27,7 @@ Earlier cards: [2026-11-04](benchmarks/2026-11-04/BENCH-CARD.md) (3.0.2), [2026-
 
 ## What you need
 
-Two or four 24 GB RTX 3090s (one for the single-card row), Linux x86_64 and the shared 0.33 environment from [release/README.md](../../release/README.md) (it carries its own CUDA 13.0 toolkit). The tested numbers use P2P; without it `merlin serve 27b <dir> --tp 2` picks the no-P2P row, or run `P2P=off bash models/qwen38-27b/serve.sh` (RTX 3090 no-P2P rows are untested ⚫). Host-resident embeddings need about 2.4 GiB of extra pinned host RAM. Other hardware: [hardware matrix](../../docs/merlin/hardware-matrix.md).
+Two or four 24 GB RTX 3090s (one for the single-card row), Linux x86_64 and the shared 0.35 environment from [release/README.md](../../release/README.md) (it carries its own CUDA 13.0 toolkit). The tested numbers use P2P; without it `merlin serve 27b <dir> --tp 2` picks the no-P2P row, or run `P2P=off bash models/qwen38-27b/serve.sh` (RTX 3090 no-P2P rows are untested ⚫). Host-resident embeddings need about 2.4 GiB of extra pinned host RAM. Other hardware: [hardware matrix](../../docs/merlin/hardware-matrix.md).
 
 ## Quick start
 
@@ -67,7 +67,7 @@ curl http://127.0.0.1:8100/v1/chat/completions \
 | `SPEC_K=3` / `SPEC_K=1` | MTP draft length instead of K=4 ([SPEC_K](docs/reference.md#spec_k)) |
 | `CHAT_TEMPLATE=<path>` | another template; empty serves the checkpoint's own (default: Froggeric's [`froggeric-qwen-v22.5.jinja`](templates/froggeric-qwen-v22.5.jinja)) |
 
-Per-request: `"chat_template_kwargs": {"reasoning_effort": "medium"}` (`xhigh` included) or `{"enable_thinking": false}`; a short `max_tokens` can end inside the reasoning. Up to 64 images per prompt. Launcher settings: [0.33 launcher settings](docs/reference.md#vllm-033-launcher-settings).
+Per-request: `"chat_template_kwargs": {"reasoning_effort": "medium"}` (`xhigh` included) or `{"enable_thinking": false}`; a short `max_tokens` can end inside the reasoning. Up to 64 images per prompt. Launcher settings: [0.35 launcher settings](docs/reference.md#vllm-035-launcher-settings).
 
 ## Known limitations
 

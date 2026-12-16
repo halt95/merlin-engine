@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Protocol
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.v1.core.fgpc import JunctionCheckpoints
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, get_block_hash
+from vllm.v1.core.kv_cache_utils import KVCacheBlock, get_block_hash, owner_pool
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from vllm.v1.request import Request, RequestStatus
@@ -119,7 +119,7 @@ class EvictGroups:
                 not block.is_null
                 and block.ref_cnt == 0
                 and block.block_hash is not None
-                and (block.pool is None or block.pool is self._pool)
+                and (block.pool is None or owner_pool(block) is self._pool)
                 and block.block_id not in self._block_group
                 and block.block_id not in seen
                 and not self.junctions.is_junction(block)
@@ -740,7 +740,11 @@ class Admission:
     def __init__(self, scheduler: Scheduler) -> None:
         self.scheduler = scheduler
         manager = scheduler.kv_cache_manager
-        specs = [g.kv_cache_spec for g in scheduler.kv_cache_config.kv_cache_groups]
+        specs = [
+            spec
+            for g in scheduler.kv_cache_config.kv_cache_groups
+            for spec in g.kv_cache_specs.values()
+        ]
         # A hybrid layout: attention AND Mamba groups. Pure-Mamba and
         # attention-only models keep the stock rules.
         hybrid = any(isinstance(s, MambaSpec) for s in specs) and any(

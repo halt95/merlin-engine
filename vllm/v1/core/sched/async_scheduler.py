@@ -14,11 +14,8 @@ logger = init_logger(__name__)
 class AsyncScheduler(Scheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        # reusable read-only placeholder list for speculative decoding.
-        self._spec_token_placeholders: list[int] = [-1] * self.num_spec_tokens
-        self.pp_size = self.parallel_config.pipeline_parallel_size
         # Only XPU can disable PP decode microbatching via VLLM_XPU_PP_MICROBATCH.
-        self.decode_stagger = self.pp_size
+        self.decode_stagger = self.parallel_config.pipeline_parallel_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             self.decode_stagger = 1
         # Default off.
@@ -32,26 +29,18 @@ class AsyncScheduler(Scheduler):
         # A flat A/B needs this line and the running count in _pp_decode_cap:
         # they tell "the cap did nothing" apart from "the cap never engaged".
         logger.info(
-            "PP decode balance: knob on, cap %s "
-            "(V2 runner %s, decode stagger %d)",
-            "active"
-            if self.use_v2_model_runner and self.decode_stagger > 1
-            else "inactive",
-            self.use_v2_model_runner,
+            "PP decode balance: knob on, cap %s (decode stagger %d)",
+            "active" if self.decode_stagger > 1 else "inactive",
             self.decode_stagger,
         )
 
     def _pp_decode_cap(self) -> int | None:
-        # With the V2 runner a request decodes every decode_stagger (pp_size)
+        # A request decodes every decode_stagger (pp_size)
         # steps, so the decoding requests form decode_stagger microbatches that
         # keep whatever split admission gave them (e.g. 7/1), and every step is
         # paced by the biggest one. Cap a step at ceil(decoding / stagger) decode
         # rows; a row over the cap stays eligible for the next step.
-        if not (
-            self.pp_decode_balance
-            and self.use_v2_model_runner
-            and self.decode_stagger > 1
-        ):
+        if not (self.pp_decode_balance and self.decode_stagger > 1):
             return None
         # At most one line per 1000 steps, and only when the count moved.
         rows = self.pp_decode_deferred_rows
@@ -69,32 +58,44 @@ class AsyncScheduler(Scheduler):
         super()._update_after_schedule(scheduler_output)
         spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         # Use the latest num of scheduled draft tokens in next step as placeholder.
-        self._spec_token_placeholders = [
-            -1
-        ] * scheduler_output.num_spec_tokens_to_schedule
+        spec_token_placeholders = [-1] * scheduler_output.num_spec_tokens_to_schedule
+        pending_structured_output_tokens = (
+            scheduler_output.pending_structured_output_tokens
+        )
+        structured_output_spec_decode = (
+            scheduler_output.has_structured_output_spec_decode
+        )
         for req_id in scheduler_output.num_scheduled_tokens:
             request = self.requests[req_id]
             if request.is_prefill_chunk:
                 continue
 
-            scheduler_output.pending_structured_output_tokens |= (
-                request.use_structured_output and request.num_output_placeholders > 0
-            )
             # The request will generate num_sampled_tokens_per_step new tokens
             # plus num_spec_tokens in this scheduling step. Diffusion has no AR
             # bonus token (num_sampled_tokens_per_step == 0) — only the canvas
             # (spec) tokens.
             cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
+            if (
+                scheduler_output.has_structured_output_requests
+                and request.use_structured_output
+            ):
+                pending_structured_output_tokens |= request.num_output_placeholders > 0
+                structured_output_spec_decode |= cur_num_spec_tokens > 0
             request.num_output_placeholders += (
                 self.num_sampled_tokens_per_step + cur_num_spec_tokens
             )
+            request.num_output_placeholder_steps += 1
             # Add placeholders for the new draft/spec tokens.
             # We will update the actual spec token ids in the worker process.
-            request.spec_token_ids = self._spec_token_placeholders
+            request.spec_token_ids = spec_token_placeholders
 
-            if self.use_v2_model_runner:
-                # Set the next step index in which this request is eligible to be
-                # scheduled for decode (for PP microbatching).
-                request.next_decode_eligible_step = (
-                    self.current_step + self.decode_stagger
-                )
+            # Set the next step index in which this request is eligible to be
+            # scheduled for decode (for PP microbatching).
+            request.next_decode_eligible_step = self.current_step + self.decode_stagger
+
+        scheduler_output.pending_structured_output_tokens = (
+            pending_structured_output_tokens
+        )
+        scheduler_output.has_structured_output_spec_decode = (
+            structured_output_spec_decode
+        )

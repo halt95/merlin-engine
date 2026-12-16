@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Per-request script guard logits processors for Model Runner V1 and V2.
+"""Per-request script guard logits processor for Model Runner V2.
 
 Applies precomputed per-tokenizer UTF-8 prefix DFA masks (``-inf`` logits on
 tokens whose decoded bytes—including cross-token completions of pending
@@ -11,9 +11,11 @@ only to the rows of requests that opted in via ``vllm_xargs={"merlin_script":
 Default-off requests execute zero extra GPU kernels, zero host-history copies,
 and remain byte-identical to base. A row whose supported set would be empty
 (every candidate masked or already ``-inf``) is left unguarded for that step so
-an explicit allowlist or logit constraint still decides the token. All GPU masking uses standard ATen tensor
-ops with asynchronous H2D uploads and live device predicates for CUDA graph
-capture and replay.
+an explicit allowlist or logit constraint still decides the token. On CUDA (and
+under ``TRITON_INTERPRET=1`` on CPU), masking runs through a device-predicated,
+CUDA-graph-safe Triton kernel set that fuses the FP32 logits copy with masking
+when no earlier logits processor ran; plain CPU falls back to the bit-identical
+ATen reference implementation.
 """
 
 from __future__ import annotations
@@ -26,6 +28,14 @@ import numpy as np
 import torch
 
 from vllm.exceptions import VLLMValidationError
+from vllm.merlin.script_guard_kernels import (
+    run_guard_invalidate_drafts,
+    run_guard_mask_copy_and_fixup,
+    run_guard_mask_inplace,
+    run_guard_row_state,
+    use_triton_kernels,
+    warmup_script_guard_kernels,
+)
 from vllm.merlin.script_guard_mask import (
     ENV_NAME,
     SCOPE_ARG_NAME,
@@ -50,11 +60,6 @@ from vllm.merlin.script_guard_mask import (
     validate_script_guard_params,
 )
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.sample.logits_processor.builtin import process_dict_updates
-from vllm.v1.sample.logits_processor.interface import (
-    BatchUpdate,
-    LogitsProcessor as V1LogitsProcessor,
-)
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
     LogitsContext,
     LogitsProcessor as V2LogitsProcessor,
@@ -75,10 +80,19 @@ _UTF8_LOOKBACK = 128
 
 @dataclass(frozen=True)
 class _DeviceTables:
-    state_masks: torch.Tensor   # [num_states, vocab_size] bool on target device
-    next_state: torch.Tensor    # [num_states, vocab_size] uint8 on target device
-    next_state_np: np.ndarray   # [num_states, vocab_size] uint8 on host
-    preserve: torch.Tensor      # [vocab_size] bool on target device: keeps every state
+    state_masks: torch.Tensor     # [num_states, vocab_size] bool on target device
+    state_masks_u8: torch.Tensor  # [num_states, vocab_size] uint8 view of state_masks
+    next_state: torch.Tensor      # [num_states, vocab_size] uint8 on target device
+    next_state_np: np.ndarray     # [num_states, vocab_size] uint8 on host
+    preserve: torch.Tensor        # [vocab_size] bool on target device: keeps every state
+    preserve_u8: torch.Tensor     # [vocab_size] uint8 view of preserve
+
+
+@dataclass
+class _RowWorkspace:
+    row_active: torch.Tensor   # [cap] uint8
+    has_support: torch.Tensor  # [cap] int32
+    row_states: torch.Tensor   # [cap] int32
 
 
 def _canonical_device(device: torch.device | str) -> torch.device:
@@ -135,59 +149,6 @@ def _mask_with_support_(logits: torch.Tensor, mask: torch.Tensor) -> torch.Tenso
     return has_support
 
 
-def _find_last_subsequence_end(
-    seq: Sequence[int],
-    marker: Sequence[int],
-    *,
-    start: int = 0,
-    base_offset: int = 0,
-) -> int:
-    """Return inclusive end index of the last match of ``marker`` in ``seq[start:]``."""
-    m_len = len(marker)
-    if m_len == 0:
-        return -1
-    seq_len = len(seq)
-    if seq_len - start < m_len:
-        return -1
-    if m_len == 1:
-        target = marker[0]
-        for idx in range(seq_len - 1, start - 1, -1):
-            if seq[idx] == target:
-                return base_offset + idx
-        return -1
-    marker_list = list(marker)
-    for idx in range(seq_len - m_len, start - 1, -1):
-        if list(seq[idx : idx + m_len]) == marker_list:
-            return base_offset + idx + m_len - 1
-    return -1
-
-
-def _find_last_any_marker_end(
-    seq: Sequence[int],
-    markers: Sequence[Sequence[int]],
-    *,
-    start: int = 0,
-    base_offset: int = 0,
-) -> int:
-    best = -1
-    for marker in markers:
-        pos = _find_last_subsequence_end(
-            seq, marker, start=start, base_offset=base_offset
-        )
-        if pos > best:
-            best = pos
-    return best
-
-
-def _resolved_prefix_len(seq: Sequence[int], start: int = 0) -> int:
-    """Length of contiguous non-placeholder (``>= 0``) prefix starting from ``start``."""
-    n = len(seq)
-    i = start
-    while i < n and seq[i] >= 0:
-        i += 1
-    return i
-
-
 class ScriptGuardState(V2LogitsProcessor):
     """Model Runner V2 built-in logits processor for per-request script guard."""
 
@@ -237,15 +198,43 @@ class ScriptGuardState(V2LogitsProcessor):
         self._reset_content_slots: list[int] = []
 
         self._device_tables: dict[tuple[str, int, torch.device], _DeviceTables] = {}
+        self._workspaces: dict[torch.device, _RowWorkspace] = {}
         self._n_guarded = 0
         self._forbidden_drafts: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._forbidden_drafts_fast: tuple[Any, ...] | None = None
         self.apply_calls: int = 0
         self.masked_rows: int = 0
+
+        if self.device.type == "cuda":
+            warmup_script_guard_kernels(self.device, lookback=_UTF8_LOOKBACK)
 
         if parse_env_script_guard() is not None:
             tok = self._get_tokenizer()
             if tok is not None:
                 self._ensure_tables("latin", self.vocab_size, self.device)
+
+    def _default_workspace_rows(self) -> int:
+        return max(self.max_num_reqs * (self.num_spec_tokens + 1), 64)
+
+    def _get_workspace(
+        self,
+        device: torch.device,
+        num_rows: int,
+        *,
+        capturing: bool,
+    ) -> _RowWorkspace:
+        ws = self._workspaces.get(device)
+        if ws is not None and int(ws.row_active.shape[0]) >= num_rows:
+            return ws
+        cap = num_rows if capturing else max(num_rows, self._default_workspace_rows())
+        ws = _RowWorkspace(
+            row_active=torch.empty(cap, dtype=torch.uint8, device=device),
+            has_support=torch.empty(cap, dtype=torch.int32, device=device),
+            row_states=torch.empty(cap, dtype=torch.int32, device=device),
+        )
+        if not capturing:
+            self._workspaces[device] = ws
+        return ws
 
     def _get_tokenizer(self) -> Any:
         if self._tokenizer is None:
@@ -312,17 +301,24 @@ class ScriptGuardState(V2LogitsProcessor):
         cpu_tables = build_script_tables_cpu(
             tokenizer, vocab_size=vocab_size, script=script
         )
-        state_masks = _upload_tensor_async(cpu_tables.state_masks, target_device)
-        next_state = _upload_tensor_async(cpu_tables.next_state, target_device)
+        state_masks = _upload_tensor_async(
+            cpu_tables.state_masks.contiguous(), target_device
+        )
+        next_state = _upload_tensor_async(
+            cpu_tables.next_state.contiguous(), target_device
+        )
         ns_cpu = cpu_tables.next_state
         preserve_cpu = (
             ns_cpu == torch.arange(ns_cpu.shape[0], dtype=ns_cpu.dtype)[:, None]
-        ).all(dim=0)
+        ).all(dim=0).contiguous()
+        preserve = _upload_tensor_async(preserve_cpu, target_device)
         tables = _DeviceTables(
             state_masks=state_masks,
+            state_masks_u8=state_masks.view(torch.uint8),
             next_state=next_state,
             next_state_np=ns_cpu.numpy(),
-            preserve=_upload_tensor_async(preserve_cpu, target_device),
+            preserve=preserve,
+            preserve_u8=preserve.view(torch.uint8),
         )
         self._device_tables[key] = tables
         self._ensure_mode_device(target_device)
@@ -344,6 +340,12 @@ class ScriptGuardState(V2LogitsProcessor):
         target_device = _canonical_device(device) if device is not None else self.device
         resolved_vocab = vocab_size if vocab_size is not None else self.vocab_size
         self._ensure_tables("latin", resolved_vocab, target_device)
+        if use_triton_kernels(target_device):
+            if target_device.type == "cuda":
+                warmup_script_guard_kernels(target_device, lookback=_UTF8_LOOKBACK)
+            self._get_workspace(
+                target_device, self._default_workspace_rows(), capturing=False
+            )
         self._capture_prepared = True
         self.apply_staged_writes()
 
@@ -353,6 +355,32 @@ class ScriptGuardState(V2LogitsProcessor):
         Only after ``prepare_for_capture``; a default-off sampler never pays a
         host capture query or any launch (the flag stays False).
         """
+        return (
+            self._capture_prepared
+            and logits.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+        )
+
+    def can_fuse_copy(
+        self,
+        logits: torch.Tensor,
+        ctx: LogitsContext,
+        *,
+        capturing: bool = False,
+    ) -> bool:
+        """True when ``apply_fused_copy`` can replace Sampler's FP32 copy."""
+        if logits.ndim != 2 or logits.shape[0] == 0 or logits.shape[1] == 0:
+            return False
+        if logits.stride(1) != 1:
+            return False
+        if not use_triton_kernels(_canonical_device(logits.device)):
+            return False
+        if capturing:
+            return True
+        if self._n_guarded == 0 and not self._capture_prepared:
+            return False
+        if bool(np.any(self.mode_np[ctx.idx_mapping_np])):
+            return True
         return (
             self._capture_prepared
             and logits.is_cuda
@@ -702,7 +730,7 @@ class ScriptGuardState(V2LogitsProcessor):
         num_rows: int,
         device: torch.device,
     ) -> torch.Tensor:
-        """Pending UTF-8 DFA state per row from its last 3 byte-carrying tokens.
+        """Reference UTF-8 DFA state per row from its last 3 byte-carrying tokens.
 
         Walks back over a window of ``_UTF8_LOOKBACK`` positions (committed
         ids, then this step's draft ids), skips state-preserving tokens
@@ -752,28 +780,58 @@ class ScriptGuardState(V2LogitsProcessor):
         record_script_guard_apply(num_rows)
 
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
-        num_rows = int(logits.shape[0])
+        return self._apply_impl(logits, logits, ctx, force_eager=False)
+
+    def apply_fused_copy(
+        self,
+        src_logits: torch.Tensor,
+        dst_logits: torch.Tensor,
+        ctx: LogitsContext,
+    ) -> torch.Tensor:
+        """Copy ``src_logits`` to FP32 ``dst_logits`` with guard masks fused in."""
+        return self._apply_impl(src_logits, dst_logits, ctx, force_eager=False)
+
+    def _apply_reference(
+        self, logits: torch.Tensor, ctx: LogitsContext
+    ) -> torch.Tensor:
+        """Run the eager ATen reference path directly (for bit-for-bit tests)."""
+        return self._apply_impl(logits, logits, ctx, force_eager=True)
+
+    def _apply_impl(
+        self,
+        src_logits: torch.Tensor,
+        dst_logits: torch.Tensor,
+        ctx: LogitsContext,
+        *,
+        force_eager: bool,
+    ) -> torch.Tensor:
+        fused = src_logits is not dst_logits
+        num_rows = int(dst_logits.shape[0])
         if num_rows == 0:
-            return logits
+            return dst_logits
         # No slot holds a guarded request and no capture is prepared: nothing
         # to do, and nothing (no host query, no copy) is spent doing it.
         if self._n_guarded == 0 and not self._capture_prepared:
-            return logits
+            if fused:
+                dst_logits.copy_(src_logits)
+            return dst_logits
 
         # The host capture query runs only once the guard is in play (capture
         # prepared, or a guarded row in the batch): a default-off batch pays no
         # extra host call.
         capturing = (
             self._capture_prepared
-            and logits.is_cuda
+            and dst_logits.is_cuda
             and torch.cuda.is_current_stream_capturing()
         )
         modes_in_batch = self.mode_np[ctx.idx_mapping_np]
         any_active = bool(np.any(modes_in_batch))
 
         if not capturing and not any_active:
-            return logits
-        if not capturing and not self._capture_prepared and logits.is_cuda:
+            if fused:
+                dst_logits.copy_(src_logits)
+            return dst_logits
+        if not capturing and not self._capture_prepared and dst_logits.is_cuda:
             # A guarded row is in the batch (the guard is in play, so the host
             # query is no longer an extra): record an unprepared capture too.
             capturing = torch.cuda.is_current_stream_capturing()
@@ -781,20 +839,22 @@ class ScriptGuardState(V2LogitsProcessor):
                 # A graph now reads the device mode: no deferred copies from here.
                 self._capture_prepared = True
 
-        vocab_size = int(logits.shape[1])
-        logits_device = _canonical_device(logits.device)
+        vocab_size = int(dst_logits.shape[1])
+        logits_device = _canonical_device(dst_logits.device)
         if capturing:
             tables = self._device_tables.get(("latin", vocab_size, logits_device))
             if tables is None or self.mode_device is None:
-                return logits
+                if fused:
+                    dst_logits.copy_(src_logits)
+                return dst_logits
         else:
+            self._forbidden_drafts = None
+            self._forbidden_drafts_fast = None
             if self._dirty or self._reset_content_slots or self.mode_device is None:
                 self.apply_staged_writes()
             tables = self._ensure_tables("latin", vocab_size, logits_device)
 
         assert self.mode_device is not None
-        row_slots = ctx.expanded_idx_mapping.long()
-        row_modes = self.mode_device[row_slots]
 
         has_content_active = bool(np.any(modes_in_batch == _MODE_LATIN_CONTENT))
         run_content = (
@@ -803,6 +863,7 @@ class ScriptGuardState(V2LogitsProcessor):
             and self.cached_last_start is not None
         ) or (not capturing and has_content_active)
 
+        row_in_content: torch.Tensor | None = None
         if run_content:
             if not capturing:
                 self._update_committed_markers_eager(ctx, modes_in_batch, logits_device)
@@ -810,6 +871,81 @@ class ScriptGuardState(V2LogitsProcessor):
             row_in_content = self._compute_row_in_content(
                 ctx, num_rows, logits_device
             )
+
+        if (
+            not force_eager
+            and use_triton_kernels(logits_device)
+            and dst_logits.stride(1) == 1
+        ):
+            if fused and src_logits.stride(1) != 1:
+                src_logits = src_logits.contiguous()
+            ws = self._get_workspace(logits_device, num_rows, capturing=capturing)
+            row_active_u8 = ws.row_active[:num_rows]
+            has_support = ws.has_support[:num_rows]
+            row_states = ws.row_states[:num_rows]
+            in_content_u8 = (
+                row_in_content.contiguous().view(torch.uint8)
+                if row_in_content is not None
+                else None
+            )
+
+            run_guard_row_state(
+                expanded_idx_mapping=ctx.expanded_idx_mapping,
+                expanded_local_pos=ctx.expanded_local_pos,
+                input_ids=ctx.input_ids,
+                mode_device=self.mode_device,
+                in_content_u8=in_content_u8,
+                all_token_ids=self.req_states.all_token_ids.gpu,
+                total_len=self.req_states.total_len.gpu,
+                preserve_u8=tables.preserve_u8,
+                next_state=tables.next_state,
+                row_active_out=row_active_u8,
+                has_support_out=has_support,
+                row_states_out=row_states,
+                num_rows=num_rows,
+                vocab_size=vocab_size,
+                lookback=_UTF8_LOOKBACK,
+            )
+
+            if fused:
+                run_guard_mask_copy_and_fixup(
+                    src_logits=src_logits,
+                    dst_logits=dst_logits,
+                    row_active_u8=row_active_u8,
+                    row_states=row_states,
+                    state_masks_u8=tables.state_masks_u8,
+                    has_support=has_support,
+                )
+            else:
+                run_guard_mask_inplace(
+                    logits=dst_logits,
+                    row_active_u8=row_active_u8,
+                    row_states=row_states,
+                    state_masks_u8=tables.state_masks_u8,
+                    has_support=has_support,
+                )
+
+            if not capturing:
+                self._record_apply(int(np.count_nonzero(modes_in_batch)))
+                if num_rows >= 2:
+                    self._forbidden_drafts_fast = (
+                        ctx.input_ids,
+                        row_active_u8,
+                        has_support,
+                        row_states,
+                        tables.state_masks_u8,
+                        ctx.expanded_idx_mapping,
+                        ctx.expanded_local_pos,
+                        num_rows,
+                        vocab_size,
+                    )
+            return dst_logits
+
+        if fused:
+            dst_logits.copy_(src_logits)
+        row_slots = ctx.expanded_idx_mapping.long()
+        row_modes = self.mode_device[row_slots]
+        if row_in_content is not None:
             row_active = (row_modes == _MODE_LATIN_ALL) | (
                 (row_modes == _MODE_LATIN_CONTENT) & row_in_content
             )
@@ -824,13 +960,15 @@ class ScriptGuardState(V2LogitsProcessor):
         # allowlist of only blocked tokens), leave that row to its own
         # constraints instead of sampling from an all -inf row. Device
         # predicated, so it is graph-safe and costs nothing when off.
-        has_support = _mask_with_support_(logits, row_active.unsqueeze(1) & row_masks)
+        has_support = _mask_with_support_(
+            dst_logits, row_active.unsqueeze(1) & row_masks
+        )
         if not capturing:
             self._record_apply(int(np.count_nonzero(modes_in_batch)))
             self._stage_forbidden_drafts(
                 ctx, row_active, row_masks, has_support, row_slots, num_rows
             )
-        return logits
+        return dst_logits
 
     def _stage_forbidden_drafts(
         self,
@@ -872,6 +1010,35 @@ class ScriptGuardState(V2LogitsProcessor):
         Returns the argument itself (no launch) unless the guard staged flags for
         exactly this ``draft_sampled`` tensor, so a default-off step is untouched.
         """
+        staged_fast = self._forbidden_drafts_fast
+        if staged_fast is not None:
+            if staged_fast[0] is not draft_sampled:
+                return verify_draft_sampled
+            self._forbidden_drafts_fast = None
+            self._forbidden_drafts = None
+            (
+                draft_ids,
+                row_active_u8,
+                has_support,
+                row_states,
+                state_masks_u8,
+                expanded_idx_mapping,
+                expanded_local_pos,
+                num_rows,
+                vocab_size,
+            ) = staged_fast
+            return run_guard_invalidate_drafts(
+                verify_draft_sampled=verify_draft_sampled,
+                draft_ids=draft_ids,
+                row_active_u8=row_active_u8,
+                has_support=has_support,
+                row_states=row_states,
+                state_masks_u8=state_masks_u8,
+                expanded_idx_mapping=expanded_idx_mapping,
+                expanded_local_pos=expanded_local_pos,
+                num_rows=num_rows,
+                vocab_size=vocab_size,
+            )
         staged = self._forbidden_drafts
         if staged is None or staged[0] is not draft_sampled:
             return verify_draft_sampled
@@ -882,526 +1049,6 @@ class ScriptGuardState(V2LogitsProcessor):
         return verify_draft_sampled.masked_fill(invalid, -1)
 
 
-@dataclass
-class _V1ReqState:
-    script: str
-    scope: str
-    output_tok_ids: list[int]
-    prompt_len: int
-    prompt_tail: list[int]
-    prompt_last_start: int
-    prompt_last_end: int
-    last_start: int
-    last_end: int
-    scanned_output_len: int = 0
-
-
-class ScriptGuardLogitsProcessor(V1LogitsProcessor):
-    """Model Runner V1 built-in logits processor for per-request script guard."""
-
-    def __init__(
-        self,
-        vllm_config: "VllmConfig",
-        device: torch.device,
-        is_pin_memory: bool,
-        *,
-        tokenizer: Any = None,
-    ) -> None:
-        _ = is_pin_memory
-        self.vllm_config = vllm_config
-        self.device = _canonical_device(device)
-        self._tokenizer = tokenizer
-        self.req_state: dict[int, _V1ReqState] = {}
-
-        reasoning_config = getattr(vllm_config, "reasoning_config", None)
-        self.start_ids, self.end_markers = extract_reasoning_markers(reasoning_config)
-        self.end_ids: list[int] = self.end_markers[0] if self.end_markers else []
-        self._max_marker_len = max(
-            [len(self.start_ids), *(len(m) for m in self.end_markers), 1]
-        )
-
-        self._device_tables: dict[tuple[str, int, torch.device], _DeviceTables] = {}
-        self._preserve_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        self._last_spec_active_rows: list[int] | None = None
-        self._last_spec_active_states: list[int] | None = None
-        self.apply_calls: int = 0
-        self.masked_rows: int = 0
-
-        if parse_env_script_guard() is not None:
-            tok = self._get_tokenizer()
-            if tok is not None:
-                self._prewarm_tables("latin")
-
-    def is_argmax_invariant(self) -> bool:
-        return False
-
-    def has_tracked_requests(self) -> bool:
-        """True when at least one active request in the batch uses script guard."""
-        return bool(self.req_state)
-
-    def _get_tokenizer(self) -> Any:
-        if self._tokenizer is None:
-            self._tokenizer = _resolve_tokenizer_from_config(self.vllm_config)
-        return self._tokenizer
-
-    def _configured_vocab_size(self) -> int | None:
-        model_config = getattr(self.vllm_config, "model_config", None)
-        if model_config is not None and hasattr(model_config, "get_vocab_size"):
-            return int(model_config.get_vocab_size())
-        return None
-
-    def _prewarm_tables(self, script: str) -> None:
-        if self._get_tokenizer() is None:
-            return
-        self._ensure_tables(script, self._configured_vocab_size(), self.device)
-
-    def _ensure_tables(
-        self,
-        script: str,
-        vocab_size: int | None,
-        device: torch.device | None = None,
-    ) -> _DeviceTables:
-        target_device = _canonical_device(device) if device is not None else self.device
-        tokenizer = self._get_tokenizer()
-        if tokenizer is None:
-            raise VLLMValidationError(
-                f"{SCRIPT_ARG_NAME}={script!r} requires an initialized tokenizer.",
-                parameter="vllm_xargs",
-            )
-        if vocab_size is None:
-            cpu_tables = build_script_tables_cpu(
-                tokenizer, vocab_size=None, script=script
-            )
-            vocab_size = int(cpu_tables.state_masks.shape[1])
-        else:
-            cpu_tables = None
-        key = (script, vocab_size, target_device)
-        tables = self._device_tables.get(key)
-        if tables is not None:
-            return tables
-        if cpu_tables is None:
-            cpu_tables = build_script_tables_cpu(
-                tokenizer, vocab_size=vocab_size, script=script
-            )
-        state_masks = _upload_tensor_async(cpu_tables.state_masks, target_device)
-        next_state = _upload_tensor_async(cpu_tables.next_state, target_device)
-        ns_cpu = cpu_tables.next_state
-        preserve_cpu = (
-            ns_cpu == torch.arange(ns_cpu.shape[0], dtype=ns_cpu.dtype)[:, None]
-        ).all(dim=0)
-        tables = _DeviceTables(
-            state_masks=state_masks,
-            next_state=next_state,
-            next_state_np=ns_cpu.numpy(),
-            preserve=_upload_tensor_async(preserve_cpu, target_device),
-        )
-        self._device_tables[key] = tables
-        return tables
-
-    def _new_request_state(
-        self,
-        params: "SamplingParams",
-        prompt_tok_ids: list[int] | None,
-        output_tok_ids: list[int],
-    ) -> _V1ReqState | None:
-        script, scope = resolve_script_guard(params)
-        if script is None:
-            return None
-        if scope == "content" and not self.end_markers:
-            raise VLLMValidationError(
-                f"{SCOPE_ARG_NAME}='content' requires reasoning_config with "
-                "reasoning end token IDs.",
-                parameter="vllm_xargs",
-            )
-        self._prewarm_tables(script)
-        prompt_len = len(prompt_tok_ids) if prompt_tok_ids is not None else 0
-        tail_keep = max(self._max_marker_len - 1, _UTF8_LOOKBACK)
-        prompt_tail = (
-            list(prompt_tok_ids[-tail_keep:])
-            if (prompt_tok_ids and tail_keep > 0)
-            else []
-        )
-        last_start = -1
-        last_end = -1
-        if scope == "content" and prompt_tok_ids:
-            last_start = _find_last_subsequence_end(prompt_tok_ids, self.start_ids)
-            last_end = _find_last_any_marker_end(prompt_tok_ids, self.end_markers)
-        return _V1ReqState(
-            script=script,
-            scope=scope,
-            output_tok_ids=output_tok_ids,
-            prompt_len=prompt_len,
-            prompt_tail=prompt_tail,
-            prompt_last_start=last_start,
-            prompt_last_end=last_end,
-            last_start=last_start,
-            last_end=last_end,
-            scanned_output_len=0,
-        )
-
-    def update_state(self, batch_update: BatchUpdate | None) -> None:
-        process_dict_updates(self.req_state, batch_update, self._new_request_state)
-
-    def _refresh_committed(self, state: _V1ReqState) -> int:
-        """Scan newly resolved committed output tokens, never advancing past ``-1`` placeholders."""
-        out = state.output_tok_ids
-        if len(out) < state.scanned_output_len:
-            state.last_start = state.prompt_last_start
-            state.last_end = state.prompt_last_end
-            state.scanned_output_len = 0
-
-        resolved_len = _resolved_prefix_len(out, state.scanned_output_len)
-        if resolved_len <= state.scanned_output_len:
-            return resolved_len
-
-        overlap = self._max_marker_len - 1
-        start_out = max(0, state.scanned_output_len - overlap)
-        if start_out == 0 and overlap > 0 and state.prompt_tail:
-            prompt_part = state.prompt_tail[-overlap:]
-            window: Sequence[int] = [*prompt_part, *out[:resolved_len]]
-            base_offset = state.prompt_len - len(prompt_part)
-        else:
-            window = out[start_out:resolved_len]
-            base_offset = state.prompt_len + start_out
-
-        found_start = _find_last_subsequence_end(
-            window, self.start_ids, base_offset=base_offset
-        )
-        if found_start > state.last_start:
-            state.last_start = found_start
-        found_end = _find_last_any_marker_end(
-            window, self.end_markers, base_offset=base_offset
-        )
-        if found_end > state.last_end:
-            state.last_end = found_end
-        state.scanned_output_len = resolved_len
-        return resolved_len
-
-    def _is_in_content(
-        self, state: _V1ReqState, extra_tokens: Sequence[int] = ()
-    ) -> bool:
-        resolved_len = self._refresh_committed(state)
-        last_start = state.last_start
-        last_end = state.last_end
-        if extra_tokens:
-            extra_resolved = _resolved_prefix_len(extra_tokens, 0)
-            if extra_resolved > 0:
-                overlap = self._max_marker_len - 1
-                out = state.output_tok_ids
-                if overlap > 0:
-                    if resolved_len >= overlap:
-                        prefix: list[int] = list(
-                            out[resolved_len - overlap : resolved_len]
-                        )
-                        base_offset = state.prompt_len + resolved_len - overlap
-                    else:
-                        need_from_prompt = overlap - resolved_len
-                        prompt_part = (
-                            state.prompt_tail[-need_from_prompt:]
-                            if state.prompt_tail
-                            else []
-                        )
-                        prefix = [*prompt_part, *out[:resolved_len]]
-                        base_offset = state.prompt_len - len(prompt_part)
-                else:
-                    prefix = []
-                    base_offset = state.prompt_len + resolved_len
-                window = [*prefix, *extra_tokens[:extra_resolved]]
-                found_start = _find_last_subsequence_end(
-                    window, self.start_ids, base_offset=base_offset
-                )
-                if found_start > last_start:
-                    last_start = found_start
-                found_end = _find_last_any_marker_end(
-                    window, self.end_markers, base_offset=base_offset
-                )
-                if found_end > last_end:
-                    last_end = found_end
-        return last_end >= 0 and last_end > last_start
-
-    def _preserving_np(self, next_state_np: np.ndarray) -> np.ndarray:
-        """Bool [vocab]: tokens that keep the UTF-8 state in every state."""
-        key = id(next_state_np)
-        cached = self._preserve_cache.get(key)
-        if cached is None or cached[0] is not next_state_np:
-            ident = np.arange(next_state_np.shape[0], dtype=next_state_np.dtype)
-            preserve = (next_state_np == ident[:, None]).all(axis=0)
-            cached = (next_state_np, preserve)
-            self._preserve_cache[key] = cached
-        return cached[1]
-
-    def _compute_utf8_state(
-        self,
-        state: _V1ReqState,
-        next_state_np: np.ndarray,
-        extra_tokens: Sequence[int] = (),
-    ) -> int:
-        """Pending UTF-8 state from the last 3 byte-carrying tokens.
-
-        State-preserving tokens (skipped specials, unmapped ids) are walked
-        past, however many there are within the lookback, so a partial
-        character survives any run of them.
-        """
-        out = state.output_tok_ids
-        scan_start = 0 if len(out) < state.scanned_output_len else state.scanned_output_len
-        resolved_len = _resolved_prefix_len(out, scan_start)
-        extra_resolved = _resolved_prefix_len(extra_tokens, 0) if extra_tokens else 0
-        vocab_size = int(next_state_np.shape[1])
-        preserve = self._preserving_np(next_state_np)
-
-        def _recent_first():
-            for idx in range(extra_resolved - 1, -1, -1):
-                yield extra_tokens[idx]
-            for idx in range(resolved_len - 1, -1, -1):
-                yield out[idx]
-            for tok in reversed(state.prompt_tail):
-                yield tok
-
-        tail: list[int] = []
-        for steps, tok in enumerate(_recent_first()):
-            if steps >= _UTF8_LOOKBACK:
-                break
-            if 0 <= tok < vocab_size and not preserve[tok]:
-                tail.append(tok)
-                if len(tail) == 3:
-                    break
-        s = STATE_CLEAN
-        for tok in reversed(tail):
-            s = int(next_state_np[s, tok])
-        return s
-
-    def _apply_mask_to_rows(
-        self,
-        logits: torch.Tensor,
-        active_rows: list[int],
-        active_states: list[int],
-        tables: _DeviceTables,
-    ) -> torch.Tensor:
-        if not active_rows:
-            return logits
-        state_masks = tables.state_masks
-        num_rows = int(logits.shape[0])
-
-        order = sorted(range(len(active_rows)), key=active_rows.__getitem__)
-        rows_sorted = [active_rows[i] for i in order]
-        states_sorted = [active_states[i] for i in order]
-
-        # Empty support: a row where every finite candidate is masked (e.g. an
-        # allowlist of only blocked tokens) is left to its own constraints
-        # rather than sampled from an all -inf row.
-        if all(s == STATE_CLEAN for s in states_sorted):
-            base_mask = state_masks[STATE_CLEAN]
-            if (
-                len(rows_sorted) == num_rows
-                and rows_sorted[0] == 0
-                and rows_sorted[-1] == num_rows - 1
-            ):
-                view = logits
-                _mask_with_support_(view, base_mask.unsqueeze(0))
-            elif rows_sorted[-1] - rows_sorted[0] + 1 == len(rows_sorted):
-                lo = rows_sorted[0]
-                hi = rows_sorted[-1] + 1
-                view = logits[lo:hi]
-                _mask_with_support_(view, base_mask.unsqueeze(0))
-            else:
-                row_idx = _to_device_long(rows_sorted, logits.device)
-                sub = logits.index_select(0, row_idx)
-                _mask_with_support_(sub, base_mask.unsqueeze(0))
-                logits.index_copy_(0, row_idx, sub)
-        else:
-            row_idx = _to_device_long(rows_sorted, logits.device)
-            state_idx = _to_device_long(states_sorted, logits.device)
-            row_masks = state_masks.index_select(0, state_idx)
-            sub = logits.index_select(0, row_idx)
-            _mask_with_support_(sub, row_masks)
-            logits.index_copy_(0, row_idx, sub)
-
-        count = len(rows_sorted)
-        self.apply_calls += 1
-        self.masked_rows += count
-        record_script_guard_apply(count)
-        return logits
-
-    def apply(self, logits: torch.Tensor) -> torch.Tensor:
-        if not self.req_state:
-            return logits
-        num_rows = int(logits.shape[0])
-        if num_rows == 0:
-            return logits
-        tables = self._ensure_tables("latin", int(logits.shape[1]), logits.device)
-        active_rows: list[int] = []
-        active_states: list[int] = []
-        for req_idx, state in self.req_state.items():
-            if req_idx >= num_rows:
-                continue
-            if state.scope == "all" or self._is_in_content(state):
-                active_rows.append(req_idx)
-                active_states.append(
-                    self._compute_utf8_state(state, tables.next_state_np)
-                )
-        return self._apply_mask_to_rows(logits, active_rows, active_states, tables)
-
-    def apply_for_bonus_tokens(
-        self,
-        logits: torch.Tensor,
-        spec_token_ids: Sequence[Sequence[int]] | None = None,
-    ) -> torch.Tensor:
-        """Apply script guard to V1 spec-decode bonus token logits."""
-        if not self.req_state:
-            return logits
-        num_rows = int(logits.shape[0])
-        if num_rows == 0:
-            return logits
-        tables = self._ensure_tables("latin", int(logits.shape[1]), logits.device)
-        active_rows: list[int] = []
-        active_states: list[int] = []
-        for req_idx, state in self.req_state.items():
-            if req_idx >= num_rows:
-                continue
-            drafts = (
-                spec_token_ids[req_idx]
-                if (spec_token_ids is not None and req_idx < len(spec_token_ids))
-                else ()
-            )
-            if state.scope == "all" or self._is_in_content(state, extra_tokens=drafts):
-                active_rows.append(req_idx)
-                active_states.append(
-                    self._compute_utf8_state(
-                        state, tables.next_state_np, extra_tokens=drafts
-                    )
-                )
-        return self._apply_mask_to_rows(logits, active_rows, active_states, tables)
-
-    def _collect_spec_active_rows(
-        self,
-        num_rows: int,
-        num_draft_tokens: Sequence[int],
-        spec_token_ids: Sequence[Sequence[int]] | None,
-        next_state_np: np.ndarray | None,
-    ) -> tuple[list[int], list[int]]:
-        offsets: list[int] = [0]
-        total = 0
-        for count in num_draft_tokens:
-            total += int(count)
-            offsets.append(total)
-
-        active_rows: list[int] = []
-        active_states: list[int] = []
-        for req_idx, state in self.req_state.items():
-            if req_idx >= len(num_draft_tokens):
-                continue
-            n_draft = int(num_draft_tokens[req_idx])
-            if n_draft <= 0:
-                continue
-            base = offsets[req_idx]
-            drafts = (
-                spec_token_ids[req_idx]
-                if (spec_token_ids is not None and req_idx < len(spec_token_ids))
-                else ()
-            )
-            for d in range(n_draft):
-                row = base + d
-                if row >= num_rows:
-                    break
-                prefix_drafts = drafts[:d]
-                if state.scope == "all" or self._is_in_content(
-                    state, extra_tokens=prefix_drafts
-                ):
-                    active_rows.append(row)
-                    if next_state_np is not None:
-                        active_states.append(
-                            self._compute_utf8_state(
-                                state, next_state_np, extra_tokens=prefix_drafts
-                            )
-                        )
-        return active_rows, active_states
-
-    def apply_with_spec_decode(
-        self,
-        logits: torch.Tensor,
-        num_draft_tokens: Sequence[int],
-        spec_token_ids: Sequence[Sequence[int]] | None = None,
-    ) -> torch.Tensor:
-        """Apply script guard to V1 spec-decode target verification logits."""
-        if not self.req_state:
-            self._last_spec_active_rows = None
-            self._last_spec_active_states = None
-            return logits
-        num_rows = int(logits.shape[0])
-        if num_rows == 0:
-            self._last_spec_active_rows = []
-            self._last_spec_active_states = []
-            return logits
-        tables = self._ensure_tables("latin", int(logits.shape[1]), logits.device)
-        active_rows, active_states = self._collect_spec_active_rows(
-            num_rows, num_draft_tokens, spec_token_ids, tables.next_state_np
-        )
-        self._last_spec_active_rows = list(active_rows)
-        self._last_spec_active_states = list(active_states)
-        return self._apply_mask_to_rows(logits, active_rows, active_states, tables)
-
-    def mask_unsupported_draft_tokens(
-        self,
-        draft_token_ids: torch.Tensor,
-        target_logits: torch.Tensor,
-        num_draft_tokens: Sequence[int],
-        spec_token_ids: Sequence[Sequence[int]] | None = None,
-    ) -> torch.Tensor:
-        """Replace zero-target-support draft tokens on guarded rows with ``-1``.
-
-        Ensures V1 greedy/random synthetic verification (even at rate=1.0) and
-        standard random verification (even at u=0.0) never accept a token
-        masked to ``-inf`` on a guarded row, while returning ``draft_token_ids``
-        untouched when no rows are guarded.
-        """
-        active_rows = self._last_spec_active_rows
-        active_states = self._last_spec_active_states
-        self._last_spec_active_rows = None
-        self._last_spec_active_states = None
-        if not self.req_state:
-            return draft_token_ids
-        num_tokens = int(draft_token_ids.shape[0])
-        if num_tokens == 0:
-            return draft_token_ids
-        vocab_size = int(target_logits.shape[-1])
-        tables = self._ensure_tables("latin", vocab_size, target_logits.device)
-        if active_rows is None or active_states is None:
-            active_rows, active_states = self._collect_spec_active_rows(
-                num_tokens, num_draft_tokens, spec_token_ids, tables.next_state_np
-            )
-        if not active_rows:
-            return draft_token_ids
-
-        pairs = [
-            (r, st)
-            for r, st in zip(active_rows, active_states)
-            if 0 <= r < num_tokens
-        ]
-        if not pairs:
-            return draft_token_ids
-        valid_rows = [r for r, _ in pairs]
-        valid_states = [st for _, st in pairs]
-
-        row_idx = _to_device_long(valid_rows, draft_token_ids.device)
-        drafts = draft_token_ids.index_select(0, row_idx)
-        in_vocab = (drafts >= 0) & (drafts < vocab_size)
-        safe_drafts = drafts.clamp(0, vocab_size - 1).long()
-        draft_logits = target_logits[row_idx, safe_drafts]
-        # A draft the guard forbids is never acceptable, even when the empty-
-        # support fallback left its row unmasked (so its logit is finite).
-        state_idx = _to_device_long(valid_states, draft_token_ids.device)
-        guard_forbidden = tables.state_masks[state_idx, safe_drafts]
-        unsupported = in_vocab & (~(draft_logits > float("-inf")) | guard_forbidden)
-        masked_drafts = torch.where(
-            unsupported,
-            torch.full_like(drafts, -1),
-            drafts,
-        )
-        out = draft_token_ids.clone()
-        out.index_copy_(0, row_idx, masked_drafts)
-        return out
-
-
 __all__ = [
     "ENV_NAME",
     "SCOPE_ARG_NAME",
@@ -1410,7 +1057,6 @@ __all__ = [
     "STATE_CLEAN",
     "SUPPORTED_SCOPES",
     "SUPPORTED_SCRIPTS",
-    "ScriptGuardLogitsProcessor",
     "ScriptGuardState",
     "ScriptGuardStats",
     "ScriptGuardTables",

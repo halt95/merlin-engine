@@ -35,8 +35,16 @@ def sliding_window_dependency_pages(
     sliding_window: int,
     extra_retained_tokens: int = 0,
     eagle_margin_tokens: int = 0,
+    request_tokens: int = 0,
 ) -> tuple[range, range]:
     """Required data and proof-only pages at an accepted SW boundary.
+
+    ``request_tokens``: for a DFlash/DSpark
+    drafter window the finder reads only the pages from ``L - reach`` for a
+    request of ``L >= request_tokens`` tokens (it asks for ``[L - reach,
+    hit)``: ``DFlashSlidingWindowManager.find_longest_cache_hit``), so a unit
+    meant for such requests needs no page below that; 0 keeps the
+    boundary-based start.
 
     Mirrors SlidingWindowManager._find_fine_grained_hit: the retained start
     uses the post-drop boundary, whereas the probed tail uses B + margin.
@@ -53,7 +61,7 @@ def sliding_window_dependency_pages(
     retained = sliding_window - 1 + extra_retained_tokens
     first = min(
         (boundary - 1) // block_size,
-        max(0, boundary - retained) // block_size,
+        max(0, max(boundary, request_tokens) - retained) // block_size,
     )
     proof_end = -(-(boundary + eagle_margin_tokens) // block_size)
     return range(first, end), range(end, proof_end)
@@ -67,6 +75,7 @@ def group_dependency_pages(
     sliding_window: int = 0,
     extra_retained_tokens: int = 0,
     margin: int = 0,
+    request_tokens: int = 0,
 ) -> tuple[range, range]:
     """Data and proof-only physical pages one group needs at accepted
     boundary ``boundary``: the single geometry the manifest (capacity,
@@ -85,7 +94,8 @@ def group_dependency_pages(
         return range(page, page + 1), range(0)
     if kind == "sliding":
         return sliding_window_dependency_pages(
-            boundary, block_size, sliding_window, extra_retained_tokens, margin
+            boundary, block_size, sliding_window, extra_retained_tokens, margin,
+            request_tokens,
         )
     end = -(-boundary // block_size)
     return range(end), range(end, -(-(boundary + margin) // block_size))
@@ -118,18 +128,17 @@ def restore_dependency_manifest(
 ) -> tuple[RestoreGroupDependencies, ...]:
     """Resolve per-group rows, including witnesses, without allocating them.
 
-    Boot passes the actual coordinator: manager block sizes include DCP,
-    use_eagle includes the legacy all-group fallback, and fine-grained lookup
-    is the resolved policy (not an inference from the physical page size).
-    Config-only callers use explicit group EAGLE flags and the resolved hit
-    alignment; callers needing the legacy fallback must pass a coordinator.
+    Boot passes the actual coordinator: manager block sizes include DCP, and
+    fine-grained lookup is the resolved policy (not an inference from the
+    physical page size). Config-only callers use the resolved hit alignment.
+    There is no EAGLE proof margin since vllm#66234 removed the EAGLE block
+    drop (lookahead hashes cover what a drafter reads past a boundary).
     Recurrent groups always require one exact-B state, never a proof page.
     """
-    from vllm.v1.core.kv_cache_utils import eagle_proof_margin
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        MambaSpec,
-        SlidingWindowSpec,
+    from vllm.v1.core.kv_cache_utils import is_mamba_group
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
     )
 
     if boundary < 0:
@@ -139,31 +148,24 @@ def restore_dependency_manifest(
     result = []
     for gid in cfg.prefix_cacheable_group_ids:
         group = cfg.kv_cache_groups[gid]
-        spec = group.kv_cache_spec
+        params = group.manager_config.params
         if coordinator is not None:
             manager = coordinator.single_type_managers[gid]
             size = manager.block_size
-            # Unitary and no-prefix coordinators hash at the block size.
-            hash_size = getattr(coordinator, "hash_block_size", size)
-            fine = fine_grained_lookup(coordinator, manager)
-            eagle = manager.use_eagle
         else:
             # Resolved per-group sizes (DCP/LCM) when the caller has them.
-            size = block_sizes[gid] if block_sizes is not None else spec.block_size
-            hash_size = cfg.hash_block_size or size
-            fine = cfg.cache_hit_alignment_tokens == hash_size < size
-            eagle = group.is_eagle_group
+            size = block_sizes[gid] if block_sizes is not None else group.block_size
         if size <= 0:
             raise ValueError("restore block size must be positive")
-        margin = eagle_proof_margin(size, hash_size, fine) if eagle else 0
-        if isinstance(spec, MambaSpec):
+        margin = 0
+        if is_mamba_group(group):
             data, proof = group_dependency_pages("recurrent", boundary, size)
-        elif isinstance(spec, SlidingWindowSpec):
+        elif isinstance(params, SlidingWindowManager.Params):
             data, proof = group_dependency_pages(
-                "sliding", boundary, size, sliding_window=spec.sliding_window,
-                extra_retained_tokens=spec.extra_retained_tokens, margin=margin,
+                "sliding", boundary, size, sliding_window=params.sliding_window,
+                extra_retained_tokens=params.extra_retained_tokens, margin=margin,
             )
-        elif isinstance(spec, FullAttentionSpec):
+        elif issubclass(group.manager_cls, FullAttentionManager):
             data, proof = group_dependency_pages(
                 "full", boundary, size, margin=margin
             )

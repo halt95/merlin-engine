@@ -331,6 +331,18 @@ class Qwen4ExpNGramEmbeddingPull(PleOffloadLayer, Qwen4ExpNGramEmbedding):
             raise RuntimeError("FP8 PLE embedding scale must be on the output device")
         return embeddings.to(output_dtype) * weight_scale.to(output_dtype)
 
+    def process_weights_after_loading(self) -> None:
+        """Offload process: upstream's hook. GPU worker: nothing to finalize.
+
+        vLLM 0.35's ``finalize_model_weights`` runs every module's own hook,
+        this placeholder's included. Upstream's hook materializes the side-stream
+        prefetch IDs of its resident table; the placeholder has no table and no
+        prefetch (``start_prefetch`` is a no-op), and its rows arrive by the
+        pull transport.
+        """
+        if is_offload_process():
+            Qwen4ExpNGramEmbedding.process_weights_after_loading(self)
+
     # ------------------------------------------------------------- execution
 
     def start_prefetch(

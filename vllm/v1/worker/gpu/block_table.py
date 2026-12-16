@@ -6,6 +6,7 @@ from collections.abc import Iterable
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker import guard_telemetry
 from vllm.v1.worker.gpu.buffer_utils import (
@@ -16,6 +17,22 @@ from vllm.v1.worker.gpu.buffer_utils import (
 )
 
 _GUARD_BIAS = tl.constexpr(guard_telemetry.GUARD_BIAS)
+
+
+def make_slot_mappings(
+    num_groups: int, num_tokens: int, device: torch.device
+) -> torch.Tensor:
+    """Allocate a [num_groups, num_tokens] int64 slot-mapping buffer.
+
+    Each group's row is handed to attention as its own tensor, and some
+    kernels assume an aligned base address (DeepSeek-V4's CuTe DSL compressor
+    requires 64 bytes). Pad the row stride so every row starts 128-byte
+    aligned whatever num_tokens is.
+    """
+    buffer = torch.zeros(
+        num_groups, round_up(num_tokens, 16), dtype=torch.int64, device=device
+    )
+    return buffer[:, :num_tokens]
 
 
 class BlockTables:
@@ -61,10 +78,9 @@ class BlockTables:
         assert len(dcp_sharded) == self.num_kv_cache_groups
         self.dcp_sharded = torch.tensor(dcp_sharded, dtype=torch.bool, device=device)
         # Per group, how many tokens below a request's first scheduled position
-        # attention can still read (SlidingWindowSpec.num_retained_tokens);
-        # 0 disables it for the group. Under context parallelism a
-        # block-table column does not map to a contiguous token range, so the
-        # masking in gather_block_tables is disabled.
+        # attention can still read; 0 disables it for the group. Under context
+        # parallelism a block-table column does not map to a contiguous token
+        # range, so the masking in gather_block_tables is disabled.
         if sliding_window_reach is None or cp_size > 1:
             sliding_window_reach = [0] * self.num_kv_cache_groups
         assert len(sliding_window_reach) == self.num_kv_cache_groups
@@ -119,12 +135,17 @@ class BlockTables:
             torch.zeros_like(b.gpu) for b in self.block_tables
         ]
         self._num_dirty_rows = 0
+        # per-(group, batch_idx) high-water mark
+        # of written columns in input_block_tables so shrinking a row zeroes
+        # any stale tail left by a longer request in the same batch slot.
+        self._input_row_num_blocks = torch.zeros(
+            (self.num_kv_cache_groups, self.max_num_reqs),
+            dtype=torch.int32,
+            device=device,
+        )
 
-        self.slot_mappings = torch.zeros(
-            self.num_kv_cache_groups,
-            self.max_num_batched_tokens,
-            dtype=torch.int64,
-            device=self.device,
+        self.slot_mappings = make_slot_mappings(
+            self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
         )
         # Every column at or past this
         # bound holds PAD_SLOT_ID in every group row. The buffer starts as zeros
@@ -183,7 +204,10 @@ class BlockTables:
         still read, before apply_staged_writes does it.
         """
         for i in range(self.num_kv_cache_groups):
-            start = self.num_blocks.np[i, req_index] if not overwrite else 0
+            # Remember prior row length so a
+            # shorter overwrite zeroes any stale tail in the persistent table.
+            prev_num_blocks = int(self.num_blocks.np[i, req_index])
+            start = prev_num_blocks if not overwrite else 0
             block_ids = new_block_ids[i]
             if self.redirect_writes_to_null_block:
                 block_ids = [0] * len(block_ids)
@@ -206,6 +230,11 @@ class BlockTables:
                     f"Block table write for request {req_index}, group {i} exceeds "
                     f"row capacity ({end} > {row_capacity})"
                 )
+            # Zero stale persistent tail on shrink.
+            if overwrite and end < prev_num_blocks:
+                clear_end = min(prev_num_blocks, row_capacity)
+                if end < clear_end:
+                    block_ids = list(block_ids) + [0] * (clear_end - end)
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
 
@@ -308,7 +337,10 @@ class BlockTables:
             num_computed_tokens = self.sliding_window_reach
         num_reqs = idx_mapping.shape[0]
         num_rows = num_reqs_padded
-        if out is None:
+        # Track high-water written widths on the
+        # persistent input_block_tables so shorter rows zero stale tails.
+        using_default_out = out is None
+        if using_default_out:
             out = tuple(self.input_block_tables)
             out_ptrs = self.input_block_table_ptrs
             num_rows = max(num_rows, self._num_dirty_rows)
@@ -324,6 +356,8 @@ class BlockTables:
             self.block_table_strides,
             self.num_blocks.gpu,
             self.num_blocks.gpu.stride(0),
+            self._input_row_num_blocks,
+            self._input_row_num_blocks.stride(0),
             num_reqs,
             guard_telemetry.counter(
                 guard_telemetry.SITE_BT_GATHER, idx_mapping.device
@@ -337,6 +371,7 @@ class BlockTables:
             self.block_sizes_tensor,
             self.ring,
             MASK_SLIDING_WINDOW=mask_sliding_window,
+            TRACK_INPUT_HW=using_default_out,
             BLOCK_SIZE=1024,  # type: ignore
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
@@ -353,9 +388,22 @@ class BlockTables:
         num_rows = max(num_reqs, self._num_dirty_rows)
         for block_table in self.input_block_tables:
             block_table[:num_rows].zero_()
+        # Keep per-row high-water marks aligned
+        # with zeroed dummy rows; profiling may populate the returned rows.
+        if self.num_kv_cache_groups > 0:
+            self._input_row_num_blocks[:, :num_rows].zero_()
+            for g, block_table in enumerate(self.input_block_tables):
+                self._input_row_num_blocks[g, :num_reqs] = block_table.shape[1]
         # Profiling may populate the returned rows with valid block IDs.
         self._num_dirty_rows = num_reqs
         return tuple(block_table[:num_reqs] for block_table in self.input_block_tables)
+
+    def clear_input_block_tables(self) -> None:
+        for block_table in self.input_block_tables:
+            block_table.zero_()
+        self._num_dirty_rows = 0
+
+        self._input_row_num_blocks.zero_()
 
     def compute_slot_mappings(
         self,
@@ -447,6 +495,8 @@ def _gather_block_tables_kernel(
     block_table_strides,  # [num_kv_cache_groups]
     num_blocks_ptr,  # [num_kv_cache_groups, max_num_reqs]
     num_blocks_stride,
+    input_row_num_blocks_ptr,  # [num_kv_cache_groups, max_num_reqs]
+    input_row_num_blocks_stride,
     num_reqs,  # actual number of requests (for padding)
     guard_ctr,  # bounds-guard instrumentation: persistent int64[3]
     ring_guard_ctr,  # SITE_BT_RING_OVERRUN counter
@@ -455,6 +505,7 @@ def _gather_block_tables_kernel(
     block_sizes_ptr,  # [num_kv_cache_groups]
     ring_ptr,  # [num_kv_cache_groups] bool
     MASK_SLIDING_WINDOW: tl.constexpr,
+    TRACK_INPUT_HW: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     # kv cache group id
@@ -466,11 +517,27 @@ def _gather_block_tables_kernel(
     dst_block_table_ptr = _load_ptr(dst_block_table_ptrs + group_id, tl.int32)
     dst_row_ptr = dst_block_table_ptr + batch_idx * stride
 
+    hw_ptr = (
+        input_row_num_blocks_ptr + group_id * input_row_num_blocks_stride + batch_idx
+    )
+
     if batch_idx >= num_reqs:
-        # Zero out padded rows.
-        for i in tl.range(0, max_num_blocks, BLOCK_SIZE):
-            offset = i + tl.arange(0, BLOCK_SIZE)
-            tl.store(dst_row_ptr + offset, 0, mask=offset < max_num_blocks)
+        # Zero padded rows (bounded by prior
+        # high-water mark when tracking persistent input_block_tables).
+        if TRACK_INPUT_HW:
+            prev_num_blocks = tl.load(hw_ptr)
+            clear_end = tl.minimum(
+                tl.maximum(prev_num_blocks, 0), max_num_blocks
+            ).to(tl.int32)
+            for i in tl.range(0, clear_end, BLOCK_SIZE):
+                offset = i + tl.arange(0, BLOCK_SIZE)
+                tl.store(dst_row_ptr + offset, 0, mask=offset < clear_end)
+            tl.store(hw_ptr, 0)
+        else:
+            # Zero out padded rows.
+            for i in tl.range(0, max_num_blocks, BLOCK_SIZE):
+                offset = i + tl.arange(0, BLOCK_SIZE)
+                tl.store(dst_row_ptr + offset, 0, mask=offset < max_num_blocks)
         return
 
     req_idx = tl.load(batch_idx_to_req_idx + batch_idx)
@@ -485,6 +552,9 @@ def _gather_block_tables_kernel(
         for i in tl.range(0, max_num_blocks, BLOCK_SIZE):
             offset = i + tl.arange(0, BLOCK_SIZE)
             tl.store(dst_row_ptr + offset, 0, mask=offset < max_num_blocks)
+
+        if TRACK_INPUT_HW:
+            tl.store(hw_ptr, 0)
         return
 
     group_num_blocks_ptr = num_blocks_ptr + group_id * num_blocks_stride
@@ -507,6 +577,21 @@ def _gather_block_tables_kernel(
             MASK_SLIDING_WINDOW,
             BLOCK_SIZE,
         )
+        # Zero any stale ring tail beyond num_cols.
+        ring_cols = tl.minimum(tl.maximum(num_blocks, 0), max_num_blocks).to(tl.int32)
+        if TRACK_INPUT_HW:
+            prev_num_blocks = tl.load(hw_ptr)
+            prev_end = tl.minimum(
+                tl.maximum(prev_num_blocks, 0), max_num_blocks
+            ).to(tl.int32)
+            for i in tl.range(ring_cols, prev_end, BLOCK_SIZE):
+                offset = i + tl.arange(0, BLOCK_SIZE)
+                tl.store(dst_row_ptr + offset, 0, mask=offset < prev_end)
+            tl.store(hw_ptr, ring_cols)
+        else:
+            for i in tl.range(ring_cols, max_num_blocks, BLOCK_SIZE):
+                offset = i + tl.arange(0, BLOCK_SIZE)
+                tl.store(dst_row_ptr + offset, 0, mask=offset < max_num_blocks)
         return
     # A row count wider than the table would copy past the end of both rows.
     #
@@ -549,6 +634,22 @@ def _gather_block_tables_kernel(
             other=0,
         )
         tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
+
+    # Zero stale tail [num_blocks, prev_end)
+    # left by an earlier longer request in this batch slot.
+    if TRACK_INPUT_HW:
+        prev_num_blocks = tl.load(hw_ptr)
+        prev_end = tl.minimum(
+            tl.maximum(prev_num_blocks, 0), max_num_blocks
+        ).to(tl.int32)
+        for i in tl.range(num_blocks, prev_end, BLOCK_SIZE):
+            offset = i + tl.arange(0, BLOCK_SIZE)
+            tl.store(dst_row_ptr + offset, 0, mask=offset < prev_end)
+        tl.store(hw_ptr, num_blocks)
+    else:
+        for i in tl.range(num_blocks, max_num_blocks, BLOCK_SIZE):
+            offset = i + tl.arange(0, BLOCK_SIZE)
+            tl.store(dst_row_ptr + offset, 0, mask=offset < max_num_blocks)
 
 
 @triton.jit

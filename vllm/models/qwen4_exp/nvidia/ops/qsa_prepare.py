@@ -5,7 +5,7 @@
 
 import torch
 
-from vllm.models.qwen4_exp.common.qsa_cache import (
+from vllm.models.qwen4_exp.common.qsa_indexer import (
     QSA_RING_TAG_WORD,
     QSA_RING_TAIL_ELEMENTS,
 )
@@ -192,7 +192,7 @@ def _to_dst_dtype(x, dst, scale):
 
 @triton.jit
 def _store_rotated(dst, y, o1, o2, scale):
-    """Store a normalized head whose first ``2 * len(o1)`` dims are rotated."""
+    """Store a normalized head whose first `2 * len(o1)` dims are rotated."""
     HALF: tl.constexpr = o1.shape[0]
     dims = tl.arange(0, y.shape[0])
     rot = tl.arange(0, HALF)
@@ -350,6 +350,8 @@ def _qsa_prepare_kernel(
                     tl.store(dst + MAIN_D + dims, _to_dst_dtype(v, dst, main_v_scale))
             else:
                 out = (token * MAIN_HQ + head) * MAIN_D
+                # (quality rule) - main Q is stored
+                # BF16 (no scale), never FP8, whatever the cache dtype.
                 _store_rotated(main_q_out_ptr + out, y, o1, o2, None)
                 gate = tl.load(src + MAIN_D + dims)
                 tl.store(main_gate_out_ptr + out + dims, gate)
@@ -812,12 +814,12 @@ def qsa_prepare(
     """Normalize Q, compress K, then update the circular raw state.
 
     ``state_cache`` rows are ``[key D bf16 | 4 int64: pos_t, pos_h, pos_w, tag]``
-    (``QSAKeyStateCache``); the tail is present with or without
+    (``QSARawKeyCache``); the tail is present with or without
     ``rope_pos_offset``. ``layer_id`` only labels the uncommitted-row record.
 
     With the ``main_*`` operands (all or none), the same launch also prepares
     the main attention (QK-norm/RoPE, gate copy, K/V cache write) and returns
-    its Q and gate (vllm#57097). Without them it is the indexer-only launch and
+    its Q (BF16 regardless of the cache dtype) and gate (vllm#57097). Without them it is the indexer-only launch and
     returns None (the Merlin SM86 E4M3 path, whose main K/V write stays on
     reshape_and_cache_flash).
     """
@@ -844,6 +846,8 @@ def qsa_prepare(
         num_main_q_heads = (
             main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
         )
+        # (quality rule) - upstream #70349 allocates
+        # main Q in the cache dtype (FP8 with an FP8 cache); ours stays BF16.
         main_q_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
         main_gate_out = torch.empty_like(main_q_out)
         main_outputs = (main_q_out, main_gate_out)

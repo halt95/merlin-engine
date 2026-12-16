@@ -5,19 +5,19 @@ reference `linear` with fp32 accumulation in ordered 1024-wide K groups."""
 
 import torch
 
-from vllm.merlin.inkling2_sm86 import is_sm86_path
-from vllm.merlin.inkling2_sm86_gemv import try_sm86_projection
 from vllm.merlin.inkling2_pdl import (
     pdl_launch_dependents,
     pdl_supported,
     pdl_wait,
 )
+from vllm.merlin.inkling2_sm86_gemv import try_sm86_projection
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import is_flashinfer_autotuning
+from vllm.utils.mem_utils import get_max_shared_memory_bytes
 
 from . import use_sm100_kernels
-from .gemv import sm12x_bf16_gemv, use_sm12x_bf16_gemv
+from .ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
 
 # Up to this many rows, FlashInfer's CuTe DSL low-M kernels run near HBM
 # bandwidth (cuBLAS is up to 2x slower); larger batches use cuBLAS.
@@ -36,8 +36,8 @@ def linear(
     sm86 = try_sm86_projection(x, weight)
     if sm86 is not None:
         return sm86
-    if use_sm12x_bf16_gemv(x, weight):
-        return sm12x_bf16_gemv(x, weight)
+    if use_sm12x_bf16_ll_gemm(x, weight):
+        return sm12x_bf16_ll_gemm(x, weight)
     # Autotuning would profile the CuTe DSL kernels past their 32-row limit.
     if (
         x.shape[0] > LOW_M_MAX_TOKENS
@@ -272,13 +272,15 @@ def k_group_partials(
     n = weight.shape[0]
     if bias is not None:
         assert bias.is_contiguous() and bias.shape == (n,)
-    sm120 = current_platform.is_device_capability_family(120)
-
-    if tokens >= TMA_MIN_TOKENS and not sm120 and not is_sm86_path():
+    # SM86/89 and SM12x allow ~99 KiB of shared memory per block; SM80 and
+    # SM90+ allow 163-227 KiB.
+    small_smem = get_max_shared_memory_bytes() < 128 * 1024
+    if tokens >= TMA_MIN_TOKENS and current_platform.has_device_capability(90):
         from triton.tools.tensor_descriptor import TensorDescriptor
 
         out = torch.empty((1, tokens, n), dtype=out_dtype, device=x.device)
-        block_n = 64 if tokens < 4096 else 128
+        # With ~99 KiB, two 48 KiB stages fit.
+        block_n = 64 if tokens < 4096 or small_smem else 128
         has_bias = bias is not None
         _k_group_tma_kernel[(triton.cdiv(n, block_n), triton.cdiv(tokens, 128))](
             TensorDescriptor.from_tensor(x, [128, 128]),
@@ -294,7 +296,7 @@ def k_group_partials(
             launch_dependents,
             has_bias,
             num_warps=4 if block_n == 64 else 8,
-            num_stages=4 if block_n == 64 else 3,
+            num_stages=2 if small_smem else 4 if block_n == 64 else 3,
             enable_fp_fusion=False,
             launch_pdl=pdl_supported(),
         )
@@ -306,8 +308,7 @@ def k_group_partials(
     has_bias = bias is not None and not split
     num_warps = 4 if block_n <= 64 else 8
     num_stages = 4 if not split else 3 if block_n <= 64 else 2
-
-    if sm120 or is_sm86_path():
+    if small_smem:
         num_stages = min(num_stages, 2)
     out = torch.empty(
         (groups if split else 1, tokens, n),

@@ -1,7 +1,7 @@
 # Reference
 
-The detail behind the [README](../README.md) for Merlin 3.0.2.4, Merlin engine **built on vLLM 0.33.0**. Merlin 3.0.2.4 measured one Flash-Next claim, the restore points on `fn-quad-3090` (see the [CHANGELOG](../CHANGELOG.md)); every other figure is from the cards below.
-The 4× 24 GB figures are the [3.0.2.1 bench card](../benchmarks/2026-11-12/BENCH-CARD.md)'s, carried after a 3.0.2.2 spot check inside their run-to-run band; the 4× 20 GB row was re-measured on the [3.0.2.2 bench card](../benchmarks/2026-11-21/BENCH-CARD.md) (the [3.0.2 card](../benchmarks/2026-11-04/BENCH-CARD.md) is its comparator, and the [3.0.1 card](../benchmarks/2026-11-02/BENCH-CARD.md) has the release before); see also [Benchmarks](#benchmarks). Historical measurements are explicitly marked
+The detail behind the [README](../README.md) for Merlin 3.0.3.0, Merlin engine **built on vLLM 0.35.0**. Merlin 3.0.2.4 measured one Flash-Next claim, the restore points on `fn-quad-3090` (see the [CHANGELOG](../CHANGELOG.md)); every other figure is from the cards below.
+The 4× 24 GB and 4× 20 GB rows were both re-measured on the [3.0.2.3 bench card, 2026-11-27](../benchmarks/2026-11-27/BENCH-CARD.md); its carried-over table lists what was not re-run (the 24 GB thinking-off 8-agent row and GSM8K-200 from the [3.0.2.1 card](../benchmarks/2026-11-12/BENCH-CARD.md), and the full GSM8K and 32K needle panel from that card's section 5). The 4× 20 GB row was also measured on the [3.0.2.2 bench card](../benchmarks/2026-11-21/BENCH-CARD.md) (the [3.0.2 card](../benchmarks/2026-11-04/BENCH-CARD.md) is its comparator, and the [3.0.1 card](../benchmarks/2026-11-02/BENCH-CARD.md) has the release before); see also [Benchmarks](#benchmarks). Historical measurements are explicitly marked
 **v3.0.0 (0.30) figure**; their original release labels are retained, and they are not re-measured 0.32 or 0.33 results.
 
 - [Overview](#overview)
@@ -21,13 +21,13 @@ The 4× 24 GB figures are the [3.0.2.1 bench card](../benchmarks/2026-11-12/BENC
 Qwen3.8-Flash-Next is served at its native 262,144-token context limit on four RTX 3090s:
 TP2 × PP2 with expert parallel, MTP K=3 by default, and a measured **924,993-token FP8 KV pool**.
 The host-mapped PLE table and host-resident token embeddings leave VRAM for model state and the KV cache.
-The Merlin 3.0.2 engine is built on vLLM 0.33.0; its source lives at the repository root.
+The Merlin 3.0.3.0 engine is built on vLLM 0.35.0; its source lives at the repository root.
 
 ## Build and serve
 
-**The shared 0.33 build and install routes are integrated.**
-Use [release/README.md](../../../release/README.md). The dependency lock is complete
-with 223 exact pins and artifact SHA-256 hashes; its uv dry-run hash-checked install resolves.
+**The shared 0.35 build and install routes are integrated.**
+Use [release/README.md](../../../release/README.md). The dependency lock (`release/requirements-0.35.lock`) is complete
+with 224 exact pins and artifact SHA-256 hashes; its uv dry-run hash-checked install resolves.
 `release/install-env.sh` installs this checkout editable, with the compiled engine from
 the release wheel or built from source. Historical bundles and binary assets do not
 qualify this engine.
@@ -35,11 +35,11 @@ qualify this engine.
 | Path | Purpose |
 |---|---|
 | `release/` | Shared installer, environment pins and release tooling; see its current status above |
-| `models/flash-next/serve.sh` | Canonical 0.33 launcher; requires a verified build-product marker |
+| `models/flash-next/serve.sh` | Canonical 0.35 launcher; requires a verified build-product marker |
 | `models/flash-next/make-e1-config.py` | Adds the checkpoint's PLE dtype key if missing |
 | `models/flash-next/make-ple-int6-pack.py` | Builds the INT6 PLE pack from the FP8 table or, with `--from-bf16` (needs NumPy), from the BF16 one; a dry run unless `--build`. Setup downloads the published pack, so most users never run it |
 | `models/flash-next/scales/qsa_kv_scales_262k.json` | Shipped FP8 KV-scale sidecar |
-| `models/flash-next/lxc/` | Imported Proxmox deployment recipe; build integration unqualified on 0.33 |
+| `models/flash-next/lxc/` | Imported Proxmox deployment recipe; build integration unqualified on 0.35 |
 
 After the installer has produced a verified build and environment, run from the repository root:
 
@@ -56,8 +56,8 @@ Keep the default `HOST=127.0.0.1` behind a proxy, or set `VLLM_API_KEY` when usi
 Extra arguments after the checkpoint go to `vllm serve`.
 
 **Requirements and reproduction boundary.** The old Python, CUDA, driver, RAM, disk, startup and no-P2P
-qualification numbers are **v3.0.0 (0.30) figure** guidance, not 0.33 install qualification.
-Use the shared install documentation and `release/requirements-0.33.lock` for the current toolchain and pins. In particular, the old
+qualification numbers are **v3.0.0 (0.30) figure** guidance, not 0.35 install qualification.
+Use the shared install documentation and `release/requirements-0.35.lock` for the current toolchain and pins. In particular, the old
 compiled-ops reuse claim is not carried forward. The supplied current measurements use the reference
 4×3090 host with working P2P; no no-P2P throughput result was supplied for 0.32 or 0.33.
 
@@ -137,10 +137,10 @@ Only the three 4 x 3090 P2P rows and the Swift1.5 / Swift1.5-Huihui `-nop2p` row
 `fn-swift1.5-huihui-quad-3090-nop2p`. Select the corresponding checkpoint name for a
 variant.
 Other rows and the 27B, Super VL and Ornith families refuse DFlash2. The qualified geometry uses a
-3,630,000,000-byte KV pin per rank instead of the MTP pin (3,468,165,120 before 3.0.2.1: the prefill runs' larger
-step budget costs the drafter's sliding-window layers one block per request). Decode measured +5–18 % versus MTP on
-4 x 3090, but the 815,203-token pool (pin 3,630,000,000 B, FP32 GDN state, align-mode prefix caching) holds
-3 x 262K sessions (5 x 131K) by the engine's fit, not 6 x 131K.
+3,628,072,960-byte KV pin per rank (173 whole KV blocks) instead of the MTP pin (3,468,165,120 before 3.0.2.1: the prefill runs' larger
+step budget costs the drafter's sliding-window layers one block per request). Decode speed is not re-measured on
+3.0.2.3 (the +5–18 % recorded earlier was against the MTP row before the four-card draft head). Setup prints
+the resolved pool and how many 262K and 131K sessions it holds by the engine's fit.
 
 DFlash2 also takes its own prefill-runs tick costs. The launcher exports
 `VLLM_MERLIN_PREFILL_RUNS_TICK_COSTS=289.0,22.6,0.4` (prefill tick ms, decode round ms, fill ticks) when `SPEC=dflash2`,
@@ -187,6 +187,14 @@ Add the cache allocation to the server's host-RAM requirement. The tier locks it
 to start if it cannot: use `LimitMEMLOCK=infinity` under systemd or `--ulimit memlock=-1` with Docker.
 See [host-RAM sizing](../../../docs/SETUP.md#flash-next-host-ram-ple-table-and-kv-ram-cache)
 for the table and worker memory budget.
+
+#### NVMe KV cache (experimental, untested until gated)
+
+`--kv-disk-cache SIZE --kv-disk-dir PATH` adds a third level under the RAM cache on a local NVMe drive: prefixes the RAM cache
+evicts are kept on disk and restored from there instead of recomputed. It needs `--kv-ram-cache`, is off by default, and with none
+of its flags set nothing changes. The folder, the drive, free space and O_DIRECT are checked before the boot: a network or memory
+filesystem, too little space or a failed O_DIRECT check is a refusal with its fix, and a SATA or rotating drive is a warning (the spill rate adapts). Flags, the refusal list, "choosing a KV disk" (DRAM-cached TLC recommended; DRAM-less and
+QLC drives work but spills slow down once their cache fills) and the metrics are in [NVMe KV cache](../../../docs/merlin/kv-disk-cache.md).
 
 #### KV RAM cache tuning knobs
 
@@ -272,8 +280,9 @@ Enter and `--yes` keep native unless a saved/explicit choice says otherwise.
 Before downloading, setup checks the selected layout's pool. Recipe
 construction waits for the downloaded config at serve time.
 
-At the current Flash-Next quad pins the reference pools are 924,993 (MTP, pin 4,100,000,000 B)
-and 815,203 (DFlash2, pin 3,630,000,000 B), both at FP32 GDN state with align-mode prefix caching. A request limit above the resolved pool is refused.
+The Flash-Next quad pins are 4,100,000,000 B (MTP) and 3,628,072,960 B (DFlash2, 173 whole blocks). On the 3.0.3.0
+release bench the MTP quad pool was 886,980 tokens; setup prints the resolved pool for every layout. A request limit above
+the resolved pool is refused.
 The estimate follows a changed KV pin in whole reference blocks, prints
 resident full-context sessions and the scheduler cap, and never counts
 the KV RAM cache as extra request context. The engine's boot capacity
@@ -346,7 +355,7 @@ acceptance, table coverage and image headroom on its own layout.
 ## Container
 
 The shared [container recipe](../../../container/README.md) builds this checkout through
-the 0.33 installer. The route and complete 223-pin SHA-256 dependency lock are
+the 0.35 installer. The route and complete 224-pin SHA-256 dependency lock are
 integrated; on the 3.0.0 release (vLLM 0.32) a fresh install (2026-10-21) and a from-source build (2026-10-22) passed on the reference host, the 3.0.2 fresh install was not done, and on 3.0.2.1 a fresh install from the release wheel passed on the reference host (2026-11-12: install, verify, identity); the container image is not yet qualified.
 
 ## Proxmox LXC
@@ -357,7 +366,7 @@ passed through. `lxc/pve-create.sh` creates the container; `lxc/provision.sh` in
 The device nodes must exist on the Proxmox host before the container starts; NVIDIA userspace in the
 container must match the host module.
 
-This provisioning route uses the shared 0.33 installer and verifies reused environments;
+This provisioning route uses the shared 0.35 installer and verifies reused environments;
 it has not been re-qualified on hardware with the final release tree.
 The old allocation and timing measurements are **v3.0.0 (0.30) figure** guidance.
 For current installation status, see [Build and serve](#build-and-serve).
@@ -471,7 +480,7 @@ results are **v3.0.0 (0.30) figure** history in the [CHANGELOG](../CHANGELOG.md)
 they have not been re-measured on 0.32 in the supplied evidence.
 
 The current **8 MP per-image cap** (`IMG_CAP_PX=8388608`) at the shipped pin measured
-**902 MiB stage-0 minimum free memory**. The engine uses the 1x M-RoPE cache automatically.
+**982 MiB stage-0 minimum free memory** on cards 0 and 1 (1,344 MiB on cards 2 and 3) in the [3.0.2.3 bench card](../benchmarks/2026-11-27/BENCH-CARD.md) for the same 8 MP image rows. The engine uses the 1x M-RoPE cache automatically.
 That headroom result does not qualify every image-count and concurrency combination.
 Larger caps and a reduced-pin configuration have no new qualification here.
 
@@ -487,14 +496,14 @@ The implementation history is in [history.md](history.md).
 
 | Piece | Merlin 3.0.2 |
 |---|---|
-| Engine | Merlin, built on vLLM 0.33.0; source at the repository root |
-| Environment and compiled ops | Shared 0.33 installer and engine wheel integrated; `release/requirements-0.33.lock` is complete with 223 exact pins and SHA-256 hashes (torch 2.14.0, Triton 3.8.0, FlashInfer 0.7.2.post1); a fresh install (2026-10-21) and a from-source build (2026-10-22) passed on the reference host on the 3.0.0 release (vLLM 0.32); the 3.0.2 fresh install was not done; on 3.0.2.1 a fresh install from the release wheel passed on the reference host (2026-11-12: install, verify, identity) |
+| Engine | Merlin 3.0.3.0, built on vLLM 0.35.0; source at the repository root |
+| Environment and compiled ops | Shared 0.35 installer and engine wheel integrated; `release/requirements-0.35.lock` is complete with 224 exact pins and SHA-256 hashes (torch 2.14.0, Triton 3.8.0, FlashInfer 0.7.6.post1); a fresh install (2026-10-21) and a from-source build (2026-10-22) passed on the reference host on the 3.0.0 release (vLLM 0.32); the 3.0.2 fresh install was not done; on 3.0.2.1 a fresh install from the release wheel passed on the reference host (2026-11-12: install, verify, identity) |
 | Release dependency facts | humming-kernels 0.1.19; instanttensor ≥ 0.2.2 floor |
 | Parallel shape | TP2 × PP2 + EP; layer partition 25,23 |
-| Speculation | MTP K=3, probabilistic; full-vocabulary draft head, precision `DRAFT_HEAD=bf16\|int8\|int4` (default `bf16`); reduced draft vocabulary removed in 3.0.1 (`REDUCED_DRAFT_VOCAB` / `DRAFT_VOCAB` stop the launch; an empty value, or `REDUCED_DRAFT_VOCAB=0`, is accepted) |
+| Speculation | MTP K=3, probabilistic; full-vocabulary BF16 draft head; reduced draft vocabulary removed in 3.0.1 (`REDUCED_DRAFT_VOCAB` / `DRAFT_VOCAB` stop the launch; an empty value, or `REDUCED_DRAFT_VOCAB=0`, is accepted) |
 | Context and scheduling | 262,144 tokens per request; up to 8 sequences; 1,024-token prefill chunk |
 | KV | 4.1e9 bytes per rank, FP8 e4m3, shipped scale sidecar; block size 4,096 |
-| Prefix caching | On (`--enable-prefix-caching`; the launcher also passes the deprecated `--mamba-cache-mode align`, which has no effect on 0.33), match unit 64; **FGPC on** since 3.0.2.1 (`--enable-mamba-shared-prefix-checkpoint`; `-- --no-enable-mamba-shared-prefix-checkpoint` turns it off) |
+| Prefix caching | On (`--enable-prefix-caching`; the launcher no longer passes `--mamba-cache-mode`, which vLLM 0.35 removed), match unit 64; **FGPC on** since 3.0.2.1 (`--enable-mamba-shared-prefix-checkpoint`; `-- --no-enable-mamba-shared-prefix-checkpoint` turns it off) |
 | Vision | Up to 42 images per request; 8 MP per image; no video |
 | Compilation | FULL_AND_PIECEWISE, captures through 32; breakable graphs off; V2 runner and RecoverSSM |
 | Guard | `warn` by default; `raise` accepted; `off` refused by the launcher |
@@ -520,7 +529,7 @@ Checkpoint checksum lists are in `models/flash-next/checkpoint.sha256`.
 | Several long sessions | Concurrent decode: six 127K sessions, 0 preemption |
 | Re-sent context | Prefix caching on, FGPC on (since 3.0.2.1); MTP-off 32K cache hit 0.998 and TTFT 5.78 → 0.315 s (measured with FGPC off) |
 | Tools and thinking | Qwen3 coder tool parser, Qwen3 reasoning parser; thinking on at medium effort |
-| Vision | 8 MP cap; 902 MiB measured stage-0 minimum free |
+| Vision | 8 MP cap; 982 MiB measured stage-0 minimum free (cards 0 and 1; 1,344 MiB on cards 2 and 3) |
 | Health | Check an actual generation and read the first named failure in the log |
 
 The cache-hit row uses MTP off, unlike the launcher's default. It does not re-establish the old
@@ -561,7 +570,7 @@ no new rates, fault campaign or fresh-compile determinism claim are established 
 
 Merlin 3.0.2 ships the 0.33 launcher, 8 MP cap, FGPC off and the defaults listed in [Stack](#stack). Merlin 3.0.2.1
 turns FGPC on and serves `--long-prefill-token-threshold 512` and the prefill runs (`PREFILL_RUNS`) by default.
-RecoverSSM metadata reuse and warm-start controls remain configured; the draft head scores the full vocabulary (`DRAFT_HEAD` sets its precision).
+RecoverSSM metadata reuse and warm-start controls remain configured; the draft head scores the full vocabulary and is BF16.
 The old 34 MiB INT4 reduced-vocabulary draft-head cost and 22.5–33.0 W idle-power measurements are
 **v3.0.0 (0.30) figure** results, not re-measured on 0.32 or 0.33.
 A fresh install of the 3.0.2 wheel, container qualification and larger image caps require their own qualification;

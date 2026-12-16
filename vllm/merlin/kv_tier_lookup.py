@@ -17,10 +17,12 @@ from typing import TYPE_CHECKING, cast
 
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    eagle_proof_margin,
     make_block_hash_with_group_id,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
@@ -248,11 +250,11 @@ class _UnionView:
         for gid in kv_cache_group_ids:
             source = self._exact(gid, index)
             manager = self.coordinator.single_type_managers[gid]
-            spec = manager.kv_cache_spec
             # FA is append-only within a page. A later matching key covers an
             # earlier partial boundary, including differently keyed groups.
-            # Recurrent states MUST NOT use this substitution.
-            if isinstance(spec, FullAttentionSpec) and (
+            # Recurrent states MUST NOT use this substitution. (vllm#61452:
+            # the group kind is its manager, not a spec class.)
+            if isinstance(manager, FullAttentionManager) and (
                 source is None or source.tier is Tier.HOST
             ):
                 size = manager.block_size
@@ -274,7 +276,7 @@ class _UnionView:
             # same page covers it: prefer it to a restore. Window pages
             # (wholly below ``bound``) never qualify.
             if (
-                isinstance(spec, SlidingWindowSpec)
+                isinstance(manager, SlidingWindowManager)
                 and source is not None
                 and source.tier is Tier.HOST
                 and self.bound is not None
@@ -309,13 +311,12 @@ def closure_alignment(coordinator: KVCacheCoordinator, alignment: int) -> int:
     """
     from math import lcm
 
-    from vllm.v1.kv_cache_interface import iter_layer_specs
-
     grid = alignment
-    for manager in coordinator.single_type_managers:
-        if not manager.kv_cache_spec.prefix_cacheable:
+    for group in coordinator.kv_cache_config.kv_cache_groups:
+        if not group.prefix_cacheable:
             continue
-        for spec in iter_layer_specs(manager.kv_cache_spec):
+        # Every stage's layouts, as on the unprojected group.
+        for spec in group.distinct_specs:
             ratio = getattr(spec, "tokens_per_state", 1)
             if isinstance(ratio, int) and ratio > 1:
                 grid = lcm(grid, ratio)
@@ -326,6 +327,7 @@ def _resolve(
     coordinator: KVCacheCoordinator,
     view: _UnionView,
     max_length: int,
+    num_request_tokens: int | None = None,
 ) -> tuple[tuple[tuple[PrefixSource | None, ...], ...], int, int,
            tuple[PrefixSource, ...]]:
     managers = coordinator.single_type_managers
@@ -336,13 +338,11 @@ def _resolve(
     )
     active = [
         gid for gid, manager in enumerate(managers)
-        if manager.kv_cache_spec.prefix_cacheable
+        if manager.prefix_cacheable(manager.manager_config)
     ]
     # FA first tightens the bound, but same-spec groups are deliberately
     # independent: their matching keys and residency need not coincide.
-    active.sort(key=lambda gid: not isinstance(
-        managers[gid].kv_cache_spec, FullAttentionSpec
-    ))
+    active.sort(key=lambda gid: not isinstance(managers[gid], FullAttentionManager))
     cap = min(max(0, max_length), len(view.hashes) * view.hash_block_size)
     # The boundary closes every compression group (QSA target/MTP).
     closure = closure_alignment(coordinator, alignment)
@@ -359,7 +359,7 @@ def _resolve(
     if not active:
         cap = 0
     # A fresh verification at each reduced bound re-establishes sparse
-    # endpoints and SW/EAGLE witnesses; no simple-hybrid early exit.
+    # endpoints and SW witnesses; no simple-hybrid early exit.
     while cap > 0:
         lengths = []
         dependencies = []
@@ -374,30 +374,27 @@ def _resolve(
                 lengths.append(0)
                 continue
             manager = managers[gid]
-            eagle = manager.use_eagle
-            margin = eagle_proof_margin(
-                manager.block_size,
-                view.hash_block_size,
-                coordinator.enable_partial_hash_hits
-                and manager.supports_fine_grained_hash_lookup,
-            ) if eagle else 0
+            # No EAGLE margin or drop since vllm#66234: lookahead hashes cover
+            # the tokens a drafter reads past a boundary, as on the GPU lookup.
             bound = run
             descents = 0
             while True:
                 view.used = []
-                view.bound = min(
-                    bound + margin, len(view.hashes) * view.hash_block_size
-                )
+                view.bound = min(bound, len(view.hashes) * view.hash_block_size)
                 blocks, length = manager.find_longest_cache_hit(
                     block_hashes=view.hashes,
                     max_length=view.bound,
                     kv_cache_group_ids=[gid],
                     block_pool=cast("BlockPool", view),
-                    kv_cache_spec=manager.kv_cache_spec,
-                    drop_eagle_block=eagle,
+                    block_size=manager.group_block_size,
+                    manager_config=manager.manager_config,
                     alignment_tokens=alignment,
                     dcp_world_size=manager.dcp_world_size,
-                    pcp_world_size=manager.pcp_world_size,
+                    # The request length L, as the GPU lookup passes it: a
+                    # DFlash/DSpark drafter's sliding-window groups back only the
+                    # tail, so a hit at h needs [L - window + 1, h), not the
+                    # window below every candidate h (vllm#64109).
+                    num_request_tokens=num_request_tokens,
                 )
                 if not 0 <= length <= bound:
                     raise ValueError("group finder exceeded the candidate boundary")
@@ -460,18 +457,18 @@ def _sw_retained_layout(view, manager, gid: int, length: int, alignment: int,
     not hash-aligned). Fine-grained groups prove and lay out their retained
     pages inside their own finder."""
     from vllm.merlin.kv_restore_dependencies import group_dependency_pages
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
 
-    spec = manager.kv_cache_spec
-    extra = getattr(spec, "extra_retained_tokens", 0)
-    if not isinstance(spec, SlidingWindowSpec) or extra <= 0:
+    if not isinstance(manager, SlidingWindowManager):
+        return layout
+    extra = manager.extra_retained_tokens
+    if extra <= 0:
         return layout
     size, hbs = manager.block_size, view.hash_block_size
     if size > alignment and size % alignment == 0 and hbs == alignment:
         return layout  # fine-grained finder
     data, _ = group_dependency_pages(
         "sliding", length, size,
-        sliding_window=spec.sliding_window, extra_retained_tokens=extra,
+        sliding_window=manager.sliding_window, extra_retained_tokens=extra,
     )
     count = -(-length // size)
     out = list(layout[:count]) + [view.null_block] * max(0, count - len(layout))
@@ -498,6 +495,7 @@ def find_longest_union_hit(
     *,
     version: VersionReader,
     epoch: int,
+    num_request_tokens: int | None = None,
 ) -> PrefixHitPlan:
     """Resolve the greatest valid boundary across both tiers, from token zero.
 
@@ -507,6 +505,10 @@ def find_longest_union_hit(
     when a restore cannot be materialized).
     """
     hashes = tuple(block_hashes)
+    if num_request_tokens is None:
+        # Callers pass num_tokens - 1, so this is the request length L the GPU
+        # lookup would pass; never the shrinking candidate bound.
+        num_request_tokens = max_length + 1
     if (
         host_pool is not None
         and host_pool.hash_block_size != coordinator.block_pool.hash_block_size
@@ -514,12 +516,16 @@ def find_longest_union_hit(
         raise ValueError("GPU and host hash units differ")
     if host_pool is None:
         gpu_view = _UnionView(coordinator, None, hashes, version)
-        groups, boundary, longest, proofs = _resolve(coordinator, gpu_view, max_length)
+        groups, boundary, longest, proofs = _resolve(
+            coordinator, gpu_view, max_length, num_request_tokens
+        )
         gpu_boundary = boundary
         provisional = gpu_view.blocked
     else:
         view = _UnionView(coordinator, host_pool, hashes, version)
-        groups, boundary, longest, proofs = _resolve(coordinator, view, max_length)
+        groups, boundary, longest, proofs = _resolve(
+            coordinator, view, max_length, num_request_tokens
+        )
         provisional = view.blocked
         if not any(
             source is not None and source.tier is Tier.HOST
@@ -531,7 +537,9 @@ def find_longest_union_hit(
         else:
             # The GPU-only bound, sharing the union view's GPU probes.
             gpu_view = _UnionView(coordinator, None, hashes, version, union=view)
-            _, gpu_boundary, _, _ = _resolve(coordinator, gpu_view, boundary)
+            _, gpu_boundary, _, _ = _resolve(
+                coordinator, gpu_view, boundary, num_request_tokens
+            )
             provisional = provisional or gpu_view.blocked
     return PrefixHitPlan(
         epoch, boundary, gpu_boundary,
@@ -568,6 +576,17 @@ class KeyLog:
         if position < self.base:
             return None
         return self.keys[position - self.base:]
+
+    @staticmethod
+    def holds_any(keys, hashes) -> bool:
+        """Whether any of ``keys`` carries one of ``hashes`` (a request's
+        block hashes). A reader that finds none moves its position to the log's
+        end: a key that is not the request's own never lengthens its hit, so a
+        long wait costs the keys inserted since its last check, not since its
+        first."""
+        from vllm.v1.core.kv_cache_utils import get_block_hash
+
+        return any(get_block_hash(k) in hashes for k in keys)
 
 
 class PrefixLease:
@@ -743,7 +762,7 @@ def adopted_draws(
     for manager, blocks in zip(coordinator.single_type_managers, new_computed_blocks):
         if not blocks:
             continue
-        if isinstance(manager, MambaManager) and manager.mamba_cache_mode == "align":
+        if isinstance(manager, MambaManager) and manager.prefix_caching:
             window = blocks
         else:
             skipped = manager.get_num_skipped_tokens(total_computed_tokens)

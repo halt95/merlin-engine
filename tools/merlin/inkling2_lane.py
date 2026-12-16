@@ -302,7 +302,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     gate = s["kv_tier_seqs"]
     if swarm and not L.swarm_gate(p):
         # A provisional Inkling cap is unmeasured on this family: --swarm is refused until the row's cap is untested (INKSWARM24) or qualified.
-        raise L.LaunchError(L.swarm_not_qualified(p["id"]), 2)
+        raise L.ConfigRefusal(L.swarm_not_qualified(p["id"]))
     raw_tier = (env.get(L.FN_KV_HOST_TIER) or "").strip()
     if swarm and not raw_tier:
         raw_tier = str(gate["min_gib_per_rank"])
@@ -312,9 +312,9 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     )
     minimum = s["kv_ram_cache_min_gib_per_rank"]
     if (swarm and tier < minimum) or (tier and tier < minimum):
-        raise L.LaunchError(
+        raise L.ConfigRefusal(
             f"Inkling KV RAM cache needs the provisional {minimum} GiB per rank "
-            f"({minimum * tp}g per server); this floor is untested", 2)
+            f"({minimum * tp}g per server); this floor is untested")
     if tier:
         env[L.FN_KV_HOST_TIER] = str(tier)
         notes.append(f"KV RAM cache: {tier} GiB per rank; restore and hit rate untested")
@@ -340,23 +340,23 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     images = L._int_knob(env, "IMAGES", True, str(s["max_images_per_prompt"]), 2)
     if (not all(int(x) > 0 for x in (seqs, chunk, pin, images))
             or (int(maxlen) <= 0 and not (resident_tp1 and maxlen == "-1"))):
-        raise L.LaunchError("Positive sizes required; testing TP1 MAXLEN=-1 enables auto-fit", 2)
+        raise L.ConfigRefusal("Positive sizes required; testing TP1 MAXLEN=-1 enables auto-fit")
     if int(seqs) > cap:
-        raise L.LaunchError(f"Inkling cap is {cap}", 2)
+        raise L.ConfigRefusal(f"Inkling cap is {cap}")
     if env.get("SPEC") not in (None, "", "dspark", "none"):
-        raise L.LaunchError("Inkling uses SPEC=dspark (default) or SPEC=none", 2)
+        raise L.ConfigRefusal("Inkling uses SPEC=dspark (default) or SPEC=none")
     draft = env.get("SPEC") != "none"
     if (env.get("SPEC_K") or "7") != "7":
-        raise L.LaunchError("Inkling DSpark requires SPEC_K=7", 2)
+        raise L.ConfigRefusal("Inkling DSpark requires SPEC_K=7")
     host_embed = (env.get("VLLM_HOST_EMBED_TABLE") or "1").strip()
     if host_embed != "1":
-        raise L.LaunchError("Inkling lane rows require VLLM_HOST_EMBED_TABLE=1", 2)
+        raise L.ConfigRefusal("Inkling lane rows require VLLM_HOST_EMBED_TABLE=1")
     env["VLLM_HOST_EMBED_TABLE"] = "1"
     pool_only = (env.get("POOL_ONLY") or "0").strip()
     if pool_only not in ("0", "1"):
-        raise L.LaunchError("POOL_ONLY must be 0 or 1", 2)
+        raise L.ConfigRefusal("POOL_ONLY must be 0 or 1")
     if pool_only == "1" and original.get("KV_BYTES"):
-        raise L.LaunchError("POOL_ONLY=1 omits the pin; unset KV_BYTES", 2)
+        raise L.ConfigRefusal("POOL_ONLY=1 omits the pin; unset KV_BYTES")
     root = repo.as_posix()
     venv = L._abs(L._knob(env, "VENV", f"{root}/venv", True), os.getcwd())
     cache = L._knob(env, "CACHE_ROOT", f"{root}/.vllm-cache", True)
@@ -373,11 +373,11 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     default_p2p = "off" if tp == 1 or required_p2p == "off" else "on"
     mode = L._knob(env, "P2P", default_p2p, True)
     if mode not in ("on", "off"):
-        raise L.LaunchError(f"P2P must be on or off (got {mode!r})", 2)
+        raise L.ConfigRefusal(f"P2P must be on or off (got {mode!r})")
     if tp > 1 and required_p2p == "on" and mode != "on":
-        raise L.LaunchError(f"P2P={mode}: {p['id']} requires P2P=on", 2)
+        raise L.ConfigRefusal(f"P2P={mode}: {p['id']} requires P2P=on")
     if tp > 1 and required_p2p == "off" and mode != "off":
-        raise L.LaunchError(f"P2P={mode}: {p['id']} requires P2P=off (the P2P rows are inkling2-mini-tp{tp}-3090 and -seats16)", 2)
+        raise L.ConfigRefusal(f"P2P={mode}: {p['id']} requires P2P=off (the P2P rows are inkling2-mini-tp{tp}-3090 and -seats16)")
     if tp > 1 and mode == "off":
         env["NCCL_P2P_DISABLE"] = "1"
         env.pop("VLLM_SKIP_P2P_CHECK", None)
@@ -387,7 +387,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     if row_ipc_ar and raw_ipc_ar != row_ipc_ar:
         notes.append(f"note: {PCIE_IPC_AR_ENV}={raw_ipc_ar!r} from your environment overrides the {p['id']} row's {PCIE_IPC_AR_ENV}={row_ipc_ar}")
     if raw_ipc_ar not in ("", "0", "1"):
-        raise L.LaunchError(f"{PCIE_IPC_AR_ENV} must be 0 or 1", 2)
+        raise L.ConfigRefusal(f"{PCIE_IPC_AR_ENV} must be 0 or 1")
     # Exported only where it acts: on TP1 or P2P=off it would change the compile key for nothing.
     env.pop(PCIE_IPC_AR_ENV, None)
     if raw_ipc_ar == "1":
@@ -512,7 +512,7 @@ def validate_plan(L, plan):
     for flag, want in (("--kv-cache-dtype", "fp8_e4m3"), ("--dtype", "bfloat16"),
                        ("--quantization", "inkling2")):
         if flags.get(flag) != want:
-            raise L.LaunchError(f"Inkling lane requires {flag} {want}", 2)
+            raise L.ConfigRefusal(f"Inkling lane requires {flag} {want}")
     # Profiles choose defaults; the checkpoint supports this native limit.
     limit = NATIVE_CONTEXT
     auto = (plan.profile["id"] in RESIDENT_TP1_ROWS
@@ -520,23 +520,23 @@ def validate_plan(L, plan):
     length = 1 if auto else L.C.vllm_size(flags["--max-model-len"])
     cap = 24 if L.swarm_requested(plan.caller_env) else max(8, int(plan.profile["serve"]["max_num_seqs"]))
     if not 1 <= length <= limit:
-        raise L.LaunchError(f"Inkling row context must be in 1..{limit}; no auto-YaRN", 2)
+        raise L.ConfigRefusal(f"Inkling row context must be in 1..{limit}; no auto-YaRN")
     if not 1 <= int(flags["--max-num-seqs"]) <= cap:
-        raise L.LaunchError(f"Inkling row concurrency must be in 1..{cap}", 2)
+        raise L.ConfigRefusal(f"Inkling row concurrency must be in 1..{cap}")
     if plan.caller_env.get("SPEC") == "none" and any(
             L._speculative_config_arg(arg) is not None for arg in plan.extra):
-        raise L.LaunchError("SPEC=none cannot be combined with speculative overrides", 2)
+        raise L.ConfigRefusal("SPEC=none cannot be combined with speculative overrides")
     spec = json.loads(flags.get("--speculative-config", "{}"))
     if not isinstance(spec, dict):
-        raise L.LaunchError("Inkling speculative config must be a JSON object", 2)
+        raise L.ConfigRefusal("Inkling speculative config must be a JSON object")
     if spec and (spec.get("method") != "dspark" or spec.get("num_speculative_tokens") != 7
                  or spec.get("kv_cache_dtype") != "bfloat16"
                  or spec.get("draft_sample_method") != "probabilistic"
                  or spec.get("use_heterogeneous_vocab", False)):
-        raise L.LaunchError("Inkling requires DSpark K=7, probabilistic, BF16 KV and full vocabulary", 2)
+        raise L.ConfigRefusal("Inkling requires DSpark K=7, probabilistic, BF16 KV and full vocabulary")
     for key in ("DRAFT_VOCAB", "REDUCED_DRAFT_VOCAB"):
         if plan.caller_env.get(key):
-            raise L.LaunchError("Inkling DSpark uses the full vocabulary", 2)
+            raise L.ConfigRefusal("Inkling DSpark uses the full vocabulary")
 
 
 def _scales_module(L, plan):

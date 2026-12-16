@@ -1,6 +1,6 @@
 # Reference
 
-> **Recipe 3.0.0 / Merlin 3.0.2:** vLLM **0.33.0**, FlashInfer **0.7.2.post1** with the ported tile,
+> **Recipe 3.0.0 / Merlin 3.0.3.0:** vLLM **0.35.0**, FlashInfer **0.7.6.post1** with the ported tile,
 > **FGPC ON**, RecoverSSM on every layout, pools **826,689 / 2,012,105 tokens** (TP2 / TP4),
 > and an **8 MP** release cap.
 > The [2026-11-21 card](../benchmarks/2026-11-21/BENCH-CARD.md) has the latest four-card results (Merlin 3.0.2.2; 3.0.2.3 did not re-measure this lane) and the [2026-11-12 card](../benchmarks/2026-11-12/BENCH-CARD.md) the 3.0.2.1 results carried for one and two cards; the [2026-11-02 card](../benchmarks/2026-11-02/BENCH-CARD.md) has the 3.0.1 results; the [2026-10-20 card](../benchmarks/2026-10-20/BENCH-CARD.md) has the 3.0.0 results; the [2026-10-15 card](../benchmarks/2026-10-15/BENCH-CARD.md) records the 0.32 tile reclaim.
@@ -40,7 +40,7 @@ and drafter, FP8 E4M3 KV, MTP with **K=4** draft tokens per step, fp16 SSM state
   95 % Newcombe CI **[−5.89, +1.61] pp**, within CI and not significantly worse.
 - 27B TP2 serves images up to 8 MP. With the vision-peak option on (`VLLM_MERLIN_VISION_PEAK=1`, the TP2 launcher default), the 50-item TP2 stress sweep's worst minimum free was 806 MiB per card (2026-10-15), above the 524 MiB floor. A separate knob OFF/ON identity check matched tokens and logprobs on 6/6 prompts. Flash-Next (902 MiB) meets the target. 27B TP4 left 690 MiB free on the retired RecoverSSM-off pin; at the shipped chunk 4096 with RecoverSSM on, the 2026-10-20 bench card measured 862 MiB lowest free (one 8 MP image, two at once, and four in one prompt; 2 cards: 886 MiB), above the 524 MiB floor.
 
-The release engine is **Merlin 3.0.2.4 on vLLM 0.33.0**; 3.0.2.4 and 3.0.2.3 did not re-measure this lane. The
+The release engine is **Merlin 3.0.3.0 on vLLM 0.35.0**; the figures on this page are from the releases named beside them. The
 [2026-11-21 bench card](../benchmarks/2026-11-21/BENCH-CARD.md) holds the 3.0.2.2 four-card results, the
 [3.0.2.1 bench card](../benchmarks/2026-11-12/BENCH-CARD.md) holds the 3.0.2.1 results, the
 [3.0.2 bench card](../benchmarks/2026-11-04/BENCH-CARD.md) the 3.0.2 results, the
@@ -63,12 +63,12 @@ checkpoint.
 
 Install the shared engine and patched FlashInfer using the repository-wide
 [release tooling](../../../release/README.md). The installer and tile patch are integrated.
-Use the complete 223-pin, SHA-256-hashed `release/requirements-0.33.lock`
+Use the complete 224-pin, SHA-256-hashed `release/requirements-0.35.lock`
 through that installer; historical 0.30 bundles do not install this release.
 
 | path | what |
 |---|---|
-| `release/install-env.sh` | integrated shared 0.33 installer; complete hash lock. On the 3.0.0 release (vLLM 0.32) a fresh install (2026-10-21) and a from-source build (2026-10-22) passed on the reference host; the 3.0.2 fresh install has not been done |
+| `release/install-env.sh` | integrated shared 0.35 installer; complete hash lock. On the 3.0.0 release (vLLM 0.32) a fresh install (2026-10-21) and a from-source build (2026-10-22) passed on the reference host; the 3.0.2 fresh install has not been done |
 | `release/apply-flashinfer-patch.sh`, `check-tile-proof.sh` | applies the packaged 0.7.2.post1 tile and verifies current-boot planner selection per TP rank |
 | `models/qwen38-27b/checkpoint.sha256` | checksums of the base checkpoint's 11 files |
 | `models/thinkingcap/checkpoint.sha256` | checksums of ThinkingCap's 11 files |
@@ -107,6 +107,10 @@ directory; export `HF_HUB_OFFLINE=0` to allow Hub lookups). The download step se
 `--kv-ram-cache 96g`. At 96g the engine's processes peaked at about 121 GiB of host memory (about 73 GiB at 48g). The
 default stays 48g in 3.0.2.2; the 3.0.2.2 defaults give up copies the GPU still holds first and keep the waiting queue's sessions until last (`MERLIN_KV_HOST_TIER__EVICT_DUPLICATES_FIRST` and `MERLIN_KV_HOST_TIER__EVICT_WAITING_LAST`, both on), and the figures above were measured before them.
 
+**NVMe KV cache (experimental, untested until gated).** `--kv-disk-cache SIZE --kv-disk-dir PATH` adds a local-NVMe level under
+`--kv-ram-cache` (it needs the RAM cache; off by default; nothing changes without the flags). See
+[NVMe KV cache](../../../docs/merlin/kv-disk-cache.md) for the flags, the refusals and choosing a KV disk.
+
 ### Knobs
 
 | knob | default | what it does |
@@ -124,12 +128,12 @@ default stays 48g in 3.0.2.2; the 3.0.2.2 defaults give up copies the GPU still 
 | Engine defaults | on in every family | the engine switches that are on by default in every launch (vision chunking, prompt-logprob chunk, guard transport) are listed in the [Flash-Next reference](../../flash-next/docs/reference.md#engine-defaults) |
 | `KV_BYTES` | per-card pin: **14,756,413,440** (dual card, 883 blocks), **17,923,833,856** (quad card, 2,011 blocks of 1,024 tokens) | whole KV pool blocks at K=4 ([The KV budget](#the-kv-budget)); `auto` drops the pin (unqualified) |
 
-### vLLM 0.33 launcher settings
+### vLLM 0.35 launcher settings
 
-On vLLM 0.33, `--mamba-cache-mode` is deprecated and has no effect: Mamba prefix caching follows `--enable-prefix-caching`. The launchers still pass `align`, which logs one deprecation warning; `--enable-mamba-shared-prefix-checkpoint` is unchanged.
+vLLM 0.35 has no `--mamba-cache-mode` (removed upstream, vLLM #63830): Mamba prefix caching follows `--enable-prefix-caching`. The launchers no longer pass it; `--enable-mamba-shared-prefix-checkpoint` is unchanged.
 
 Both TP profiles use `--attention-backend FLASHINFER`; `VLLM_ATTENTION_BACKEND` is removed.
-Prefix caching uses `--enable-prefix-caching --mamba-cache-mode align`,
+Prefix caching uses `--enable-prefix-caching`,
 `--enable-mamba-shared-prefix-checkpoint` and `--prefix-match-unit 16`. The shared-prefix checkpoint flag is
 the name (since 0.32) of the former fine-grained Mamba prefix-cache flag; the 27B keeps that feature enabled on both profiles.
 
@@ -144,12 +148,12 @@ The historical v1.3.0 measurements used a 4 MP cap. The chunked vision encoder i
 
 ### Requirements
 
-Use the shared 0.33 environment for 3.0.2. The software versions and binary compatibility floor in the
+Use the shared 0.35 environment for 3.0.3.0. The software versions and binary compatibility floor in the
 following table describe the historical 0.30 install and reference host. Current installs use the complete
-223-pin hash lock, including the CUDA 13.0 CRT, nvcc, nvJitLink and NVVM wheels.
+224-pin hash lock, including the CUDA 13.0 CRT, nvcc, nvJitLink and NVVM wheels.
 
 Reference host: NVIDIA driver 610.43.02 (reports CUDA 13.3). The release lock selects a matched CUDA 13.0 toolkit (nvcc, crt, nvvm, nvJitLink 13.0.88, cccl 13.0.85, runtime 13.0.96, the pair torch 2.14.0 cu130 ships with); the 3.0.0 release wheel was served on it by every recipe (2026-10-20); the 3.0.2 wheel was served on it on 2026-11-04 by Flash-Next, Qwen3.8-27B (1, 2 and 4 GPUs), Nemotron 3.5 Super VL and Ornith 1.5, each with a 262K request. Other CUDA 13.x drivers (R580 or later) are expected to work through CUDA minor-version compatibility, but are untested.
-See the [CUDA driver requirements](../../../release/install-0.33.md). On the 3.0.0 release (vLLM 0.32) a fresh install (2026-10-21) and a from-source build (2026-10-22) passed on the reference host; the 3.0.2 fresh install has not been done.
+See the [CUDA driver requirements](../../../release/install-0.35.md). On the 3.0.0 release (vLLM 0.32) a fresh install (2026-10-21) and a from-source build (2026-10-22) passed on the reference host; the 3.0.2 fresh install has not been done.
 
 
 | | Required | Reference host |
@@ -157,7 +161,7 @@ See the [CUDA driver requirements](../../../release/install-0.33.md). On the 3.0
 | GPUs | 2× (dual card) or 4× (quad card) 24 GB sm_86 cards, with no other process on them | RTX 3090 |
 | OS | Linux x86_64 with glibc 2.34 or newer (the compiled engine libraries need it) | Debian 13, glibc 2.41 |
 | NVIDIA driver | one that supports CUDA 13.0 | 610.43.02, P2P-enabled |
-| CUDA toolkit | none on 3.0.x: the 0.33 environment carries CUDA 13.0 (nvcc 13.0.88) for FlashInfer's JIT; an inherited `CUDA_HOME` must pass the release's toolkit check ([install-0.33.md](../../../release/install-0.33.md)). The 0.30 install needed a system `nvcc` | 13.3 (0.30 install) |
+| CUDA toolkit | none on 3.0.x: the 0.35 environment carries CUDA 13.0 (nvcc 13.0.88) for FlashInfer's JIT; an inherited `CUDA_HOME` must pass the release's toolkit check ([install-0.35.md](../../../release/install-0.35.md)). The 0.30 install needed a system `nvcc` | 13.3 (0.30 install) |
 | Python | 3.13, with `venv` | 3.13 |
 | Tools | git, `sha256sum`, GNU `patch`, `flock` (util-linux) | |
 | Disk | about 17 GB (15.9 GiB) for the checkpoint, plus the venv and the engine source tree (`.vllm-v2.5.2`) | |
@@ -276,8 +280,8 @@ the check.
 - The model load is killed by the kernel's OOM killer with nothing useful in the vLLM log: host RAM is below the
   [requirement](#requirements).
 - FlashInfer fails to compile on the first boot or the first request: `nvcc` was not found, or an inherited
-  `CUDA_HOME` points at a different toolkit. The 0.33 environment carries its own CUDA 13.0 `nvcc`; unset `CUDA_HOME`,
-  or point it at a toolkit that passes the release's check ([install-0.33.md](../../../release/install-0.33.md)).
+  `CUDA_HOME` points at a different toolkit. The 0.35 environment carries its own CUDA 13.0 `nvcc`; unset `CUDA_HOME`,
+  or point it at a toolkit that passes the release's check ([install-0.35.md](../../../release/install-0.35.md)).
 - The tile proof line is missing from the log: FlashInfer is not the patched build (re-run
   `release/apply-flashinfer-patch.sh` in the venv), or `FLASHINFER_SM8X_FP8_SMALLQ` is set to the empty string.
   Decode then runs on stock FlashInfer, correct but slower at depth.
@@ -451,7 +455,7 @@ variants never share a compile-cache entry. Freeing VRAM does not enlarge the po
 |---|---|
 | engine | Merlin 3.0.2, **vLLM 0.33.0** |
 | attention | FlashInfer **0.7.2.post1** plus the ported sm_86 FP8 small-query tile, `FLASHINFER_SM8X_FP8_SMALLQ=cta32` |
-| prefix caching | **FGPC ON**, `--mamba-cache-mode align --enable-mamba-shared-prefix-checkpoint` |
+| prefix caching | **FGPC ON**, `--enable-mamba-shared-prefix-checkpoint` (3.0.0 also passed `--mamba-cache-mode align`; vLLM 0.35 removed that flag) |
 | pools | TP2 **826,689**, TP4 **2,012,105 tokens** at K=4 (TP4 = RecoverSSM on) |
 | vision | 27B TP2 serves images up to 8 MP. With the vision-peak option on (`VLLM_MERLIN_VISION_PEAK=1`, the TP2 launcher default), the 50-item TP2 stress sweep's worst minimum free was 806 MiB per card (2026-10-15), above the 524 MiB floor. A separate knob OFF/ON identity check matched tokens and logprobs on 6/6 prompts. Flash-Next (902 MiB) meets the target. 27B TP4 left 690 MiB free on the retired RecoverSSM-off pin; at the shipped chunk 4096 with RecoverSSM on, the 2026-10-20 bench card measured 862 MiB lowest free (one 8 MP image, two at once, and four in one prompt; 2 cards: 886 MiB), above the 524 MiB floor. |
 | dependencies | humming-kernels **0.1.19**, Pillow **13.0.0**, instanttensor **≥0.2.2**; complete pins belong to shared release tooling |

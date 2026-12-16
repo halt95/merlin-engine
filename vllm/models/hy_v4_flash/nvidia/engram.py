@@ -1,9 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Modified by the Merlin project; see NOTICE.
-"""Adapted from #68296 nvidia/engram.py:209-451.
+"""Flash frozen n-gram embeddings with TP head sharding and V2 lookback.
 
-GPU-only imports are lazy so storage and projection loading can be tested on CPU.
+Merlin replaces upstream #68296 ``hy_v4_flash/nvidia/engram.py`` here (see
+the converge map, Engram rows). The names upstream exports stay importable:
+``FlashEngramLayout``, ``head_range`` and ``FlashNgramHashState`` come from
+``vllm.models.hy_v4_flash.hashing`` (hy4-pp:
+a torch hash on global 1-D positions, equal on every DCP rank, over this PP
+stage's rows only), and ``FlashEmbedding`` / ``FlashEngram`` below keep
+upstream's parameters and maths with these deltas:
+
+- hy4-engram-fp8: exact-size pinned host tables (``host_table_empty``) in the
+  checkpoint's dtype; an FP8 table is never widened to BF16.
+- hy4-cpu-gate: GPU-only imports are lazy and the row lookup has a CPU path,
+  so storage and projection loading are tested on CPU; the TP size and rank
+  are arguments, not read from the distributed state.
+- The storage options upstream checks in ``FlashEngram`` (disk offload,
+  cross-DP sharding, DP shared memory) are checked once in the model's
+  ``validate_runtime``.
 
 Table formats (#68296 engram.py:259-348; sglang #51159 uses the same): BF16
 rows, or FP8 E4M3 rows ``weight`` [rows, head_dim] with one BF16 scale per row
@@ -22,7 +37,11 @@ from torch import nn
 
 # Pack copies, keep each norm unchanged.
 from vllm.merlin.hy4_copy_reuse import engram_queries
-from vllm.models.hy_v4_flash.hashing import head_range
+from vllm.models.hy_v4_flash.hashing import (  # noqa: F401  (upstream names)
+    FlashEngramLayout,
+    FlashNgramHashState,
+    head_range,
+)
 
 # Exact-size pinned host tables. torch's pinned
 # allocator rounds every block up to a power of two (CachingHostAllocator.h,

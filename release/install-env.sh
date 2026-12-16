@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-# Install this Merlin checkout on vLLM 0.33.0 (Linux x86_64, CPython 3.13).
+# Install this Merlin checkout on vLLM 0.35.0 (Linux x86_64, CPython 3.13).
 #   release/install-env.sh <new-venv-path> [engine-source-path]
 # With MERLIN_WHEEL=<path to the release wheel> the compiled engine comes from that wheel (no
 # native build); release/merlin-wheel.sha256 in the engine checkout must name it, and the checkout's
@@ -16,7 +16,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-REQ="$REPO/release/requirements-0.33.lock"
+REQ="$REPO/release/requirements-0.35.lock"
 FLASHINFER_PATCH="$REPO/release/apply-flashinfer-patch.sh"
 TILE_PROOF="$REPO/release/check-tile-proof.sh"
 die() { echo "install-env: $*" >&2; exit 1; }
@@ -41,7 +41,7 @@ case "$VENV" in /*) ;; *) VENV="$PWD/$VENV" ;; esac
   || die "$ENGINE is not a Merlin-engine source checkout"
 [ -r "$REQ" ] || die "missing $REQ"
 if grep -nE 'TODO-(PIN|HASH)' "$REQ" >&2; then
-  die "requirements-0.33.lock contains unresolved pins or hashes; restore the complete release lock"
+  die "requirements-0.35.lock contains unresolved pins or hashes; restore the complete release lock"
 fi
 [ -r "$FLASHINFER_PATCH" ] && [ -r "$TILE_PROOF" ] \
   || die "missing FlashInfer tile tooling"
@@ -67,13 +67,13 @@ done < <(compgen -e)
 unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 
-# Record the source independently of the package version that setup.py will stamp. The engine is vLLM 0.33.0
-# (upstream commit 4ba787ec99, named in NOTICE); the public history does not carry vLLM's commits, and the
+# Record the source independently of the package version that setup.py will stamp. The engine is vLLM 0.35.0
+# (upstream commit 4cc0dd4cb9, named in NOTICE); the public history does not carry vLLM's commits, and the
 # wheel check pins the native sources by tree id.
 command -v git >/dev/null || die "git is required"
 [ "$(git -C "$ENGINE" rev-parse --show-toplevel)" = "$ENGINE" ] \
   || die "engine-source-path must be the Git checkout root"
-SOURCE_BASE="vllm-0.33.0"
+SOURCE_BASE="vllm-0.35.0"
 SOURCE_COMMIT="$(git -C "$ENGINE" rev-parse --verify HEAD)"
 SOURCE_TREE="$(git -C "$ENGINE" rev-parse --verify 'HEAD^{tree}')"
 [ -z "$(git -C "$ENGINE" status --porcelain --untracked-files=no)" ] \
@@ -88,7 +88,9 @@ echo "SOURCE OK: commit=$SOURCE_COMMIT tree=$SOURCE_TREE base=$SOURCE_BASE"
 if [ -n "$WHEEL" ]; then
   [ -f "$WHEEL" ] || die "MERLIN_WHEEL=$WHEEL is not a file"
   WHEEL="$(cd "$(dirname "$WHEEL")" && pwd -P)/$(basename "$WHEEL")"
-  command -v python3 >/dev/null || die "python3 is required to verify MERLIN_WHEEL"
+  command -v python3 >/dev/null || die "python3 (3.10 or newer) is required to verify MERLIN_WHEEL"
+  python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 10))' \
+    || die "python3 is $(python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])'); verifying MERLIN_WHEEL needs Python 3.10 or newer (the venv itself is created with uv's Python 3.13)"
   python3 -I "$REPO/release/wheel.py" verify "$WHEEL" "$ENGINE/release/merlin-wheel.sha256" "$ENGINE" \
     || die "MERLIN_WHEEL is not this checkout's release wheel"
   SOURCE_ID="$SOURCE_ID
@@ -97,6 +99,9 @@ fi
 
 if [ "$MODE" = install ]; then
   command -v uv >/dev/null || die "uv is required"
+  # The FlashInfer tile patch (apply-flashinfer-patch.sh) needs GNU patch and flock; check now, not after the downloads.
+  command -v patch >/dev/null || die "GNU patch is required (Ubuntu/Debian: sudo apt install patch)"
+  command -v flock >/dev/null || die "flock is required (Ubuntu/Debian: sudo apt install util-linux)"
   [ ! -e "$VENV" ] && [ ! -L "$VENV" ] || die "$VENV already exists; choose a new venv path"
   # A source build compiles the native CUDA ops (C++20) and needs GCC/G++ >= 13 (the reference host uses GCC 14).
   # A MERLIN_WHEEL install compiles none of them: serving still JIT-compiles FlashInfer modules (nvcc with this host
@@ -152,19 +157,19 @@ for name in sorted(pins):
     got = md.version(name)
     if Version(got) != Version(pins[name]):
         sys.exit(f"{name}: installed {got}, lock requires {pins[name]}")
-if pins["flashinfer-python"] != "0.7.2.post1":
-    sys.exit("FlashInfer tile requires flashinfer-python==0.7.2.post1")
-if pins["humming-kernels"] != "0.1.19":
-    sys.exit("0.33.0 requires humming-kernels==0.1.19")
+if pins["flashinfer-python"] != "0.7.6.post1":
+    sys.exit("FlashInfer tile requires flashinfer-python==0.7.6.post1")
+if pins["humming-kernels"] != "0.1.20":
+    sys.exit("0.35.0 requires humming-kernels==0.1.20")
 if Version(pins["instanttensor"]) < Version("0.2.2"):
-    sys.exit("0.33.0 requires instanttensor>=0.2.2 (exact version in the lock)")
+    sys.exit("0.35.0 requires instanttensor>=0.2.2 (exact version in the lock)")
 try:
     md.distribution("flashinfer-jit-cache")
 except md.PackageNotFoundError:
     pass
 else:
     sys.exit("flashinfer-jit-cache would shadow the patched JIT build")
-print("0.33.0 DEPENDENCY PINS OK")
+print("0.35.0 DEPENDENCY PINS OK")
 PY
 
 if [ "$TILE_SERIES" = v2 ]; then
@@ -188,15 +193,15 @@ from pathlib import Path
 root = Path(sysconfig.get_paths()["purelib"]) / "flashinfer"
 expected = {
     "data/csrc/batch_prefill.cu":
-        "6f3a7033af4426889585e6a5ab2fb959c4a965a98e106072c175631ed4d3a68e",
+        "f6d410970940692cc0cedd7def50b1748abe8a6d6e41a62bd65bd3dadd2dfc1e",
     "data/csrc/batch_prefill_paged_kernel_inst.jinja":
-        "500fcecb03e267e6c7bd85c1240ba34581e5e1f9b1c82dd671f1a669f740e041",
+        "3fbbcab540c6be8db45aeb68fa3d0229e69025e506653e50fa2b7b71ea2a601d",
     "data/include/flashinfer/attention/prefill.cuh":
-        "4e371ab99e5170f6c76d9556f48cd8297e85254ce35c43edfa6cebdc0f401062",
+        "c3388c516cc6321089842c12049518921e3c336bfc6c7522b5749faf37c4dab4",
     "data/include/flashinfer/attention/scheduler.cuh":
-        "f45a12be6583888bb23a6fe4fed5d192c67757dbb58e9d209e8efd3a8f59ba5b",
+        "664da8d68913333bb174395b08e7826f7de15207a8a38ff5bc9388478eeb1eb2",
     "jit/attention/modules.py":
-        "36127818bd5c0ef66947105248398810c30c4c1999c4eb3dd0c0cfd98e75c4f4",
+        "e841e0d5b1017f15c45bc85bf7048f381a5a3ede4a40602ddd581da10362773d",
 }
 for name, digest in expected.items():
     path = root / name
@@ -243,11 +248,11 @@ if [ "$MODE" = install ]; then
   # path, and that imports vllm.merlin.envs, so the checkout must be importable for this one command.
   if [ -n "$WHEEL" ]; then
     # Upstream's precompiled route: the editable install takes the compiled products from the wheel.
-    (cd "$ENGINE" && PYTHONPATH="$ENGINE" VLLM_TARGET_DEVICE=cuda VLLM_VERSION_OVERRIDE=0.33.0 \
+    (cd "$ENGINE" && PYTHONPATH="$ENGINE" VLLM_TARGET_DEVICE=cuda VLLM_VERSION_OVERRIDE=0.35.0 \
       VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_LOCATION="$WHEEL" \
       uv pip install --python "$PY" --no-deps --no-build-isolation --editable .)
   else
-    (cd "$ENGINE" && PYTHONPATH="$ENGINE" VLLM_TARGET_DEVICE=cuda VLLM_VERSION_OVERRIDE=0.33.0 \
+    (cd "$ENGINE" && PYTHONPATH="$ENGINE" VLLM_TARGET_DEVICE=cuda VLLM_VERSION_OVERRIDE=0.35.0 \
       TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.0;8.6;8.9}" \
       uv pip install --python "$PY" --no-deps --no-build-isolation --editable .)
   fi
@@ -270,8 +275,8 @@ engine = Path(sys.argv[1]).resolve()
 origin = Path(vllm.__file__).resolve()
 if origin != engine / "vllm" / "__init__.py":
     sys.exit(f"vllm imported from {origin}, expected {engine}/vllm/__init__.py")
-if Version(vllm.__version__).public != "0.33.0":
-    sys.exit(f"vllm is {vllm.__version__}, expected 0.33.0")
+if Version(vllm.__version__).public != "0.35.0":
+    sys.exit(f"vllm is {vllm.__version__}, expected 0.35.0")
 if Path(flashinfer.__file__).resolve() != (
     Path(sysconfig.get_paths()["purelib"]) / "flashinfer" / "__init__.py"
 ).resolve():
@@ -343,7 +348,7 @@ lines = [
 ]
 sums = engine / ".build-products.sha256"
 sums.write_text("".join(lines))
-(engine / ".build-products").write_text((sys.argv[2] or "source 0.33.0") + "\n")
+(engine / ".build-products").write_text((sys.argv[2] or "source 0.35.0") + "\n")
 print(f"BUILD PRODUCTS RECORDED: {len(products)} files")
 PY
 fi

@@ -10,6 +10,7 @@ from safetensors import safe_open
 
 from vllm.config import VllmConfig, replace
 from vllm.distributed import get_pp_group
+from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     PinnedHostVocabParallelEmbedding,
@@ -23,7 +24,6 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     get_target_lm_head,
     maybe_share_target_embed,
 )
-from vllm.v1.worker.gpu.spec_decode.utils import get_pp_safe_draft_load_config
 
 logger = init_logger(__name__)
 
@@ -54,8 +54,9 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             if speculative_config.kv_cache_dtype is not None
             else vllm_config.cache_config
         ),
-        load_config=get_pp_safe_draft_load_config(get_draft_load_config(vllm_config)),
+        load_config=get_draft_load_config(vllm_config),
     )
+    draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
     with set_model_tag("dflash_head"):
         dflash_model = get_model(
             vllm_config=draft_vllm_config, model_config=draft_model_config
@@ -137,7 +138,10 @@ def _maybe_load_target_embed_on_pp(
     matching the target). Returns whether it did; otherwise the caller shares
     the resident target table as before.
     """
-    if get_pp_group().world_size == 1:
+    # The runner loads the draft inside single_pp_stage() (upstream #66063),
+    # where get_pp_group() is this rank alone; in_single_pp_stage() keeps the
+    # target's PP>1 visible.
+    if get_pp_group().world_size == 1 and not in_single_pp_stage():
         return False
     if getattr(draft_inner, "loaded_embed_tokens", True):
         return False
@@ -180,9 +184,8 @@ def _maybe_load_target_embed_on_pp(
         )
     embed.weight_loader(embed.weight, weight.to(embed.weight.dtype))
     logger.info(
-        "DFlash draft: loaded the target input embedding %s for PP stage %d (%s)",
+        "DFlash draft: loaded the target input embedding %s on the last PP stage (%s)",
         name,
-        get_pp_group().rank_in_group,
         "pinned host"
         if isinstance(embed, PinnedHostVocabParallelEmbedding)
         else "device",

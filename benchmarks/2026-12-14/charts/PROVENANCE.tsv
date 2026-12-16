@@ -1,0 +1,18 @@
+qwen4-2x	prefill_tok_s	32382	9394	release bench, 2026-12-15 re-run (2x, DFlash2, rotated pack) cold 32K, first token 3.447 s
+qwen4-2x	prefill_tok_s	130681	8799	release bench, 2026-12-15 re-run (2x, DFlash2, rotated pack) cold 131K, first token 14.853 s
+qwen4-2x	prefill_tok_s	258655	8399	release bench, 2026-12-15 (2x, DFlash2, rotated pack) cold 262K, first token 30.794 s
+qwen4-2x	prefill_tok_s	1039786	6957	release bench, 2026-12-15 (2x, DFlash2, rotated pack) cold 1M (separate fixed-length 1M decode run, median of 3), first token 149.454 s
+qwen4-quad	prefill_tok_s	32382	15748	release bench, 2026-12-15 re-run (4x, DFlash2, rotated pack) cold 32K, first token 2.056 s
+qwen4-quad	prefill_tok_s	130681	16190	release bench, 2026-12-15 re-run (4x, DFlash2, rotated pack) cold 131K, first token 8.072 s
+qwen4-quad	prefill_tok_s	258655	15585	release bench, 2026-12-15 (4x, DFlash2, rotated pack) cold 262K, first token 16.597 s
+qwen4-quad	prefill_tok_s	1039786	13037	release bench, 2026-12-15 (4x, DFlash2, rotated pack) cold 1M (separate fixed-length 1M decode run, median of 3), first token 79.759 s
+qwen4-2x	decode_tok_s	4096	271.3	release bench, 2026-12-15 re-run (2x, DFlash2, rotated pack) c1 d4k, n=12
+qwen4-2x	decode_tok_s	32768	263.1	release bench, 2026-12-15 re-run (2x, DFlash2, rotated pack) c1 d32k, n=12, 4 boots
+qwen4-2x	decode_tok_s	130398	217.2	release bench, 2026-12-15 (2x, DFlash2, rotated pack) standard decode ladder, thinking on, up to 256 out, natural stop, 3 sends, cold 130K, range 215.1 to 237.0
+qwen4-2x	decode_tok_s	259569	242.8	release bench, 2026-12-15 (2x, DFlash2, rotated pack) standard decode ladder, thinking on, up to 256 out, natural stop, 3 sends, cold 262K, range 236.0 to 280.4
+qwen4-2x	decode_tok_s	1033799	249.6	release bench, 2026-12-15 (2x, DFlash2, rotated pack) standard decode ladder, thinking on, up to 256 out, natural stop, 3 sends, cold 1M, range 245.2 to 250.5
+qwen4-quad	decode_tok_s	4096	284.2	release bench, 2026-12-15 re-run (4x, DFlash2, rotated pack) c1 d4k, n=6
+qwen4-quad	decode_tok_s	32768	302.2	release bench, 2026-12-15 re-run (4x, DFlash2, rotated pack) c1 d32k, n=6
+qwen4-quad	decode_tok_s	130398	257.2	release bench, 2026-12-15 (4x, DFlash2, rotated pack) standard decode ladder, thinking on, up to 256 out, natural stop, 3 sends, cold 130K, range 236.8 to 259.5
+qwen4-quad	decode_tok_s	259569	272.6	release bench, 2026-12-15 (4x, DFlash2, rotated pack) standard decode ladder, thinking on, up to 256 out, natural stop, 3 sends, cold 262K, range 270.0 to 287.2
+qwen4-quad	decode_tok_s	1033799	239.2	release bench, 2026-12-15 (4x, DFlash2, rotated pack) standard decode ladder, thinking on, up to 256 out, natural stop, 3 sends, cold 1M, range 230.4 to 271.0

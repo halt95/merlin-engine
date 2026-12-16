@@ -20,10 +20,15 @@ from vllm.logger import init_logger
 from vllm.merlin.four_card_draft_head_plan import (
     KNOB,
     SPLIT_CAP,
+    TOPK_DET_MAX_ROWS,
+    TOPK_SPLIT_CAP,
     StepPlan,
+    TopKStepPlan,
     VocabSplit,
     check_ladder,
+    check_request_ladder,
     plan_step,
+    plan_topk_step,
     vocab_split,
 )
 
@@ -40,6 +45,96 @@ def is_enabled() -> bool:
     return bool(envs.VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD)
 
 
+def draft_decodes_follow_prefill(vllm_config) -> bool:
+    """Whether the one-token draft decodes take the draft prefill's request
+    counts (``decode_cudagraph_capture_request_sizes``) rather than vLLM
+    0.35's request grid up to ``max_num_seqs`` (VllmConfig.
+    get_draft_decode_cudagraph_request_sizes).
+
+    With the head on under MTP, every pass of a step must pad to the same
+    split-ladder rows. 0.35's grid holds every count up to 6 (5 included),
+    while the row's prefill graphs hold its own list (no 5 on fn-quad-3090),
+    so the decodes follow the prefill: the same draft graphs as 3.0.2.5."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    return (
+        spec is not None and getattr(spec, "method", None) == "mtp" and is_enabled()
+    )
+
+
+def draft_graph_requests(vllm_config) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Request counts of the FULL draft prefill and draft decode graphs that
+    the MTP drafter's graph managers capture (target_dependent_ar and
+    autoregressive speculators), from the resolved config; None before the
+    0.35 capture sizes are resolved."""
+    cc = vllm_config.compilation_config
+    sizes = getattr(cc, "decode_cudagraph_capture_request_sizes", None)
+    if sizes is None:
+        return None
+    from vllm.config.compilation import (
+        decode_cudagraph_capture_max_tokens,
+        decode_cudagraph_capture_shapes,
+    )
+    from vllm.merlin.qwen4_suffix_draft import decode_graph_max_reqs
+
+    max_reqs = vllm_config.scheduler_config.max_num_seqs
+    max_tokens = decode_cudagraph_capture_max_tokens(cc)
+    query_lens = vllm_config.get_decode_cudagraph_query_lens(
+        vllm_config.speculative_config.num_speculative_tokens + 1
+    )
+    prefill = decode_cudagraph_capture_shapes(
+        sizes,
+        {
+            q: decode_graph_max_reqs(vllm_config, q, min(m, max_reqs))
+            for q, m in query_lens.items()
+        },
+        max_tokens,
+    )
+    decode = decode_cudagraph_capture_shapes(
+        vllm_config.get_draft_decode_cudagraph_request_sizes(),
+        {1: max_reqs},
+        max_tokens,
+    )
+    return tuple(n for n, _ in prefill), tuple(n for n, _ in decode)
+
+
+def _dflash_topk_config(spec) -> tuple[tuple[int, ...], int] | None:
+    """Return ``(pass_multipliers, top_k)`` for supported DFlash top-k modes."""
+    if spec is None or getattr(spec, "method", None) != "dflash":
+        return None
+    draft_mc = getattr(spec, "draft_model_config", None)
+    hf_cfg = getattr(draft_mc, "hf_config", None)
+    dc = getattr(hf_cfg, "dflash_config", None) or {}
+    if "selector_top_k" not in dc:
+        return None
+    top_k = int(dc["selector_top_k"])
+    num_spec = int(getattr(spec, "num_speculative_tokens", 0) or 0)
+    if top_k <= 0 or num_spec <= 0:
+        return None
+    return (num_spec,), top_k
+
+
+def _pack_topk(values: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """Losslessly pack BF16 logits and int32/int64 token IDs into int64."""
+    v_u16 = values.contiguous().view(torch.int16).to(torch.int64) & 0xFFFF
+    return (v_u16 << 32) | (ids.to(torch.int64) & 0xFFFFFFFF)
+
+
+def _unpack_topk(packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unpack BF16 logits and global token IDs from ``_pack_topk``."""
+    vals = ((packed >> 32) & 0xFFFF).to(torch.int16).view(torch.bfloat16)
+    ids = (packed & 0xFFFFFFFF).to(torch.int64)
+    return vals, ids
+
+
+def _project_quarter(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Project hidden states against one 1/4-vocabulary shard in pure BF16."""
+    if hidden.shape[0] <= TOPK_DET_MAX_ROWS:
+        from vllm.merlin.draft_head_gemm import det_linear
+
+        return det_linear(hidden, weight)
+    return torch.nn.functional.linear(hidden, weight)
+
+
 def check_config(vllm_config) -> tuple[int, ...]:
     """Config-only refusals, identical on every rank. Returns the ladder."""
     from vllm.config.compilation import CUDAGraphMode
@@ -47,6 +142,7 @@ def check_config(vllm_config) -> tuple[int, ...]:
     pc = vllm_config.parallel_config
     spec = vllm_config.speculative_config
     mc = vllm_config.model_config
+    topk_cfg = _dflash_topk_config(spec)
     reasons = []
     if pc.tensor_parallel_size != 2:
         reasons.append("tensor parallel 2")
@@ -62,8 +158,8 @@ def check_config(vllm_config) -> tuple[int, ...]:
         reasons.append("no context parallelism")
     if getattr(pc, "enable_dbo", False):
         reasons.append("no dual-batch overlap")
-    if spec is None or spec.method != "mtp":
-        reasons.append("the MTP drafter")
+    if topk_cfg is None and (spec is None or spec.method != "mtp"):
+        reasons.append("the MTP or DFlash2 top-k drafter")
     else:
         if spec.rejection_sample_method not in ("standard", "block"):
             reasons.append("exact rejection sampling (no synthetic acceptance)")
@@ -82,24 +178,41 @@ def check_config(vllm_config) -> tuple[int, ...]:
     # vocabulary keeps padding rows out of the stage-0 copy.
     if vocab % 64:
         reasons.append(f"an unpadded vocabulary (got {vocab})")
-    from vllm.merlin import draft_head_gemm
+    if topk_cfg is not None and vocab >= (1 << 31):
+        reasons.append(f"vocab_size < 2^31 for packed top-k ids (got {vocab})")
+    if topk_cfg is None:
+        from vllm.merlin import draft_head_gemm
 
-    if not draft_head_gemm.is_enabled():
-        reasons.append(
-            f"{draft_head_gemm.KNOB}=1 (cuBLAS picks a different kernel and split "
-            "of K for half the head rows, so only the deterministic draft-head "
-            "kernel gives the split the same draft logits as one card)"
-        )
+        if not draft_head_gemm.is_enabled():
+            reasons.append(
+                f"{draft_head_gemm.KNOB}=1 (cuBLAS picks a different kernel and split "
+                "of K for half the head rows, so only the deterministic draft-head "
+                "kernel gives the split the same draft logits as one card)"
+            )
     cg_mode = vllm_config.compilation_config.cudagraph_mode
     if cg_mode is not None and cg_mode.mixed_mode() == CUDAGraphMode.FULL:
         reasons.append("no FULL graphs for mixed batches")
     if reasons:
         raise ValueError(f"{KNOB}=1 needs " + "; ".join(reasons) + ".")
     vocab_split(vocab, pc.tensor_parallel_size, 0)
+    if topk_cfg is not None:
+        return ()
+    return graph_ladder(vllm_config)
+
+
+def graph_ladder(vllm_config) -> tuple[int, ...]:
+    """The MTP split ladder of the resolved CUDA graph sizes, or ValueError.
+
+    vLLM 0.35: ``cudagraph_capture_sizes`` is the union of every graph's
+    tokens (the one-token draft decode requests among them), so the draft
+    graphs are read from the request lists the draft managers capture."""
+    spec = vllm_config.speculative_config
+    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+    graphs = draft_graph_requests(vllm_config)
+    if graphs is not None:
+        return check_request_ladder(*graphs, max_num_seqs)
     sizes = vllm_config.compilation_config.cudagraph_capture_sizes or []
-    return check_ladder(
-        sizes, spec.num_speculative_tokens, vllm_config.scheduler_config.max_num_seqs
-    )
+    return check_ladder(sizes, spec.num_speculative_tokens, max_num_seqs)
 
 
 def _capturing() -> bool:
@@ -118,12 +231,24 @@ class FourCardDraftHead:
     """Per-rank state; built on every rank of the TP2xPP2 engine when on."""
 
     serving_num_reqs: int | None = None
+    # Class defaults keep every construction
+    # path (including object.__new__ in tests) on the MTP split head; only
+    # __init__ with a DFlash2 selector_top_k config turns top-k mode on.
+    topk_mode: bool = False
+    pass_multipliers: tuple[int, ...] = ()
+    top_k: int = 0
+    peer_topk_packed: torch.Tensor | None = None
+    stage0_topk_packed: torch.Tensor | None = None
+    serving_topk_plan: TopKStepPlan | None = None
+    _topk_pass_idx: int = 0
 
     def __init__(self, vllm_config, device: torch.device):
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 
         self.ladder = check_config(vllm_config)
+        topk_cfg = _dflash_topk_config(vllm_config.speculative_config)
+        self.topk_mode = topk_cfg is not None
         self.device = device
         mc = vllm_config.model_config
         self.vocab_size = mc.get_vocab_size()
@@ -152,32 +277,58 @@ class FourCardDraftHead:
             raise RuntimeError(f"{KNOB}: pair NCCL communicator is unavailable.")
         self.stream = None if self.is_last else torch.cuda.Stream(device)
 
-        cap = SPLIT_CAP
-        self.hidden_buf = torch.zeros(
-            cap, self.hidden_size, dtype=self.dtype, device=device
-        )
-        self.peer_logits = (
-            torch.zeros(cap, self.split.quarter, dtype=self.dtype, device=device)
-            if self.is_last
-            else None
-        )
+        if topk_cfg is not None:
+            self.pass_multipliers, self.top_k = topk_cfg
+            cap = TOPK_SPLIT_CAP * max(self.pass_multipliers)
+            self.hidden_buf = torch.zeros(
+                cap, self.hidden_size, dtype=self.dtype, device=device
+            )
+            self.peer_logits = None
+            self.peer_topk_packed = (
+                torch.zeros(cap, self.top_k, dtype=torch.int64, device=device)
+                if self.is_last
+                else None
+            )
+            self.stage0_topk_packed = (
+                None
+                if self.is_last
+                else torch.zeros(cap, self.top_k, dtype=torch.int64, device=device)
+            )
+        else:
+            self.pass_multipliers = ()
+            self.top_k = 0
+            cap = SPLIT_CAP
+            self.hidden_buf = torch.zeros(
+                cap, self.hidden_size, dtype=self.dtype, device=device
+            )
+            self.peer_logits = (
+                torch.zeros(cap, self.split.quarter, dtype=self.dtype, device=device)
+                if self.is_last
+                else None
+            )
+            self.peer_topk_packed = None
+            self.stage0_topk_packed = None
         self._warm()
         torch.accelerator.synchronize(device)
         self.comm_mib = free_before - _gpu_mib(device)
         logger.info(
             "%s: pair communicator and buffers on %s took %.1f MiB "
-            "(stage %s; split ladder %s, cap %d requests)",
+            "(stage %s; %s, cap %d requests)",
             KNOB,
             device,
             self.comm_mib,
             "last" if self.is_last else "0",
-            self.ladder,
-            SPLIT_CAP,
+            f"top-k={self.top_k} passes={self.pass_multipliers}"
+            if self.topk_mode
+            else f"split ladder {self.ladder}",
+            TOPK_SPLIT_CAP if self.topk_mode else SPLIT_CAP,
         )
         self.weight: torch.Tensor | None = None
         # Last stage: the plan of the step being proposed (None = no exchange).
         self.serving_plan: StepPlan | None = None
         self.serving_num_reqs: int | None = None
+        self.serving_topk_plan: TopKStepPlan | None = None
+        self._topk_pass_idx: int = 0
 
     def _warm(self) -> None:
         """Allocate NCCL peer buffers before the memory profile."""
@@ -188,6 +339,23 @@ class FourCardDraftHead:
         else:
             self.comm.recv(probe, LAST)
             self.comm.send(probe, LAST)
+
+    def _warm_topk_kernels(self, weight: torch.Tensor) -> None:
+        """Pre-compile Triton/top-k kernels used in top-k mode before serving."""
+        if not self.topk_mode or self.device.type != "cuda":
+            return
+        from vllm.merlin.draft_head_gemm import det_linear
+        from vllm.model_executor.layers.logits_processor import _topk
+
+        cap = self.hidden_buf.shape[0]
+        with torch.inference_mode():
+            for m in (1, 2, 17):
+                if m > cap:
+                    continue
+                logits = det_linear(self.hidden_buf[:m], weight)
+                vals, ids = _topk(logits, self.top_k)
+                _pack_topk(vals, ids)
+        torch.accelerator.synchronize(self.device)
 
     # ----- load ---------------------------------------------------------
 
@@ -246,8 +414,19 @@ class FourCardDraftHead:
                 raise ValueError(
                     f"{KNOB}=1 needs plain draft logits (no soft cap, no scale)."
                 )
+            from vllm.models.qwen4_exp.nvidia.low_latency_gemm import (
+                Qwen4ExpLowLatencyEmbeddingMethod,
+            )
+
             w = lm_head.weight
-            if type(lm_head.quant_method) is not UnquantizedEmbeddingMethod:
+            # MERLIN_SM86_SKINNY_GEMM swaps the shared Qwen4 target head (the
+            # DFlash2 drafter's lm_head) to the low-latency method: the same
+            # BF16 weight, only the target-logits GEMM differs. The draft top-k
+            # below reads lm_head.weight directly, so it is unaffected.
+            if type(lm_head.quant_method) not in (
+                UnquantizedEmbeddingMethod,
+                Qwen4ExpLowLatencyEmbeddingMethod,
+            ):
                 raise ValueError(
                     f"{KNOB}=1 needs the plain BF16 head method, got "
                     f"{type(lm_head.quant_method).__name__}."
@@ -284,6 +463,34 @@ class FourCardDraftHead:
 
     def post_stage0(self, num_reqs: int, num_spec_tokens: int) -> None:
         """Stage 0, once per step: queue the plan's round trips."""
+        if self.topk_mode:
+            topk_plan = plan_topk_step(
+                num_reqs, num_spec_tokens, self.pass_multipliers
+            )
+            if topk_plan is None:
+                return
+            assert (
+                self.stream is not None
+                and self.weight is not None
+                and self.stage0_topk_packed is not None
+            )
+            from vllm.model_executor.layers.logits_processor import _topk
+
+            caller = torch.cuda.current_stream()
+            self.stream.wait_stream(caller)
+            with torch.cuda.stream(self.stream):
+                for rows in topk_plan.pass_rows:
+                    hidden = self.hidden_buf[:rows]
+                    self.comm.recv(hidden, LAST, stream=self.stream)
+                    logits = _project_quarter(hidden, self.weight)
+                    vals, ids = _topk(logits, self.top_k)
+                    ids = ids.to(torch.int64) + self.split.peer_global_start
+                    packed = self.stage0_topk_packed[:rows]
+                    packed.copy_(_pack_topk(vals, ids))
+                    self.comm.send(packed, LAST, stream=self.stream)
+            caller.wait_stream(self.stream)
+            return
+
         plan = plan_step(num_reqs, num_spec_tokens, self.ladder)
         if plan is None:
             return
@@ -309,6 +516,16 @@ class FourCardDraftHead:
         self, num_reqs: int, num_spec_tokens: int, real_step: bool
     ) -> StepPlan | None:
         """Last stage, at propose: the step's plan (None for dummy runs)."""
+        if self.topk_mode:
+            self.serving_topk_plan = (
+                plan_topk_step(num_reqs, num_spec_tokens, self.pass_multipliers)
+                if real_step
+                else None
+            )
+            self._topk_pass_idx = 0
+            self.serving_plan = None
+            self.serving_num_reqs = num_reqs if self.serving_topk_plan is not None else None
+            return None
         self.serving_plan = (
             plan_step(num_reqs, num_spec_tokens, self.ladder) if real_step else None
         )
@@ -318,6 +535,29 @@ class FourCardDraftHead:
     def end_step(self) -> None:
         self.serving_plan = None
         self.serving_num_reqs = None
+        self.serving_topk_plan = None
+        self._topk_pass_idx = 0
+
+    def exchange_topk_rows(self, rows: int) -> int | None:
+        """Rows to exchange for the current top-k head pass, or None."""
+        if _capturing():
+            return None
+        plan = self.serving_topk_plan
+        if plan is None:
+            return None
+        if self._topk_pass_idx >= len(plan.pass_rows):
+            raise RuntimeError(
+                f"{KNOB}: unexpected extra top-k draft pass #{self._topk_pass_idx + 1} "
+                f"for plan {plan}."
+            )
+        expected = plan.pass_rows[self._topk_pass_idx]
+        if rows != expected:
+            raise RuntimeError(
+                f"{KNOB}: top-k draft pass #{self._topk_pass_idx} rows={rows}, "
+                f"expected {expected} for plan {plan}."
+            )
+        self._topk_pass_idx += 1
+        return rows
 
     def graph_has_exchange(self, graph_num_reqs: int | None) -> bool:
         """Draft graphs are local to PP1; PP0 never captures the drafter."""
@@ -395,6 +635,54 @@ class FourCardDraftHead:
         logits = logits_processor._gather_logits(half)
         return logits[..., : self.vocab_size]
 
+    def last_stage_top_k(
+        self,
+        lm_head: torch.nn.Module,
+        logits_processor: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Last stage: compute global top-k across PP0 + PP1 head quarters."""
+        assert self.peer_topk_packed is not None
+        if k != self.top_k:
+            raise ValueError(f"{KNOB}: expected top_k={self.top_k}, got {k}.")
+        from vllm.distributed import tensor_model_parallel_all_gather
+        from vllm.model_executor.layers.logits_processor import _topk
+
+        rows = hidden_states.shape[0]
+        send = self.hidden_buf[:rows]
+        send.copy_(hidden_states)
+        self.comm.send(send, STAGE0)
+
+        local_logits = _project_quarter(hidden_states, lm_head.weight[: self.split.quarter])
+        local_vals, local_ids = _topk(local_logits, k)
+        local_ids = local_ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
+
+        packed = self.peer_topk_packed[:rows]
+        self.comm.recv(packed, STAGE0)
+        peer_vals, peer_ids = _unpack_topk(packed)
+
+        cat_vals = torch.cat([local_vals, peer_vals], dim=-1)
+        cat_ids = torch.cat([local_ids, peer_ids], dim=-1)
+        values, selected = _topk(cat_vals, k)
+        ids = cat_ids.gather(-1, selected)
+
+        if lm_head.tp_size > 1:
+            values = tensor_model_parallel_all_gather(values, dim=-1)
+            ids = tensor_model_parallel_all_gather(ids, dim=-1)
+            values, selected = _topk(values, k)
+            ids = ids.gather(-1, selected)
+
+        values = values.float()
+        if logits_processor.scale != 1.0:
+            values = values * logits_processor.scale
+        if logits_processor.soft_cap is not None:
+            values = (
+                torch.tanh(values / logits_processor.soft_cap)
+                * logits_processor.soft_cap
+            )
+        return ids, values
+
 
 def _fingerprint(weight: torch.Tensor) -> torch.Tensor:
     """Order-sensitive integer fingerprint of a 2-D BF16 tensor's bits."""
@@ -464,6 +752,32 @@ def load_rows(head: FourCardDraftHead, load_format: str) -> None:
 def attach(head: FourCardDraftHead, speculator, load_format: str) -> None:
     """Every rank, after model load (a pairwise step: both stages)."""
     load_dummy = load_format == "dummy"
+    if head.topk_mode:
+        if not head.is_last:
+            if head.weight is None:
+                head.load_stage0_slice(load_dummy)
+            head.verify_pair(None, None, load_dummy)
+            if head.device.type == "cuda" and head.weight is not None:
+                head._warm_topk_kernels(head.weight)
+            return
+        model = getattr(speculator, "model", None)
+        attach_fn = getattr(speculator, "attach_four_card_head", None)
+        lp = getattr(model, "candidate_logits_processor", None)
+        if (
+            model is None
+            or attach_fn is None
+            or getattr(model, "lm_head", None) is None
+            or lp is None
+        ):
+            raise ValueError(
+                f"{KNOB}=1 top-k mode requires a DFlash2 speculator with "
+                f"candidate_logits_processor, got {type(speculator).__name__}."
+            )
+        head.verify_pair(model.lm_head, lp, load_dummy)
+        if head.device.type == "cuda":
+            head._warm_topk_kernels(model.lm_head.weight[: head.split.quarter])
+        attach_fn(head)
+        return
     if not head.is_last:
         if head.weight is None:
             head.load_stage0_slice(load_dummy)
@@ -484,6 +798,9 @@ __all__ = [
     "attach",
     "build",
     "check_config",
+    "draft_decodes_follow_prefill",
+    "draft_graph_requests",
+    "graph_ladder",
     "is_enabled",
     "load_rows",
 ]

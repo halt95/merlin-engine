@@ -80,17 +80,17 @@ def _qwen27b_pool_fit(
     return (kv_blocks - 1) // (attention_blocks + QWEN27B_STATE_BLOCKS_PER_SESSION)
 
 
-# The qualified DFlash2 FP8 geometry (TP2 x PP2, 24/24) uses this many bytes per block (measured 2026-10-22).
-DFLASH2_KV_BLOCK_BYTES = 14155776
-# KV blocks one 262,144-token request holds on that geometry with the prefill runs on (step budget 2,080): 64 for the
-# target's full-attention group, the rest for the GDN state groups and the drafter's sliding-window layers (81 with the
-# runs off). The engine's pool is (blocks - 1) / this x 262,144: 815,203 at 256 blocks, measured 2026-11-11/12.
-DFLASH2_BLOCKS_PER_262K_REQUEST = 82
+# serve.dflash2 carries its own block geometry, derived from the engine replay (tests/merlin_cpu/test_registry_fit_engine_replay.py,
+# test_flash_next_dflash2_rows_equal_the_engine_replay) and never restated here: ``kv_block_bytes`` is the binding PP stage's bytes
+# per KV block (20 MiB on the TP2 x PP2, 24/24 split: the drafter's five BF16 sliding-window layers, each a 4 MiB page as wide as
+# the hybrid-aligned Mamba page, sit on the last stage) and ``blocks_per_262k`` the blocks one 262,144-token request holds (91 with
+# the prefill runs on: 64 full attention, 18 GDN, 3 PLE, 6 drafter window). The engine pool is (blocks - 1) / that x 262,144.
+DFLASH2_GEOMETRY_KEYS = ("kv_block_bytes", "blocks_per_262k")
 
 
-def _dflash2_pool(kv_blocks: int) -> int:
-    """The engine's reported pool (tokens) for kv_blocks DFlash2 blocks with the prefill runs on."""
-    return (kv_blocks - 1) * 262144 // DFLASH2_BLOCKS_PER_262K_REQUEST
+def _dflash2_pool(kv_blocks: int, blocks_per_262k: int) -> int:
+    """The engine's reported pool (tokens) for kv_blocks DFlash2 blocks of a request charge of blocks_per_262k."""
+    return (kv_blocks - 1) * 262144 // blocks_per_262k
 
 
 # The hy4flash TP x PP2 x DCP2 geometry (21/21 split, block 64, fp8_ds_mla, prefix
@@ -254,9 +254,10 @@ def _check_hy4_capacity(p: dict[str, Any]) -> list[str]:
     pin = srv.get("kv_cache_memory")
     # A two-pool row sizes its pin to the engine's demand, to a multiple of 10 MB
     rnd = HY4_TWO_POOL_PIN_ROUND if row_env(p).get(HY4_TWO_POOL_WORD) == "1" else HY4_PIN_ROUND
-    if type(pin) is not int or pin <= 0 or pin % rnd:
+    # a box-checked pin is whole KV blocks: a multiple of the block bytes passes too
+    if type(pin) is not int or pin <= 0 or (pin % rnd and pin % HY4_KV_BLOCK_BYTES):
         return [f"{pid}: kv_cache_memory {pin!r} must be a round whole number of bytes "
-                f"(a multiple of {rnd:,}), never a GiB-derived figure"]
+                f"(a multiple of {rnd:,} or of the {HY4_KV_BLOCK_BYTES:,} B KV block), never a GiB-derived figure"]
     if "index_blocks" in cap or row_env(p).get(HY4_TWO_POOL_WORD) == "1":
         return _check_hy4_two_pool_capacity(p, pin)
     if "kv_blocks" not in cap:
@@ -277,9 +278,18 @@ def _check_hy4_capacity(p: dict[str, Any]) -> list[str]:
     return errs
 
 
-def _dflash2_min_blocks(sessions_262k: int) -> int:
+def _dflash2_min_blocks(sessions_262k: int, blocks_per_262k: int) -> int:
     """The fewest DFlash2 blocks whose engine fit, (blocks - 1) // (per request + 1), holds that many 262K sessions."""
-    return sessions_262k * (DFLASH2_BLOCKS_PER_262K_REQUEST + 1) + 1
+    return sessions_262k * (blocks_per_262k + 1) + 1
+
+
+def dflash2_fit_262k(profiles_dir: Path | None = None) -> int:
+    """The 262K sessions the Flash-Next serve.dflash2 pool holds (fit_262k, one value shared by every row with that geometry)."""
+    reg = load_registry("flash-next", profiles_dir)
+    fits = {p["serve"]["dflash2"]["fit_262k"] for p in reg["profiles"] if p.get("serve", {}).get("dflash2")}
+    if len(fits) != 1:
+        raise ProfileError(f"serve.dflash2 rows disagree on fit_262k: {sorted(fits)}")
+    return fits.pop()
 
 
 def dflash2_pool_tokens(profiles_dir: Path | None = None) -> int:
@@ -382,8 +392,12 @@ def _check_blocked(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
 # caller's MERLIN_COLD_EXPERTS replaces the row's profile; blank or 0 turns the offload off.
 ROW_COLD_EXPERTS = ("MERLIN_COLD_EXPERTS", "MERLIN_COLD_EXPERTS_LAYERS", "MERLIN_COLD_EXPERTS_HOT_FRAC")
 # A Flash-Next registry row may turn the exact sampled-verify mask on for itself
-# (engine default off; set on the Qwen4 rows it was measured on).
-ROW_FN_MERLIN_WORDS = ("MERLIN_SAMPLED_VERIFY_EXACT_MASK",)
+# (engine default off; set on the Qwen4 rows it was measured on). likewise the
+# official-Qwen4 PLE request path (the main thread sends the request, the request thread waits for the copy), and
+# The sm8x fused HyperConnection prefill kernel (probe-gated, bit-identical), and
+# The SM86 CuTe DSL skinny-GEMM decode linears (not bit-identical; the Qwen4 2x row only).
+ROW_FN_MERLIN_WORDS = ("MERLIN_SAMPLED_VERIFY_EXACT_MASK", "MERLIN_QWEN4_PLE_GPU_READY", "MERLIN_QWEN4_HC_PREFILL_FUSED",
+                       "MERLIN_SM86_SKINNY_GEMM")
 # The Hy4 speed flags a hy4flash row may default on
 # (3.0.2.2); each is a 0/1 engine knob, and a caller's export wins (NAME=0 = off)
 ROW_HY4_SPEED = (
@@ -546,8 +560,17 @@ def spec_tick_costs(reg: dict[str, Any], spec: str) -> tuple[int, tuple[float, f
     return entry["chunk"], (float(c[0]), float(c[1]), float(c[2]))
 
 
+# The Qwen4-35B-A3B checkpoints (flash-next.json checkpoints; launch.QWEN4_CHECKPOINTS): the base pack and the abliterated
+# fine-tune's mirror of it (same architecture, same rows' values). A derived checkpoint carries the base's
+# qualification by identity (same architecture, config.json, PLE tables and QSA sidecar): every row field equals the base row's.
+QWEN4_BASE_CHECKPOINT = "qwen4-35b-a3b"
+QWEN4_DERIVED_CHECKPOINTS = ("qwen4-35b-a3b-abliterated",)
+QWEN4_CHECKPOINT_NAMES = (QWEN4_BASE_CHECKPOINT, *QWEN4_DERIVED_CHECKPOINTS)
+
 QWEN4_DFLASH2_KEYS = ("draft", "draft_revision", "num_speculative_tokens", "kv_cache_memory", "kv_blocks",
                       "pool_tokens", "fit_262k", "status", "basis")
+# The engine words a Qwen4 DFlash2 geometry may default on (GitHub #50)
+QWEN4_DFLASH2_ENV = ("MERLIN_FA2_TRITON_SPLITKV", "MERLIN_DFLASH_SM86_LINEAR", "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD")
 
 
 def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
@@ -561,7 +584,7 @@ def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
     if not isinstance(geo, dict) or any(k not in geo for k in QWEN4_DFLASH2_KEYS):
         return [f"{pid}: serve.qwen4_dflash2 needs {', '.join(QWEN4_DFLASH2_KEYS)}"]
     errs = []
-    if p.get("checkpoint") != "qwen4-35b-a3b":
+    if p.get("checkpoint") not in QWEN4_CHECKPOINT_NAMES:
         errs.append(f"{pid}: serve.qwen4_dflash2 is for qwen4-35b-a3b rows only")
     rev = str(geo["draft_revision"])
     if len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
@@ -580,6 +603,21 @@ def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
         errs.append(f"{pid}: serve.qwen4_dflash2 status must be untested or tested")
     if not str(geo["basis"]).strip():
         errs.append(f"{pid}: serve.qwen4_dflash2 needs a basis")
+    # Optional: engine words the DFlash2 lane sets by default (the MTP lane never gets
+    # them), only the GitHub #50 step-time switches, each "0" or "1"; the four-card head is a TP2 x PP2 split.
+    wenv = geo.get("env")
+    if wenv is not None:
+        lay = p.get("layout") or {}
+        if not isinstance(wenv, dict) or not wenv:
+            errs.append(f"{pid}: serve.qwen4_dflash2.env must be a non-empty object of NAME: \"0\" or \"1\"")
+        else:
+            extra = sorted(k for k in wenv if k not in QWEN4_DFLASH2_ENV)
+            if extra:
+                errs.append(f"{pid}: serve.qwen4_dflash2.env may set only {', '.join(QWEN4_DFLASH2_ENV)}, not {', '.join(extra)}")
+            if any(v not in ("0", "1") for v in wenv.values()):
+                errs.append(f"{pid}: serve.qwen4_dflash2.env values must be \"0\" or \"1\"")
+            if wenv.get("VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD") == "1" and (lay.get("tp"), lay.get("pp")) != (2, 2):
+                errs.append(f"{pid}: serve.qwen4_dflash2.env turns the four-card draft head on, a TP2 x PP2 split")
     # Optional: the DFlash2 lane's own default sequence cap (the MTP lane keeps
     # serve.max_num_seqs); at least the row's cap and at most its swarm cap, which needs --swarm and its own pin
     seats = geo.get("max_num_seqs")
@@ -589,13 +627,14 @@ def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
             errs.append(f"{pid}: serve.qwen4_dflash2 max_num_seqs must be a whole number from the row's "
                         f"{srv['max_num_seqs']} to {top}")
     # Optional: the DFlash2 lane's own default prefill chunk (CHUNK; the MTP lane keeps
-    # serve.max_num_batched_tokens): a whole number the row's 4,096-token block tiles or divides, below the row's 1M context
+    # serve.max_num_batched_tokens): a whole number from 256 to 8192 that the row's 4,096-token block divides or that is a
+    # multiple of 1,024 (6,144, a CHUNK sweep winner, is allowed; the launcher's prefill runs still need the chunk to tile the block)
     chunk = geo.get("chunk")
     if chunk is not None:
         if not (isinstance(chunk, int) and not isinstance(chunk, bool) and 256 <= chunk <= 8192
-                and (4096 % chunk == 0 or chunk % 4096 == 0)):
+                and (4096 % chunk == 0 or chunk % 1024 == 0)):
             errs.append(f"{pid}: serve.qwen4_dflash2 chunk must be a whole number of tokens from 256 to 8192 that divides "
-                        "or is a multiple of the 4,096-token block")
+                        "the 4,096-token block or is a multiple of 1,024")
     # Optional: the swarm launch's own pin with DFlash2 (the swarm step's SEQS x (K + 1)
     # rows, its larger graphs and the drafter come out of it) and the qualification marker --swarm with --spec dflash2 is
     # gated on: untested keeps it refused, tested (a qualification run covered the row) accepts it.
@@ -605,9 +644,9 @@ def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
         pin = sw.get("kv_cache_memory") if isinstance(sw, dict) else None
         if not isinstance(sw, dict) or sw.get("status") not in ("untested", "tested") or not str(sw.get("basis", "")).strip():
             errs.append(f"{pid}: serve.qwen4_dflash2.swarm needs kv_cache_memory, a status of untested or tested, and a basis")
-        elif not (isinstance(pin, int) and not isinstance(pin, bool) and 0 < pin < geo["kv_cache_memory"]):
-            errs.append(f"{pid}: serve.qwen4_dflash2.swarm kv_cache_memory must be a positive integer below the DFlash2 pin "
-                        f"{geo['kv_cache_memory']:,} B")
+        elif not (isinstance(pin, int) and not isinstance(pin, bool) and 0 < pin <= geo["kv_cache_memory"]):
+            errs.append(f"{pid}: serve.qwen4_dflash2.swarm kv_cache_memory must be a positive integer, at most the DFlash2 pin "
+                        f"{geo['kv_cache_memory']:,} B (it may equal it: the 2 x 3090 swarm runs at the plain DFlash2 pin)")
         elif not gate or gate.get("status") == SWARM_PROVISIONAL:
             errs.append(f"{pid}: serve.qwen4_dflash2.swarm needs the row's swarm cap (serve.kv_tier_seqs)")
     return errs
@@ -618,15 +657,17 @@ DEFAULT_SPECS = ("mtp", "dflash2")
 
 def _check_default_spec(p: dict[str, Any]) -> list[str]:
     """``serve.default_spec``, the drafter a row serves when the caller
-    names none. Only a Qwen4-35B-A3B row carries it, and ``dflash2`` only on a row with a tested serve.qwen4_dflash2
-    geometry (and, when the row has a swarm cap, a tested DFlash2 swarm pin, so --swarm picks it by default too)."""
+    names none. Only a Qwen4-35B-A3B row carries it; ``dflash2`` needs the row's serve.qwen4_dflash2 geometry (and, when the
+    row has a swarm cap, its DFlash2 swarm pin, so --swarm picks it by default too). The geometry may be untested: DFlash2 is
+    the default drafter of every Qwen4 row and a row never booted on the reference host says so in its status and notes;
+    SPEC=mtp (--spec mtp) always selects MTP."""
     pid, srv = p["id"], p.get("serve") or {}
     if "default_spec" not in srv:
         return []
     spec = srv["default_spec"]
     if spec not in DEFAULT_SPECS:
         return [f"{pid}: serve.default_spec must be one of {', '.join(DEFAULT_SPECS)}, got {spec!r}"]
-    if p.get("checkpoint") != "qwen4-35b-a3b":
+    if p.get("checkpoint") not in QWEN4_CHECKPOINT_NAMES:
         return [f"{pid}: serve.default_spec is for qwen4-35b-a3b rows only"]
     if spec == "mtp":
         return []
@@ -634,14 +675,9 @@ def _check_default_spec(p: dict[str, Any]) -> list[str]:
     if not isinstance(geo, dict):
         return [f"{pid}: serve.default_spec dflash2 needs the row's serve.qwen4_dflash2 geometry"]
     errs = []
-    if geo.get("status") != LABEL_TESTED:
-        errs.append(f"{pid}: serve.default_spec dflash2 needs serve.qwen4_dflash2 status tested (a qualification run covered the row)")
     gate = srv.get("kv_tier_seqs") or {}
-    if gate and gate.get("status") != SWARM_PROVISIONAL:
-        sw = geo.get("swarm")
-        if not isinstance(sw, dict) or sw.get("status") != LABEL_TESTED:
-            errs.append(f"{pid}: serve.default_spec dflash2 needs serve.qwen4_dflash2.swarm status tested: --swarm takes "
-                        "the DFlash2 swarm pin by default")
+    if gate and gate.get("status") != SWARM_PROVISIONAL and not isinstance(geo.get("swarm"), dict):
+        errs.append(f"{pid}: serve.default_spec dflash2 needs serve.qwen4_dflash2.swarm: --swarm takes the DFlash2 swarm pin by default")
     return errs
 
 
@@ -799,37 +835,61 @@ def _check_flash_next_profile(
             errs.append(f"{pid}: kv_alt {dtype} needs max_num_seqs in 1..8")
     errs.extend(_check_swarm_gate(p))
     dfl = srv.get("dflash2")
-    if dfl is not None:  # SPEC=dflash2's geometry: a PP split, chunk and KV pin (kv_blocks whole blocks in it) that hold 3 x 262K
+    if dfl is not None:  # SPEC=dflash2's geometry: a PP split, chunk and KV pin (kv_blocks whole blocks in it) that hold fit_262k x 262K
         keys = ("partition", "max_num_batched_tokens", "kv_cache_memory", "kv_blocks", "pool_tokens", "fit_262k", "basis")
-        if not isinstance(dfl, dict) or any(k not in dfl for k in keys):
-            errs.append(f"{pid}: serve.dflash2 needs {', '.join(keys)}")
+        if not isinstance(dfl, dict) or any(k not in dfl for k in (*keys, *DFLASH2_GEOMETRY_KEYS)):
+            errs.append(f"{pid}: serve.dflash2 needs {', '.join((*keys, *DFLASH2_GEOMETRY_KEYS))}")
         else:
             dpart = dfl["partition"]
             if lay["pp"] < 2 or not isinstance(dpart, list) or len(dpart) != lay["pp"] or sum(dpart) != n_layers:
                 errs.append(f"{pid}: serve.dflash2 partition {dpart} must have pp={lay['pp']} (>= 2) entries summing to {n_layers}")
-            if not all(isinstance(dfl[k], int) and dfl[k] > 0 for k in keys[1:6]):
+            sizes = (*keys[1:6], *DFLASH2_GEOMETRY_KEYS)
+            if not all(isinstance(dfl[k], int) and not isinstance(dfl[k], bool) and dfl[k] > 0 for k in sizes):
                 errs.append(f"{pid}: serve.dflash2 sizes must be positive integers")
-            elif dfl["kv_cache_memory"] // DFLASH2_KV_BLOCK_BYTES != dfl["kv_blocks"]:
-                errs.append(f"{pid}: serve.dflash2 kv_cache_memory {dfl['kv_cache_memory']:,} B holds "
-                            f"{dfl['kv_cache_memory'] // DFLASH2_KV_BLOCK_BYTES} whole KV blocks of "
-                            f"{DFLASH2_KV_BLOCK_BYTES:,} B, not the declared kv_blocks {dfl['kv_blocks']}; restore the qualified "
-                            "pin, or update kv_blocks and re-measure pool_tokens")
-            elif (dfl["kv_blocks"] - 1) // (DFLASH2_BLOCKS_PER_262K_REQUEST + 1) < dfl["fit_262k"]:
-                errs.append(f"{pid}: serve.dflash2 kv_blocks {dfl['kv_blocks']} fit fewer than {dfl['fit_262k']} "
-                            f"262K sessions at {DFLASH2_BLOCKS_PER_262K_REQUEST} blocks per session (prefill runs on); "
-                            f"raise kv_cache_memory to at least {_dflash2_min_blocks(dfl['fit_262k']) * DFLASH2_KV_BLOCK_BYTES:,} B "
-                            f"({_dflash2_min_blocks(dfl['fit_262k'])} whole blocks) with kv_blocks to match and "
-                            "re-measure pool_tokens, or lower fit_262k")
-            elif dfl["pool_tokens"] != _dflash2_pool(dfl["kv_blocks"]):
-                errs.append(f"{pid}: serve.dflash2 pool_tokens {dfl['pool_tokens']:,} is not the engine's pool for "
-                            f"{dfl['kv_blocks']} blocks ({_dflash2_pool(dfl['kv_blocks']):,}): re-measure the pool "
-                            "when the pin changes")
-            elif dfl["pool_tokens"] < dfl["fit_262k"] * 262144:
-                errs.append(f"{pid}: serve.dflash2 pool_tokens {dfl['pool_tokens']} does not hold fit_262k x 262144")
+            else:
+                bpb, per_request = dfl["kv_block_bytes"], dfl["blocks_per_262k"]
+                if dfl["kv_cache_memory"] // bpb != dfl["kv_blocks"]:
+                    errs.append(f"{pid}: serve.dflash2 kv_cache_memory {dfl['kv_cache_memory']:,} B holds "
+                                f"{dfl['kv_cache_memory'] // bpb} whole KV blocks of "
+                                f"{bpb:,} B, not the declared kv_blocks {dfl['kv_blocks']}; restore the qualified "
+                                "pin, or update kv_blocks and re-derive pool_tokens from the engine replay")
+                elif dfl["kv_cache_memory"] % bpb:
+                    errs.append(f"{pid}: serve.dflash2 kv_cache_memory {dfl['kv_cache_memory']:,} B is not a whole number of "
+                                f"{bpb:,} B KV blocks (it holds {dfl['kv_cache_memory'] // bpb} and {dfl['kv_cache_memory'] % bpb:,} B "
+                                f"more); a pin is {dfl['kv_cache_memory'] // bpb * bpb:,} B")
+                elif (dfl["kv_blocks"] - 1) // (per_request + 1) < dfl["fit_262k"]:
+                    errs.append(f"{pid}: serve.dflash2 kv_blocks {dfl['kv_blocks']} fit fewer than {dfl['fit_262k']} "
+                                f"262K sessions at {per_request} blocks per session (prefill runs on); "
+                                f"raise kv_cache_memory to at least {_dflash2_min_blocks(dfl['fit_262k'], per_request) * bpb:,} B "
+                                f"({_dflash2_min_blocks(dfl['fit_262k'], per_request)} whole blocks) with kv_blocks to match and "
+                                "pool_tokens re-derived from the engine replay, or lower fit_262k")
+                elif dfl["pool_tokens"] != _dflash2_pool(dfl["kv_blocks"], per_request):
+                    errs.append(f"{pid}: serve.dflash2 pool_tokens {dfl['pool_tokens']:,} is not the engine's pool for "
+                                f"{dfl['kv_blocks']} blocks ({_dflash2_pool(dfl['kv_blocks'], per_request):,}): re-derive the pool "
+                                "from the engine replay when the pin changes")
+                elif dfl["pool_tokens"] < dfl["fit_262k"] * 262144:
+                    errs.append(f"{pid}: serve.dflash2 pool_tokens {dfl['pool_tokens']} does not hold fit_262k x 262144")
             if srv["kv_cache_dtype"] != "fp8_e4m3":
                 errs.append(f"{pid}: serve.dflash2 is qualified with FP8 KV only")
             if not str(dfl["basis"]).strip():
                 errs.append(f"{pid}: serve.dflash2 needs a basis")
+            # GitHub #51: optional, the swarm launch's own pin with DFlash2 on a Flash-Next row,
+            # under the rules of serve.qwen4_dflash2.swarm, except that it may equal the DFlash2 pin (fn-quad-3090 swarm takes
+            # the row's own 3.628e9 pin, 173 whole blocks: its 20 MiB engine stride makes the lower 3.0e9 pin a 1.56x pool)
+            sw = dfl.get("swarm")
+            if sw is not None and isinstance(dfl["kv_cache_memory"], int):  # a bad pin is reported above
+                gate = srv.get("kv_tier_seqs") or {}
+                pin = sw.get("kv_cache_memory") if isinstance(sw, dict) else None
+                if not isinstance(sw, dict) or sw.get("status") not in ("untested", "tested") or not str(sw.get("basis", "")).strip():
+                    errs.append(f"{pid}: serve.dflash2.swarm needs kv_cache_memory, a status of untested or tested, and a basis")
+                elif not (isinstance(pin, int) and not isinstance(pin, bool) and 0 < pin <= dfl["kv_cache_memory"]):
+                    errs.append(f"{pid}: serve.dflash2.swarm kv_cache_memory must be a positive integer, at most the DFlash2 pin "
+                                f"{dfl['kv_cache_memory']:,} B")
+                elif not gate or gate.get("status") == SWARM_PROVISIONAL:
+                    errs.append(f"{pid}: serve.dflash2.swarm needs the row's swarm cap (serve.kv_tier_seqs)")
+                elif isinstance(dfl.get("kv_block_bytes"), int) and dfl["kv_block_bytes"] > 0 and pin % dfl["kv_block_bytes"]:
+                    errs.append(f"{pid}: serve.dflash2.swarm kv_cache_memory {pin:,} B is not a whole number of "
+                                f"{dfl['kv_block_bytes']:,} B KV blocks")
     errs.extend(_check_qwen4_dflash2(p))
     errs.extend(_check_default_spec(p))
     if srv["capture_sizes"] != capture_sizes_for(srv["max_num_seqs"]):
@@ -866,9 +926,10 @@ def _check_flash_next_profile(
     if p["status"] == LABEL_TESTING and not p["evidence"]:
         errs.append(f"{pid}: testing rows must cite the cloud-hosted runs that passed")
     # a testing row may carry a pool measured on the cloud-hosted cards; an untested
-    # row's capacity is an estimate
+    # row's capacity is an estimate unless its basis states a box check of the pin
     measured_ok = (LABEL_TESTED, LABEL_TESTING)
-    if cap.get("estimate") is not True and p["status"] not in measured_ok:
+    box_checked = "box-checked" in str(cap.get("basis", "")).lower()
+    if cap.get("estimate") is not True and p["status"] not in measured_ok and not box_checked:
         errs.append(f"{pid}: capacity of an untested row must be marked estimate")
     return errs
 
@@ -929,6 +990,11 @@ def _check_qwen27b_capacity(p: dict[str, Any]) -> list[str]:
     return errs
 
 
+# script-guard-serve: the row / registry field naming the server-wide MERLIN_SCRIPT_GUARD default (launch.py applies it)
+SCRIPT_GUARD_FIELD = "script_guard_default"
+SCRIPT_GUARD_WORDS = ("off", "latin")
+
+
 def validate_registry(reg: dict[str, Any]) -> list[str]:
     errs: list[str] = []
     for key in ("schema", "model", "labels", "profiles"):
@@ -944,6 +1010,11 @@ def validate_registry(reg: dict[str, Any]) -> list[str]:
         errs.append(
             "labels must be exactly " + " and ".join(repr(a) for a in sorted(allowed))
         )
+    # script-guard-serve: a row, or the registry file, may name its server-wide script guard word
+    for where, holder in [("registry", reg)] + [(str(p.get("id")), p) for p in reg["profiles"]]:
+        word = holder.get(SCRIPT_GUARD_FIELD)
+        if SCRIPT_GUARD_FIELD in holder and word not in SCRIPT_GUARD_WORDS:
+            errs.append(f"{where}: {SCRIPT_GUARD_FIELD} must be one of {', '.join(SCRIPT_GUARD_WORDS)}, not {word!r}")
     n_layers = reg.get("base", {}).get("n_layers", N_LAYERS)
     if type(n_layers) is not int or n_layers <= 0:
         errs.append("base.n_layers must be a positive integer")
@@ -1155,28 +1226,59 @@ def safe_stdio() -> None:
             pass  # not a text stream that can be reconfigured (a test's StringIO, a closed stream)
 
 
-def host_row_bytes(p: dict[str, Any] | None) -> int | None:
-    """Bytes of one host-tier row on one rank of ``p`` (pinned KV bytes over KV blocks), None when not recorded."""
+def host_row_bytes(p: dict[str, Any] | None, spec: str | None = None) -> int | None:
+    """Bytes of one host-tier row on one rank of ``p`` (pinned KV bytes over KV blocks), None when not recorded. With
+    ``spec="dflash2"`` a row's DFlash2 geometry (``serve.qwen4_dflash2`` / ``serve.dflash2``: its own pool and block
+    count) is used when recorded (GitHub #49)."""
     if not p:
         return None
-    mem = p.get("serve", {}).get("kv_cache_memory")
+    srv = p.get("serve") or {}
+    if spec == "dflash2":
+        dfl = srv.get("qwen4_dflash2") or srv.get("dflash2")
+        if isinstance(dfl, dict):
+            dmem, dblocks = dfl.get("kv_cache_memory"), dfl.get("kv_blocks")
+            if isinstance(dmem, int) and isinstance(dblocks, int) and dblocks > 0:
+                return dmem // dblocks
+    mem = srv.get("kv_cache_memory")
     blocks = (p.get("capacity") or {}).get("kv_blocks")
     if not isinstance(mem, int) or not isinstance(blocks, int) or blocks <= 0:
         return None
     return mem // blocks
 
 
-def restore_unit_rows(model: str | None, p: dict[str, Any] | None) -> int | None:
-    """Host rows per rank of one 262K restore unit on ``p``; None for a family without a known page layout."""
+# GitHub #51: one 262K restore unit of a Flash-Next row under DFlash2, in host rows per rank, as
+# this tree's engine manifest counts them (kv_host_tier.restore_unit_blocks, replayed by tests/merlin_cpu/test_fn_dflash2_swarm.py
+# on the layout the PR recorded from its live SimpleCPU census: 4 GDN state groups, the target's 4,096-token full-attention (QSA)
+# group, the drafter's 2,048-token sliding-window group in 1,024-token pages): the GDN groups take one exact-boundary row each
+# (4), the QSA group the 64 pages of 262,144 tokens (no EAGLE proof page since vllm#66234) and the drafter's window the 2 pages
+# of its retained tail at the boundary: 4 + 64 + 2 = 70. The PR counted 71 (3 window pages) on its own tree; this tree's
+# manifest gives 70, and the floor is the same either way (72 rows x 21 MB = 1.4 GiB: 2 GiB per rank). A boot on the reference host reads the engine's own
+# boot count. Without the drafter's group the same layout is 4 + 64 = 68 (the MTP formula below). The Qwen4-35B-A3B rows keep their
+# own count (their layout differs: replayed at 66 by test_restore_unit_rows_dflash2_engine.py, floor 68).
+FN_DFLASH2_RESTORE_GDN_ROWS = 4
+FN_DFLASH2_RESTORE_SWA_ROWS = 2
+
+
+def restore_unit_rows(model: str | None, p: dict[str, Any] | None, spec: str | None = None) -> int | None:
+    """Host rows per rank of one 262K restore unit on ``p``; None for a family without a known page layout. ``spec`` is
+    accepted for symmetry with host_row_bytes: the page layout is the same under MTP and DFlash2, except on a Flash-Next row
+    that carries ``serve.dflash2`` (not a Qwen4-35B-A3B checkpoint), whose drafter's sliding-window group adds its
+    retained-tail rows (GitHub #51)."""
     page = (p or {}).get("serve", {}).get("block_size") or RESTORE_UNIT_PAGE_TOKENS.get(model or "")
     if not page:
         return None
+    if (spec == "dflash2" and model == "flash-next" and isinstance(((p or {}).get("serve") or {}).get("dflash2"), dict)
+            and (p or {}).get("checkpoint") not in QWEN4_CHECKPOINT_NAMES):
+        return FN_DFLASH2_RESTORE_GDN_ROWS + RESTORE_UNIT_TOKENS // int(page) + FN_DFLASH2_RESTORE_SWA_ROWS
     return RESTORE_UNIT_TOKENS // int(page) + 1 + RESTORE_UNIT_RECURRENT_ROWS
 
 
-def restore_unit_min_gib_per_rank(model: str | None, p: dict[str, Any] | None, ranks: int) -> int:
+def restore_unit_min_gib_per_rank(
+    model: str | None, p: dict[str, Any] | None, ranks: int, spec: str | None = None
+) -> int:
     """Whole GiB per rank the engine needs for one 262K restore unit on ``p``: the unit's rows plus the arena's null
-    row, at the row's size. Rows without a recorded block count fall back to 4 GiB per server."""
+    row, at the row's size (the DFlash2 row size with ``spec="dflash2"``). Rows without a recorded block count fall
+    back to 4 GiB per server."""
     # Never apply the GDN restore-row formula to Inkling.
     if model == "inkling2-mini" and p:
         return p["serve"]["kv_ram_cache_min_gib_per_rank"]
@@ -1188,8 +1290,8 @@ def restore_unit_min_gib_per_rank(model: str | None, p: dict[str, Any] | None, r
         hy4_rows, hy4_row_bytes = gate.get("restore_unit_rows"), gate.get("host_row_bytes")
         if isinstance(hy4_rows, int) and isinstance(hy4_row_bytes, int) and hy4_rows > 0 and hy4_row_bytes > 0:
             return max(1, -(-(hy4_rows + 1) * hy4_row_bytes // (1 << 30)))
-    rows = restore_unit_rows(model, p) if model in RESTORE_UNIT_PAGE_TOKENS else None
-    row = host_row_bytes(p)
+    rows = restore_unit_rows(model, p, spec=spec) if model in RESTORE_UNIT_PAGE_TOKENS else None
+    row = host_row_bytes(p, spec=spec)
     if rows and row:
         return max(1, -(-(rows + 1) * row // (1 << 30)))
     return -(-RESTORE_UNIT_FALLBACK_GIB // max(ranks, 1))
@@ -1386,7 +1488,7 @@ def render_shim(profile_id: str, kv: str | None = None, checkpoint: str | None =
 # Recipe launchers (models/<dir>/serve.sh) that pick the row for the host instead of pinning one: the checkpoint's rows span
 # every card count, so a shim pinned to the quad row would refuse a two-card host. They exec ``merlin serve <checkpoint>``,
 # the launcher's own hardware auto-pick, and render the same text for every row of the checkpoint.
-AUTOPICK_RECIPE_CHECKPOINTS = ("qwen4-35b-a3b",)
+AUTOPICK_RECIPE_CHECKPOINTS = QWEN4_CHECKPOINT_NAMES
 
 
 def render_autopick_shim(checkpoint: str, recipe: str, ck_dir: str) -> str:

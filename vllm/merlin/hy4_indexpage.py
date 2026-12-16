@@ -38,13 +38,12 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 logger = init_logger(__name__)
 
@@ -92,8 +91,6 @@ def check_supported(vllm_config: VllmConfig, *, at_plan: bool = False) -> None:
             problems.append(f"the {resolved.name} KV cache layout (BLHNC only)")
     if at_plan and vllm_config.model_config.original_max_model_len == -1:
         problems.append("an auto-fit max_model_len (-1)")
-    if not at_plan and not vllm_config.use_v2_model_runner:
-        problems.append("Model Runner V1 (the split pools are wired in V2 only)")
     if problems:
         raise ValueError(
             f"{WORD}=1 (two KV pools) cannot be combined with "
@@ -103,27 +100,25 @@ def check_supported(vllm_config: VllmConfig, *, at_plan: bool = False) -> None:
 
 
 # ---------------------------------------------------------------- planning
-def classify_groups(groups: Sequence[KVCacheGroupSpec]) -> tuple[int, ...]:
+def classify_groups(groups: Sequence[KVCacheGroup]) -> tuple[int, ...]:
     """The pool of each group: INDEX for the IndexPool-only group, else MAIN.
 
     The same rule as ``plan_indexpool_backing``; a mixed group (indexer and
     other layers) or a second index group is refused there."""
-    from vllm.v1.kv_cache_interface import (
-        CircularBufferSpec,
-        MLAAttentionSpec,
-        SparseCacheRole,
-        iter_layer_specs,
-    )
+    # 0.35 (vllm#61452): the ring is the group's manager policy
+    # (CircularBufferManager), no longer a spec type.
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
     pools = []
     for group in groups:
-        specs = tuple(iter_layer_specs(group.kv_cache_spec))
+        specs = tuple(group.kv_cache_specs.values())
         index = bool(specs) and all(
             isinstance(spec, MLAAttentionSpec)
             and spec.cache_role == SparseCacheRole.INDEXER
             for spec in specs
         )
-        if index and any(isinstance(s, CircularBufferSpec) for s in specs):
+        if index and issubclass(group.manager_cls, CircularBufferManager):
             raise ValueError("the IndexPool pool cannot hold a ring group")
         pools.append(INDEX if index else MAIN)
     if pools.count(INDEX) != 1 or MAIN not in pools:
@@ -136,20 +131,17 @@ def classify_groups(groups: Sequence[KVCacheGroupSpec]) -> tuple[int, ...]:
 
 def pool_demand_blocks(
     vllm_config: VllmConfig,
-    groups: Sequence[KVCacheGroupSpec],
+    groups: Sequence[KVCacheGroup],
     pool_of_group: Sequence[int],
 ) -> tuple[int, int]:
     """Rows of each pool one ``max_model_len`` request takes: the same per-group
-    count as ``get_max_concurrency_for_kv_cache_config`` (cdiv of the group's
-    max memory by its page), summed by pool."""
+    count as ``get_max_concurrency_for_kv_cache_config`` (0.35: the group's
+    ``max_allocated_blocks_per_request``), summed by pool."""
     demand = [0, 0]
     for group, pool in zip(groups, pool_of_group):
         if group.host_resident or group.slots_per_block != 1:
             raise ValueError(f"{WORD}=1 needs ordinary device groups")
-        demand[pool] += cdiv(
-            group.kv_cache_spec.max_memory_usage_bytes(vllm_config),
-            group.kv_cache_spec.page_size_bytes,
-        )
+        demand[pool] += group.max_allocated_blocks_per_request(vllm_config)
     return demand[MAIN], demand[INDEX]
 
 
@@ -191,7 +183,7 @@ def split_budget(
 def plan_kv_cache_configs(
     builder: Any,
     vllm_config: VllmConfig,
-    projected_groups_per_worker: Sequence[list[KVCacheGroupSpec]],
+    projected_groups_per_worker: Sequence[list[KVCacheGroup]],
     available_memory: Sequence[int],
 ) -> list[KVCacheConfig] | None:
     """The two-pool worker configs, or None (the word off: the stock plan).
@@ -203,7 +195,7 @@ def plan_kv_cache_configs(
     if not enabled():
         return None
     check_supported(vllm_config, at_plan=True)
-    from vllm.models.hy_v4_flash.nvidia.indexpool_cache import plan_indexpool_backing
+    from vllm.models.hy_v4_flash.common.indexpool_cache import plan_indexpool_backing
     from vllm.v1.core.kv_cache_planning import (
         _get_kv_cache_bytes_per_block,
         kv_cache_groups_tp_replicas,
@@ -263,7 +255,7 @@ def plan_kv_cache_configs(
 
 
 def merge_pool_configs(
-    groups: Sequence[KVCacheGroupSpec],
+    groups: Sequence[KVCacheGroup],
     pool_of_group: tuple[int, ...],
     main_cfg: KVCacheConfig,
     index_cfg: KVCacheConfig,

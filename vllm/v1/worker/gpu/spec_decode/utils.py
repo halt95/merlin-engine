@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Modified by the Merlin project; see NOTICE.
-from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -10,15 +10,19 @@ import torch
 from vllm.config import LoadConfig, replace
 from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.worker.gpu.async_utils import async_copy_to_np
+from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
-# Keep enough consumption-time snapshots to cover async PP in-flight
-# batches (`max_concurrent_batches` is `pp_size + 1`) with headroom.
-_DEFAULT_MAX_SNAPSHOTS = 8
-
 logger = init_logger(__name__)
+
+
+def max_num_tokens_after_draft_slots(
+    max_num_tokens: int, num_reqs: int, max_num_new_slots_per_req: int
+) -> int:
+    """Return the input-token budget after reserving each request's draft slots."""
+    return max_num_tokens - num_reqs * max_num_new_slots_per_req
 
 
 def get_drafter_hidden_states(
@@ -40,6 +44,9 @@ def get_drafter_hidden_states(
     return target_hidden_states[: hidden_states.shape[0]]
 
 
+# The DFly2 drafter (vllm/models/hy_v4/nvidia/
+# dfly_speculator.py) loads on the last PP stage only. Upstream #66063 dropped
+# this helper for the drafters it builds as a single PP stage.
 def get_pp_safe_draft_load_config(load_config: LoadConfig) -> LoadConfig:
     """Avoid collectives that include PP ranks without a draft model."""
     if get_pp_group().world_size > 1 and load_config.load_format == "fastsafetensors":
@@ -53,137 +60,94 @@ def get_pp_safe_draft_load_config(load_config: LoadConfig) -> LoadConfig:
     return load_config
 
 
-# Quoted event type: a CPU torch build has a function there.
-@dataclass
-class _DraftSnapshot:
-    step_id: int | None
-    req_ids: list[str]
-    num_draft_tokens: int
-    draft_tokens_np: np.ndarray | None
-    copy_event: "torch.cuda.Event | None"
+@dataclass(slots=True)
+class _PendingCopy:
+    # Cleared once synchronized, to skip redundant driver calls.
+    event: torch.Event | None
 
-    def to_draft_token_ids(self) -> DraftTokenIds:
-        if self.draft_tokens_np is not None:
-            if self.copy_event is not None:
-                self.copy_event.synchronize()
-            draft_token_ids = self.draft_tokens_np.tolist()
-        else:
-            draft_token_ids = [[-1] * self.num_draft_tokens for _ in self.req_ids]
-        return DraftTokenIds(self.req_ids, draft_token_ids)
+    def wait(self) -> None:
+        if self.event is not None:
+            self.event.synchronize()
+            self.event = None
 
 
 class DraftTokensHandler:
-    def __init__(
-        self,
-        device: torch.device | None = None,
-        max_snapshots: int = _DEFAULT_MAX_SNAPSHOTS,
-    ):
+    def __init__(self, device: torch.device | None = None):
         self.device = device
+        self.copy_stream = new_d2h_stream(device)
 
-        self.copy_stream: torch.cuda.Stream | None = None
-        if device is not None and device.type == "cuda":
-            self.copy_stream = torch.cuda.Stream(device)
+        # Latest drafts per live request: a row view into an async-copied
+        # pinned array with its copy's event (synced in get_draft_tokens), or
+        # just the draft width when the scheduler doesn't need the token ids.
+        self._draft_tokens_by_req: dict[str, tuple[np.ndarray, _PendingCopy] | int] = {}
+        # Requests whose drafts the scheduler will fetch for the latest step's
+        # structured-output grammar bitmask; None means all requests.
+        self._spec_decode_req_ids: Iterable[str] | None = None
 
-        self._max_snapshots = max(1, max_snapshots)
-        # Consumption-time snapshots tagged with scheduler step identity.
-        self._consumed: deque[_DraftSnapshot] = deque(maxlen=self._max_snapshots)
-        # Latest proposal-time drafts for the non-async post_step path.
-        self._proposed: _DraftSnapshot | None = None
-
-    def _copy_drafts(
-        self, draft_tokens: torch.Tensor
-    ) -> tuple[np.ndarray, "torch.cuda.Event | None"]:
-        if self.copy_stream is None:
-            return draft_tokens.detach().cpu().numpy(), None
-
-        current_stream = torch.cuda.current_stream(self.device)
-        self.copy_stream.wait_stream(current_stream)
-        copy_event = torch.cuda.Event(blocking=True)
-        with torch.cuda.stream(self.copy_stream):
-            draft_tokens_np = async_copy_to_np(draft_tokens)
-            # draft_tokens is a temporary allocation on the main stream and
-            # read here on copy_stream; without record_stream, the caching
-            # allocator may reuse its memory before the async copy executes.
-            draft_tokens.record_stream(self.copy_stream)
-            copy_event.record()
-        return draft_tokens_np, copy_event
-
-    def snapshot_consumed_drafts(
-        self,
-        step_id: int,
-        input_batch: InputBatch,
-        draft_tokens: torch.Tensor,
-    ) -> None:
-        """Record drafts that prepare_inputs fed into input_ids for this step.
-
-        Tagged with the scheduler step so the engine can retrieve the matching
-        snapshot later by equality. Batches without structured-output requests
-        are not stored, so they cannot evict a useful snapshot.
-        """
-        if not input_batch.has_structured_output_reqs:
-            return
-
-        draft_tokens_np, copy_event = self._copy_drafts(draft_tokens)
-        self._consumed.append(
-            _DraftSnapshot(
-                step_id=step_id,
-                req_ids=list(input_batch.req_ids),
-                num_draft_tokens=draft_tokens.shape[1],
-                draft_tokens_np=draft_tokens_np,
-                copy_event=copy_event,
-            )
+    def begin_step(self, scheduler_output: SchedulerOutput) -> None:
+        # get_draft_tokens is only called for the most recently executed
+        # scheduler output.
+        self._spec_decode_req_ids = (
+            scheduler_output.scheduled_spec_decode_tokens.keys()
+            if scheduler_output.has_structured_output_spec_decode
+            else None
         )
 
     def set_draft_tokens(
         self, input_batch: InputBatch, draft_tokens: torch.Tensor
     ) -> None:
-        req_ids = list(input_batch.req_ids)
-        num_draft_tokens = draft_tokens.shape[1]
         if not input_batch.has_structured_output_reqs:
             # No draft token validation needs to be performed by
-            # the scheduler for this batch.
-            self._proposed = _DraftSnapshot(
-                step_id=None,
-                req_ids=req_ids,
-                num_draft_tokens=num_draft_tokens,
-                draft_tokens_np=None,
-                copy_event=None,
-            )
+            # the scheduler for this batch. Record draft token widths only.
+            num_draft_tokens = draft_tokens.shape[1]
+            for req_id in input_batch.req_ids:
+                self._draft_tokens_by_req[req_id] = num_draft_tokens
             return
 
         # For spec decoding + structured outputs, we must transfer the
         # draft tokens back to the scheduler for grammar validation.
-        draft_tokens_np, copy_event = self._copy_drafts(draft_tokens)
-        self._proposed = _DraftSnapshot(
-            step_id=None,
-            req_ids=req_ids,
-            num_draft_tokens=num_draft_tokens,
-            draft_tokens_np=draft_tokens_np,
-            copy_event=copy_event,
-        )
+        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        copy_event = torch.Event(blocking=True)
+        current_stream = torch.accelerator.current_stream(self.device)
+        self.copy_stream.wait_stream(current_stream)
+        with stream(self.copy_stream, current_stream):
+            draft_tokens_np = async_copy_to_np(draft_tokens)
+            # draft_tokens is a temporary allocation on the main stream and read here on
+            # copy_stream; without record_stream, the caching allocator may reuse its
+            # memory before the async copy executes.
+            draft_tokens.record_stream(self.copy_stream)
+            copy_event.record()
 
-    def get_draft_tokens(self, step_id: int | None = None) -> DraftTokenIds | None:
-        """Return draft tokens for grammar validation.
+        copy = _PendingCopy(copy_event)
+        for req_id, row in zip(input_batch.req_ids, draft_tokens_np):
+            self._draft_tokens_by_req[req_id] = (row, copy)
 
-        If ``step_id`` is set, look up the consumption-time snapshot for that
-        scheduler step by equality. A miss returns None so placeholders stay
-        -1 and fail-closed invalidation can pin acceptance via is_valid_draft.
-        If ``step_id`` is None, return the latest proposal-time drafts (the
-        non-async post_step path).
+    def discard(self, req_id: str) -> None:
+        self._draft_tokens_by_req.pop(req_id, None)
+
+    def get_draft_tokens(self) -> DraftTokenIds | None:
+        """Return the latest drafts needed for the current step's grammar bitmask.
+        Requests without retained drafts are omitted.
         """
-        if step_id is not None:
-            for snapshot in reversed(self._consumed):
-                if snapshot.step_id == step_id:
-                    return snapshot.to_draft_token_ids()
-            logger.debug(
-                "Draft-token snapshot miss for scheduler step %s",
-                step_id,
-            )
-            return None
+        drafts_by_req = self._draft_tokens_by_req
+        req_ids = self._spec_decode_req_ids
+        if req_ids is None:
+            out_req_ids = list(drafts_by_req)
+        else:
+            out_req_ids = [req_id for req_id in req_ids if req_id in drafts_by_req]
+        draft_token_ids: list[list[int]] = []
+        for req_id in out_req_ids:
+            drafts = drafts_by_req[req_id]
+            if isinstance(drafts, int):
+                # Construct placeholders from draft token width.
+                draft_token_ids.append([-1] * drafts)
+            else:
+                ids, copy = drafts
+                copy.wait()
+                # Convert numpy view to list.
+                draft_token_ids.append(ids.tolist())
 
-        if self._proposed is None:
-            return DraftTokenIds([], [])
-        return self._proposed.to_draft_token_ids()
+        return DraftTokenIds(out_req_ids, draft_token_ids)
 
 
 def get_parallel_drafting_token_id(hf_config) -> int:

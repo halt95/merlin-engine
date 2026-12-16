@@ -5,11 +5,42 @@
 from math import lcm
 
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
+    AttentionSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
     SparseCacheRole,
 )
+
+# 0.35 (vllm#61452): ring and sliding window are the group's manager policy
+# (CircularBufferManager / SlidingWindowManager), no longer spec types
+# (CircularBufferSpec / SlidingWindowMLASpec). A group is one manager policy.
+RING, INDEXER, SWA, LATENT = "ring", "indexer", "swa", "latent"
+
+
+def _group_kind(group):
+    """``ring``/``indexer``/``swa``/``latent`` for a Hy4 group, else None."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+
+    specs = group.distinct_specs
+    if not specs:
+        return None
+    if issubclass(group.manager_cls, CircularBufferManager):
+        return RING if all(type(s) is AttentionSpec for s in specs) else None
+    if not all(type(s) is MLAAttentionSpec for s in specs):
+        return None
+    if issubclass(group.manager_cls, SlidingWindowManager):
+        return SWA
+    if not issubclass(group.manager_cls, FullAttentionManager):
+        return None
+    roles = {s.cache_role == SparseCacheRole.INDEXER for s in specs}
+    if roles == {True}:
+        return INDEXER
+    if roles == {False}:
+        return LATENT
+    return None
 
 
 def sparse_output_rows(vllm_config, chunk):
@@ -26,13 +57,9 @@ def sparse_output_rows(vllm_config, chunk):
 
 def restore_alignment(config, sizes):
     groups = config.kv_cache_groups
-    specs = [group.kv_cache_spec for group in groups]
-    rings = [s for s in specs if type(s) is CircularBufferSpec]
-    indexers = [
-        s for s in specs
-        if type(s) is MLAAttentionSpec
-        and s.cache_role == SparseCacheRole.INDEXER
-    ]
+    kinds = [_group_kind(g) for g in groups]
+    rings = [g for g, k in zip(groups, kinds) if k == RING]
+    indexers = [g for g, k in zip(groups, kinds) if k == INDEXER]
     if not rings or not indexers:
         return None
     if len(sizes) != len(groups):
@@ -41,34 +68,39 @@ def restore_alignment(config, sizes):
         return None
     # ratio 4; K=0/3/5 gives 4/8/16 slots, and the supported K<=16
     # needs at most 32. These remain per-request scratch, not unit members.
-    if any(s.block_size not in (4, 8, 16, 32) or s.dcp_sharded for s in rings):
+    if any(g.block_size not in (4, 8, 16, 32) or g.dcp_sharded for g in rings):
         return None
-    if any(s.tokens_per_state != 4 or s.head_size != 132 for s in indexers):
+    if any(
+        s.tokens_per_state != 4 or s.head_size != 132
+        for g in indexers
+        for s in g.distinct_specs
+    ):
         return None
-    allowed = (CircularBufferSpec, MLAAttentionSpec, SlidingWindowMLASpec)
-    if any(type(s) not in allowed for s in specs):
+    if any(k is None for k in kinds):
         return None
-    sliding = [s for s in specs if type(s) is SlidingWindowMLASpec]
-    latent = [
-        s for s in specs
-        if type(s) is MLAAttentionSpec
-        and s.cache_role != SparseCacheRole.INDEXER
-    ]
+    sliding = [g for g, k in zip(groups, kinds) if k == SWA]
+    latent = [g for g, k in zip(groups, kinds) if k == LATENT]
     if not sliding or not latent:
         return None
-    if any(s.state_content_bytes != 656 for s in [*sliding, *latent]):
+    if any(
+        s.state_content_bytes != 656
+        for g in [*sliding, *latent]
+        for s in g.distinct_specs
+    ):
         return None
-    if any(s.sliding_window != 512 or s.dcp_sharded for s in sliding):
+    if any(
+        g.manager_config.params.sliding_window != 512 or g.dcp_sharded
+        for g in sliding
+    ):
         return None
     required = config.prefix_cacheable_group_ids
-    expected = tuple(i for i, s in enumerate(specs)
-                     if type(s) is not CircularBufferSpec)
+    expected = tuple(i for i, k in enumerate(kinds) if k != RING)
     if tuple(required) != expected:
         raise ValueError("Hy4 restore requires every latent, indexer and SWA group")
     if any(sizes[i] <= 0 for i in required):
         raise ValueError("Hy4 restore block sizes must be positive")
     alignment = lcm(*(sizes[i] for i in required))
-    if any(alignment % s.block_size for s in rings):
+    if any(alignment % g.block_size for g in rings):
         raise ValueError("Hy4 restore boundary must close every compression group")
     return alignment
 

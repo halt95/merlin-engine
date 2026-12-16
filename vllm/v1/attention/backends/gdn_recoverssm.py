@@ -210,12 +210,12 @@ class GDNRecoverSSMMetadataBuilder(GDNAttentionMetadataBuilder):
         self._ones = torch.ones(max_reqs, dtype=torch.int32, device=device)
         self.shared_align_index: bool = (
             bool(envs.VLLM_GDN_SHARED_ALIGN_INDEX)
-            and vllm_config.cache_config.mamba_cache_mode == "align"
+            and vllm_config.cache_config.enable_prefix_caching
         )
         self._align_offsets: torch.Tensor | None = None
         if self.shared_align_index:
             self._align_offsets = torch.arange(
-                1 + kv_cache_spec.num_speculative_blocks,
+                1 + self.num_speculative_blocks,
                 device=device,
                 dtype=torch.int32,
             )
@@ -225,9 +225,8 @@ class GDNRecoverSSMMetadataBuilder(GDNAttentionMetadataBuilder):
         self._context_binding: tuple | None = None
         self._logged = False
         self._capturing = False
-        self.supports_update_block_table = (
-            vllm_config.use_v2_model_runner and device.type == "cuda"
-        )
+        # Model Runner V2 is the only runner (upstream #63373).
+        self.supports_update_block_table = device.type == "cuda"
 
     def _get_context(self):
         if self._context is not None:
@@ -325,7 +324,7 @@ class GDNRecoverSSMMetadataBuilder(GDNAttentionMetadataBuilder):
             request_indices = recoverssm_request_indices(
                 rows, n, m.query_start_loc.device
             )
-            align = self.vllm_config.cache_config.mamba_cache_mode == "align"
+            align = self.vllm_config.cache_config.enable_prefix_caching
             extra["recoverssm_commit"] = GDNRecoverSSMCommitMetadata(
                 state_indices=state_indices,
                 query_start_loc=meta.spec_query_start_loc,
@@ -370,7 +369,8 @@ class GDNRecoverSSMMetadataBuilder(GDNAttentionMetadataBuilder):
                 blk_table,
                 m.recoverssm_seq_lens,
                 self.kv_cache_spec,
-                self.vllm_config.cache_config.mamba_cache_mode,
+                self.vllm_config.cache_config.enable_prefix_caching,
+                self.num_speculative_blocks,
             )
         # Same gathers as build() / GDNAttentionMetadataBuilder.update_block_table.
         spec_indices, non_spec_indices, prefill_indices = recoverssm_reuse_gathers(

@@ -34,8 +34,6 @@ class CaptureWorker:
         from vllm.merlin.envs import read_registered
         assert not read_registered("MERLIN_HY4_BF16_GEMM")
         assert not hasattr(self, "_hy4_capture"), "Capture already active"
-        if not self.use_v2_model_runner:
-            raise RuntimeError("HY4 GEMM capture requires Model Runner V2")
         runner = self.model_runner
         model_state, speculator = runner.model_state, runner.speculator
         self._hy4_capture = {

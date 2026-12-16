@@ -45,14 +45,11 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-# vLLM 0.33 layers declare a KVCacheSpec
-# (get_kv_cache_spec); upstream's KVCacheLayerConfig / Manager.layer_config is
-# 0.34+. 3.1.0.0 drops this hook for upstream's text.
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
-    SlidingWindowSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from ..configs import Inkling2ModelConfig
 from .lora import add_linear_lora
@@ -65,6 +62,7 @@ from .ops.attention import (
     rel_decode_attention,
 )
 from .ops.linear import linear
+from .ops.ll_gemm_sm120 import qkv_bmm, use_qkv_bmm
 from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
@@ -121,32 +119,23 @@ class Inkling2AttentionBackend(FlashAttentionBackend):
         return Inkling2AttentionMetadataBuilder
 
 
-def _kv_cache_spec(
+def _kv_cache_layer_config(
     vllm_config: VllmConfig,
     num_kv_heads: int,
     head_dim: int,
     sliding_window: int | None,
-) -> KVCacheSpec:
-    # Upstream's _kv_cache_layer_config, as the 0.33 spec classes: the same
-    # block size, heads, head size, dtype and window.
-    block_size = vllm_config.cache_config.block_size
-    dtype = kv_cache_dtype_str_to_dtype(
-        vllm_config.cache_config.cache_dtype, vllm_config.model_config
-    )
-    if sliding_window is not None:
-        return SlidingWindowSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_dim,
-            dtype=dtype,
-            sliding_window=sliding_window,
-        )
-    return FullAttentionSpec(
-        block_size=block_size,
+) -> KVCacheLayerConfig:
+    spec = AttentionSpec(
+        block_size=vllm_config.cache_config.block_size,
         num_kv_heads=num_kv_heads,
         head_size=head_dim,
-        dtype=dtype,
+        dtype=kv_cache_dtype_str_to_dtype(
+            vllm_config.cache_config.cache_dtype, vllm_config.model_config
+        ),
     )
+    if sliding_window is not None:
+        return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
+    return FullAttentionManager.layer_config(spec)
 
 
 class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
@@ -177,10 +166,8 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend
 
-    def get_kv_cache_spec(
-        self, vllm_config: VllmConfig
-    ) -> KVCacheSpec:
-        return _kv_cache_spec(
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return _kv_cache_layer_config(
             vllm_config, self.num_kv_heads, self.head_dim, self.sliding_window
         )
 
@@ -335,18 +322,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if vllm_config.kernel_config.enable_jit_warmup and use_sm100_kernels():
             _INKLING2_FA4_REL_ATTENTION_KERNEL.register_warmup()
 
-    # The 0.33 loader passes model_config.dtype
-    # to deferred attention layers (model_loader/utils.py).
-    def process_weights_after_loading(self, act_dtype=None) -> None:
+    def process_weights_after_loading(self) -> None:
         self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend
 
-    def get_kv_cache_spec(
-        self, vllm_config: VllmConfig
-    ) -> KVCacheSpec:
-        return _kv_cache_spec(
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return _kv_cache_layer_config(
             vllm_config,
             self.num_kv_heads,
             self.head_dim,
@@ -372,6 +355,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             return list(projected.split(self.split_sizes, dim=-1)[:6])
         q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
         k_end = q_side + kv_size
+        if use_qkv_bmm(x_q, x_k, x_v, weight):
+            projected = qkv_bmm(x_q, x_k, x_v, weight, q_side, k_end)
+            splits = projected.split(self.split_sizes, dim=-1)
+            add_linear_lora(self.qkvr, projected, x_q, range(4))
+            add_linear_lora(self.qkvr, splits[4], x_k, [4])
+            add_linear_lora(self.qkvr, splits[5], x_v, [5])
+            return list(splits[:6])
         projected = linear(x_q, weight[: sum(self.q_side_splits)])
         k = linear(x_k, weight[q_side:k_end])
         v = linear(x_v, weight[k_end : k_end + kv_size])

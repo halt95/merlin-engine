@@ -167,13 +167,16 @@ def install(owner):
     if reason is not None:
         return
     from vllm.merlin import hy4_bf16_gemm_kernels  # noqa: F401
+    from vllm.merlin.stock_gemm import is_stock_unquantized_gemm
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-    from vllm.model_executor.layers.utils import default_unquantized_gemm
     for layer in owner.modules():
         method = getattr(layer, "quant_method", None)
+        # 0.35's CUDA stock GEMM is cuda_unquantized_gemm, not 0.32's
+        # default_unquantized_gemm (stock_gemm.py).
         if (type(method) is UnquantizedLinearMethod
                 and getattr(layer, "prefix", "").endswith(SUFFIXES)
-                and method._gemm_impl is default_unquantized_gemm):
+                and is_stock_unquantized_gemm(
+                    method._gemm_impl, getattr(layer, "weight", None))):
             method._gemm_impl = wrap_linear(method._gemm_impl, True)
     if hasattr(owner, "mla_attn"):
         owner.mla_attn._hy4_bf16_gemm = True

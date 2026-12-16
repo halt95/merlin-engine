@@ -391,11 +391,8 @@ class Inkling2MarlinExperts(nn.Module):
             return
         if not self.w13_weight.is_cuda:
             raise ValueError("Marlin preparation requires CUDA")
-        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-            get_marlin_input_dtype,
-        )
-        if get_marlin_input_dtype(prefix="") not in (None, torch.bfloat16):
-            raise ValueError("Inkling2 requires BF16 activations; disable Marlin A8")
+        # 0.35 removed Marlin 8-bit activations (VLLM_MARLIN_INPUT_DTYPE is a
+        # removed variable that errors at startup), so activations are BF16 here.
         if torch.get_default_dtype() == torch.float16:
             raise ValueError("MX scale preparation must not use an FP16 default dtype")
 
@@ -512,10 +509,17 @@ class Inkling2MarlinExperts(nn.Module):
             self.marlin_launch_table, self.nvfp4, projection,
             rows // self.topk, n, k,
         )
+        sorted_ids, expert_ids, padded = alignment
+        # vLLM 0.35 dropped a_scales from this op (0.33 slot 6, always None
+        # here); keywords bind each argument by name so a schema reshuffle is
+        # a TypeError at the call, not a silent positional shift.
         return ops.moe_wna16_marlin_gemm(
-            x, output, weight, None, scale, None,
-            global_scale, None, get_marlin_workspace(x.device),
-            *alignment, gammas.reshape(-1, self.topk),
+            input=x, output=output, b_qweight=weight, b_bias=None,
+            b_scales=scale, global_scale=global_scale, b_qzeros=None,
+            workspace=get_marlin_workspace(x.device),
+            sorted_token_ids=sorted_ids, expert_ids=expert_ids,
+            num_tokens_past_padded=padded,
+            topk_weights=gammas.reshape(-1, self.topk),
             moe_block_size=16, top_k=topk, mul_topk_weights=False,
             b_q_type=(
                 scalar_types.float4_e2m1f

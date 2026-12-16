@@ -20,7 +20,7 @@ name = "vllm"
 authors = [{name = "vLLM Team"}, {name = "halt95 (Merlin modifications)"}]
 license = "Apache-2.0"
 # (short fixed text: a README-only commit must not change the wheel)
-readme = {text = "Merlin is a vLLM fork for NVIDIA Ampere and Ada GPUs: one install command, pre-tuned model profiles and one OpenAI-compatible API.\n\nInstall, models and documentation: https://github.com/halt95/merlin-engine/blob/merlin-v3.0.2.5/README.md\n", content-type = "text/markdown"}
+readme = {text = "Merlin is a vLLM fork for NVIDIA Ampere and Ada GPUs: one install command, pre-tuned model profiles and one OpenAI-compatible API.\n\nInstall, models and documentation: https://github.com/halt95/merlin-engine/blob/merlin-v3.0.3.0/README.md\n", content-type = "text/markdown"}
 license-files = ["LICENSE", "NOTICE"]
 description = "A high-throughput and memory-efficient inference and serving engine for LLMs"
 classifiers = [
@@ -65,6 +65,8 @@ include = ["vllm*"]
 "!vllm/**" = ["INP"]
 "vllm/third_party/**" = ["ALL"]
 "vllm/version.py" = ["F401"]
+# packages re-export their submodules
+"vllm/**/__init__.py" = ["F403"]
 "vllm/_version.py" = ["ALL"]
 # test args are mostly pytest fixtures, which don't benefit from descriptions
 "tests/**" = ["D417"]
@@ -99,18 +101,10 @@ ignore = [
     "D205", "D209", "D301", "D400", "D401", "D404", "D415",
     # incompatible pydocstyle pairs; pin the half `ruff` already picks
     "D203", "D213",
-    # star imports
-    "F405", "F403",
     # lambda expression assignment
     "E731",
     # zip without `strict=`
     "B905",
-    # Loop control variable not used within loop body
-    "B007",
-    # f-string format
-    "UP032",
-    # `StrEnum` changes `str()` and `format()` output of members
-    "UP042",
 ]
 
 [tool.ruff.lint.pydocstyle]
@@ -120,6 +114,8 @@ ignore-var-parameters = true
 docstring-code-format = true
 
 [tool.mypy]
+files = ["vllm", "tests"]
+exclude = ["/third_party/"]
 plugins = ['pydantic.mypy']
 ignore_missing_imports = true
 check_untyped_defs = true
@@ -234,8 +230,15 @@ FoPE = "FoPE"
 k_ot = "k_ot"
 view_seperator = "view_seperator"
 inverse_std_variences = "inverse_std_variences"
+# Muse Spark K3 monokernel: threads an expert
+TPE = "TPE"
+stride_bse = "stride_bse"
 
 [tool.typos.default.extend-words]
+# Muse Spark monokernel: shuffled-weight / scale tags, o_proj flag region
+shs = "shs"
+shw = "shw"
+opf = "opf"
 certifi = "certifi"
 MoNE = "MoNE"
 mone = "mone"
@@ -262,10 +265,15 @@ pard = "pard"
 AKS = "AKS"
 ba = "ba"
 fo = "fo"
+ot = "ot"
 nd = "nd"
 eles = "eles"
 datas = "datas"
 ser = "ser"
+# numpy flags.writeable
+writeable = "writeable"
+# HF CLIP weight name
+layrnorm = "layrnorm"
 ure = "ure"
 VALU = "VALU"
 # Walsh-Hadamard Transform

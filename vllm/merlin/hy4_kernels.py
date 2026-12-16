@@ -63,6 +63,26 @@ def e4m3_fold_enabled() -> bool:
 _decode_e4m3 = _decode_e4m3_folded if e4m3_fold_enabled() else _decode_e4m3_stock
 
 
+# (GitHub PR #40 by brandon-nuttall) -
+# MERLIN_HY4_OCC_KERNELS=1: high-occupancy (4 warps, BLOCK_N=16) sparse MLA /
+# SWA decode partials, balanced non-power-of-two split counts, and the
+# skip-OOB persistent paged MQA scorer. Unset/0 = every split count, kernel
+# variant and scorer exactly as before (the new kernel paths are constexpr
+# branches the stock launches never take).
+def occ_kernels_enabled() -> bool:
+    """MERLIN_HY4_OCC_KERNELS (strict 0/1, default 0), read once at import."""
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered("MERLIN_HY4_OCC_KERNELS"))
+
+
+_OCC_KERNELS = occ_kernels_enabled()
+
+
+def _is_pow2(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
 @triton.jit
 def _latent_chunk(
     rows,
@@ -111,6 +131,7 @@ def _sparse_partial(
     DIRECT_OUT: tl.constexpr,
     HAS_SINK: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BALANCED: tl.constexpr = False,
 ):
     # The latent dimension is processed in NG chunks of C <= 128 columns (the
     # split-dim layout follows sgl-project/sglang#51159): every dot operand is at most
@@ -140,9 +161,20 @@ def _sparse_partial(
     if NG >= 4:
         acc2 = tl.zeros((16, C), tl.float32)
         acc3 = tl.zeros((16, C), tl.float32)
-    span = tl.cdiv(K, SPLITS)
-    begin = split * span
-    end = tl.minimum(begin + span, K)
+    if BALANCED:
+        # A non-power-of-two SPLITS takes
+        # balanced whole-tile spans (GitHub PR #40).
+        tiles = tl.cdiv(K, BLOCK_N)
+        base_t = tiles // SPLITS
+        rem_t = tiles % SPLITS
+        first_t = split * base_t + tl.minimum(split, rem_t)
+        n_t = base_t + tl.where(split < rem_t, 1, 0)
+        begin = first_t * BLOCK_N
+        end = tl.minimum((first_t + n_t) * BLOCK_N, K)
+    else:
+        span = tl.cdiv(K, SPLITS)
+        begin = split * span
+        end = tl.minimum(begin + span, K)
     if HAS_LENGTHS:
         usable = tl.minimum(tl.maximum(tl.load(LENGTHS + row), 0), K)
         end = tl.minimum(end, usable).to(begin.dtype)
@@ -257,22 +289,43 @@ def _sparse_finish(
     D: tl.constexpr,
     SPLITS: tl.constexpr,
     HAS_SINK: tl.constexpr,
+    PAD_SPLITS: tl.constexpr = 0,  # (0 = SPLITS is a power of two)
 ):
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     state = row * H + head
-    splits = tl.arange(0, SPLITS)
-    d = tl.arange(0, D)
-    logs = tl.load(LOGS + state * SPLITS + splits)
-    sink = float("-inf")
-    if HAS_SINK:
-        sink = tl.load(SINK + head) * LOG2E
-    maximum = tl.maximum(tl.max(logs, 0), sink)
-    shift = tl.where(maximum == float("-inf"), 0.0, maximum)
-    weights = tl.exp2(logs - shift)
-    sink_weight = tl.exp2(sink - shift)
-    denominator = tl.sum(weights, 0) + sink_weight
-    partial = tl.load(PART + (state * SPLITS + splits[:, None]) * D + d[None])
+    if PAD_SPLITS == 0:
+        splits = tl.arange(0, SPLITS)
+        d = tl.arange(0, D)
+        logs = tl.load(LOGS + state * SPLITS + splits)
+        sink = float("-inf")
+        if HAS_SINK:
+            sink = tl.load(SINK + head) * LOG2E
+        maximum = tl.maximum(tl.max(logs, 0), sink)
+        shift = tl.where(maximum == float("-inf"), 0.0, maximum)
+        weights = tl.exp2(logs - shift)
+        sink_weight = tl.exp2(sink - shift)
+        denominator = tl.sum(weights, 0) + sink_weight
+        partial = tl.load(PART + (state * SPLITS + splits[:, None]) * D + d[None])
+    else:
+        # Non-power-of-two SPLITS, padded and masked
+        splits = tl.arange(0, PAD_SPLITS)
+        valid_s = splits < SPLITS
+        d = tl.arange(0, D)
+        logs = tl.load(LOGS + state * SPLITS + splits, mask=valid_s, other=float("-inf"))
+        sink = float("-inf")
+        if HAS_SINK:
+            sink = tl.load(SINK + head) * LOG2E
+        maximum = tl.maximum(tl.max(logs, 0), sink)
+        shift = tl.where(maximum == float("-inf"), 0.0, maximum)
+        weights = tl.where(valid_s, tl.exp2(logs - shift), 0.0)
+        sink_weight = tl.exp2(sink - shift)
+        denominator = tl.sum(weights, 0) + sink_weight
+        partial = tl.load(
+            PART + (state * SPLITS + splits[:, None]) * D + d[None],
+            mask=valid_s[:, None],
+            other=0.0,
+        )
     numerator = tl.sum(partial * weights[:, None], 0)
     safe_denominator = tl.where(denominator > 0, denominator, 1.0)
     tl.store(OUT + state * D + d, numerator / safe_denominator)
@@ -467,6 +520,98 @@ def _paged_mqa_skip(
 
 
 
+@triton.jit(
+    do_not_specialize=[
+        "Q0",
+        "Q1",
+        "W0",
+        "C0",
+        "T0",
+        "H",
+        "PAGE",
+        "PAGES",
+        "REQUESTS",
+        "COLUMNS",
+        "WIDTH",
+    ]
+)
+def _paged_mqa_skip_oob(  # (GitHub PR #40)
+    Q,
+    CACHE,
+    WEIGHTS,
+    OWNERS,
+    UPPER,
+    TABLE,
+    OUT,
+    Q0,
+    Q1,
+    W0,
+    C0,
+    T0,
+    H,
+    BH: tl.constexpr,
+    PAGE,
+    PAGES,
+    REQUESTS,
+    COLUMNS,
+    WIDTH,
+):
+    # Persistent grid-stride scorer for callers whose downstream top-k selector
+    # masks/reads only [0, max_col): exits before Q decode when pid_g * 32 >=
+    # max_col, skips OOB -inf stores, and hoists query decode once per CTA.
+    row = tl.program_id(0).to(tl.int64)
+    pid_g = tl.program_id(1)
+    n_blocks = tl.num_programs(1)
+    owner = tl.load(OWNERS + row).to(tl.int64)
+    upper = tl.load(UPPER + row).to(tl.int64)
+    max_col = tl.minimum(tl.maximum(upper, 0), WIDTH.to(tl.int64)).to(tl.int32)
+    first_init = pid_g * 32
+    if first_init >= max_col:
+        return
+
+    invalid_owner = (owner < 0) | (owner >= REQUESTS)
+    col_off = tl.arange(0, 32)
+    stride = n_blocks * 32
+    if invalid_owner:
+        for first in range(first_init, max_col, stride):
+            group = first + col_off
+            tl.store(OUT + row * WIDTH + group, float("-inf"), group < max_col)
+        return
+
+    d = tl.arange(0, 128)
+    heads = tl.arange(0, BH)
+    query = _decode_e4m3(
+        tl.load(
+            Q + row * Q0 + heads[:, None] * Q1 + d[None],
+            heads[:, None] < H,
+            0,
+        )
+    ).to(tl.bfloat16)
+    weights = tl.load(WEIGHTS + row * W0 + heads, heads < H, 0.0)
+    for first in range(first_init, max_col, stride):
+        group = first + col_off
+        column = group // PAGE
+        valid = (group < max_col) & (column < COLUMNS)
+        page = tl.load(TABLE + owner * T0 + column, valid, -1).to(tl.int64)
+        valid = valid & (page >= 0) & (page < PAGES)
+        offset = group % PAGE
+        key = _decode_e4m3(
+            tl.load(
+                CACHE + page[:, None] * C0 + offset[:, None] * 128 + d[None],
+                valid[:, None],
+                0,
+            )
+        ).to(tl.bfloat16)
+        scale_ptr = (CACHE + page * C0 + PAGE * 128 + offset * 4).to(
+            tl.pointer_type(tl.float32)
+        )
+        scale = tl.load(scale_ptr, valid, 0.0)
+        dot = tl.dot(query, tl.trans(key), out_dtype=tl.float32)
+        score = tl.sum(tl.maximum(dot, 0.0) * weights[:, None], 0) * scale
+        score = tl.where(valid, score, float("-inf"))
+        tl.store(OUT + row * WIDTH + group, score, group < max_col)
+
+
 def _require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -544,6 +689,7 @@ def partial_config_key(
     has_sink: bool = False,
     has_lengths: bool = False,
     splits: int = 1,
+    hi_occ: bool = False,
 ) -> tuple:
     """Cache key including every _sparse_partial specialization affecting resources."""
     return (
@@ -557,7 +703,7 @@ def partial_config_key(
         bool(has_sink),
         bool(has_lengths),
         int(splits),
-    )
+    ) + ((True,) if hi_occ else ())  # (off: key unchanged)
 
 
 def partial_config(
@@ -574,6 +720,7 @@ def partial_config(
     has_sink: bool = False,
     has_lengths: bool = False,
     splits: int = 1,
+    hi_occ: bool = False,
 ):
     """Pick the first BLOCK_N whose compiled kernel fits this device's shared memory.
 
@@ -594,20 +741,28 @@ def partial_config(
         has_sink=has_sink,
         has_lengths=has_lengths,
         splits=splits,
+        hi_occ=hi_occ,
     )
     config = _partial_configs.get(key)
     if config is not None:
         return config
     limit = shared_memory_limit(device)
     num_warps = 8 if d == 512 else 4
+    block_candidates = PARTIAL_BLOCK_N
+    extra = {}
+    if hi_occ:  # 4 warps, BLOCK_N=16 (GitHub PR #40)
+        num_warps, block_candidates = 4, (16,)
+    if not _is_pow2(splits):  # balanced spans
+        extra["BALANCED"] = True
     tried = []
-    for block_n in PARTIAL_BLOCK_N:
+    for block_n in block_candidates:
         compiled = _sparse_partial.warmup(
             *args,
             BLOCK_N=block_n,
             num_warps=num_warps,
             num_stages=1,
             grid=grid,
+            **extra,
         )
         shared = int(compiled.metadata.shared)
         tried.append(f"BLOCK_N={block_n}: {shared} B")
@@ -617,7 +772,8 @@ def partial_config(
             # Mirror into the legacy 5-tuple slot for diagnostic callers that
             # inspect _partial_configs[(dev, d, r, packed, dtype)] directly;
             # lookups above always use the full variant key.
-            _partial_configs[(dev_idx, d, r, packed, dtype)] = config
+            if not hi_occ:
+                _partial_configs[(dev_idx, d, r, packed, dtype)] = config
             return config
     raise ValueError(
         f"no sparse MLA config fits {limit} B of shared memory ({', '.join(tried)})"
@@ -771,7 +927,9 @@ def sparse_mla(
         if num_splits is not None
         else sparse_mla_num_splits(t, k, split_32=split_32)
     )
-    _require(splits in (1, 2, 4, 8), "num_splits must be 1,2,4,8")
+    # Non-power-of-two counts only when the switch is enabled
+    allowed = SWA_ALLOWED_SPLITS if _OCC_KERNELS else (1, 2, 4, 8)
+    _require(splits in allowed, f"num_splits must be one of {allowed}")
     dtype = q.dtype if output_dtype is None else output_dtype
     _require(
         dtype in (torch.float32, torch.bfloat16, torch.float16), "invalid output dtype"
@@ -814,6 +972,18 @@ def sparse_mla(
         direct_out,
         has_sink_partial,
     )
+    # (GitHub PR #40) - high-occupancy partial for
+    # a packed D=512 batch of >= 12 rows whose split grid overfills one wave.
+    hi_occ = (
+        _OCC_KERNELS
+        and not direct_out
+        and packed
+        and d == 512
+        and h <= 16
+        and t >= 12
+        and t * splits > _sm_count(q.device)
+    )
+    balanced = {} if _is_pow2(splits) else {"BALANCED": True}
     config = partial_config(
         args,
         grid,
@@ -827,14 +997,17 @@ def sparse_mla(
         has_sink=has_sink_partial,
         has_lengths=lengths is not None,
         splits=splits,
+        **({"hi_occ": True} if hi_occ else {}),
     )
     _sparse_partial[grid](
         *args,
         BLOCK_N=config.block_n,
         num_warps=config.num_warps,
         num_stages=config.num_stages,
+        **balanced,
     )
     if not direct_out:
+        pad = {} if _is_pow2(splits) else {"PAD_SPLITS": triton.next_power_of_2(splits)}
         _sparse_finish[(t, h)](
             part_out,
             logs_out,
@@ -846,6 +1019,7 @@ def sparse_mla(
             splits,
             has_sink,
             num_warps=4,
+            **pad,
         )
     return output, lse
 
@@ -922,6 +1096,7 @@ def _sparse_partial_decode(
     HEAD_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     P_MODE: tl.constexpr = 2,
+    BALANCED: tl.constexpr = False,
 ):
     C: tl.constexpr = D if D < 128 else 128
     NG: tl.constexpr = D // C
@@ -949,10 +1124,22 @@ def _sparse_partial_decode(
         acc2 = tl.zeros((HEAD_BLOCK, C), tl.float32)
         acc3 = tl.zeros((HEAD_BLOCK, C), tl.float32)
     # The row's compacted valid entries, split into SPLITS spans of whole tiles.
-    usable = tl.load(LENGTHS + row)
-    span = tl.cdiv(tl.cdiv(usable, SPLITS), BLOCK_N) * BLOCK_N
-    begin = split * span
-    end = tl.minimum(begin + span, usable)
+    if BALANCED:
+        # A non-power-of-two SPLITS takes
+        # balanced whole-tile spans (GitHub PR #40).
+        usable = tl.maximum(tl.load(LENGTHS + row), 0)
+        tiles = tl.cdiv(usable, BLOCK_N)
+        base_t = tiles // SPLITS
+        rem_t = tiles % SPLITS
+        first_t = split * base_t + tl.minimum(split, rem_t)
+        n_t = base_t + (split < rem_t).to(tl.int32)
+        begin = first_t * BLOCK_N
+        end = tl.minimum((first_t + n_t) * BLOCK_N, usable)
+    else:
+        usable = tl.load(LENGTHS + row)
+        span = tl.cdiv(tl.cdiv(usable, SPLITS), BLOCK_N) * BLOCK_N
+        begin = split * span
+        end = tl.minimum(begin + span, usable)
     for start in range(begin, end, BLOCK_N):
         column = start + tl.arange(0, BLOCK_N)
         index = tl.load(IDX + row * I0 + column, column < end, -1).to(tl.int64)
@@ -1048,23 +1235,44 @@ def _sparse_finish_decode(
     D: tl.constexpr,
     SPLITS: tl.constexpr,
     HAS_SINK: tl.constexpr,
+    PAD_SPLITS: tl.constexpr = 0,  # (0 = SPLITS is a power of two)
 ):
     # PART is an unnormalized numerator.
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     state = row * H + head
-    splits = tl.arange(0, SPLITS)
-    d = tl.arange(0, D)
-    maxima = tl.load(MAXS + state * SPLITS + splits)
-    sums = tl.load(SUMS + state * SPLITS + splits)
-    sink = float("-inf")
-    if HAS_SINK:
-        sink = tl.load(SINK + head) * LOG2E
-    maximum = tl.maximum(tl.max(maxima, 0), sink)
-    shift = tl.where(maximum == float("-inf"), 0.0, maximum)
-    weights = tl.exp2(maxima - shift)
-    denominator = tl.sum(sums * weights, 0) + tl.exp2(sink - shift)
-    partial = tl.load(PART + (state * SPLITS + splits[:, None]) * D + d[None])
+    if PAD_SPLITS == 0:
+        splits = tl.arange(0, SPLITS)
+        d = tl.arange(0, D)
+        maxima = tl.load(MAXS + state * SPLITS + splits)
+        sums = tl.load(SUMS + state * SPLITS + splits)
+        sink = float("-inf")
+        if HAS_SINK:
+            sink = tl.load(SINK + head) * LOG2E
+        maximum = tl.maximum(tl.max(maxima, 0), sink)
+        shift = tl.where(maximum == float("-inf"), 0.0, maximum)
+        weights = tl.exp2(maxima - shift)
+        denominator = tl.sum(sums * weights, 0) + tl.exp2(sink - shift)
+        partial = tl.load(PART + (state * SPLITS + splits[:, None]) * D + d[None])
+    else:
+        # Non-power-of-two SPLITS, padded and masked
+        splits = tl.arange(0, PAD_SPLITS)
+        valid_s = splits < SPLITS
+        d = tl.arange(0, D)
+        maxima = tl.load(MAXS + state * SPLITS + splits, mask=valid_s, other=float("-inf"))
+        sums = tl.load(SUMS + state * SPLITS + splits, mask=valid_s, other=0.0)
+        sink = float("-inf")
+        if HAS_SINK:
+            sink = tl.load(SINK + head) * LOG2E
+        maximum = tl.maximum(tl.max(maxima, 0), sink)
+        shift = tl.where(maximum == float("-inf"), 0.0, maximum)
+        weights = tl.where(valid_s, tl.exp2(maxima - shift), 0.0)
+        denominator = tl.sum(sums * weights, 0) + tl.exp2(sink - shift)
+        partial = tl.load(
+            PART + (state * SPLITS + splits[:, None]) * D + d[None],
+            mask=valid_s[:, None],
+            other=0.0,
+        )
     numerator = tl.sum(partial * weights[:, None], 0)
     safe_denominator = tl.where(denominator > 0, denominator, 1.0)
     tl.store(OUT + state * D + d, numerator / safe_denominator)
@@ -1077,6 +1285,10 @@ def _sparse_finish_decode(
 
 
 DECODE_SPLITS = (1, 2, 4, 8, 16, 32)
+# (GitHub PR #40) - the split counts allowed with
+# MERLIN_HY4_OCC_KERNELS=1 (non-powers of two take balanced whole-tile spans).
+OCC_DECODE_SPLITS = (1, 2, 3, 4, 5, 6, 8, 10, 16, 20, 32)
+SWA_ALLOWED_SPLITS = (1, 2, 3, 4, 5, 6, 8)
 # P x V precision modes
 P_MODES = {"input": 0, "ieee": 1, "split": 2}
 DECODE_MAX_ROWS = 64  # the decode path serves decode and spec-verify batches
@@ -1092,6 +1304,8 @@ def decode_splits(
     block_n: int = 32,
     *,
     one_wave: bool = False,
+    hi_occ: bool = False,
+    occ: bool | None = None,
 ) -> int:
     """Splits per row: the smallest power of two giving at least 4 CTAs per SM,
     capped at 32 and at one tile of top-k columns per split.
@@ -1099,9 +1313,36 @@ def decode_splits(
     ``one_wave`` (MERLIN_HY4_SPARSE_DECODE_GRAPHS; GitHub PR #21 by
     brandon-nuttall): the largest power of two not exceeding one SM wave
     (``ctas * splits <= sms``), floored at 2 when ``tiles >= 2`` and capped at
-    32 and at top-k tiles per split."""
+    32 and at top-k tiles per split.
+
+    ``occ`` (MERLIN_HY4_OCC_KERNELS, default the import-time switch;
+    GitHub PR #40 by brandon-nuttall): ``hi_occ`` fills up to 2x SM with the 4-warp
+    BLOCK_N=16 partial, and ``one_wave`` takes balanced non-power-of-two counts
+    at ``rows >= 12``. Off: the power-of-two schedules above, unchanged."""
     ctas = max(rows * head_groups, 1)
     tiles = max(-(-k // block_n), 1)
+    if _OCC_KERNELS if occ is None else occ:
+        if hi_occ:
+            if tiles < 2:
+                return 1
+            want = 2
+            for sp in (2, 3, 4, 5, 6, 8, 10, 16, 20, 32):
+                if sp > tiles:
+                    break
+                if ctas * sp <= 2 * sms:
+                    want = sp
+            return want
+        if one_wave:
+            if tiles < 2:
+                return 1
+            candidates = (2, 3, 4, 5, 6, 8) if rows >= 12 else (2, 4, 8, 16, 32)
+            want = 2
+            for sp in candidates:
+                if sp > tiles:
+                    break
+                if ctas * sp <= sms:
+                    want = sp
+            return want
     if one_wave:
         want = 2 if tiles >= 2 else 1
         while want < 32 and ctas * want * 2 <= sms:
@@ -1115,7 +1356,9 @@ def decode_splits(
     return want
 
 
-def swa_decode_splits(rows: int, head_groups: int, k: int, sms: int) -> int | None:
+def swa_decode_splits(
+    rows: int, head_groups: int, k: int, sms: int, *, occ: bool | None = None
+) -> int | None:
     """Split count in ``(1, 2, 4, 8)`` for dense SWA decode on ``sparse_mla``.
 
     Picks the largest power of two <= 8 keeping ``rows * head_groups * splits <= sms``
@@ -1127,6 +1370,14 @@ def swa_decode_splits(rows: int, head_groups: int, k: int, sms: int) -> int | No
     if k <= 256:
         return None
     ctas = max(rows * head_groups, 1)
+    # (GitHub PR #40) - one group, >= 12 rows:
+    # target 2x SM with balanced counts inside the 248-row workspace floor.
+    if (_OCC_KERNELS if occ is None else occ) and rows >= 12 and head_groups == 1:
+        want = 1
+        for sp in SWA_ALLOWED_SPLITS:
+            if ctas * sp <= 2 * sms and rows * sp <= 248:
+                want = sp
+        return want
     want = 1
     while want < 8 and ctas * want * 2 <= sms and rows * want * 2 <= 248:
         want *= 2
@@ -1150,15 +1401,22 @@ def _sm_count(device) -> int:
     return _sm_counts[index]
 
 
-def _decode_config(args, grid, device, d, r, packed, dtype, head_block, p_mode=2):
+def _decode_config(args, grid, device, d, r, packed, dtype, head_block, p_mode=2,
+                   hi_occ=False, balanced=False):
     key = (device.index, d, r, packed, dtype, head_block, p_mode)
+    if hi_occ or balanced:  # (off: key unchanged)
+        key += (bool(hi_occ), bool(balanced))
     config = _decode_configs.get(key)
     if config is not None:
         return config
     limit = shared_memory_limit(device)
     num_warps = 8 if d == 512 else 4
+    block_candidates = PARTIAL_BLOCK_N
+    extra = {"BALANCED": True} if balanced else {}
+    if hi_occ:  # 4 warps, BLOCK_N=16 (GitHub PR #40)
+        num_warps, block_candidates = 4, (16,)
     tried = []
-    for block_n in PARTIAL_BLOCK_N:
+    for block_n in block_candidates:
         compiled = _sparse_partial_decode.warmup(
             *args,
             HEAD_BLOCK=head_block,
@@ -1167,6 +1425,7 @@ def _decode_config(args, grid, device, d, r, packed, dtype, head_block, p_mode=2
             num_warps=num_warps,
             num_stages=1,
             grid=grid,
+            **extra,
         )
         shared = int(compiled.metadata.shared)
         tried.append(f"BLOCK_N={block_n}: {shared} B")
@@ -1255,12 +1514,20 @@ def sparse_mla_decode(
         head_block = 16  # the FP32 FMA dot falls off a cliff at 32 heads (sm_86)
     head_block = decode_head_block(h, head_block)
     groups = triton.cdiv(h, head_block)
+    # (GitHub PR #40) - 4-warp BLOCK_N=16 partial
+    # and balanced split counts; off: the stock schedule and kernel variants.
+    hi_occ = (_OCC_KERNELS and head_block == 16 and d == 512 and packed and t >= 8
+              and mode in ("input", "split"))
     splits = (
         num_splits
         if num_splits is not None
-        else decode_splits(t, groups, k, _sm_count(q.device), one_wave=one_wave)
+        else decode_splits(t, groups, k, _sm_count(q.device),
+                           block_n=16 if hi_occ else 32, one_wave=one_wave,
+                           hi_occ=hi_occ)
     )
-    _require(splits in DECODE_SPLITS, f"num_splits must be one of {DECODE_SPLITS}")
+    allowed = OCC_DECODE_SPLITS if _OCC_KERNELS else DECODE_SPLITS
+    _require(splits in allowed, f"num_splits must be one of {allowed}")
+    balanced = not _is_pow2(splits)
     compact = torch.empty((t, max(k, 1)), dtype=torch.int32, device=q.device)
     counts = torch.empty((t,), dtype=torch.int32, device=q.device)
     _compact_indices[(t,)](
@@ -1300,7 +1567,7 @@ def sparse_mla_decode(
         packed,
     )
     config = _decode_config(args, grid, q.device, d, r, packed, q.dtype, head_block,
-                            P_MODES[mode])
+                            P_MODES[mode], hi_occ=hi_occ, balanced=balanced)
     _sparse_partial_decode[grid](
         *args,
         HEAD_BLOCK=head_block,
@@ -1308,6 +1575,7 @@ def sparse_mla_decode(
         P_MODE=P_MODES[mode],
         num_warps=config.num_warps,
         num_stages=config.num_stages,
+        **({"BALANCED": True} if balanced else {}),
     )
     _sparse_finish_decode[(t, h)](
         partial,
@@ -1320,7 +1588,9 @@ def sparse_mla_decode(
         d,
         splits,
         sinks is not None and sink_owner,
-        num_warps=8 if splits >= 16 else 4,
+        num_warps=8 if triton.next_power_of_2(splits) >= 16 else 4,
+        # Padded, masked combine for 3/5/6/10/20
+        **({"PAD_SPLITS": triton.next_power_of_2(splits)} if balanced else {}),
     )
     return output, lse
 
@@ -2028,6 +2298,16 @@ def write_index_pool(cache, slots, quant, scales):
     )
 
 
+# (GitHub PR #40)
+def paged_mqa_oob_blocks(t: int, max_groups: int, sms: int) -> int:
+    """Persistent grid(1) block count for ``_paged_mqa_skip_oob``."""
+    total_tiles = triton.cdiv(max_groups, 32)
+    if t <= 0 or total_tiles <= 0:
+        return 1
+    per_row = 128 if t <= 8 else (64 if t <= 64 else max(16, triton.cdiv(12 * sms, t)))
+    return min(total_tiles, per_row)
+
+
 def paged_mqa_logits(
     q,
     cache,
@@ -2040,6 +2320,7 @@ def paged_mqa_logits(
     early_exit=False,
     out=None,
     tiled=False,
+    skip_oob=False,  # (GitHub PR #40)
 ):
     _require(
         q.ndim == 3
@@ -2087,7 +2368,13 @@ def paged_mqa_logits(
     weights = weights.contiguous()
     table = table if table.stride(-1) == 1 else table.contiguous()
     kernel = _paged_mqa_skip if early_exit else _paged_mqa
-    kernel[(t, triton.cdiv(max_groups, 32))](
+    grid_g = triton.cdiv(max_groups, 32)
+    # Persistent skip-OOB scorer, only for a
+    # caller whose top-k reads [0, max_col) alone (sharded fused select).
+    if early_exit and skip_oob:
+        kernel = _paged_mqa_skip_oob
+        grid_g = paged_mqa_oob_blocks(t, max_groups, _sm_count(q.device))
+    kernel[(t, grid_g)](
         q,
         cache,
         weights,

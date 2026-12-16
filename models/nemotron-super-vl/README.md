@@ -28,7 +28,7 @@ Links: [Hugging Face](https://huggingface.co/halt95/Nemotron-3.5-Super-VL-120B-A
 | Layer partition | `VLLM_PP_LAYER_PARTITION=46,42` (`PP_PARTITION`) |
 | State space | RecoverSSM: `--use-replayssm --mamba-backend triton`, Model Runner V2 |
 | Speculation | MTP, 3 draft tokens, INT4 head |
-| Prefix cache | `--enable-prefix-caching --mamba-cache-mode align`, `--block-size 64 --prefix-match-unit 64` |
+| Prefix cache | `--enable-prefix-caching`, `--block-size 64 --prefix-match-unit 64` |
 | Chat history | `--default-chat-template-kwargs '{"truncate_history_thinking":false}'` (keeps cached prefixes; a request's own `chat_template_kwargs` overrides) |
 | Chunk | `--max-num-batched-tokens 1024` |
 | KV | FP8, `--kv-cache-memory-bytes 2684354560` (2.50 GiB per card) |

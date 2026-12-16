@@ -125,15 +125,13 @@ def repack_qweight(
     *,
     num_bits: int,
     pack_factor: int,
-    is_a_8bit: bool,
-    fp8_preprocess: bool,
     max_chunk_bytes: int,
 ) -> torch.Tensor:
     """N-first packed ``[E, N, K / pack]`` -> Marlin ``[E, K / 16, N * bits / 2]``.
 
     Per chunk the stock steps of ``_process_weights_marlin`` in their order:
-    K-first copy, the optional (elementwise) FP8 preprocess, then
-    ``gptq_marlin_moe_repack``.
+    K-first copy, then ``gptq_marlin_moe_repack`` (8-bit activations were
+    removed upstream, #65542, so there is no FP8 preprocess).
     """
     import vllm._custom_ops as ops
 
@@ -143,11 +141,7 @@ def repack_qweight(
 
     def convert(chunk: torch.Tensor) -> torch.Tensor:
         x = chunk.transpose(1, 2).contiguous()
-        if fp8_preprocess:
-            x = ops.marlin_int4_fp8_preprocess(x, inplace=False)
-        return ops.gptq_marlin_moe_repack(
-            x, size_k, size_n, num_bits, is_a_8bit=is_a_8bit
-        )
+        return ops.gptq_marlin_moe_repack(x, size_k, size_n, num_bits)
 
     return map_experts_chunked(w, convert, out_tail, w.dtype, max_chunk_bytes)
 
@@ -157,14 +151,11 @@ def permute_scales(
     *,
     size_k: Callable[[int], int],
     group_size: int,
-    is_a_8bit: bool,
-    fp8_scale: bool,
     max_chunk_bytes: int,
 ) -> torch.Tensor:
     """N-first scales ``[E, N, G]`` -> Marlin-permuted ``[E, G, N]``.
 
-    Per chunk the stock steps: K-first copy, the optional FP8 ``* 512``, then
-    ``marlin_moe_permute_scales``. ``size_k(G)`` gives the stock call's
+    Per chunk the stock steps: K-first copy, then ``marlin_moe_permute_scales``. ``size_k(G)`` gives the stock call's
     ``size_k`` argument from the K-first group count.
     """
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
@@ -176,10 +167,8 @@ def permute_scales(
 
     def convert(chunk: torch.Tensor) -> torch.Tensor:
         x = chunk.transpose(1, 2).contiguous()
-        if fp8_scale:
-            x = x * 512
         return marlin_moe_permute_scales(
-            s=x, size_k=k, size_n=size_n, group_size=group_size, is_a_8bit=is_a_8bit
+            s=x, size_k=k, size_n=size_n, group_size=group_size
         )
 
     return map_experts_chunked(s, convert, (groups, size_n), s.dtype, max_chunk_bytes)

@@ -17,6 +17,7 @@ holds for every replay of a CUDA graph.
 import torch
 
 from vllm.merlin.inkling2_fp8kv_sw import load_fp8_kv_sw
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 # The query tile of tml_fa4 that shears the relative logits.
@@ -64,7 +65,7 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
     return values
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["SeqLens", "num_tokens", "stride_lse_h"])
 def _rel_attention_kernel(
     Q,
     K,
@@ -308,6 +309,18 @@ def rel_attention(
     if lse is None:
         lse = out
     block_m = _block_m(max_query_len, group)
+    num_stages = 2
+    if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+        # SM8x: software E4M3 decode. Its extra registers spill at BLOCK_M
+        # 128, and at 64 with two stages.
+        # A uint8 view takes load_fp8_kv_sw, an
+        # exact decode (no 2^-8 shift), so softmax_scale is not rescaled. The
+        # sm_86 path (ops/attention_sm86.py) passes uint8/fp8 views itself and
+        # never reaches this branch; it serves other callers (upstream tests).
+        key_cache = key_cache.view(torch.uint8)
+        value_cache = value_cache.view(torch.uint8)
+        block_m = min(block_m, 64)
+        num_stages = 1 if block_m == 64 else 2
     tokens_per_tile = block_m // group
     num_reqs = cache_seqlens.shape[0]
     grid = (
@@ -361,5 +374,5 @@ def rel_attention(
         BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
         V_SCALED=v_scale != 1.0,
         num_warps=8 if block_m >= 128 else 4,
-        num_stages=2,
+        num_stages=num_stages,
     )

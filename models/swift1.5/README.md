@@ -1,6 +1,6 @@
-# Swift 1.5 · Merlin 3.0.2.4
+# Swift 1.5 · Merlin 3.0.3.0
 
-W4A16 build of [UkisAI's Swift 1.5](https://huggingface.co/ukisai/Swift1.5-Qwen3.8-Flash-Next) post-train (the Merlin checkpoint with Swift's 300 changed dense tensors transplanted), on the Merlin engine (vLLM 0.33.0). An independent derivative made by halt95, not made, reviewed or endorsed by UkisAI or Qwen.
+W4A16 build of [UkisAI's Swift 1.5](https://huggingface.co/ukisai/Swift1.5-Qwen3.8-Flash-Next) post-train (the Merlin checkpoint with Swift's 300 changed dense tensors transplanted), on the Merlin engine (vLLM 0.35.0). An independent derivative made by halt95, not made, reviewed or endorsed by UkisAI or Qwen.
 
 - **Hardware:** 4× RTX 3090 24 GB with P2P.
 - **Checkpoint:** [halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin).
@@ -18,7 +18,7 @@ Merlin 3.0.2.1 ([bench card, 2026-11-12](benchmarks/2026-11-12/BENCH-CARD.md)), 
 | Cold prefill, 10K / 100K / 262K prompt | 6,604 / 6,964 / 6,793 tok/s |
 | 8 agents × 16K conversations, thinking on / off | 688 / 661 tok/s |
 | GSM8K-200, thinking on at medium / off | 199 / 198 |
-| KV pool | 924,993 tokens |
+| KV pool | 886,980 tokens |
 
 Earlier cards: [2026-11-05](benchmarks/2026-11-05/BENCH-CARD.md) (3.0.2), [2026-11-02](benchmarks/2026-11-02/BENCH-CARD.md) (3.0.1), [2026-10-20](benchmarks/2026-10-20/BENCH-CARD.md) (3.0.0).
 
@@ -42,7 +42,7 @@ TREE="$PWD" VENV="$PWD/venv" CACHE_ROOT="$PWD/.vllm-cache" \
   bash models/swift1.5/serve.sh "$PWD/ckpt-swift"
 ```
 
-Set `VENV` to the environment in which this checkout was installed. Driver requirements: [install-0.33.md](../../release/install-0.33.md).
+Set `VENV` to the environment in which this checkout was installed. Driver requirements: [install-0.35.md](../../release/install-0.35.md).
 
 ## Talk to it
 

@@ -17,6 +17,8 @@ TimeoutStopSec=90
 # always, not on-failure: the API server exits 0 when the engine dies (uvicorn shuts down cleanly); systemctl stop never restarts
 Restart=always
 RestartSec=10
+# exit 78 is the launcher refusing a configuration on purpose (docs/merlin/ENGINE-README.md, "Running under systemd"): retrying repeats it
+RestartPreventExitStatus=78
 LimitMEMLOCK=infinity
 LimitNOFILE=1048576
 

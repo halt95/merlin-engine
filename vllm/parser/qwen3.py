@@ -11,8 +11,8 @@ Qwen3 XML tool call format::
     </function>
     </tool_call>
 
-The argument body consists of ``<parameter=NAME>VALUE</parameter>`` tags.
-The ``_qwen3_arg_converter`` parses these into a JSON object.
+The argument body consists of `<parameter=NAME>VALUE</parameter>` tags.
+The `_qwen3_arg_converter` parses these into a JSON object.
 """
 
 from __future__ import annotations
@@ -76,6 +76,7 @@ _PARAM_CLOSE_RE = re.compile(r"<\s*/\s*parameter\s*>")
 # A closer is structural before the next parameter, a stray call closer or the end.
 _PARAM_CLOSE_TAIL_RE = re.compile(r"\s*(?:<\s*parameter\s*=|<\s*/\s*tool_call\s*>|$)")
 _PARAM_OPEN_START_RE = re.compile(r"<\s*parameter\s*=")
+_PARAM_OPENER_RE = re.compile(r"<\s*parameter\s*=")
 
 
 def _trim_wrapping_newlines(value: str) -> str:
@@ -85,6 +86,54 @@ def _trim_wrapping_newlines(value: str) -> str:
     if value.endswith("\n"):
         value = value[:-1]
     return value
+
+
+class _ClosedParams:
+    """Closed parameters of a raw argument text, reused by longer texts.
+
+    Raw arguments only grow while a call streams, so a parse of a text that
+    extends `text` resumes after its last closed parameter.
+    """
+
+    __slots__ = ("text", "end", "params", "outside")
+
+    def __init__(self) -> None:
+        self.text = ""  # raw text the closed parameters depend on
+        self.end = 0  # end of the last closed parameter in ``text``
+        self.params: dict[str, str] = {}
+        self.outside = ""  # text before ``end`` outside the closed parameters
+
+
+def _qwen3_parse_params(
+    raw_args: str, partial: bool, closed: _ClosedParams | None = None
+) -> tuple[dict[str, str], re.Match | None]:
+    """Return the closed parameters, trimmed, and the open trailing one."""
+    params: dict[str, str] = {}
+    outside: list[str] = []
+    pos = 0
+    if closed is not None and raw_args.startswith(closed.text):
+        params.update(closed.params)
+        outside.append(closed.outside)
+        pos = closed.end
+    start = pos
+
+    for match in _PARAM_RE.finditer(raw_args, pos):
+        outside.append(raw_args[pos : match.start()])
+        params[match.group(1)] = _trim_wrapping_newlines(match.group(2))
+        pos = match.end()
+
+    if closed is not None and pos > start:
+        # A value closed by the next opener holds only while that opener follows.
+        opener = _PARAM_OPENER_RE.match(raw_args, pos)
+        closed.text = raw_args[: opener.end() if opener else pos]
+        closed.end = pos
+        closed.params = dict(params)
+        closed.outside = "".join(outside)
+
+    open_param = None
+    if partial:
+        open_param = _PARTIAL_PARAM_RE.search("".join(outside) + raw_args[pos:])
+    return params, open_param
 
 
 def _qwen3_arg_converter(raw_args: str, partial: bool) -> str:
@@ -147,20 +196,20 @@ def _param_value_end_window(text: str) -> str:
 
 
 def _param_value_extender(
-    raw_args: str, trim_newlines: bool
+    raw_args: str, trim_newlines: bool, closed: _ClosedParams | None = None
 ) -> ArgValueExtender | None:
-    """Extend the open trailing ``<parameter=...>`` value of *raw_args*.
+    """Extend the open trailing `<parameter=...>` value of *raw_args*.
 
     The extender streams exactly what the converter would for the same text.
-    With *trim_newlines* it follows ``_trim_wrapping_newlines``: it drops a
+    With *trim_newlines* it follows `_trim_wrapping_newlines`: it drops a
     leading newline of the value and holds back a trailing one.
     """
-    match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
+    closed_params, match = _qwen3_parse_params(raw_args, True, closed)
     if match is None:
         return None
     name, value = match.group(1), match.group(2)
     # A repeated key keeps its first position, so its value is not last.
-    if any(m.group(1) == name for m in _PARAM_RE.finditer(raw_args)):
+    if name in closed_params:
         return None
 
     return _value_extender(value, trim_newlines)
@@ -637,6 +686,18 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
     # (a value other than 0 or 1 raises there), so a change needs a restart.
     literal_spans: bool | None = None
     _HEADER_MAX = 512  # a header longer than this is not a name to judge
+    # An opener still waiting for its
+    # ``<function=NAME>`` header when the output ends (nothing, whitespace or
+    # part of the header after it) made no call: its text is returned as text, in
+    # the field it was written in, instead of being dropped. A reasoning pass
+    # whose tool pass is a legacy parser turns it off: that parser reads the
+    # text the flush hands it (DelegatingParser._flush_engine_parsers).
+    literal_open_block = True
+    # A ``<function=NAME>`` header after a clean
+    # ``</function>`` starts the next call only when ``<parameter=`` or
+    # ``</function>`` follows the header; any other text there means the pair was
+    # quoted inside a value. Set by the Qwen3 parser itself.
+    probe_adjacent_calls = False
 
     def reset(self, initial_state: ParserState | None = None) -> None:
 
@@ -760,9 +821,20 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
     ) -> list[SemanticEvent]:
         if self._has_drops and terminal == DROP_TERMINAL:
             return []
+
+        if self.probe_adjacent_calls and terminal in ("PARAM_START", "FUNC_END"):
+            k = self._adjacent_header()
+            if k is not None:
+                events = self._resolve(k)
+                events.extend(self._on_terminal(terminal, value, token_count))
+                return events
         if terminal in self._CALL_FOLLOWERS:
             k = self._clean_closer()
             if k is not None:
+                if terminal == "FUNC_PREFIX" and self.probe_adjacent_calls:
+                    # Wait for what follows the header
+                    self._defer.append(("term", terminal, value, token_count))
+                    return []
                 events = self._resolve(k)
             elif terminal == "FUNC_PREFIX":
                 # ``<function=`` inside a value (a nested quote): literal text
@@ -774,6 +846,35 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
             return events
         self._defer.append(("term", terminal, value, token_count))
         return []
+
+
+    def _adjacent_header(self) -> int | None:
+        """Index of the deferred ``</function>`` that a complete ``<function=NAME>``
+        header ends, when the output holds nothing but whitespace between them
+        and after the header; else None."""
+        items = self._defer
+        i = len(items) - 1
+        while i >= 0 and items[i][0] == "text" and not items[i][1].strip():
+            i -= 1
+        if i < 0 or items[i][:2] != ("term", "CLOSE_ANGLE"):
+            return None
+        i -= 1
+        while (
+            i >= 0
+            and items[i][0] == "text"
+            and "<" not in items[i][1]
+            and "\n" not in items[i][1]
+        ):
+            i -= 1
+        if i < 0 or items[i][:2] != ("term", "FUNC_PREFIX"):
+            return None
+        for k in range(i - 1, -1, -1):
+            kind, a, _, _ = items[k]
+            if kind == "term" and a == "FUNC_END":
+                return k
+            if kind != "text" or a.strip():
+                return None
+        return None
 
     # tool_choice=none.
     def _stays_text(self, terminal: str) -> bool:
@@ -854,6 +955,26 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
         prefix = re.escape(self.config.terminals["FUNC_PREFIX"])
         return re.compile(rf"(?:{start}\s*)?{prefix}(?P<name>[^<>\n]*)>")
 
+    @functools.cached_property
+    def _cut_header_re(self) -> re.Pattern:
+        start = re.escape(self.config.terminals["TOOL_START"])
+        prefix = re.escape(self.config.terminals["FUNC_PREFIX"])
+        return re.compile(rf"(?:{start}\s*)?{prefix}(?P<name>[^<>\n]*)")
+
+    # The end rule for an opener whose header
+    # never completed
+    def _text_at_end(self, items: list) -> bool:
+        """Whether held gate items the output ended (or a turn marker came)
+        in are text: an opener that made no call. A header cut right after a
+        complete offered name is the call it names, with no arguments."""
+        if not (self.literal_open_block and self.literal_spans):
+            return False  # spans off (MERLIN_QWEN3_LITERAL_SPANS=0): as before
+        raw = "".join(b if kind == "term" else a for kind, a, b, _ in items)
+        cut = self._cut_header_re.fullmatch(raw)
+        return cut is None or not find_tool_name(
+            self.offered_tools, cut.group("name").strip()
+        )
+
     def _replay_items(self, items: list, layer: str, literal: bool) -> list[SemanticEvent]:
         """Feed held items back in order, past ``layer``; with ``literal`` an
         opener (and so the call it would start) is text."""
@@ -882,6 +1003,13 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
         """Hold an opener until its ``<function=NAME>`` is complete. A complete
         header naming a tool the request did not offer stays text where it was
         written; anything else takes the path it took before."""
+        # A dropped special token (the turn's
+        # end) can never complete the header: what is held is settled as at the
+        # end of output, then the token is dropped.
+        if item[0] == "term" and item[1] == DROP_TERMINAL:
+            items, self._gate = self._gate, []
+            events = self._replay_items(items, "gate", self._text_at_end(items))
+            return events + self._on_terminal(item[1], item[2], item[3])
         self._gate.append(item)
         raw = "".join(b if kind == "term" else a for kind, a, b, _ in self._gate)
         complete = self._header_re.match(raw)
@@ -1102,7 +1230,8 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
                     events.extend(self._replay_items(items, "quote", literal=False))
                 else:
                     items, self._gate = self._gate, []
-                    events.extend(self._replay_items(items, "gate", literal=False))
+                    # The header never completed
+                    events.extend(self._replay_items(items, "gate", literal=self._text_at_end(items)))
                 closed.append(layer)
                 self._bypass[layer] += 1
         finally:
@@ -1351,11 +1480,11 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
 
 
 class Qwen3Parser(ParserEngine):
-    """Qwen3 parser: ``<think>``/``</think>`` reasoning +
-    ``<tool_call>`` XML tool calls in a single engine.
+    """Qwen3 parser: `<think>`/`</think>` reasoning +
+    `<tool_call>` XML tool calls in a single engine.
 
-    - ``<tool_call>`` as implicit reasoning end (a grammar transition, so it
-      also feeds ``is_reasoning_end`` and the structured-output gate)
+    - `<tool_call>` as implicit reasoning end (a grammar transition, so it
+      also feeds `is_reasoning_end` and the structured-output gate)
 
     Subclasses that share the grammar but differ only in the four wrapper
     token strings (reasoning + tool-call) override the class attributes
@@ -1368,7 +1497,7 @@ class Qwen3Parser(ParserEngine):
     TOOL_START = TOOL_CALL_START
     TOOL_END = TOOL_CALL_END
     TURN_BOUNDARIES: frozenset[str] = CHATML_TURN_BOUNDARIES
-    engine_cls = Qwen3StreamingParserEngine
+    _streaming_engine_cls = Qwen3StreamingParserEngine
 
     def __init__(
         self,
@@ -1400,6 +1529,8 @@ class Qwen3Parser(ParserEngine):
         # This parser's own call positions
         self._engine.line_start_calls = type(self) is Qwen3Parser
         self._engine.quote_reasoning_calls = type(self) is Qwen3Parser
+
+        self._engine.probe_adjacent_calls = type(self) is Qwen3Parser
         # Special token texts, built once
         if self._engine.line_start_calls:
             named = frozenset(

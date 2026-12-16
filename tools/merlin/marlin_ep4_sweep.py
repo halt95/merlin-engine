@@ -96,14 +96,14 @@ def build_ep4_weights(device: torch.device) -> dict[str, torch.Tensor]:
     w2_q = torch.randint(
         -(1 << 31), (1 << 31) - 1, (LOCAL_E, N // pack_factor, K), dtype=torch.int32, device=device
     )
-    w1 = ops.gptq_marlin_moe_repack(w13_q, K, 2 * N, 4, is_a_8bit=False).contiguous()
-    w2 = ops.gptq_marlin_moe_repack(w2_q, N, K, 4, is_a_8bit=False).contiguous()
+    w1 = ops.gptq_marlin_moe_repack(w13_q, K, 2 * N, 4).contiguous()
+    w2 = ops.gptq_marlin_moe_repack(w2_q, N, K, 4).contiguous()
 
     # Keep scales modest so SiluAndMul does not overflow BF16
     s13 = (torch.rand((LOCAL_E, K // GROUP_SIZE, 2 * N), device=device, dtype=torch.bfloat16) * 0.015 + 0.005)
     s2 = (torch.rand((LOCAL_E, N // GROUP_SIZE, K), device=device, dtype=torch.bfloat16) * 0.015 + 0.005)
-    w1_scale = marlin_moe_permute_scales(s13, size_k=K, size_n=2 * N, group_size=GROUP_SIZE, is_a_8bit=False)
-    w2_scale = marlin_moe_permute_scales(s2, size_k=N, size_n=K, group_size=GROUP_SIZE, is_a_8bit=False)
+    w1_scale = marlin_moe_permute_scales(s13, size_k=K, size_n=2 * N, group_size=GROUP_SIZE)
+    w2_scale = marlin_moe_permute_scales(s2, size_k=N, size_n=K, group_size=GROUP_SIZE)
 
     expert_map = torch.full((GLOBAL_E,), -1, dtype=torch.int32, device=device)
     # Strided 128-of-512 experts active locally (exercises expert_map lookup + Zipf overlap)

@@ -2,6 +2,15 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Step-keyed random draws for block verification.
 
+Default (upstream #61161, restored after the 3.0.3.0 audit, finding 8): block
+verification already keys each acceptance draw by ``spec_step_seed(seed, row)``
+plus position, and a cached draft's noise by its draft step, so a re-verified
+position gets a fresh draw. (row, position) maps one-to-one to the round's
+(anchor, row), so no draw is read by two rounds. This module's flag is the
+opt-in, anchor-keyed alternative described below; it is not needed for an
+unbiased output. The text below describes plain (seed, position) keying, which
+only standard verification and the greedy/synthetic paths still use.
+
 MRV2 keys its spec-decode draws by request seed and absolute position: the
 acceptance uniform is ``tl_rand32(seed, pos)`` and the draft Gumbel noise is
 ``murmur3(seed, pos + _DRAFT_NOISE_SALT, token)``. Standard verification stops
@@ -70,7 +79,6 @@ def resolve_step_keyed_rng(rejection_sample_method: str) -> bool:
     is a logged no-op: the other methods are already exact under their keying,
     which must stay bit-identical.
     """
-    warn_block_without_step_keyed_rng(rejection_sample_method)
     if not step_keyed_rng_requested():
         return False
     if rejection_sample_method != "block":
@@ -82,32 +90,6 @@ def resolve_step_keyed_rng(rejection_sample_method: str) -> bool:
         )
         return False
     return True
-
-
-_block_unset_warned = False
-
-
-def warn_block_without_step_keyed_rng(rejection_sample_method: str) -> None:
-    """Log one WARNING per process for block verification without the flag.
-
-    Block verification re-reads the position-keyed draws across rounds, so its
-    output distribution is biased without ``VLLM_SPEC_STEP_KEYED_RNG=1``. Called
-    from ``resolve_step_keyed_rng``, which every block-verification init reaches.
-    Only logs: behaviour is unchanged and nothing is raised.
-    """
-    global _block_unset_warned
-    if rejection_sample_method != "block" or step_keyed_rng_requested():
-        return
-    if _block_unset_warned:
-        return
-    _block_unset_warned = True
-    logger.warning(
-        "rejection_sample_method='block' without %s=1: block verification "
-        "is biased (draws are re-read across rounds). Set %s=1 for an "
-        "unbiased output distribution.",
-        FLAG_NAME,
-        FLAG_NAME,
-    )
 
 
 def check_step_keyed_rng_rejection_support(*, watermark: bool) -> None:

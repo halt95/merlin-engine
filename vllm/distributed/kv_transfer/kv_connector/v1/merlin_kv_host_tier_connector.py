@@ -55,6 +55,14 @@ if TYPE_CHECKING:
 class MerlinKVHostTierConnector(SimpleCPUOffloadConnector):
     """SimpleCPUOffloadConnector (write-back) as the Merlin host-RAM KV tier."""
 
+    # Vllm 0.35 (#69701) lets the
+    # worker poll SimpleCPUOffload transfers between steps; the host tier's restore
+    # unit keeps its measured once-per-step completion timing until a box A/B says
+    # otherwise.
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return False
+
     def __init__(
         self,
         vllm_config: VllmConfig,

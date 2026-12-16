@@ -3,10 +3,10 @@
 # Modified by the Merlin project; see NOTICE.
 """Fused QK-RMSNorm + (partial) RoPE + gate copy Triton kernel.
 
-Currently used by the Qwen3.5 attention path (``attn_output_gate`` with
+Currently used by the Qwen3.5 attention path (`attn_output_gate` with
 NeoX-style partial RoPE). The unfused reference sequence is
-``split -> GemmaRMSNorm -> RoPE -> gate chunk``; this collapses it into a
-single Triton launch. See :func:`fused_qk_rmsnorm_rope_gate`.
+`split -> GemmaRMSNorm -> RoPE -> gate chunk`; this collapses it into a
+single Triton launch. See `fused_qk_rmsnorm_rope_gate`.
 """
 
 import torch
@@ -48,7 +48,7 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     MROPE_SECTION_H: tl.constexpr,
     MROPE_SECTION_W: tl.constexpr,
 ):
-    # Widen before stride products.
+    # int64 so that token * stride does not overflow int32 for large batches.
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     is_k = head >= num_q_heads
@@ -171,7 +171,7 @@ def fused_qk_rmsnorm_rope_gate(
 
     Returns:
         (q_out, k_out, gate_out) -- all contiguous (n_tokens, heads * head_dim).
-        ``gate_out`` is the raw (pre-sigmoid) gate.
+        `gate_out` is the raw (pre-sigmoid) gate.
 
     """
     if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:

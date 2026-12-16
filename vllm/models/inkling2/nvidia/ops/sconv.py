@@ -25,12 +25,8 @@ RMS-normalizes V per head and writes both to the paged KV cache.
 import torch
 
 from vllm.merlin.inkling2_kv_store import store_unit_kv
-from vllm.merlin.inkling2_pdl import (
-    pdl_launch_dependents,
-    pdl_supported,
-    pdl_wait,
-)
 from vllm.models.inkling2.nvidia.ops.norm import qr_clip_rel_tokens, rsqrt
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
@@ -225,6 +221,7 @@ def _conv(
     SKIP_IDLE_CACHE: tl.constexpr = False,
     CACHE_FIRST: tl.constexpr = False,
     tile_reads_cache=True,
+    launch_pdl: tl.constexpr = False,
 ):
     """Store the current inputs to the cache; return `y` in fp32.
 
@@ -259,7 +256,8 @@ def _conv(
         cached1 = _cached_tap(*taps, 2)
         cached2 = _cached_tap(*taps, 1)
         cached3 = _cached_tap(*taps, 0)
-        pdl_wait()
+        if launch_pdl:
+            tl.extra.cuda.gdc_wait()
 
     dtype = cache_ptr.dtype.element_ty
     cur = tl.load(x_ptr + toff[:, None] * stride_x + coff[None, :], mask=tc_mask)
@@ -344,16 +342,19 @@ def _sconv_kernel(
     BT: tl.constexpr,
     BLOCK_C: tl.constexpr,
     SKIP_IDLE_CACHE: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
     first = tl.program_id(0) * BT
     tile_reads_cache = True
     if SKIP_IDLE_CACHE:
-        pdl_wait()
-        # Request starts are non-decreasing: no token of the tile is among the
-        # first W - 1 of its request unless the last token's request starts
-        # after first - (W - 1).
-        last = tl.minimum(first + BT, T) - 1
-        tile_reads_cache = tl.load(qstart_ptr + last) > first - (W - 1)
+        if launch_pdl:
+            tl.extra.cuda.gdc_wait()
+        # Request starts are non-decreasing over real tokens, and padding
+        # tokens have start 0: no token of the tile is among the first W - 1
+        # of its request unless the largest start is after first - (W - 1).
+        rows = first + tl.arange(0, BT)
+        starts = tl.load(qstart_ptr + rows, mask=rows < T, other=0)
+        tile_reads_cache = tl.max(starts, axis=0) > first - (W - 1)
     toff = first + tl.arange(0, BT)
     coff = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     C = H * WS
@@ -386,6 +387,7 @@ def _sconv_kernel(
         SKIP_IDLE_CACHE=SKIP_IDLE_CACHE,
         CACHE_FIRST=not SKIP_IDLE_CACHE,
         tile_reads_cache=tile_reads_cache,
+        launch_pdl=launch_pdl,
     ).to(out_ptr.dtype.element_ty)
     offs = toff[:, None] * C + coff[None, :]
     mask = t_mask[:, None] & c_mask[None, :]
@@ -471,7 +473,7 @@ def short_conv(
         SKIP_IDLE_CACHE=prefill,
         num_warps=4,
         enable_fp_fusion=False,
-        launch_pdl=pdl_supported(),
+        launch_pdl=current_platform.is_arch_support_pdl(),
     )
     return out
 
@@ -502,7 +504,7 @@ def shift_rel_proj(rel_proj: torch.Tensor, is_local: bool) -> torch.Tensor:
     return torch.cat([proj.masked_fill(outside[:, None], 0), pad], 1).contiguous()
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["T"])
 def _attn_prologue_kernel(
     k_ptr,  # [T, H * D] K projection
     v_ptr,  # [T, H * D] V projection
@@ -569,10 +571,13 @@ def _attn_prologue_kernel(
     QR_TOKENS: tl.constexpr,
     FUSE_QR: tl.constexpr,
     KV_SCALED: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
-    pdl_wait()
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     # The decode attention kernel prefetches cached keys meanwhile.
-    pdl_launch_dependents()
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
     # Programs (tile, head, 0 | 1) run the K | V conv of one KV head; programs
     # (tile, head, 2) clip q of QR_TOKENS of the tile's tokens and programs
     # (tile, head, 3 + c) their r and column block c of the relative logits.
@@ -656,7 +661,7 @@ def _attn_prologue_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["T"])
 def _qr_rel_kernel(
     q_ptr,
     r_ptr,
@@ -684,6 +689,7 @@ def _qr_rel_kernel(
     BLOCK_HQ: tl.constexpr,
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
     # Runs alongside the K/V conv launch (`_attn_prologue_kernel` without
     # FUSE_QR), which started it after its own grid dependency wait; waiting
@@ -719,7 +725,23 @@ def _qr_rel_kernel(
         BLOCK_HQ,
         BLOCK_E,
     )
-    pdl_wait()
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
+
+
+@triton.jit
+def _fp32_to_e4m3_sw(x):
+    # FP32 -> E4M3FN bits for GPUs without a native cvt (SM8x): RNE,
+    # saturating at +-448 (NaN too).
+    bits = x.to(tl.uint32, bitcast=True)
+    a = tl.minimum(bits & 0x7FFFFFFF, 0x43E00000)
+    # Normal: rebias the exponent (127 -> 7) and round the mantissa to 3 bits.
+    norm = (a - (120 << 23) + 0x7FFFF + ((a >> 20) & 1)) >> 20
+    # Below 2^-6, adding 2^14 rounds to the 2^-9 subnormal step, leaving the
+    # E4M3 bits in the low bits.
+    sub = (a.to(tl.float32, bitcast=True) + 16384.0).to(tl.uint32, bitcast=True)
+    sub -= 0x46800000
+    return ((bits >> 24) & 0x80) | tl.where(a < 0x3C800000, sub, norm)
 
 
 @triton.jit
@@ -910,6 +932,9 @@ def attention_prologue(
     calibrated FP8 KV scales: the cache stores `x / scale`. The default pair
     (1.0, 1.0) launches the unscaled kernel, byte for byte.
     """
+    if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+        key_cache = key_cache.view(torch.uint8)
+        value_cache = value_cache.view(torch.uint8)
     num_tokens = kv_slot_mapping.shape[0]
     scaled = k_scale != 1.0 or v_scale != 1.0
     assert k_scale > 0.0 and v_scale > 0.0
@@ -1017,7 +1042,7 @@ def attention_prologue(
         KV_SCALED=scaled,
         num_warps=4,
         enable_fp_fusion=False,
-        launch_pdl=pdl_supported(),
+        launch_pdl=current_platform.is_arch_support_pdl(),
     )
     if qr_tokens:
         _qr_rel_kernel[(triton.cdiv(num_tokens, qr_tokens), qr_blocks)](
@@ -1049,5 +1074,5 @@ def attention_prologue(
             QR_TOKENS=qr_tokens,
             num_warps=4,
             enable_fp_fusion=False,
-            launch_pdl=pdl_supported(),
+            launch_pdl=current_platform.is_arch_support_pdl(),
         )

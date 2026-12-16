@@ -11,7 +11,6 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.merlin.script_guard import ScriptGuardState
-from vllm.merlin.spec_verify_fast_paths import sampling_may_mask_logits
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
@@ -90,7 +89,14 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+        # Whether processing may leave -inf in a request's logits (filters,
+        # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+        # Rows a logits stage (bias, penalties,
+        # bad words, script guard, thinking budget, custom) may rewrite.
+        self.logits_stage_rows = np.zeros(max_num_reqs, dtype=bool)
+        # Rows any processor ahead of script guard edits.
+        self._pre_guard_stage = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -103,18 +109,24 @@ class Sampler:
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        states = self.sampling_states
-        may_mask = sampling_may_mask_logits(
-            states.temperature.np[req_idx],
-            states.min_p.np[req_idx],
-            states.top_k.np[req_idx],
-            states.top_p.np[req_idx],
-            states.vocab_size,
+        may_mask = self.sampling_states.masks_logits(req_idx)
+        stage_mask = self.thinking_budget_state.add_request(
+            req_idx, sampling_params
         )
-        # Thinking budget may mask.
-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
+        pre_guard = False
+        seen_guard = False
         for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+
+            used = processor.add_request(req_idx, sampling_params)
+            stage_mask |= used
+            if processor is self.script_guard_state:
+                seen_guard = True
+            elif not seen_guard:
+                pre_guard |= used
+        self._pre_guard_stage[req_idx] = bool(pre_guard)
+        may_mask |= stage_mask
+
+        self.logits_stage_rows[req_idx] = bool(stage_mask)
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
 
@@ -131,17 +143,11 @@ class Sampler:
         if self.trace_replay_state is not None:
             self.trace_replay_state.apply_staged_writes()
 
-    def get_logprobs_dims(
-        self, idx_mapping_np: np.ndarray, include_token_ids: bool = True
-    ) -> tuple[int, int] | None:
+    def get_logprobs_dims(self, idx_mapping_np: np.ndarray) -> tuple[int, int] | None:
         """(num_logprobs, max_per_req_token_ids) for the given requests, or
         None when none of them want logprobs."""
         max_num_logprobs = self.sampling_states.max_num_logprobs(idx_mapping_np)
-        max_token_ids = (
-            self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
-            if include_token_ids
-            else 0
-        )
+        max_token_ids = self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
         if max_num_logprobs == NO_LOGPROBS and max_token_ids == 0:
             return None
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
@@ -256,16 +262,16 @@ class Sampler:
 
         guard_capture_only = False
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
-            # A captured sampler must still record the guard's device-predicated
-            # path (a cold capture has no guarded row on the host yet). Never
-            # true unless prepare_for_capture ran, so default-off returns here.
+            # A captured sampler must still record the
+            # guard's device-predicated path (a cold capture has no guarded row on
+            # the host yet). Never true unless prepare_for_capture ran, so
+            # default-off returns here.
             if not self.script_guard_state.capture_pass(logits):
                 return logits
             guard_capture_only = True
 
-        # Copy logits to a new FP32 tensor.
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
-
+        # Build ctx before the FP32 copy so the
+        # guard fast path can fuse the copy and mask when no prior stage runs.
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,
             idx_mapping=idx_mapping,
@@ -277,11 +283,42 @@ class Sampler:
         )
 
 
+        guard_fused = False
+        if (
+            self.script_guard_state in self.logits_processors
+            and (
+                guard_capture_only
+                or not np.any(self._pre_guard_stage[idx_mapping_np])
+            )
+            and self.script_guard_state.can_fuse_copy(
+                logits, ctx, capturing=guard_capture_only
+            )
+        ):
+            out_logits = torch.empty(
+                logits.shape, dtype=torch.float32, device=logits.device
+            )
+            logits = self.script_guard_state.apply_fused_copy(
+                logits, out_logits, ctx
+            )
+            guard_fused = True
+            if guard_capture_only:
+                return logits
+        else:
+            # Copy logits to a new FP32 tensor.
+            logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+
+
         if guard_capture_only:
             return self.script_guard_state.apply(logits, ctx)
 
         # Apply logits processors (native + any custom).
-        for processor in self.logits_processors:
+
+        if guard_fused:
+            guard_pos = self.logits_processors.index(self.script_guard_state)
+            processors = self.logits_processors[guard_pos + 1 :]
+        else:
+            processors = self.logits_processors
+        for processor in processors:
             logits = processor.apply(logits, ctx)
 
         # Forcing runs last so no stage can overwrite the forced end marker

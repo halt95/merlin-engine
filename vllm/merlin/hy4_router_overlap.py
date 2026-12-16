@@ -25,11 +25,13 @@ def _log_once(reason):
     )
 
 
-def _is_supported_gemm(gemm_impl, default_gemm):
-    return (
-        gemm_impl is default_gemm
-        or getattr(gemm_impl, "_hy4_bf16_gemm_wrapped", None) is default_gemm
-    )
+def _is_supported_gemm(gemm_impl, default_gemm, weight=None):
+    from vllm.merlin.stock_gemm import is_stock_unquantized_gemm
+
+    # The BF16 GEMM wrapper keeps the stock callable it replaced. On 0.35 that
+    # is cuda_unquantized_gemm, not default_unquantized_gemm (stock_gemm.py).
+    inner = getattr(gemm_impl, "_hy4_bf16_gemm_wrapped", gemm_impl)
+    return inner is default_gemm or is_stock_unquantized_gemm(inner, weight)
 
 
 def capture_allows_overlap():
@@ -110,7 +112,9 @@ def stand_down_reason(owner):
     method = getattr(down, "quant_method", None)
     if type(method) is not UnquantizedLinearMethod:
         return f"quant_method is {type(method).__name__}, not UnquantizedLinearMethod"
-    if not _is_supported_gemm(method._gemm_impl, default_unquantized_gemm):
+    if not _is_supported_gemm(
+        method._gemm_impl, default_unquantized_gemm, getattr(down, "weight", None)
+    ):
         return "routed_expert_down_proj uses a non-stock _gemm_impl"
     if envs.VLLM_BATCH_INVARIANT:
         return "batch-invariant mode is on"

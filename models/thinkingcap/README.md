@@ -1,6 +1,6 @@
 # ThinkingCap-Qwen3.8-27B on 2× or 4× RTX 3090
 
-BottleCap AI's ThinkingCap fine-tune of Qwen3.8-27B (our W4A16 build: AWQ int4 body, int4 `lm_head` and MTP drafter, calibrated FP8 KV; 11 files, about 17 GB) at the full 262K context with vision, tool calls and MTP, on the Merlin engine (vLLM 0.33.0), recipe 3.0.0. It is an independent quantised derivative, **not** published, reviewed or endorsed by BottleCap AI or Qwen. A profile of the [Qwen3.8-27B recipe](../qwen38-27b/README.md): the wrappers forward to its TP2/TP4 launchers.
+BottleCap AI's ThinkingCap fine-tune of Qwen3.8-27B (our W4A16 build: AWQ int4 body, int4 `lm_head` and MTP drafter, calibrated FP8 KV; 11 files, about 17 GB) at the full 262K context with vision, tool calls and MTP, on the Merlin engine (vLLM 0.35.0), recipe 3.0.0. It is an independent quantised derivative, **not** published, reviewed or endorsed by BottleCap AI or Qwen. A profile of the [Qwen3.8-27B recipe](../qwen38-27b/README.md): the wrappers forward to its TP2/TP4 launchers.
 
 - **Hardware:** 2× or 4× RTX 3090 24 GB with P2P.
 - **Checkpoint:** [halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin).

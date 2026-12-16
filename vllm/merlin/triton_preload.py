@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import time
 from typing import Any
 
 from vllm.logger import init_logger
@@ -233,6 +234,11 @@ def warm_num_accepted_kernels(runner: Any) -> bool:
     # The GDN in_proj_ba split-K kernel has the same boot gap (see below); the
     # worker calls this function once, after every warm-up and capture.
     warm_gdn_ba_splitk_kernels(runner)
+    # The prefill-checkpoint store kernel compiled mid-run on the Qwen4 quad soak.
+    warm_checkpoint_export_kernels(runner)
+    # The conv, RecoverSSM verify and QSA prefill kernels the same soak compiled.
+    warm_serving_conv_kernels(runner)
+    warm_qsa_prefill_logits_kernel(runner)
     # Flash-Next PP0 compiled _post_update_kernel after READY in serving.
     warm_post_update_kernel(runner)
     warm_inkling2_combine_kernel()
@@ -465,6 +471,348 @@ def warm_gdn_ba_splitk_kernels(runner: Any) -> int:
     return len(seen)
 
 
+def _bound_cache(layer: Any, count: int) -> Any:
+    """The layer's first ``count`` bound cache tensors, or None while any of
+    them is still the empty placeholder."""
+    cache = getattr(layer, "kv_cache", None)
+    if not isinstance(cache, (tuple, list)) or len(cache) < count:
+        return None
+    head = cache[:count]
+    if any(not hasattr(c, "numel") or c.numel() == 0 for c in head):
+        return None
+    return head
+
+
+def warm_checkpoint_export_kernels(runner: Any) -> int:
+    """Compile and load the prefill-checkpoint store kernel at boot.
+
+    ``store_cache_checkpoints_kernel`` (``MambaPrefillCheckpointExporter``)
+    first runs when a prefill batch carries an internal prefix-cache
+    checkpoint, which needs prefix caching with a host tier or a long shared
+    prefix; the boot warm-up prefills short prompts, so it never reached it.
+    The Qwen4 quad --swarm soak (MTP, TP2xPP2) logged it compiling on all
+    four ranks mid-run (two specializations: the GDN layers' conv window plus
+    recurrent state, and the PLE short-conv layers' conv window with an int64
+    token map) next to a ~1.5 s whole-engine pause.
+
+    Every layer that exports checkpoints (GDN and Mamba2 through
+    ``warm_checkpoint``, Qwen4 PLE through ``warm_ple_checkpoint``) runs its
+    production exporter once per argument variant on a scratch copy of its own
+    cache layout, once per distinct layer signature; ``preload_boot_kernels``
+    then loads the binaries. The stores go to scratch only, so serving state
+    and numerics are unchanged. Not behind a knob: it is the same fail-soft
+    boot warm-up as the other kernels here (a failed layer is logged and its
+    kernel compiles at first use, as before).
+
+    Returns the number of distinct layer signatures warmed."""
+    vllm_config = getattr(runner, "vllm_config", None)
+    if vllm_config is None:
+        return 0
+    import torch
+
+    from vllm.merlin.serving_jit import iter_layers
+    from vllm.merlin.serving_jit_profiles import (
+        _is_ple_conv_layer,
+        warm_checkpoint,
+        warm_ple_checkpoint,
+    )
+    from vllm.model_executor.layers.mamba.abstract import (
+        get_mamba_prefill_checkpoint_alignment,
+    )
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+
+    try:
+        if get_mamba_prefill_checkpoint_alignment(vllm_config) is None:
+            return 0  # no prefix cache, or a Mamba layer that cannot export
+    except Exception:
+        logger.warning(
+            "Checkpoint-export warm-up skipped: could not read the checkpoint "
+            "alignment", exc_info=True,
+        )
+        return 0
+    dtype = vllm_config.model_config.dtype
+    seen: set[tuple] = set()
+    warmed = {"mamba": 0, "ple": 0}
+    device = None
+    start = time.perf_counter()
+    with torch.inference_mode():
+        for layer in iter_layers(runner):
+            if isinstance(layer, MambaMixer2) or (
+                isinstance(layer, QwenGatedDeltaNetAttention)
+                and layer._exports_checkpoints
+            ):
+                caches, kind, warm = _bound_cache(layer, 2), "mamba", warm_checkpoint
+            elif _is_ple_conv_layer(layer) and hasattr(layer, "_checkpoint_exporter"):
+                caches, kind, warm = _bound_cache(layer, 1), "ple", warm_ple_checkpoint
+            else:
+                continue
+            if caches is None:
+                continue
+            signature = (
+                kind, type(layer), getattr(layer, "gdn_prefill_backend", None),
+                getattr(layer, "conv_kernel_size", None),
+                getattr(layer, "short_conv_dilation", None),
+                tuple((tuple(c.shape[1:]), c.stride(), c.dtype) for c in caches),
+                getattr(layer, "_checkpoint_buffer_spec", (None, None))[1:],
+            )
+            if signature in seen:
+                continue
+            seen.add(signature)
+            device = caches[0].device
+            try:
+                warm(layer, dtype)
+            except Exception:
+                logger.warning(
+                    "Checkpoint-export warm-up failed for %s; its store kernel "
+                    "compiles at first use", type(layer).__name__, exc_info=True,
+                )
+                continue
+            warmed[kind] += 1
+    if device is not None:
+        torch.cuda.synchronize(device)
+    if seen:
+        logger.info(
+            "Warmed prefill-checkpoint store kernels at boot: %d GDN/Mamba2 "
+            "and %d PLE layer signature(s) in %.1fs.",
+            warmed["mamba"], warmed["ple"], time.perf_counter() - start,
+        )
+    return len(seen)
+
+
+def warm_serving_conv_kernels(runner: Any) -> int:
+    """Compile and load the spec-decode conv and verify kernels at boot.
+
+    The Qwen4 quad --swarm soak (MTP, TP2xPP2) logged these compiling while
+    serving, right after the first real request: the GDN layers'
+    ``_causal_conv1d_update_kernel`` (spec/varlen path) and
+    ``_gdn_recoverssm_verify_kernel``, and the PLE short-conv layers'
+    ``_ple_conv_kernel`` and ``_ple_conv_writeback_kernel`` (the PLE warm-up
+    existed, but only behind MERLIN_PREFILL_JIT_WARMUP and
+    MERLIN_QWEN4_PLE_CONV_NOSPEC; it is called here directly, with neither
+    switch set, and gained the unaligned token-map variant serving reaches).
+
+    Every layer runs its production launch once per distinct layer signature on
+    a scratch copy of its own cache layout (null-block state indices for the
+    GDN kernels, three-row scratch for PLE), so no serving state is read or
+    written. A failed layer is logged and its kernels compile at first use, as
+    before. Returns the number of distinct layer signatures warmed."""
+    vllm_config = getattr(runner, "vllm_config", None)
+    if vllm_config is None:
+        return 0
+    import torch
+
+    from vllm.merlin.serving_jit import iter_layers
+    from vllm.merlin.serving_jit_profiles import (
+        _is_ple_conv_layer,
+        warm_gdn_recoverssm_verify,
+        warm_gdn_spec_conv,
+        warm_ple_short_conv,
+    )
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return 0
+    dtype = model_config.dtype
+    seen: set[tuple] = set()
+    ple_shapes: set[tuple] = set()
+    warmed = {"conv": 0, "verify": 0, "ple": 0}
+    device = None
+    start = time.perf_counter()
+    with torch.inference_mode():
+        for layer in iter_layers(runner):
+            jobs = []
+            if isinstance(layer, QwenGatedDeltaNetAttention):
+                if int(getattr(layer, "num_spec", 0) or 0) <= 0:
+                    continue
+                caches = _bound_cache(layer, 1)
+                if caches is not None:
+                    jobs.append(("conv", caches, lambda: warm_gdn_spec_conv(layer, dtype)))
+                caches = _bound_cache(layer, 3)
+                if caches is not None and getattr(layer, "use_gdn_recoverssm", False):
+                    jobs.append(
+                        ("verify", caches, lambda: warm_gdn_recoverssm_verify(layer, dtype))
+                    )
+            elif _is_ple_conv_layer(layer):
+                caches = _bound_cache(layer, 1)
+                if caches is not None:
+                    jobs.append((
+                        "ple", caches,
+                        lambda: warm_ple_short_conv(layer, dtype, ple_shapes),
+                    ))
+            for kind, caches, warm in jobs:
+                signature = (
+                    kind, type(layer), getattr(layer, "num_spec", None),
+                    getattr(layer, "short_conv_dilation", None),
+                    tuple((tuple(c.shape[1:]), c.stride(), c.dtype) for c in caches),
+                )
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                device = caches[0].device
+                try:
+                    warm()
+                except Exception:
+                    logger.warning(
+                        "Serving conv warm-up (%s) failed for %s; its kernel "
+                        "compiles at first use", kind, type(layer).__name__,
+                        exc_info=True,
+                    )
+                    continue
+                warmed[kind] += 1
+    if device is not None:
+        torch.cuda.synchronize(device)
+    if seen:
+        logger.info(
+            "Warmed spec-decode conv kernels at boot: %d GDN conv-update, %d "
+            "GDN RecoverSSM verify and %d PLE short-conv layer signature(s) in "
+            "%.1fs.",
+            warmed["conv"], warmed["verify"], warmed["ple"],
+            time.perf_counter() - start,
+        )
+    return len(seen)
+
+
+def warm_qsa_prefill_logits_kernel(runner: Any) -> int:
+    """Compile and load ``_qsa_mqa_paged_prefill_kernel`` at boot.
+
+    ``_prefill_logits`` (QSA indexer prefill) first runs on the first real
+    prefill; the Qwen4 quad soak logged its compile there. The boot warm-up
+    covers the decode scorer only. This runs the production ladder walk (the
+    first rung that fits the GPU, remembered in ``_prefill_config_index`` just
+    as a real call remembers it) once on scratch tensors with no visible block,
+    so the kernel returns before reading any cache or storing any logit.
+
+    Triton keys the launch on what serving passes: the key cache's dtype,
+    strides and whether its block count is 1 / a multiple of 16 / neither, the
+    block table's width, an int32 ``query_start_loc`` and ``visible_blocks``
+    that are slices of larger tensors (16-byte aligned only at some offsets: the
+    unaligned one is warmed) and the guard counter, an unaligned int64 slice.
+    The scratch uses its own counter, never the engine's, so no gate sees a
+    launch outside an engine call. Returns the number of indexers warmed."""
+    import sys
+
+    qsa_module = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa_indexer")
+    ops = sys.modules.get("vllm.models.qwen4_exp.nvidia.ops.qsa_indexer")
+    if qsa_module is None or ops is None:
+        return 0
+    import torch
+
+    from vllm.merlin.serving_jit import iter_layers
+
+    seen: set[tuple] = set()
+    device = None
+    start = time.perf_counter()
+    with torch.inference_mode():
+        for layer in iter_layers(runner):
+            if not isinstance(layer, qsa_module.QSAIndexer):
+                continue
+            try:
+                k_cache = layer.compressed_key_cache.kv_cache
+                if not hasattr(k_cache, "numel") or k_cache.numel() == 0:
+                    continue
+                table = _block_table_for(runner, layer.compressed_key_cache.prefix)
+                signature = (
+                    layer.index_n_heads, layer.index_head_dim, k_cache.dtype,
+                    tuple(k_cache.shape[1:]), k_cache.stride(),
+                    1 if k_cache.shape[0] == 1 else k_cache.shape[0] % 16 == 0,
+                    table.shape[1], table.stride(0),
+                )
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                device = k_cache.device
+                _warm_qsa_prefill(ops, layer, k_cache, table)
+            except Exception:
+                logger.warning(
+                    "QSA prefill kernel warm-up failed; it compiles at its "
+                    "first launch", exc_info=True,
+                )
+    if device is not None:
+        torch.cuda.synchronize(device)
+    if seen:
+        logger.info(
+            "Warmed the QSA prefill logits kernel at boot: %d indexer "
+            "signature(s) in %.1fs.", len(seen), time.perf_counter() - start,
+        )
+    return len(seen)
+
+
+def _block_table_for(runner: Any, prefix: str) -> Any:
+    group_id = next(
+        i for i, group in enumerate(runner.kv_cache_config.kv_cache_groups)
+        if prefix in group.layer_names
+    )
+    return runner.block_tables.input_block_tables[group_id]
+
+
+def _warm_qsa_prefill(ops: Any, layer: Any, k_cache: Any, table: Any) -> None:
+    import torch
+
+    device = k_cache.device
+    blocks = int(k_cache.shape[0])
+    # Only the block count's class (== 1, % 16 == 0, other) is in the key.
+    scratch_blocks = 1 if blocks == 1 else 16 if blocks % 16 == 0 else 3
+    keys = torch.empty_strided(
+        (scratch_blocks, *k_cache.shape[1:]), k_cache.stride(),
+        dtype=k_cache.dtype, device=device,
+    ).zero_()
+    q = torch.zeros((1, layer.index_n_heads, layer.index_head_dim),
+                    dtype=k_cache.dtype, device=device)
+    width = int(table.shape[1])
+    row = max(int(table.stride(0)), width)
+    page_table = torch.zeros((1, row), dtype=torch.int32, device=device)[:, :width]
+    logits = torch.zeros((1, 64), dtype=torch.float32, device=device)
+    guard = torch.zeros(4, dtype=torch.int64, device=device)[1:]  # unaligned
+    # (query_start_loc, visible_blocks) are slices of larger tensors: the soak
+    # logged both unaligned (offset 1); the aligned pair is what any chunk start
+    # that is a multiple of 4 passes.
+    qsl_pair = torch.zeros(3, dtype=torch.int32, device=device)
+    vis_pair = torch.zeros(2, dtype=torch.int32, device=device)
+    variants = ((qsl_pair[1:], vis_pair[1:]), (qsl_pair[:2], vis_pair[:1]))
+    key = ops._prefill_config_key(q, keys)
+    candidates = ops._prefill_configs(keys.dtype, q.shape[1])
+    index = ops._prefill_config_index.get(key, 0)
+
+    def launch(rung, qsl, visible):
+        tile_r, stages, num_warps, block_n = candidates[rung]
+        ops._qsa_mqa_paged_prefill_kernel[(1, 1, 1)](
+            q, keys, page_table, qsl, visible, logits,
+            *q.stride()[:-1], *keys.stride()[:2],
+            *page_table.stride()[:-1], *logits.stride()[:-1],
+            1, 0, page_table.shape[1], keys.shape[0], guard,
+            PAGE_SIZE=keys.shape[1],
+            NUM_HEADS=q.shape[1],
+            HEAD_DIM=q.shape[2],
+            TILE_R=tile_r,
+            BLOCK_N=block_n,
+            K_TILES=ops._PREFILL_K_TILES,
+            STAGES=stages,
+            num_warps=num_warps,
+        )
+
+    first = index
+    while True:
+        try:
+            launch(index, *variants[0])
+            break
+        except ops._TritonOutOfResources:
+            # Raised by the launcher before any launch, so nothing ran; the
+            # real call walks to the next rung the same way.
+            if index + 1 == len(candidates):
+                raise
+            index += 1
+    if index != first:
+        ops._prefill_config_index[key] = index
+    for qsl, visible in variants[1:]:
+        launch(index, qsl, visible)
+
+
 # Scratch-only launches before serving.
 def _hy4_indexer_warmup_cases(device, heads, budget, ratio, stride, sharded):
     """Serving signatures, including every chunk-start alignment modulo 16.
@@ -605,6 +953,15 @@ def warm_post_update_kernel(runner: Any) -> int:
     return count
 
 
+# (GitHub PR #40 by brandon-nuttall)
+def _hy4_occ_kernels() -> bool:
+    """MERLIN_HY4_OCC_KERNELS as hy4_kernels read it at import (False if not loaded)."""
+    import sys
+
+    module = sys.modules.get("vllm.merlin.hy4_kernels")
+    return bool(getattr(module, "_OCC_KERNELS", False))
+
+
 def warm_hy4_indexer_kernels(runner: Any) -> int:
     """Reach _expand, _paged_mqa_skip and the group-selection kernels on every
     participating PP/TP rank."""
@@ -670,6 +1027,8 @@ def warm_hy4_indexer_kernels(runner: Any) -> int:
                     if "_paged_mqa_skip" not in failed:
                         try:
                             paged_mqa_logits(*score, early_exit=True)
+                            if _hy4_occ_kernels():
+                                paged_mqa_logits(*score, early_exit=True, skip_oob=True)
                         except Exception as exc:
                             failed["_paged_mqa_skip"] = exc
                 # Group selection exactly as the indexer calls it (fused or not,
@@ -876,7 +1235,13 @@ def warm_hy4_prefill_kernels(runner: Any) -> int:
 
     # Only act when the Hy4 backend is actually loaded in this worker process.
     module = sys.modules.get("vllm.merlin.hy4_backend")
-    if module is None or not getattr(module, "_SPARSE_PREFILL", False):
+    # The decode split warm-up below also runs
+    # on a sparse-decode-only lane, but only with MERLIN_HY4_OCC_KERNELS=1.
+    occ = _hy4_occ_kernels()
+    if module is None or not (
+        getattr(module, "_SPARSE_PREFILL", False)
+        or (occ and getattr(module, "_SPARSE_DECODE", False))
+    ):
         return 0
     get_model = getattr(runner, "get_model", None)
     model = get_model() if callable(get_model) else getattr(runner, "model", None)
@@ -965,7 +1330,7 @@ def warm_hy4_prefill_kernels(runner: Any) -> int:
                 idx = torch.zeros((t_warm, k_width), dtype=idx_dtype, device=device)
 
             tag = "swa" if is_swa else "sparse"
-            if f"stock_{tag}" not in failed:
+            if module._SPARSE_PREFILL and f"stock_{tag}" not in failed:
                 try:
                     hk.sparse_mla(
                         q, kv, idx, scale, sinks=sinks_arg, lengths=lengths_arg,
@@ -981,6 +1346,46 @@ def warm_hy4_prefill_kernels(runner: Any) -> int:
                     )
                 except Exception as exc:
                     failed[f"prefill_{tag}"] = exc
+            # (GitHub PR #40) - every split count
+            # the OCC schedules can pick, so post-ready JIT stays 0.
+            if occ and getattr(module, "_SPARSE_DECODE", False) and f"decode_{tag}" not in failed:
+                # SPLITS stays a constexpr in this port (the stock kernels keep
+                # their exact binaries), so each split count is its own variant:
+                # warm every count both below (t <= 8) and above (t = 64) the
+                # high-occupancy row floor, so hi_occ and stock tiles are covered.
+                try:
+                    t8 = min(8, t_warm)
+                    t64 = min(64, t_warm)
+                    hb = getattr(module, "_SPARSE_DECODE_HEAD_BLOCK", None)
+                    lens = lengths_arg
+                    if is_swa:
+                        for sp in hk.SWA_ALLOWED_SPLITS[1:]:
+                            for tw in dict.fromkeys((t8, t64)):
+                                hk.sparse_mla(
+                                    q[:tw], kv, idx[:tw], scale, sinks=sinks_arg,
+                                    lengths=None, num_splits=sp, use_reserved_output=use_res,
+                                )
+                        # The backend sends SWA rows to sparse_mla_decode only
+                        # up to its row cap (4: below the hi_occ floor), with
+                        # the runtime split choice: warm exactly those calls.
+                        cap = int(getattr(impl, "sparse_decode_max_rows", 4))
+                        for tw in range(1, min(cap, t_warm) + 1):
+                            hk.sparse_mla_decode(
+                                q[:tw], kv, idx[:tw], scale, sinks=sinks_arg,
+                                lengths=None, head_block=hb,
+                                use_reserved_output=use_res, one_wave=True,
+                            )
+                    else:
+                        for sp in hk.OCC_DECODE_SPLITS[1:]:
+                            for tw in dict.fromkeys((min(4, t_warm), t8)):
+                                hk.sparse_mla_decode(
+                                    q[:tw], kv, idx[:tw], scale, sinks=sinks_arg,
+                                    lengths=(lens[:tw] if lens is not None else None),
+                                    num_splits=sp, head_block=hb,
+                                    use_reserved_output=use_res,
+                                )
+                except Exception as exc:
+                    failed[f"decode_{tag}"] = exc
 
     for device in devices_seen:
         try:

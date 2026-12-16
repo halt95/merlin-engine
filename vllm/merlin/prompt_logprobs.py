@@ -36,7 +36,6 @@ class PromptLogprobsBudget:
     max_num_batched_tokens: int
     tensor_parallel_size: int = 1
     tensor_budget_bytes: int = 384 * 1024**2
-    use_v2_model_runner: bool = False
     logits_mode: bool = False
     rows: int = field(init=False)
     workspace: int = field(init=False)
@@ -48,20 +47,7 @@ class PromptLogprobsBudget:
         alignment = 64 * self.tensor_parallel_size
         padded_vocab = (self.vocab_size + alignment - 1) // alignment * alignment
         # Projection can hold three TP local/gather/layout buffers.
-        workspace = 3 * rows * padded_vocab * self.logits_element_size
-        if not self.use_v2_model_runner:
-            score_rows = min(rows, LEGACY_SCORE_CHUNK_SIZE)
-            # BF16 log_softmax(dtype=float32) creates an FP32 input copy
-            # and output while the full projection remains live. Charge the
-            # same conservative conversion peak for other non-FP32 heads.
-            score_bytes = 4
-            if not self.logits_mode and self.logits_element_size != 4:
-                score_bytes += 4
-            scoring_workspace = padded_vocab * (
-                rows * self.logits_element_size + score_rows * score_bytes
-            )
-            workspace = max(workspace, scoring_workspace)
-        return workspace
+        return 3 * rows * padded_vocab * self.logits_element_size
 
     def _bound(self, rows: int, num_logprobs: int | None, fixed_width: int) -> int:
         temporary = rows * fixed_width * (8 + self.logits_element_size + 4)
@@ -143,7 +129,6 @@ def prompt_logprobs_budget_from_config(
         logits_element_size=(model.head_dtype or model.dtype).itemsize,
         max_num_batched_tokens=config.scheduler_config.max_num_batched_tokens,
         tensor_parallel_size=config.parallel_config.tensor_parallel_size,
-        use_v2_model_runner=config.use_v2_model_runner,
         logits_mode=model.logprobs_mode in ("raw_logits", "processed_logits"),
         tensor_budget_bytes=(
             envs.VLLM_MERLIN_PROMPT_LOGPROBS_TENSOR_BUDGET_MIB * 1024**2

@@ -5,14 +5,16 @@ models/qwen4-35b-a3b/) serves the checkpoint halt95/Qwen4-35B-A3B-W4A16-Merlin. 
 engine and the rest of the repository are covered by NOTICE and LICENSE at the root.
 
 That checkpoint is a quantised derivative of Qwen4-35B-A3B by the Qwen team (Qwen/Qwen4-35B-A3B on Hugging Face, pinned
-revision c06f0c19d9411aba77f8d5948f69ae825c7161cb), quantised with the recipe of Intel's AutoRound (routed experts INT4,
-group size 128, symmetric; the model README lists the rest). The base model's licence is the Apache License, Version 2.0
+revision c06f0c19d9411aba77f8d5948f69ae825c7161cb), quantised with Merlin's own (original) rotated-GPTQ W4A16 recipe, built on the published GPTQ, YAQA, QuaRot and SpinQuant methods (routed experts INT4,
+group size 128, symmetric, solved by sequential GPTQ after an expert-internal Hadamard rotation; the model README lists the rest; the revisions
+before 3.0.3.0, the 3.0.2.x pack, used the recipe of Intel's AutoRound; no 3.0.3.0 pack does). The base model's licence is the Apache License, Version 2.0
 (license: apache-2.0 in the model card at that revision). LICENSE-Apache-2.0-Qwen.txt next to this file is that
 repository's LICENSE file, as read anonymously from the Hub on 2026-12-04 (blob f938136e3adacfd92be087f6e113b5d6d97f678f,
 11,544 bytes with CRLF line ends, stored here with LF; the file is the same at the pinned revision and at the repository head 849378c8db). Its copyright line reads
 "Copyright 2026 Alibaba Cloud". The Apache-2.0 terms apply to the quantised checkpoint as a derivative work.
 
-The default DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2) has no stated licence; it is downloaded from RadixArk by
-setup and merlin pull, not redistributed; --spec mtp opts out.
+The default DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2) is licensed Apache-2.0 (LICENSE added to its Hugging Face
+repository on 2026-12-07, commit e2d573467f835d61d460885e34eb2b0fdd52f187; the download pin cb9d9b2187 predates that commit and has byte-identical serving files); it is
+downloaded from RadixArk by setup and merlin pull, not redistributed; --spec mtp opts out.
 
 "Qwen" and "Alibaba Cloud" are their owners' names, used here only to describe the origin of the weights.

@@ -35,6 +35,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -77,10 +78,12 @@ BUSY_MIB = 1024  # the KV pool is pinned in bytes and leaves ~1 GB per card
 KV_MIN_BYTES = 1 << 30  # the 27B / Super VL launcher refuses KV_BYTES under 1 GiB (launch.py); preflight refuses the same pin
 
 
-def min_restore_unit_gib_per_rank(ranks: int, model: str | None = None, profile: dict | None = None) -> int:
+def min_restore_unit_gib_per_rank(
+    ranks: int, model: str | None = None, profile: dict | None = None, spec: str | None = None
+) -> int:
     """Whole GiB per rank needed for one 262K restore unit: from the profile's host row size when it is recorded
-    (registry.restore_unit_min_gib_per_rank), else 4 GiB per server."""
-    return R.restore_unit_min_gib_per_rank(model, profile, ranks)
+    (registry.restore_unit_min_gib_per_rank; the DFlash2 row size with ``spec="dflash2"``), else 4 GiB per server."""
+    return R.restore_unit_min_gib_per_rank(model, profile, ranks, spec=spec)
 
 
 DRIVER_MIN_MAJOR = 580  # CUDA 13.0 driver: the 580 series or later
@@ -123,6 +126,11 @@ class Host:
     # free disk bytes setup's plan sees on every path it installs or downloads to; None
     # = read the real filesystem. Only --simulate sets it (:disk=GIB)
     disk_free_bytes: int | None = None
+    # NUMA nodes holding memory (/sys/devices/system/node); None = not read (an inventory file without it, --simulate
+    # without :numa=). numa_mode is the launcher's decision on this host, read by the probe only: "interleave" (the
+    # engine starts under numactl --interleave=all), "single", "off", "caller", "no-numactl", "refused" or "invalid: <why>"
+    numa_nodes: int | None = None
+    numa_mode: str | None = None
 
 
 @dataclass
@@ -139,6 +147,7 @@ class Inventory:
     hy4_engram: str = "fp8"  # hy4flash only: the Engram pack the server runs (fp8 or bf16): sizes the host-RAM and memlock gates
     hy4_store: str = "ram"  # hy4flash only: where the Engram tables live (ram = pinned, disk = --ple-store disk)
     hy4_dfly_k: int | None = None  # hy4flash only: the DFly2 draft length the launch uses (DFLY / SPEC_K); 0 = off, None = the default
+    spec: str | None = None  # the drafter the launch uses (SPEC, e.g. "dflash2"): sizes the 262K restore unit (GitHub #49)
 
     def link(self, a: int, b: int) -> str | None:
         """The PCIe / NVLink relation between two cards as ``nvidia-smi topo -m`` prints it; None when not read."""
@@ -526,6 +535,52 @@ def interconnect_text(inv: Inventory) -> list[str]:
     return out
 
 
+def probe_numa(host: Host, env: dict[str, str], read: Callable[[str], str | None],
+               listdir: Callable[[str], list[str] | None]) -> None:
+    """The NUMA nodes holding memory and what the launcher will do about them (launch.numa_decision, the one rule the
+    launcher itself applies). Leaves both fields unset when the launcher module is not in this tree."""
+    try:
+        import launch as L
+    except ImportError:
+        return
+    nodes = L.numa_nodes(read=read, listdir=listdir)
+    host.numa_nodes = len(nodes)
+    try:
+        host.numa_mode = L.numa_decision(
+            env, which=lambda name, path=None: shutil.which(name, path=env.get("PATH") or path), nodes=nodes).mode
+    except L.LaunchError as e:
+        host.numa_mode = f"invalid: {e}"
+
+
+def numa_text(inv: Inventory) -> list[str]:
+    """The NUMA line of the report: node count, each card's node when known, and what the launcher does about it."""
+    host = inv.host
+    if host.numa_nodes is None:
+        return []
+    n = host.numa_nodes
+    if n == 0:
+        return ["  NUMA: no NUMA information from the kernel (/sys/devices/system/node)"]
+    line = f"  NUMA: {n} node{'' if n == 1 else 's'} with memory"
+    cards = [f"GPU{g.index} node {g.numa_node}" for g in inv.gpus if g.numa_node is not None and g.numa_node >= 0]
+    if cards:
+        line += "; " + ", ".join(cards)
+    elif inv.gpus:
+        line += "; GPU-to-node affinity unknown"
+    mode = host.numa_mode
+    if mode is not None:
+        line += "; " + {
+            "interleave": "engine memory will be interleaved (numactl --interleave=all)",
+            "single": "one node, nothing to interleave",
+            "off": "interleave off (MERLIN_NUMA_INTERLEAVE=0)",
+            "caller": "the caller's numactl / taskset is kept, no interleave",
+            "refused": "numactl --interleave=all does not run here (a container needs --cap-add SYS_NICE), so engine "
+                       "memory is not interleaved",
+            "no-numactl": "numactl is not installed, so engine memory is not interleaved; apt install numactl "
+                          "(+2-7 % decode on a cross-NUMA host, GitHub discussion #56)",
+        }.get(mode, mode)
+    return [line]
+
+
 def sysfs_bus_id(bus_id: str) -> str:
     """``00000000:41:00.0`` as nvidia-smi prints it -> ``0000:41:00.0`` as /sys/bus/pci/devices names it."""
     parts = bus_id.strip().lower().split(":")
@@ -678,25 +733,58 @@ def ram_tier_text(cards: int, tier_gib: int) -> str:
     return f" (including a KV host tier of {tier_gib} GiB x {cards} ranks = {tier_gib * cards} GiB)"
 
 
+def _qwen4_dflash2_tier_qualified(name: Any) -> bool:
+    """True when ``name`` is a Flash-Next family checkpoint (a Qwen 4 pack, or the Flash-Next checkpoint itself, GitHub #51) with a row
+    a qualification run covered for DFlash2 with the KV RAM cache."""
+    import launch as L
+
+    if not isinstance(name, str):
+        return False
+    return any(L.swarm_dflash2_ok(p) for p in R.load_registry("flash-next")["profiles"]
+               if (p.get("checkpoint") or "flash-next") == name)
+
+
+def _fn_dflash2_tier_floor(name: Any) -> tuple[int, int] | None:
+    """(GiB per rank, GiB in all on the smallest layout) a covered Flash-Next row (not a Qwen 4 pack: serve.dflash2.swarm, GitHub #51)
+    was qualified with the cache at for DFlash2; None when ``name`` is not such a checkpoint or no row is covered."""
+    import launch as L
+
+    if not isinstance(name, str) or name in L.QWEN4_CHECKPOINTS:
+        return None
+    rows = [p for p in R.load_registry("flash-next")["profiles"]
+            if (p.get("checkpoint") or "flash-next") == name and L.swarm_dflash2_ok(p)]
+    if not rows:
+        return None
+    return (min(L.dflash2_tier_min_gib(p) for p in rows),
+            min(L.dflash2_tier_min_gib(p) * int(p["match"]["cards"]) for p in rows))
+
+
 def dflash2_tier_conflicts(model: str | None, env: dict[str, str], saved: dict | None) -> list[str]:
     """A KV RAM cache with DFlash2 on the Flash-Next family, which merlin serve refuses: from the
     environment (SPEC=dflash2 + MERLIN_KV_HOST_TIER_GIB) or from setup's saved answers (.merlin/setup.json)."""
     out = []
-    # A swarm launch is decided by the launcher (refused until a qualification run covers it)
-    if (model == "flash-next" and (env.get("SPEC") or "").strip() == "dflash2" and kv_host_tier_gib(env) > 0
-            and (env.get("SWARM") or "").strip() in ("", "0")):
-        out.append(f"SPEC=dflash2 with {KV_HOST_TIER_ENV}={kv_host_tier_gib(env)}: the KV RAM cache is qualified with MTP "
-                   "only; merlin serve refuses the pair. Unset SPEC (MTP) or set "
-                   f"{KV_HOST_TIER_ENV}=0")
     saved = saved if isinstance(saved, dict) else {}
     models = saved.get("models") if isinstance(saved.get("models"), dict) else {}
     name = saved.get("model")
     block = models.get(name) if isinstance(name, str) else None
+    # A Qwen 4 row a qualification run covered takes DFlash2 with the cache, with or without
+    # --swarm: the launcher decides the rest (the row and the size; this check has neither)
+    q4 = _qwen4_dflash2_tier_qualified(name)
+    # GitHub #51: the Flash-Next checkpoint's covered row takes it at the size it was qualified with or more, not below
+    fn_floor = _fn_dflash2_tier_floor(name)
+    below = fn_floor is not None and 0 < kv_host_tier_gib(env) < fn_floor[0]
+    if (model == "flash-next" and (not q4 or below) and (env.get("SPEC") or "").strip() == "dflash2" and kv_host_tier_gib(env) > 0
+            and (env.get("SWARM") or "").strip() in ("", "0")):
+        qualified = (f"qualified with DFlash2 at {fn_floor[0]} GiB per rank or more" if q4 and fn_floor else "qualified with MTP only")
+        out.append(f"SPEC=dflash2 with {KV_HOST_TIER_ENV}={kv_host_tier_gib(env)}: the KV RAM cache is {qualified}; "
+                   f"merlin serve refuses the pair. Unset SPEC (MTP) or set {KV_HOST_TIER_ENV}=0")
     gib = block.get("kv_ram_cache_gib") if isinstance(block, dict) else None
     if (isinstance(block, dict) and block.get("spec") == "dflash2" and isinstance(gib, int)
-            and not isinstance(gib, bool) and gib > 0 and not block.get("swarm")):
-        out.append(f"saved setup answers for {name} (.merlin/setup.json) pair --spec dflash2 with --kv-ram-cache {gib}g; "
-                   "merlin serve refuses the pair. Run ./setup.sh --kv-ram-cache 0 or ./setup.sh --spec mtp")
+            and not isinstance(gib, bool) and gib > 0 and not block.get("swarm")
+            and (not q4 or (fn_floor is not None and gib < fn_floor[1]))):
+        out.append(f"saved setup answers for {name} (.merlin/setup.json) pair --spec dflash2 with --kv-ram-cache {gib}g"
+                   + (f" (under the {fn_floor[1]}g it was qualified with)" if q4 and fn_floor else "")
+                   + "; merlin serve refuses the pair. Run ./setup.sh --kv-ram-cache 0 or ./setup.sh --spec mtp")
     return out
 
 
@@ -821,6 +909,7 @@ def probe(
             if re.fullmatch(r"\d+", node):
                 g.numa_node = int(node)
     host.ram_mib = host_ram_mib(read)
+    probe_numa(host, env, read, listdir)
     try:
         st = os.statvfs("/dev/shm")
         host.shm_mib = st.f_bavail * st.f_frsize // MIB  # free space an unprivileged writer has, not the mount size
@@ -994,6 +1083,7 @@ def simulate(spec: str) -> Inventory:
         system="linux",
         memlock_bytes=memlock,
         disk_free_bytes=disk_free,
+        numa_nodes=numa if "numa" in host_opts else None,
     )
     return Inventory(
         gpus=gpus, host=host, p2p=p2p_state if total > 1 else "unknown", source=f"simulate:{spec}",
@@ -1943,7 +2033,7 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
     tier = inv.kv_tier_gib
     if tier > 0:
         ranks = int(prof["match"]["cards"]) if prof is not None else max(n, 1)
-        minimum = min_restore_unit_gib_per_rank(ranks, rep.model, prof)
+        minimum = min_restore_unit_gib_per_rank(ranks, rep.model, prof, spec=inv.spec)
         if tier < minimum:
             rep.add(
                 "FAIL",
@@ -2121,6 +2211,7 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
         out.append(f"  P2P: driver view '{inv.p2p}', effective '{rep.effective_p2p}'"
                    + (f", mode '{rep.p2p_mode}'" if rep.p2p_mode == "ipc" else ""))
     out.extend(interconnect_text(inv))
+    out.extend(numa_text(inv))
     h = inv.host
     ram = f"{_gib(h.ram_mib):.0f} GiB" if h.ram_mib else "unknown"
     shm = f"{h.shm_mib} MiB" if h.shm_mib is not None else "unknown"
@@ -2290,7 +2381,8 @@ def render_matrix(reg: dict[str, Any]) -> str:
         pool = f"{est}{cap['pool_tokens']:,}"
         d2 = srv.get("qwen4_dflash2") or {}
         if srv.get("default_spec") == "dflash2" and d2.get("pool_tokens"):  # the row serves DFlash2 by default: name both pins
-            pool += f" (MTP; {d2['pool_tokens']:,} with the default DFlash2 pin, at boot)"
+            how = "at boot" if d2.get("status") == "tested" else "engine replay, untested"  # untested rows are replay figures
+            pool += f" (MTP; {d2['pool_tokens']:,} with the default DFlash2 pin, {how})"
         seqs = str(srv["max_num_seqs"])
         if srv.get("default_spec") == "dflash2" and d2.get("max_num_seqs") not in (None, srv["max_num_seqs"]):
             seqs = f"{d2['max_num_seqs']} (DFlash2 default; {srv['max_num_seqs']} with `--spec mtp`)"  # the DFlash2 seat default
@@ -2473,6 +2565,7 @@ def inventory_from_args(
     else:
         inv = probe(run, read)
     inv.kv_tier_gib = kv_host_tier_gib()
+    inv.spec = (os.environ.get("SPEC") or "").strip() or None
     inv.ple_table_gib = saved_ple_table_gib(args.model, _saved_setup(Path(__file__).resolve().parents[2]))
     if args.model == "hy4flash":
         inv.hy4_engram, inv.hy4_store = hy4_env()

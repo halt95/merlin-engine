@@ -230,8 +230,15 @@ def _prepare_cuda_free_process() -> None:
     2. ``CUTLASS_CUDA_DEVICE_ID``: CUTLASS python (``cutlass_cppgen``) runs
        ``initialize_cuda_context()`` -> ``cudart.cudaFree(0)`` at import unless
        it is set. Not observed on this import path; kept as a cheap defence.
-    3. The torch guard (``_install_cuda_guard``).
+    3. ``aux_stream()`` returns None here (vllm 0.35's GDN ``overlap_ba_proj``
+       asks for it at construction with no flag). Every caller treats None as
+       "run serially"; this process never runs those layers. GPU workers are
+       unaffected (the switch is only set here).
+    4. The torch guard (``_install_cuda_guard``).
     """
+    from vllm.utils import torch_utils
+
+    torch_utils._aux_stream_refused = True
     os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
     os.environ["VLLM_GDN_BA_AUX_STREAM"] = "0"
     os.environ["MERLIN_QWEN4_GDN_BA_OVERLAP"] = "0"
@@ -345,6 +352,8 @@ class PleOffloadInputBuffers:
     input_ids_buf: torch.Tensor  # int32 (max_num_tokens,)
     query_start_loc_buf: torch.Tensor  # int32 (max_num_reqs + 1,)
     ngram_context_buf: torch.Tensor | None  # int32 (max_num_reqs, ngram_context_len)
+    # MERLIN_QWEN4_PLE_GPU_READY: int32 word the GPU stamps after the D2H.
+    input_ready_buf: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -1213,6 +1222,7 @@ class PleOffloadRunner:
                     input_ids_buf=registration.input_ids_buf,
                     query_start_loc_buf=registration.query_start_loc_buf,
                     ngram_context_buf=registration.ngram_context_buf,
+                    input_ready_buf=getattr(registration, "input_ready_buf", None),
                 )
 
         if set(self._input_bufs) != set(range(dp_size)):
@@ -1371,6 +1381,11 @@ class PleOffloadRunner:
             for item in requests
         ]
         plain_requests = [item.request for item in received]
+        # Requests sent ahead of their D2H
+        # read nothing until the GPU has stamped their sequence.
+        gpu_ready = self._wait_inputs_ready(plain_requests)
+        if gpu_ready:
+            ready_at = time.perf_counter()
         self._validate_requests_before_publication(plain_requests)
         received_by_dp: dict[int, _ReceivedPleOffloadRequest] = {}
         for item in received:
@@ -1492,6 +1507,71 @@ class PleOffloadRunner:
                     target.host_output_buffer[slices].copy_(result[slices])
                     _publish_fence()
                     target.host_flag[0] = 1
+        if gpu_ready:
+            self._note_gpu_ready_compute(time.perf_counter() - ready_at)
+
+    def _note_gpu_ready_compute(self, seconds: float) -> None:
+        """MERLIN_QWEN4_PLE_GPU_READY: every 2000 requests, log the median
+        offload time from the GPU's stamp being seen to the last flag store
+        (the part of the PLE round trip this switch cannot remove)."""
+        samples = getattr(self, "_gpu_ready_compute_s", None)
+        if samples is None:
+            samples = self._gpu_ready_compute_s = []
+        samples.append(seconds)
+        if len(samples) >= 2000:
+            ordered = sorted(samples)
+            logger.info(
+                "PLE GPU-ready: offload compute+publish after the stamp over "
+                "%d requests: median %.0f us, p90 %.0f us",
+                len(ordered),
+                ordered[len(ordered) // 2] * 1e6,
+                ordered[(9 * len(ordered)) // 10] * 1e6,
+            )
+            samples.clear()
+
+    def _wait_inputs_ready(self, requests: list[PleOffloadRequest]) -> bool:
+        """MERLIN_QWEN4_PLE_GPU_READY: spin until each early request's inputs
+        are in host memory (the GPU stores ``ready_seq`` after the D2H).
+
+        Spins without sleeping (the GPU waits on this answer); after 20 ms the
+        GPU is not near the D2H (idle queue, long prefill), so it backs off to
+        100 us sleeps. Bounded like ``_wait_flag_released``. Returns whether
+        any request carried a sequence."""
+        waited_any = False
+        for request in requests:
+            target = int(getattr(request, "ready_seq", 0) or 0)
+            if not target:
+                continue
+            waited_any = True
+            input_bufs = self._input_bufs.get(request.dp_rank)
+            word_buf = None if input_bufs is None else input_bufs.input_ready_buf
+            if word_buf is None:
+                raise RuntimeError(
+                    f"PLE request for dp_rank={request.dp_rank} carries "
+                    f"ready_seq={target} but no input-ready word was registered"
+                )
+            word = word_buf.numpy()
+            if int(word[0]) == target:
+                continue
+            spins = 0
+            start = time.monotonic()
+            shutdown = getattr(self, "_shutdown_event", None)
+            while int(word[0]) != target:
+                spins += 1
+                if spins & 255:
+                    continue
+                if shutdown is not None and shutdown.is_set():
+                    raise _PleShutdownRequested
+                waited = time.monotonic() - start
+                if waited > _PLE_WAIT_TIMEOUT_S:
+                    raise RuntimeError(
+                        f"PLE offload: inputs for dp_rank={request.dp_rank} "
+                        f"ready_seq={target} not stamped within "
+                        f"{_PLE_WAIT_TIMEOUT_S:.0f} s (word={int(word[0])})"
+                    )
+                if waited > 0.02:
+                    time.sleep(0.0001)
+        return waited_any
 
     def _wait_flag_released(
         self, target: PleOffloadOutputTarget, layer_name: str, dp_rank: int

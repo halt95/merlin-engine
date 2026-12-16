@@ -13,6 +13,11 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .hc import hc_gate_mix, hc_silu
+from .hc_prefill import (
+    hc_prefill_launch,
+    hc_prefill_serves_fused_pre,
+    hc_prefill_stages_for,
+)
 
 # SiLU -> up projection -> gate mix in one kernel.
 # The unfused chain is hc_silu (bf16 out) -> F.linear (cuBLAS, fp32 accumulate,
@@ -231,6 +236,11 @@ def _hc_up_gate_mix(
     M = xn.shape[0]
     if 1 <= M <= HC_FUSED_MAX_M and M in _hc_fused_verified_counts(w_up, hc_count):
         return hc_silu_up_gate_mix(lowrank, w_up, xn, hc_count)
+    # MERLIN_QWEN4_HC_PREFILL_FUSED (ops/hc_prefill.py): sm8x prefill widths.
+    if hc_prefill_serves_fused_pre(w_up):
+        stages = hc_prefill_stages_for(M, w_up, hc_count)
+        if stages:
+            return hc_prefill_launch(hc_silu(lowrank, hc_count), xn, w_up, stages)
     return hc_silu_up_gate_mix_reference(lowrank, w_up, xn, hc_count)
 
 
@@ -259,9 +269,9 @@ def hc_up_gate_mix(
 def hc_fused_eligible(module: torch.nn.Module) -> bool:
     """Whether a GatedResidual takes the fused pre chain (decided at init)."""
     import vllm.envs as envs
-    from vllm.model_executor.layers.utils import default_unquantized_gemm
 
     from vllm.merlin.qwen4_decode_step import official_qwen4_process
+    from vllm.merlin.stock_gemm import is_stock_unquantized_gemm
 
     up = module.input_mix_weight_up
     return bool(
@@ -273,8 +283,11 @@ def hc_fused_eligible(module: torch.nn.Module) -> bool:
         and not envs.VLLM_BATCH_INVARIANT
         # The sm90 CuTe down+SiLU route keeps its own path.
         and not (module.use_combine and module._use_hc_down_silu)
-        # The probe compares against exactly this GEMM.
-        and getattr(up.quant_method, "_gemm_impl", None) is default_unquantized_gemm
+        # The probe compares against exactly this GEMM (F.linear; 0.35's CUDA
+        # stock is cuda_unquantized_gemm, not default_unquantized_gemm).
+        and is_stock_unquantized_gemm(
+            getattr(up.quant_method, "_gemm_impl", None), up.weight
+        )
         and hc_fused_shape_ok(
             module.hc_lowrank,
             module.hyper_hidden_size,

@@ -157,8 +157,6 @@ def active(vllm_config: VllmConfig) -> bool:
 def _problems(vllm_config: VllmConfig, k: int, wide: bool) -> list[str]:
     spec = vllm_config.speculative_config
     problems = []
-    if not vllm_config.use_v2_model_runner:
-        problems.append("Model Runner V2")
     if vllm_config.scheduler_config.async_scheduling is False:
         problems.append("async scheduling")
     if vllm_config.parallel_config.data_parallel_size != 1:
@@ -521,6 +519,18 @@ def verify_draft_logits(speculator: Any, input_batch: Any, dummy: bool = False) 
     return pick(input_batch, dummy=dummy)
 
 
+def verify_draft_plan(
+    speculator: Any, input_batch: Any, dummy: bool = False
+) -> tuple[Any, np.ndarray | None]:
+    """(draft logits, drop mask) a verify
+    passes to the rejection sampler. The mask is None unless the hybrid met a
+    mixed batch (see ``plan_verify``)."""
+    plan = getattr(speculator, "verify_draft_plan", None)
+    if plan is None:
+        return speculator.draft_logits, None
+    return plan(input_batch, dummy=dummy)
+
+
 def pick_draft_logits(
     draft_logits: Any,
     suffix_flags: np.ndarray,
@@ -530,27 +540,74 @@ def pick_draft_logits(
     num_reqs: int,
     dummy: bool = False,
 ) -> Any:
-    """None for a batch of suffix drafts (point masses), the DFlash2 logits for
+    """The ``draft_logits`` argument of a verify: see ``plan_verify``."""
+    return plan_verify(
+        draft_logits,
+        suffix_flags,
+        k,
+        idx_mapping_np,
+        num_draft_tokens_per_req,
+        num_reqs,
+        dummy,
+    )[0]
+
+
+def plan_verify(
+    draft_logits: Any,
+    suffix_flags: np.ndarray,
+    k: int,
+    idx_mapping_np: np.ndarray,
+    num_draft_tokens_per_req: np.ndarray | None,
+    num_reqs: int,
+    dummy: bool = False,
+) -> tuple[Any, np.ndarray | None]:
+    """(draft_logits argument, drop mask) of a verify batch.
+
+    None for a batch of suffix drafts (point masses), the DFlash2 logits for
     a batch of DFlash2 drafts. A row wider than K can only hold suffix drafts.
-    A batch that mixes the kinds is refused: the scheduler keeps a verify
-    batch to one kind, and no single logits argument is right for both."""
+
+    The scheduler keeps a verify batch to one kind, but the worker must not
+    stop the engine if it ever is not: no single logits argument is right for
+    both kinds (point-mass verification of sampled DFlash2 drafts would bias
+    the output). A mixed batch (or a DFlash2-flagged row wider than K) keeps
+    one kind, and the second return value is a per-batch-row bool mask of the
+    requests whose drafts the verify must drop: the rejection sampler reads
+    them as ``-1`` placeholders, i.e. rejected at once and resampled from the
+    target, which is exact. The kept kind is the larger one (ties: DFlash2),
+    except that wide rows only fit the point-mass path, so suffix is kept.
+    The dropped requests re-propose on this step's propose. The mask is None
+    when nothing is dropped."""
     if num_draft_tokens_per_req is None:
-        return draft_logits
+        return draft_logits, None
     counts = np.asarray(num_draft_tokens_per_req[:num_reqs])
     rows = counts > 0
     if not rows.any():
-        return draft_logits
+        return draft_logits, None
     wide = int(counts.max()) > k
     if dummy:
         # Dummy / profile verifies: no proposal behind the drafts; a width the
         # DFlash2 logits cannot index must not read them.
-        return None if wide else draft_logits
-    flags = suffix_flags[np.asarray(idx_mapping_np[:num_reqs])[rows]]
+        return (None if wide else draft_logits), None
+    row_suffix = np.asarray(suffix_flags)[np.asarray(idx_mapping_np[:num_reqs])]
+    flags = row_suffix[rows]
     if flags.all():
-        return None
+        return None, None
     if not flags.any() and not wide:
-        return draft_logits
-    raise RuntimeError(
-        "MERLIN_QWEN4_SUFFIX_DRAFT: a verify batch mixes suffix and DFlash2 "
-        "drafts; the scheduler admits one kind per step"
-    )
+        return draft_logits, None
+    # Mixed batch (or DFlash2-flagged drafts in a row wider than K).
+    keep_suffix = wide or int(flags.sum()) > int((~flags).sum())
+    if keep_suffix:
+        return None, rows & ~row_suffix
+    return draft_logits, rows & row_suffix
+
+
+def drop_draft_mask(
+    cu_num_logits_np: np.ndarray, drop_reqs: np.ndarray, num_logits: int
+) -> np.ndarray:
+    """Flat bool mask over the verify batch's draft-token array: True for every
+    draft of a request in ``drop_reqs``. Request r's drafts sit at flat indices
+    cu[r] + 1 .. cu[r + 1] - 1 (row j's draft is read at index j + 1)."""
+    mask = np.zeros(num_logits, dtype=bool)
+    for r in np.nonzero(drop_reqs)[0]:
+        mask[int(cu_num_logits_np[r]) + 1 : int(cu_num_logits_np[r + 1])] = True
+    return mask

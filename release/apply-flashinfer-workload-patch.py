@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Opt-in: install both small-q patches from the pinned 0.7.2.post1 wheel.
+"""Opt-in: install both small-q patches from the pinned 0.7.6.post1 wheel.
 
 The default release install applies 0001 only (release/apply-flashinfer-patch.sh).
 release/install-env.sh runs this series installer only with
@@ -28,7 +28,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-WHEEL_SHA = "bfdc18b9e1e4d8d0730fe4343dc0e284cd0c160086de80f99888bc4867922d49"
+WHEEL_SHA = "f5b75b707a27f4efd876ea3557d82411110d376acca1d0239355553b7d6c3608"
 TARGETS = (
     "data/csrc/batch_prefill.cu",
     "data/csrc/batch_prefill_paged_kernel_inst.jinja",
@@ -44,39 +44,39 @@ TARGETS = (
 # apply-flashinfer-patch.sh), and after 0001+0002 (v2, this opt-in series).
 STATE_SHA = {
     "pristine": (
-        "02264092de3836b9e75cb76533d820b3a8998417f83001216b368f394b250838",
-        "1e41a0ea9795847272674c1058a9d72f220facf296037cbf1f95ce6b77225a63",
-        "dad0d81c55b92f71a634cb8240dcb0d150aa6ffd391ef3ef5d87b6207eeca4fc",
-        "ad8be30492fb04131edc25b539ae77e911177af8647c7e2007cf172a4a69d029",
-        "b1fb27078084262158ed070e220ad317467306d1f0b32e0d9624bf85e6ef97ce",
-        "5d0e9d9d104699ddb45b35d3e12319c909aedfa6c3b06af9d250f4010e2996fa",
-        "e230c0d41ddf9383fadbeeecd4f5017064ae109f64338b6b2a849d8cdbc6fd14",
-        "b4a51047d4ddcc5fd9deda930fe165c622b00eb183a7a958a6f3f812b6bd402d",
+        "17721dcc167508162ab7abfd258709a3a399a3c1b8e58998625e7b20e17cd8f9",
+        "e75cd7f367e95c4a8a208b35766c31491c6c0e60e36c2037ad4acccbb005e7c1",
+        "fe6aab9226ae6ca4dc346e9d4b80bbd510ff10ad755edf5799841722ebd047a0",
+        "30b27d0b237ee155e25990b11893d5a5b026c86e7f02cf476d6ab5c621d22f72",
+        "8e276a004d1c0615e0956c77544ced8aa4f7f1be33dd93bea537f3f8c43ff328",
+        "d55b5005b722a94bc666d11b0baf7b7f89c72c89abd25e90125b3cae4d778937",
+        "965fbf3addd75e1adfc7fec72a42ee3d8c723c15354f64b962e3a9f13892e28a",
+        "c6e5c12f8b9ef3586b9c19a365a856d2845ba0faccf00c134d2b67c07a8d9b96",
     ),
     "v1": (
-        "6f3a7033af4426889585e6a5ab2fb959c4a965a98e106072c175631ed4d3a68e",
-        "500fcecb03e267e6c7bd85c1240ba34581e5e1f9b1c82dd671f1a669f740e041",
-        "dad0d81c55b92f71a634cb8240dcb0d150aa6ffd391ef3ef5d87b6207eeca4fc",
-        "4e371ab99e5170f6c76d9556f48cd8297e85254ce35c43edfa6cebdc0f401062",
-        "f45a12be6583888bb23a6fe4fed5d192c67757dbb58e9d209e8efd3a8f59ba5b",
-        "36127818bd5c0ef66947105248398810c30c4c1999c4eb3dd0c0cfd98e75c4f4",
-        "e230c0d41ddf9383fadbeeecd4f5017064ae109f64338b6b2a849d8cdbc6fd14",
-        "b4a51047d4ddcc5fd9deda930fe165c622b00eb183a7a958a6f3f812b6bd402d",
+        "f6d410970940692cc0cedd7def50b1748abe8a6d6e41a62bd65bd3dadd2dfc1e",
+        "3fbbcab540c6be8db45aeb68fa3d0229e69025e506653e50fa2b7b71ea2a601d",
+        "fe6aab9226ae6ca4dc346e9d4b80bbd510ff10ad755edf5799841722ebd047a0",
+        "c3388c516cc6321089842c12049518921e3c336bfc6c7522b5749faf37c4dab4",
+        "664da8d68913333bb174395b08e7826f7de15207a8a38ff5bc9388478eeb1eb2",
+        "e841e0d5b1017f15c45bc85bf7048f381a5a3ede4a40602ddd581da10362773d",
+        "965fbf3addd75e1adfc7fec72a42ee3d8c723c15354f64b962e3a9f13892e28a",
+        "c6e5c12f8b9ef3586b9c19a365a856d2845ba0faccf00c134d2b67c07a8d9b96",
     ),
     "v2": (
-        "e3975ad9f162403311925db87e6dd2f95f462673950a9c9225404b721419c346",
-        "500fcecb03e267e6c7bd85c1240ba34581e5e1f9b1c82dd671f1a669f740e041",
-        "fad696ccf8378e54c477cf2537d47f95d1b45b705458d10d2be3dfe6144c79fd",
-        "4e371ab99e5170f6c76d9556f48cd8297e85254ce35c43edfa6cebdc0f401062",
-        "b930b4d8789cc32d0fe53ce33f94213fcf8971a590587ad24a579629dcfb923a",
-        "a579d3de5b17777a143d732dfdd201bb2a1c8f83537733a42fb848cdd8565389",
-        "c46283d11c59cc30feba16353fcff2b3d94a2611f4e75de6f220d99e22c4a3c6",
-        "84dbba6856f531026f744cde39356e9df055c5be08eb1d0492be5216d5e2dada",
+        "a7af1b83434c26917c708616137f6991b3146897131718e6dc7cf7f04c4b6c95",
+        "3fbbcab540c6be8db45aeb68fa3d0229e69025e506653e50fa2b7b71ea2a601d",
+        "1f56e8b6f7547ab648bbf399a1b526ef1d30dc920aaf8eb2d4e0303d8cd08133",
+        "c3388c516cc6321089842c12049518921e3c336bfc6c7522b5749faf37c4dab4",
+        "f40b9b0ae82ec3b5dd5c4b80f3d46aeb4d570ff9a024fdb89ccd12bf260743f5",
+        "aa0b00b442e06d18ad262db31a1724db8a8e12f6ed3c373f4d02bc67815c0259",
+        "72393b6604f31e3b030bd79b0ca73f6aa70ad54baf474004acce6ef09eeb4266",
+        "b1082e6dce75b651bd65e87929be01d15f682094cc515eb70848ce35d0e9126b",
     ),
 }
 PATCHES = (
-    "0001-sm8x-fp8-smallq-verify-tile-072.patch",
-    "0002-workload-smallq-plan-mode-072.patch",
+    "0001-sm8x-fp8-smallq-verify-tile-076.patch",
+    "0002-workload-smallq-plan-mode-076.patch",
 )
 
 
@@ -99,14 +99,14 @@ def check_target() -> tuple[Path, Path]:
     package = purelib / "flashinfer"
     distribution = md.distribution("flashinfer-python")
     if (
-        distribution.version != "0.7.2.post1"
+        distribution.version != "0.7.6.post1"
         or Path(distribution.locate_file("flashinfer")).resolve() != package
     ):
-        raise RuntimeError("target must contain FlashInfer 0.7.2.post1 in purelib")
-    if '__version__ = "0.7.2.post1"' not in (package / "_build_meta.py").read_text(
+        raise RuntimeError("target must contain FlashInfer 0.7.6.post1 in purelib")
+    if '__version__ = "0.7.6.post1"' not in (package / "_build_meta.py").read_text(
         encoding="utf-8"
     ):
-        raise RuntimeError("FlashInfer build metadata does not say 0.7.2.post1")
+        raise RuntimeError("FlashInfer build metadata does not say 0.7.6.post1")
     spec = importlib.util.find_spec("flashinfer")
     if (
         spec is None
@@ -181,9 +181,9 @@ def install(wheel: Path) -> None:
 
     need_patch_tool()
     if hashlib.sha256(wheel.read_bytes()).hexdigest() != WHEEL_SHA:
-        raise RuntimeError("wheel is not the pinned FlashInfer 0.7.2.post1 wheel")
+        raise RuntimeError("wheel is not the pinned FlashInfer 0.7.6.post1 wheel")
     purelib, package = check_target()
-    patches = Path(__file__).resolve().parent / "patches" / "flashinfer-0.7.2.post1"
+    patches = Path(__file__).resolve().parent / "patches" / "flashinfer-0.7.6.post1"
     lock_path = purelib / ".flashinfer-sm8x-patch.lock"
     with lock_path.open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -273,11 +273,11 @@ def main() -> None:
     # A local wheel (FLASHINFER_WHEEL for install-env.sh) keeps installs offline.
     with tempfile.TemporaryDirectory(prefix="flashinfer-wheel-") as tmp:
         with urllib.request.urlopen(
-            "https://pypi.org/pypi/flashinfer-python/0.7.2.post1/json",
+            "https://pypi.org/pypi/flashinfer-python/0.7.6.post1/json",
             timeout=60,
         ) as response:
             files = json.load(response)["urls"]
-        name = "flashinfer_python-0.7.2.post1-py3-none-any.whl"
+        name = "flashinfer_python-0.7.6.post1-py3-none-any.whl"
         matches = [
             row
             for row in files
