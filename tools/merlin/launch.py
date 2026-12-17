@@ -3285,13 +3285,17 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
             notes.append(f"note: {k}={mine!r} from your environment overrides the {p['id']} "
                          f"{'DMTP' if q4dmtp is not None else 'DFlash2'} row's {k}={v}")
         env[k] = mine or v
-    # The four-card draft head needs the MTP drafter: under SPEC=dflash2 or
-    # SPEC=none the row's MTP-only words are dropped (the engine refuses them without MTP); a caller's own value still wins.
-    # A Qwen4 DFlash2/DMTP lane is exempt: the engine's four-card head serves its block-8 DFlash2 head too.
-    if spec_method != "mtp" and q4dfl is None and q4dmtp is None:
-        for k in FN_MTP_ONLY_ENV:
-            if not (environ_in.get(k) or "").strip():
-                env.pop(k, None)
+    # VLLM_MERLIN_DRAFT_HEAD_KERNEL supports the Flash-Next MTP drafter only; drop it
+    # whenever SPEC!=mtp unless explicitly requested by the caller.
+    # VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD is dropped when SPEC!=mtp outside a Qwen4 DFlash2
+    # or DMTP lane (the engine's four-card head also serves block-8 DFlash2 / DMTP heads).
+    if spec_method != "mtp":
+        if not (environ_in.get("VLLM_MERLIN_DRAFT_HEAD_KERNEL") or "").strip():
+            env.pop("VLLM_MERLIN_DRAFT_HEAD_KERNEL", None)
+        if q4dfl is None and q4dmtp is None:
+            for k in FN_MTP_ONLY_ENV:
+                if not (environ_in.get(k) or "").strip():
+                    env.pop(k, None)
     env.pop("VLLM_DRAFT_VOCAB_FILE", None)
     env.pop("VLLM_DRAFT_VOCAB_SHA256", None)
     names = (env.get("MODEL_NAME") or base["served_names"]).split()

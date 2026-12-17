@@ -138,6 +138,23 @@
      "min_gib_per_rank": 12,
      "status": "tested",
      "basis": "Experimental, merlin serve --swarm: 24 sequences with the KV RAM cache at >= 12 GiB per rank (48g on four ranks), the size qualified on the reference host (4 x RTX 3090, P2P on); 2 x L_max = 6.3 GiB per rank is the floor below it. The cache alone does not raise the cap: the row keeps its 3.0.0 cap of 8."
+    },
+    "dmtp": {
+     "draft": "Piggy12/Qwen3.8-next-120b-dmtp",
+     "draft_revision": "99cf86c63a1fc9a7881f45f3c384737c53fb8574",
+     "num_speculative_tokens": 7,
+     "chunk": 2048,
+     "kv_cache_memory": 3082813440,
+     "kv_blocks": 147,
+     "pool_tokens": 434920,
+     "fit_262k": 1,
+     "status": "tested",
+     "basis": "Qualified on Merlin 3.0.3.0 (vLLM 0.35.0, PP 25/23, chunk 2,048, VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1, VLLM_MERLIN_DRAFT_HEAD_KERNEL stripped): 3,082,813,440 B = 147 whole blocks x 20,971,520 B (20 MiB per block on PP1), GPU KV 434,920 tokens (1.66x 262K); measured at 3,100,000,000 B (the same 147 blocks): speed_bench full +262K PASS (T1 cold 5,787-7,738 tok/s, T3 c=1 4K/32K/131K medium 253.6/258.0/269.1 tok/s @ acc 5.10-5.43 [+46.3% vs MTP, +26.9% vs DFlash2], T4 c8_medium 1,694.4 tok/s @ acc=4.58, 8/8 coherent, 131K needle PASS), 7/7 smoke PASS, 8 MP 895.0 MiB (>= 524 MiB), 4/4 standalone --kv-ram-cache 12g exact restore (118,784 hit tokens, 228/228 KV verify equal=True, 0 unit loss, max_rep_4gram=0.0), 0 runtime Triton JITs. Historical 0.33 (3,100,000,000 B / 187 blks / 609,484 tok) also passed kl_ppl_gate moe-nonbitwise vs MTP and benchmarks/suite 23/23 @ 262K. MTP stays default.",
+     "swarm": {
+      "kv_cache_memory": 2495610880,
+      "status": "tested",
+      "basis": "Qualified on Merlin 3.0.3.0 (vLLM 0.35.0, PP 25/23, chunk 2,048, --swarm SEQS=24, --kv-ram-cache >= 12 GiB/rank = 48g): 2,495,610,880 B = 119 whole blocks x 20,971,520 B, GPU KV 359,685 tokens (1.37x 262K); measured at 2,500,000,000 B (same 119 blocks): T3 c=1 32K medium 273.8 tok/s (acc=5.47), T4 c=8 off 1,078.2 tok/s, T5 min_free 1,471.0 MiB (GPU 7 >= 524 MiB), 24/24 wave-1 (100.24s) + 4/4 overflow fillers + 24/24 wave-2 (15.39s, 602,112 hit tokens, 970,752 stored), 1,392/1,392 KV verify equal=True, 0 load failures, 0 unit loss, max_rep_4gram=0.0, 0 DMTP JITs."
+     }
     }
    },
    "interconnect": {

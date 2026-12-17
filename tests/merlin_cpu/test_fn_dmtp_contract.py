@@ -368,10 +368,14 @@ def test_fn_dmtp_restore_unit_rows_70_and_host_row_bytes() -> None:
 
     reg = R.load_registry("flash-next")
     p_fn = R.get_profile(reg, "fn-quad-3090")
+    p_nop2p = R.get_profile(reg, "fn-quad-3090-nop2p")
     p_q4 = R.get_profile(reg, "fn-qwen4-35b-quad-3090")
+    assert p_fn["serve"]["dflash2"]["swarm"]["kv_cache_memory"] == 3628072960
     assert R.restore_unit_rows("flash-next", p_fn, spec="dmtp") == 70
     assert R.restore_unit_rows("flash-next", p_q4, spec="dmtp") == 132
-    assert R.host_row_bytes(p_fn, spec="dmtp") == R.host_row_bytes(p_fn)
+    assert R.host_row_bytes(p_fn, spec="dmtp") == 20971520
+    assert R.host_row_bytes(p_nop2p, spec="dmtp") == R.host_row_bytes(p_nop2p)
+    assert R.restore_unit_min_gib_per_rank("flash-next", p_fn, 4, spec="dmtp") == 2
 
 
 def test_fn_dmtp_cli_launch_and_rule7(tmp_path) -> None:
@@ -435,6 +439,42 @@ def test_fn_dmtp_cli_launch_and_rule7(tmp_path) -> None:
     }
     with pytest.raises(S.CliError, match="only available for flash-next and Qwen4-35B-A3B"):
         S._spec_env(SimpleNamespace(spec="dmtp"), "swift1.5", ckpt=str(ckpt_dir))
+
+    plan_pin = L.build(
+        "flash-next",
+        "fn-quad-3090",
+        str(ckpt_dir),
+        {
+            "SPEC": "dmtp",
+            "DMTP_MODEL": str(dmtp_dir),
+            "VENV": str(tmp_path),
+            "TREE": str(repo),
+        },
+        checkpoint="flash-next",
+        repo=repo,
+    )
+    assert plan_pin.args[plan_pin.args.index("--kv-cache-memory-bytes") + 1] == "3082813440"
+    assert plan_pin.args[plan_pin.args.index("--max-num-batched-tokens") + 1] == "2112"
+    assert plan_pin.env.get("VLLM_MERLIN_DRAFT_HEAD_KERNEL") is None
+    assert plan_pin.env.get("VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD") == "1"
+
+    plan_dmtp_swarm = L.build(
+        "flash-next",
+        "fn-quad-3090",
+        str(ckpt_dir),
+        {
+            "SPEC": "dmtp",
+            "SWARM": "1",
+            "MERLIN_KV_HOST_TIER_GIB": "12",
+            "DMTP_MODEL": str(dmtp_dir),
+            "VENV": str(tmp_path),
+            "TREE": str(repo),
+        },
+        checkpoint="flash-next",
+        repo=repo,
+    )
+    assert plan_dmtp_swarm.args[plan_dmtp_swarm.args.index("--kv-cache-memory-bytes") + 1] == "2495610880"
+    assert plan_dmtp_swarm.args[plan_dmtp_swarm.args.index("--max-num-seqs") + 1] == "24"
 
     plan = L.build(
         "flash-next",
