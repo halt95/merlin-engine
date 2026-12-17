@@ -2078,6 +2078,7 @@ class SpeculativeConfig:
                 f"rejection_sample_method={self.rejection_sample_method!r}."
             )
 
+        self._validate_dmtp_contract()
         self.verify_equal_vocab_size_if_draft_model()
         return self
 
@@ -2123,18 +2124,102 @@ class SpeculativeConfig:
     # the trailing unit (KVCacheManager(keep_eagle_tail_unit=...)). Turning
     # this predicate off would move every cold prompt's tail checkpoint split
     # one hash unit and so change greedy tokens with no cache hit.
+    def is_dmtp(self) -> bool:
+        """Whether spec decode uses DMTP (1-step native MTP prefix + 6-slot DFlash2)."""
+        if self.method != "dflash" or self.draft_model_config is None:
+            return False
+        archs = getattr(self.draft_model_config, "architectures", None) or ()
+        if "DFlash2DraftModel" not in archs:
+            return False
+        hf_config = getattr(self.draft_model_config, "hf_config", None)
+        dflash_config = getattr(hf_config, "dflash_config", None)
+        if not isinstance(dflash_config, Mapping):
+            return False
+        return bool(
+            dflash_config.get("mtp")
+            or dflash_config.get("mtp_prefix")
+            or dflash_config.get("mtp_t1_residual")
+        )
+
+    def _validate_dmtp_contract(self) -> None:
+        if not self.is_dmtp():
+            return
+        if (
+            self.draft_lm_head_quant is not None
+            or self.draft_lm_head_quantization is not None
+        ):
+            raise ValueError(
+                "DMTP requires shipped BF16 heads and does not allow "
+                "draft_lm_head_quant or draft_lm_head_quantization."
+            )
+        assert self.draft_model_config is not None
+        dc = getattr(self.draft_model_config.hf_config, "dflash_config", None)
+        if not isinstance(dc, Mapping):
+            raise ValueError("DMTP requires dflash_config mapping on draft hf_config.")
+        block_size = dc.get("block_size")
+        if block_size != 8:
+            raise ValueError(f"DMTP expects block_size=8, got {block_size!r}.")
+        if self.num_speculative_tokens != block_size - 1:
+            raise ValueError(
+                f"DMTP requires num_speculative_tokens={block_size - 1} "
+                f"(block_size - 1), got {self.num_speculative_tokens!r}."
+            )
+        if dc.get("known_prefix_tokens") != 2:
+            raise ValueError(
+                "DMTP requires known_prefix_tokens=2, got "
+                f"{dc.get('known_prefix_tokens')!r}."
+            )
+        if dc.get("sample_from_anchor") is not True:
+            raise ValueError(
+                "DMTP requires sample_from_anchor=True, got "
+                f"{dc.get('sample_from_anchor')!r}."
+            )
+        if dc.get("mtp_t1_input_slot") != 1:
+            raise ValueError(
+                "DMTP requires mtp_t1_input_slot=1, got "
+                f"{dc.get('mtp_t1_input_slot')!r}."
+            )
+        scored_slots = dc.get("scored_query_slots")
+        if list(scored_slots or ()) != [1, 2, 3, 4, 5, 6]:
+            raise ValueError(
+                "DMTP requires scored_query_slots=[1, 2, 3, 4, 5, 6], "
+                f"got {scored_slots!r}."
+            )
+        if dc.get("mtp_t1_residual_norm_zero_centered_gamma") is not False:
+            raise ValueError(
+                "DMTP requires mtp_t1_residual_norm_zero_centered_gamma=False, got "
+                f"{dc.get('mtp_t1_residual_norm_zero_centered_gamma')!r}."
+            )
+        if not isinstance(dc.get("mask_token_id"), int):
+            raise ValueError(
+                f"DMTP requires integer mask_token_id, got {dc.get('mask_token_id')!r}."
+            )
+        if not dc.get("target_layer_ids"):
+            raise ValueError("DMTP requires non-empty dflash_config.target_layer_ids.")
+        if not dc.get("use_hc"):
+            raise ValueError("DMTP DFlash2 draft requires use_hc=True.")
+        target = getattr(self, "target_model_config", None)
+        if target is not None:
+            text_cfg = getattr(target, "hf_text_config", None)
+            num_mtp = getattr(text_cfg, "num_nextn_predict_layers", None)
+            if num_mtp is not None and int(num_mtp) < 1:
+                raise ValueError(
+                    "DMTP requires target model with native MTP layers "
+                    f"(num_nextn_predict_layers >= 1, got {num_mtp!r})."
+                )
+
     def dflash_no_block_drop(self) -> bool:
-        """MERLIN_DFLASH_NO_BLOCK_DROP=1 on a plain DFlash lane (not XPress).
+        """MERLIN_DFLASH_NO_BLOCK_DROP=1 on a plain DFlash lane (not XPress/DMTP).
 
         Its context KV at a position comes from the target hidden state there
         (precompute_and_store_context_kv), not from the next token, so the
-        lookup may keep the trailing hash unit (upstream #54163). With the drop,
-        the draft group alone proves one unit less than the Mamba state it is
-        paired with, and a Qwen4 sibling sharing a long prefix hits 0 tokens.
+        lookup may keep the trailing hash unit (upstream #54163). DMTP embeds
+        a causal MTP QSA layer that depends on the next token, so DMTP must
+        keep the trailing-block drop.
         """
         # 0.35: XPress is the
         # XPressSpeculatorConfig specialisation of method "dflash".
-        if self.method != "dflash":
+        if self.method != "dflash" or self.is_dmtp():
             return False
         if self.draft_model_config is not None:
             from vllm.v1.worker.gpu.spec_decode.xpress.config import (

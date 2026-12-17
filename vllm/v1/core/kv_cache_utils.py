@@ -824,7 +824,10 @@ def sliding_window_context_kv_is_causal(
     hit does not prove for each returned block. Other methods are treated as
     shifted (conservative).
     """
-    return speculative_config is None or speculative_config.method == "dflash"
+    return speculative_config is None or (
+        speculative_config.method == "dflash"
+        and not (hasattr(speculative_config, "is_dmtp") and speculative_config.is_dmtp())
+    )
 
 
 def _unsupported_fine_grained_managers(

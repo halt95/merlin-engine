@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from vllm.v1.worker.gpu.spec_decode.eagle.config import wrap_eagle_hf_config
@@ -30,6 +31,21 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
         assert cls.base_method is not None
         wrap_eagle_hf_config(spec, cls.base_method)
+
+    @classmethod
+    def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
+        if spec.is_dmtp() and spec.num_speculative_tokens is None:
+            dflash_config = getattr(
+                spec.draft_model_config.hf_config, "dflash_config", None
+            )
+            block_size = (
+                dflash_config.get("block_size")
+                if isinstance(dflash_config, Mapping)
+                else None
+            )
+            if isinstance(block_size, int) and block_size > 1:
+                spec.num_speculative_tokens = block_size - 1
+        super().resolve_num_speculative_tokens(spec)
 
     @classmethod
     def supports_draft_eplb(cls, draft_model_config: "ModelConfig") -> bool:

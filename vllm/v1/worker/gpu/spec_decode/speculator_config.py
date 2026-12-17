@@ -475,7 +475,7 @@ def get_speculator_config_class(
         return config_cls
     declared_cls = _get_draft_declared_config_class(spec_config)
     if declared_cls is not None and issubclass(declared_cls, config_cls):
-        return declared_cls
+        return declared_cls.specialize(spec_config)
     return config_cls.specialize(spec_config)
 
 
