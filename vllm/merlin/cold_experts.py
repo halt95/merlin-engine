@@ -582,6 +582,8 @@ def _draft_skip_reason(model: torch.nn.Module) -> str | None:
     cls_name = type(model).__name__
     if "DFlash" in cls_name or "DraftModel" in cls_name:
         return "draft model class"
+    if getattr(getattr(model, "config", None), "dflash_config", None) is not None:
+        return "dflash_config"
     return None
 
 
@@ -663,6 +665,14 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
                 raise ValueError("Inkling host layers cannot combine with MERLIN_COLD_EXPERTS")
             from vllm.merlin.inkling2_host_experts import attach
             return attach(model, layers)
+    skip_reason = _draft_skip_reason(model)
+    if skip_reason is not None:
+        logger.info(
+            "cold experts: skipping drafter %s (%s); offload applies to target MoE modules only",
+            type(model).__name__,
+            skip_reason,
+        )
+        return 0
     st = P.settings_from_env(environ)
     if st is None:
         ignored = P.ignored_overrides(environ)
@@ -671,14 +681,6 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
             _STATE["ignored_warned"] = True
             logger.warning("cold experts: %s set but %s is off (unset, blank or 0): ignored",
                            " and ".join(ignored), P.ENV_PROFILE)
-        return 0
-    skip_reason = _draft_skip_reason(model)
-    if skip_reason is not None:
-        logger.info(
-            "cold experts: skipping drafter %s (%s); offload applies to target MoE modules only",
-            type(model).__name__,
-            skip_reason,
-        )
         return 0
     status = P.check_checkpoint(st.profile, checkpoint_dir)
     if status != "ok":

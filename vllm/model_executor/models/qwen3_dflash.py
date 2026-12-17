@@ -1077,7 +1077,12 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             orig_to_new_substr["mask_embedding"] = None
         mapper = WeightsMapper(orig_to_new_substr=orig_to_new_substr)
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(model_weights.items(), mapper=mapper)
+        loaded = loader.load_weights(model_weights.items(), mapper=mapper)
+        if not self.model.has_separate_mask_embedding:
+            loaded.add("model.mask_embedding")
+        if not includes_draft_id_mapping and self.draft_id_to_target_id is not None:
+            loaded.add("draft_id_to_target_id")
+        return loaded
 
     def process_weights_after_loading(self) -> None:
         self.model._build_fused_kv_buffers()
