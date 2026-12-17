@@ -11,6 +11,7 @@ Headline numbers, 4× RTX 3090 (`hy4flash-quad-3090`):
 - 112 tok/s one stream, 254 tok/s 8 at once, 262K context ([bench card](../../benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md), 3.0.2.3; thinking on)
 - Thinking off on the same card: 77.7 / 78.5 / 79.3 tok/s at about 4K / 130K / 262K; real-text decode 86.5 / 83.4 / 80.4 tok/s at 32K / 131K / 258K
 - GSM8K-100: 98 with the 3.0.2.5 kernels ([kernel A/B](../../benchmarks/2026-12-06/README.md))
+- 8× / 4× RTX 3090 (24 GB `sm_86`, 225 W) 3.0.3.0 profile qualification (`hy4flash-octo-3090`, `-quad-3090-1m`, `-quad-3090-nop2p`): [sm_86 3090 bench card](benchmarks/2026-12-08-sm86-3090/BENCH-CARD.md)
 
 Links: [Hugging Face](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) (from [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash))
 
@@ -18,10 +19,13 @@ Links: [Hugging Face](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) (fro
 
 Setup picks the row from your cards. One to three cards are refused.
 
-| Profile | Hardware | Status | 262K sessions |
+| Profile | Hardware | Status | 262K / 1M sessions |
 |---|---|---|---|
-| `hy4flash-quad-3090` | 4 x RTX 3090, P2P, TP2 x PP2 + EP | testing | 2 |
-| `hy4flash-octo-3090`, `hy4flash-4x48g-tp2pp2-sm89`, `hy4flash-8x48g-tp4pp2-sm89` | 8 x RTX 3090; 4 or 8 x 48 GB Ada | profiles only | - |
+| `hy4flash-quad-3090` | 4 x RTX 3090, P2P, TP2 x PP2 + EP | testing | 2 / - |
+| `hy4flash-quad-3090-1m` | 4 x RTX 3090, P2P, TP2 x PP2 + EP (two-pool 1M opt-in) | testing | 3 / 1 |
+| `hy4flash-quad-3090-nop2p` | 4 x RTX 3090, no P2P, TP2 x PP2 + EP | testing | 2 / - |
+| `hy4flash-octo-3090` | 8 x RTX 3090, P2P, TP4 x PP2 + EP | testing | 10 / 3 |
+| `hy4flash-quad-3090-seats16`, `hy4flash-4x48g-tp2pp2-sm89`, `hy4flash-8x48g-tp4pp2-sm89` | 4 x RTX 3090 (16 seats); 4 or 8 x 48 GB Ada | untested | - |
 
 ## Serve it
 
