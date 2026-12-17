@@ -1494,10 +1494,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         treated as possibly MoE, so the profile still runs for it."""
         from vllm.utils import is_moe_layer
 
-        model = getattr(self.speculator, "model", None)
-        if not isinstance(model, torch.nn.Module):
-            return True
-        return any(is_moe_layer(m) for m in model.modules())
+        for owner in (self.speculator, getattr(self.speculator, "mtp_speculator", None)):
+            model = getattr(owner, "model", None)
+            if isinstance(model, torch.nn.Module) and any(
+                is_moe_layer(m) for m in model.modules()
+            ):
+                return True
+        if isinstance(getattr(self.speculator, "model", None), torch.nn.Module):
+            return False
+        return True
 
     @torch.inference_mode()
     def _profile_drafter_moe_shapes(self, randomize_inputs: bool) -> None:

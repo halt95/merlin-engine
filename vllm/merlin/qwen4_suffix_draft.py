@@ -139,6 +139,7 @@ def eligible(vllm_config: VllmConfig) -> bool:
     return (
         spec is not None
         and spec.method == "dflash"
+        and not (hasattr(spec, "is_dmtp") and spec.is_dmtp())
         and _model_type(vllm_config) in QWEN4_MODEL_TYPES
         and bool(_draft_archs(spec) & DFLASH2_ARCHS)
     )

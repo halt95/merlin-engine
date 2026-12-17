@@ -247,6 +247,143 @@ def test_dmtp_weight_mapper_preserves_hc_mixer_and_stacks_121_keys() -> None:
             assert all(src not in name for src in orig_to_new_stacked)
 
 
+def test_resolve_dflash_tap_post_next_hc_mix() -> None:
+    from vllm.models.qwen4_exp.nvidia.model import resolve_dflash_tap
+
+    spec = _make_spec_config(
+        dflash_overrides={"target_hidden_source": "post_next_hc_mix"},
+        target_model_type="qwen3_5_moe_text",
+    )
+    cfg = SimpleNamespace(
+        speculative_config=spec,
+        model_config=spec.target_model_config,
+    )
+    assert resolve_dflash_tap(cfg) == "block_input"
+
+
+def test_qwen4_cache_aux_pp_layout_bisect_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpModel
+
+    fake_pp = SimpleNamespace(world_size=2, is_first_rank=False, is_last_rank=True)
+    monkeypatch.setattr("vllm.models.qwen4_exp.nvidia.model.get_pp_group", lambda: fake_pp)
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_pp_group", lambda: fake_pp
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: True
+    )
+
+    m = object.__new__(Qwen4ExpModel)
+    m.start_layer = 21
+    m.end_layer = 40
+    m.aux_hidden_state_layers = (1, 11, 21, 31, 40)
+    m.dflash_tap = "block_input"
+    m._aux_slot_base_cached = 0
+    m._cache_aux_pp_layout()
+    assert m._aux_slot_base_cached == 2
+    assert m.aux_hidden_state_slot_keys() == (
+        ("aux_hidden_states_0", "aux_hidden_states_1"),
+        (),
+    )
+
+    m.dflash_tap = "streams_mean"
+    m._aux_slot_base_cached = 0
+    m._cache_aux_pp_layout()
+    assert m._aux_slot_base_cached == 3
+    assert m.aux_hidden_state_slot_keys() == (
+        ("aux_hidden_states_0", "aux_hidden_states_1", "aux_hidden_states_2"),
+        (),
+    )
+
+
+def test_init_speculator_dispatches_dmtp(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.v1.worker.gpu.spec_decode import init_speculator
+    from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+    import vllm.v1.worker.gpu.spec_decode.dmtp.speculator as dmtp_mod
+
+    called = {}
+
+    class FakeDMTP(BaseSpeculator):
+        def __init__(self, vllm_config, device):
+            called["ok"] = (vllm_config, device)
+
+        def init_cudagraph_manager(self, cudagraph_mode):
+            pass
+
+        def capture(self):
+            pass
+
+        def propose(self, *args, **kwargs):
+            return torch.empty(0)
+
+    monkeypatch.setattr(dmtp_mod, "DMTPSpeculator", FakeDMTP)
+    spec = _make_spec_config()
+    cfg = SimpleNamespace(speculative_config=spec)
+    out = init_speculator(cfg, torch.device("cpu"), SimpleNamespace())
+    assert isinstance(out, FakeDMTP)
+    assert "ok" in called
+
+
+def test_qwen4_suffix_draft_excludes_dmtp() -> None:
+    from vllm.merlin import qwen4_suffix_draft
+
+    dmtp_spec = _make_spec_config()
+    dmtp_cfg = SimpleNamespace(
+        speculative_config=dmtp_spec,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_moe")),
+    )
+    assert qwen4_suffix_draft.eligible(dmtp_cfg) is False
+
+    plain_dflash2_spec = SimpleNamespace(
+        method="dflash",
+        is_dmtp=lambda: False,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"])
+        ),
+    )
+    plain_cfg = SimpleNamespace(
+        speculative_config=plain_dflash2_spec,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_moe")),
+    )
+    assert qwen4_suffix_draft.eligible(plain_cfg) is True
+
+
+def test_serving_jit_iter_layers_and_kernel_specialization() -> None:
+    import ast
+    import inspect
+    from pathlib import Path
+    from vllm.merlin.serving_jit import iter_layers
+    from vllm.triton_utils import HAS_TRITON
+    from vllm.v1.worker.gpu.spec_decode.dmtp import speculator as dmtp_spec
+
+    leaf = SimpleNamespace(name="mtp_leaf")
+    mtp = SimpleNamespace(modules=lambda: [leaf])
+    spec = SimpleNamespace(mtp_speculator=mtp)
+    runner = SimpleNamespace(speculator=spec)
+    visited = list(iter_layers(runner))
+    assert leaf in visited
+
+    if HAS_TRITON:
+        assert "max_num_tokens" in getattr(
+            dmtp_spec._prepare_dmtp_inputs_kernel, "do_not_specialize", ()
+        )
+    mod_ast = ast.parse(Path(dmtp_spec.__file__).read_text(encoding="utf-8"))
+    fn_node = next(
+        n for n in mod_ast.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_prepare_dmtp_inputs_kernel"
+    )
+    jit_decs = [
+        d for d in fn_node.decorator_list
+        if isinstance(d, ast.Call) and getattr(d.func, "attr", None) == "jit"
+    ]
+    assert jit_decs, "_prepare_dmtp_inputs_kernel missing @triton.jit decorator"
+    nospec_kw = next(kw for kw in jit_decs[0].keywords if kw.arg == "do_not_specialize")
+    assert "max_num_tokens" in ast.literal_eval(nospec_kw.value)
+    src = inspect.getsource(dmtp_spec.prepare_dmtp_inputs)
+    assert "block_threads = 256" in src
+    assert "kernel_block_sizes" in inspect.signature(dmtp_spec.DMTPSpeculator.set_attn).parameters
+
+
 def test_dmtp_l4_swa_env_and_layer_window(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.merlin import envs as merlin_envs
     from vllm.model_executor.models.qwen4_dmtp_dflash2 import (
@@ -306,3 +443,95 @@ def test_dmtp_l4_swa_env_and_layer_window(monkeypatch: pytest.MonkeyPatch) -> No
         monkeypatch.setenv("MERLIN_DMTP_L4_SWA", bad)
         with pytest.raises(ValueError, match="MERLIN_DMTP_L4_SWA"):
             merlin_envs.read_registered("MERLIN_DMTP_L4_SWA")
+
+
+def test_dmtp_four_card_draft_head_two_pass_config():
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.merlin import four_card_draft_head as fcdh
+    from vllm.merlin.four_card_draft_head_plan import TopKStepPlan, plan_topk_step
+
+    dmtp_spec = SimpleNamespace(
+        method="dflash",
+        num_speculative_tokens=7,
+        rejection_sample_method="standard",
+        use_local_argmax_reduction=False,
+        draft_lm_head_quant=None,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(dflash_config={"selector_top_k": 16})
+        ),
+        is_dmtp=lambda: True,
+        uses_dynamic_speculative_decoding=lambda: False,
+    )
+    cfg = fcdh._dflash_topk_config(dmtp_spec)
+    assert cfg == ((1, 6), 16)
+    multipliers, top_k = cfg
+    assert top_k == 16
+
+    for nr in range(1, 9):
+        assert plan_topk_step(nr, 7, multipliers) == TopKStepPlan(
+            pass_rows=(nr, nr * 6)
+        )
+    assert plan_topk_step(1, 0, multipliers) is None
+    assert plan_topk_step(9, 7, multipliers) is None
+
+    vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=2,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_dbo=False,
+        ),
+        lora_config=None,
+        speculative_config=dmtp_spec,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            head_dtype=torch.bfloat16,
+            get_vocab_size=lambda: 248320,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=[1, 2, 4],
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+    )
+    assert fcdh.check_config(vllm_cfg) == ()
+
+
+def test_dmtp_slice_draft_logits_handles_cache_and_tensor() -> None:
+    from vllm.v1.worker.gpu.spec_decode.dmtp.speculator import DMTPSpeculator
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+
+    spec = object.__new__(DMTPSpeculator)
+    spec.draft_logits = None
+    assert spec._slice_draft_logits(slice(None, 1)) is None
+    assert spec._slice_draft_logits(slice(1, None)) is None
+
+    values = torch.zeros((4, 7, 16), dtype=torch.float32)
+    row_mapping = torch.tensor([0, -1, 1, -1], dtype=torch.int32)
+    cache = object.__new__(DraftLogitsCache)
+    cache.values = values
+    cache.row_mapping = row_mapping
+    spec.draft_logits = cache
+
+    t1 = spec._slice_draft_logits(slice(None, 1))
+    tail = spec._slice_draft_logits(slice(1, None))
+    assert t1 is not None and tail is not None
+    assert t1.row_mapping is row_mapping
+    assert tail.row_mapping is row_mapping
+    assert t1.values.shape == (4, 1, 16)
+    assert tail.values.shape == (4, 6, 16)
+    assert t1.values.stride()[:2] == values.stride()[:2]
+    assert tail.values.stride()[:2] == values.stride()[:2]
+
+    t1.values[2, 0, 5] = 3.25
+    tail.values[0, 4, 9] = -1.5
+    assert values[2, 0, 5].item() == 3.25
+    assert values[0, 5, 9].item() == -1.5
+
+    raw = torch.zeros((2, 7, 8), dtype=torch.float32)
+    spec.draft_logits = raw  # type: ignore[assignment]
+    t1_raw = spec._slice_draft_logits(slice(None, 1))
+    assert t1_raw is not None and t1_raw.row_mapping is None
+    assert t1_raw.values.shape == (2, 1, 8)
