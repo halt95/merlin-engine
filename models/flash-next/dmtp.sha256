@@ -1,0 +1,4 @@
+# SHA-256 of the 2 serving files of Piggy12/Qwen3.8-next-120b-dmtp (Hugging Face revision 99cf86c63a1fc9a7881f45f3c384737c53fb8574), the DMTP drafter of `--spec dmtp` for Qwen3.8-Flash-Next (opt-in);
+# run 'sha256sum -c' inside the drafter directory.
+d5a5e2d646336e410198a907a54dd5b9107ecceac11caac96dae08b8200d5436  config.json
+e6df4debb5e55c70e7aea1043ea9d3df0160c66dcb1305059ef0af769c5c653b  model-00001-of-00001.safetensors
