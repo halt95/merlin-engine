@@ -16,7 +16,7 @@ A leading `~` means an **estimate** (see "Where the numbers come from"). Layouts
 |---|---|---|---|---|---|---|
 | 4 x RTX 3090 24 GB (the reference host) | Flash-Next | TP2xPP2+EP (`fn-quad-3090`); 16 concurrent requests on the named opt-in row `--profile fn-quad-3090-seats16` (untested, same pool) | 8 (16 on the opt-in row) | 3 x 262K or 5 x 131K (886,980) | needed | **tested on the reference host** |
 | 4 x RTX 3090, no P2P | Flash-Next | the same layout (`fn-quad-3090-nop2p`, the default); PP4 x TP1 as the named prefill alternative (`--profile fn-quad-3090-nop2p-pp4`: prefill +47-53 %, decode -14 % against the default) | 8 (32) | ~3 x 262K / ~5 x 131K (PP4: 3 x / 5 x, 858,866 engine replay; 906,581 measured on the 3.0.0 tree) | off | default: untested / community-validated; PP4: **tested on the reference host with P2P off** |
-| **8 x RTX 3090 24 GB (octo)** | Flash-Next | **TP2xPP4+EP** (`fn-octo-3090-tp2pp4`); TP4xPP2+EP as the latency alternative (`fn-octo-3090-tp4pp2`) | **32** (20) | estimates: ~16 x 262K / ~28 x 131K (~4.41M); alt ~10 / ~18 (~2.84M) | on or off | untested / community-validated |
+| **8 x RTX 3090 24 GB (octo)** | Flash-Next | **TP2xPP4+EP** (`fn-octo-3090-tp2pp4`); TP4xPP2+EP as the latency alternative (`fn-octo-3090-tp4pp2`) | **32** (20) | **17 x 262K / 30 x 131K** (`4,592,906` measured on `3.0.3.0`); alt **10 / 17** (`2,728,367` measured on `3.0.3.0`) | on or off | **🟡 testing**: `P2P=on` full-model runs passed on `3.0.3.0` (`1,105` / `865–881 MiB` free); kernel parity qualification pending ([sm_86 octo card](../../models/flash-next/benchmarks/2026-12-08-sm86-untested/BENCH-CARD.md)) |
 | 4 x RTX 3090 24 GB | Hy4 Flash | TP2xPP2+EP (`hy4flash-quad-3090`) | 8 (16 with the opt-in `--swarm`, experimental, tested; 24 is untested) | 2 x 262K / 4 x 128K (609,398 measured) | needed | testing: full-model runs passed; kernel parity qualification pending |
 | 4 x RTX 3090, no P2P | Hy4 Flash | the quad row with P2P off (`hy4flash-quad-3090-nop2p`, named: `--profile hy4flash-quad-3090-nop2p`) | 8 | the quad row's fit: 2 x 262K / 4 x 128K (609,398 measured with P2P on); no P2P-off reading | off | untested |
 | 4 x RTX 3090 24 GB | Hy4 Flash | 16 concurrent requests as the named opt-in row `hy4flash-quad-3090-seats16` (`--profile hy4flash-quad-3090-seats16`), with a whole-block KV pin just under the 8-request row's | 16 | 609,398 tokens, 2 x 262K / 4 x 131K (the same pool as the 8-request row; checked on the reference host at this pin: a 262K request served, 16 concurrent requests decoded 129.98 tok/s in total) | needed | untested (opt-in row) |
@@ -120,8 +120,8 @@ Generated from `tools/merlin/profiles/flash-next.json` by `python tools/merlin/p
 | `fn-quad-3090-nop2p kv-bf16` | 4 x 24 GB | sm_86 | off | TP2xPP2+EP | 3 | bf16 | ~466,831 | ~1 / 3 | untested / community-validated |
 | `fn-quad-3090-nop2p-pp4` | 4 x 24 GB | sm_86 | off | TP1xPP4 | 32 | fp8 | 858,866 | 3 / 5 | tested on the reference host with P2P off (2026-10-19) |
 | `fn-quad-3090-seats16` | 4 x 24 GB | sm_86 | on | TP2xPP2+EP | 16 | fp8 | ~886,980 | ~3 / 5 | untested / community-validated |
-| `fn-octo-3090-tp2pp4` | 8 x 24 GB | sm_86 | any | TP2xPP4+EP | 32 | fp8 | ~4,411,607 | ~16 / 28 | untested / community-validated |
-| `fn-octo-3090-tp4pp2` | 8 x 24 GB | sm_86 | any | TP4xPP2+EP | 20 | fp8 | ~2,840,491 | ~10 / 18 | untested / community-validated |
+| `fn-octo-3090-tp2pp4` | 8 x 24 GB | sm_86 | any | TP2xPP4+EP | 32 | fp8 | 4,592,906 | 17 / 30 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
+| `fn-octo-3090-tp4pp2` | 8 x 24 GB | sm_86 | any | TP4xPP2+EP | 20 | fp8 | 2,728,367 | 10 / 17 | 🟡 testing: full-model runs passed on cloud-hosted hardware; kernel parity qualification still to run |
 | `fn-2x48g-pp2-sm86` | 2 x 48 GB | sm_86 | any | TP1xPP2 | 9 | fp8 | ~1,360,994 | ~5 / 9 | untested / community-validated |
 | `fn-2x48g-pp2-sm86 kv-bf16` | 2 x 48 GB | sm_86 | any | TP1xPP2 | 4 | bf16 | ~696,656 | ~2 / 4 | untested / community-validated |
 | `fn-4x48g-tp2pp2-sm86` | 4 x 48 GB | sm_86 | any | TP2xPP2+EP | 32 | fp8 | ~6,488,961 | ~24 / 43 | untested / community-validated |
@@ -343,14 +343,14 @@ FP8 KV booted on sm_80 for 27B and Super VL (4 x CMP 170HX smoke): every needle 
 ## Flash-Next on 8 x RTX 3090 (octo)
 
 On an 8-card RTX 3090 host with P2P, `merlin serve flash-next` prefers the tested `fn-quad-3090` row on four cards. To select the eight-card layout, use
-`merlin serve flash-next /path/to/checkpoint --profile fn-octo-3090-tp2pp4` (untested / community-validated). The default is **TP2xPP4+EP** (cap 32, FP8 KV); TP4xPP2 has cap 20. All figures below are **untested estimates**.
+`merlin serve flash-next /path/to/checkpoint --profile fn-octo-3090-tp2pp4` (**🟡 testing** on `P2P=on` from Merlin 3.0.2.5 full-model runs; `P2P=off`, kernel parity qualification, and Merlin 3.0.3.0 GPU verification remain pending). The default is **TP2xPP4+EP** (cap 32, FP8 KV, partition `13,12,12,11`); TP4xPP2 has cap 20 (partition `27,21`). Merlin 3.0.3.0 figures below are **re-derived estimates** pending Phase 3 8-card RTX 3090 GPU verification.
 
-| Registry profile | KV pin per card (untested estimate) | Pool (untested estimate) | 262K / 131K fit (untested estimate) |
-|---|---|---|---|
-| `fn-octo-3090-tp2pp4` | 11.25 GiB | 4,411,607 | 16 / 28 |
-| `fn-octo-3090-tp4pp2` | 12.19 GiB | 2,840,491 | 10 / 18 |
+| Registry profile | KV pin per card | Merlin 3.0.3.0 pool (re-derived estimate) | 262K / 131K fit (re-derived estimate) | Merlin 3.0.2.5 measured (`P2P=on`) |
+|---|---|---|---|---|
+| `fn-octo-3090-tp2pp4` | 11.25 GiB | ~4,593,310 | ~17 / 30 | 4,789,745 (`17 / 32`) |
+| `fn-octo-3090-tp4pp2` | 12.19 GiB | ~2,728,367 | ~10 / 17 | 2,879,943 (`10 / 19`) |
 
-The model has two KV heads, so more tensor parallelism can duplicate KV rather than shrink it. No eight-card run exists yet; to validate, report a pool-only boot, peak memory, and the checks below.
+The model has two KV heads, so more tensor parallelism can duplicate KV rather than shrink it. Exact Merlin 3.0.3.0 boot, pool, decode, needle, and 8 MP headroom figures will replace the re-derived estimates after Phase 3 8-card GPU verification (see [the octo bench card](../../models/flash-next/benchmarks/2026-12-08-sm86-untested/BENCH-CARD.md)).
 
 ## Other platforms
 
