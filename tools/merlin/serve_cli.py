@@ -5,7 +5,7 @@
     merlin serve [checkpoint] [path] [--profile ID | --tp N] [--instances N] [--kv-ram-cache SIZE] [--swarm]
                  [--kv-disk-cache SIZE --kv-disk-dir PATH [--kv-disk-persist on|off] [--kv-disk-mode rw|ro] [--kv-disk-write-budget SIZE]
                   [--kv-disk-write-rate-max SIZE/s] [--kv-disk-cache-prune] [--kv-disk-probe] [--kv-disk-assume-nvme]]
-                 [--ple fp8|int6|bf16] [--ple-store ram|disk] [--spec mtp|dflash2] [--dry-run] [-- extra vllm args]
+                 [--ple fp8|int6|bf16] [--ple-store ram|disk] [--spec mtp|dflash2|dmtp] [--dry-run] [-- extra vllm args]
     merlin verify <dir> [--checkpoint NAME] [--ple fp8|int6|bf16]
     merlin list
     merlin kv-disk check DIR [--size SIZE] [--ranks N] [--probe [MIB]] [--assume-nvme]
@@ -967,29 +967,32 @@ def _plan_from_report(
         spec = (env_in.get("SPEC") or "").strip() or L.row_default_spec(p)
         dfl = p["serve"].get("dflash2") if model == "flash-next" and spec == "dflash2" else None
         q4dfl = p["serve"].get("qwen4_dflash2") if model == "flash-next" and spec == "dflash2" and name in L.QWEN4_CHECKPOINTS else None
+        q4dmtp = p["serve"].get("qwen4_dmtp") if model == "flash-next" and spec == "dmtp" and name in L.QWEN4_CHECKPOINTS else None
+        q4geo = q4dfl or q4dmtp
         if dfl:  # the derivation is from the MTP pin: lower the DFlash2 pin by the same bytes, in its whole blocks
             lowered = p["serve"]["kv_cache_memory"] - pin
             bpb = dfl["kv_block_bytes"]  # the pin is a round byte figure, not a whole number of blocks
             pin = max(0, (dfl["kv_cache_memory"] - lowered) // bpb * bpb)
             notes.append(f"SPEC=dflash2: the DFlash2 KV pin is lowered by the same {lowered:,} B for these cards, in whole "
                          f"blocks: KV_BYTES={pin} (in testing: DFlash2 is validated at the qualified pin only)")
-        elif q4dfl:  # a Qwen4-35B-A3B row keeps its DFlash2 pin in serve.qwen4_dflash2, 600 MB under the MTP pin
+        elif q4geo:  # a Qwen4-35B-A3B row keeps its DFlash2/DMTP pin in serve.qwen4_dflash2 / serve.qwen4_dmtp
+            label = "DMTP" if q4dmtp else "DFlash2"
             lowered = p["serve"]["kv_cache_memory"] - pin
-            blocks = q4dfl.get("kv_blocks")  # the row's pin is a whole number of its binding worker's blocks
-            bpb = q4dfl["kv_cache_memory"] // blocks if blocks and q4dfl["kv_cache_memory"] % blocks == 0 else None
-            pin = max(0, q4dfl["kv_cache_memory"] - lowered)
-            if bpb:  # round the lowered pin down to whole blocks and show the DFlash2 pool, not the MTP one
+            blocks = q4geo.get("kv_blocks")  # the row's pin is a whole number of its binding worker's blocks
+            bpb = q4geo["kv_cache_memory"] // blocks if blocks and q4geo["kv_cache_memory"] % blocks == 0 else None
+            pin = max(0, q4geo["kv_cache_memory"] - lowered)
+            if bpb:  # round the lowered pin down to whole blocks and show the drafter pool, not the MTP one
                 pin = pin // bpb * bpb
-                pool = q4dfl["pool_tokens"] * (pin // bpb) // blocks
-                fit262 = q4dfl["fit_262k"] * (pin // bpb) // blocks
+                pool = q4geo["pool_tokens"] * (pin // bpb) // blocks
+                fit262 = q4geo["fit_262k"] * (pin // bpb) // blocks
                 if pool >= pf.CTX_262K:
                     fit262 = max(fit262, 1)
                 shown = (f", in whole blocks ({pin // bpb:,} of {blocks:,}): ~{pool:,} tokens = ~{fit262} x 262K resident "
-                         f"(ESTIMATE from the row's DFlash2 sizing)")
+                         f"(ESTIMATE from the row's {label} sizing)")
             else:
                 shown = ""
-            notes.append(f"SPEC=dflash2: the DFlash2 KV pin is lowered by the same {lowered:,} B for these cards{shown}: "
-                         f"KV_BYTES={pin} (in testing: DFlash2 is validated at the qualified pin only)")
+            notes.append(f"SPEC={spec}: the {label} KV pin is lowered by the same {lowered:,} B for these cards{shown}: "
+                         f"KV_BYTES={pin} (in testing: {label} is validated at the qualified pin only)")
         env["KV_BYTES"] = str(pin)
         maxlen = reg.get("launch", {}).get("max_model_len")
         if model == "svl" and maxlen and rep.adjusted["pool_tokens"] < maxlen:
@@ -1545,7 +1548,7 @@ def _identify(args: argparse.Namespace) -> tuple[str, str | None, list[str]]:
 # --spec: the drafter. mtp (the default everywhere) or dflash2, incoai's DFlash2 block-diffusion drafter for the
 # Flash-Next family on the rows with a qualified DFlash2 geometry (one stream -4.5 %, eight streams +33.8 % decode vs MTP on fn-quad-3090; its pool, see
 # dflash2_why(): fewer, longer sessions than MTP's pool). The launcher's SPEC=none (no drafter, a reference setting) is not offered here.
-SPEC_CHOICES = ("mtp", "dflash2")
+SPEC_CHOICES = ("mtp", "dflash2", "dmtp")
 DFLASH2_REPO = "incoai/Qwen3.8-Flash-Next-DFlash2"
 # The drafter's folder name, beside the checkpoint folder (like the INT6 PLE pack).
 DFLASH2_DIRNAME = "flash-next-dflash2"
@@ -1555,6 +1558,9 @@ DFLASH2_DEFAULT_DIR = "~/models/" + DFLASH2_DIRNAME
 # Qwen4-35B-A3B's drafter is RadixArk's own (block 8, K=7), a different repository and folder.
 QWEN4_DFLASH2_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
 QWEN4_DFLASH2_DIRNAME = "qwen4-35b-a3b-dflash2"
+QWEN4_DMTP_REPO = L.QWEN4_DMTP_REPO
+QWEN4_DMTP_DIRNAME = "Qwen4-35B-A3B-dmtp"
+QWEN4_DMTP_ALT_DIRNAME = "qwen4-35b-a3b-dmtp"
 
 
 def dflash2_repo(model: str | None = None) -> str:
@@ -1635,11 +1641,38 @@ def dflash2_missing(d: Path) -> list[str]:
     return [f for f in DFLASH2_FILES if not (d / f).is_file()]
 
 
+def dmtp_location(
+    base: Path | str | None = None, environ: dict[str, str] | None = None, model: str | None = None
+) -> tuple[Path, str]:
+    """The DMTP drafter's folder and why it was chosen (`DMTP_MODEL`, beside checkpoint, or `~/models/`)."""
+    env = os.environ if environ is None else environ
+    if env.get("DMTP_MODEL"):
+        return Path(env["DMTP_MODEL"]).expanduser(), "DMTP_MODEL"
+    candidates: list[tuple[Path, str]] = []
+    if base:
+        parent = Path(os.path.abspath(os.path.expanduser(str(base)))).parent
+        candidates.append((parent / QWEN4_DMTP_DIRNAME, "beside the checkpoint folder"))
+        candidates.append((parent / QWEN4_DMTP_ALT_DIRNAME, "beside the checkpoint folder"))
+    for dname in (QWEN4_DMTP_DIRNAME, QWEN4_DMTP_ALT_DIRNAME):
+        p = Path(os.path.abspath(os.path.expanduser(f"~/models/{dname}")))
+        if p not in [c[0] for c in candidates]:
+            candidates.append((p, "in ~/models"))
+    for path, why in candidates:
+        if not dflash2_missing(path):
+            return path, why
+    return candidates[0][0], f"{candidates[0][1]} (not there yet)"
+
+
+def dmtp_dir(
+    environ: dict[str, str] | None = None, base: Path | str | None = None, model: str | None = None
+) -> Path:
+    return dmtp_location(base, environ, model)[0]
+
+
 def _spec_env(
     args: argparse.Namespace, name: str, ckpt: str | None = None
 ) -> dict[str, str]:
-    """``--spec`` as the launcher's environment (SPEC, and DFLASH2_MODEL for dflash2,
-    found from the checkpoint folder ``ckpt`` by dflash2_location()); {} without it."""
+    """``--spec`` as the launcher's environment (`SPEC`, and `DFLASH2_MODEL`/`DMTP_MODEL`); {} without it."""
     spec = getattr(args, "spec", None)
     if spec is None:
         return {}
@@ -1647,9 +1680,15 @@ def _spec_env(
         if spec == "dflash2":
             raise CliError(f"--spec dflash2: DFlash2 is only available for the Flash-Next family ({L.FN_FAMILY_NAMES}); "
                            f"{name} uses {L.own_drafter(name)}. Nothing started.")
+        if spec == "dmtp":
+            raise CliError(f"--spec dmtp: DMTP is only available for Qwen4-35B-A3B; {name} uses {L.own_drafter(name)}. Nothing started.")
         return {"SPEC": "mtp"}  # what it runs anyway
     if spec == "mtp":
         return {"SPEC": "mtp"}
+    if spec == "dmtp":
+        if name not in L.QWEN4_CHECKPOINTS:
+            raise CliError(f"--spec dmtp: DMTP is only available for Qwen4-35B-A3B, not {name}. Nothing started.")
+        return {"SPEC": "dmtp", "DMTP_MODEL": str(dmtp_dir(base=ckpt, model=name))}
     # Qwen4-35B-A3B takes RadixArk's drafter (its own folder), on the rows with a serve.qwen4_dflash2 geometry
     return {"SPEC": "dflash2", "DFLASH2_MODEL": str(dflash2_dir(base=ckpt, model=name))}
 
@@ -1731,6 +1770,8 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
             raise CliError(L.swarm_not_qualified(plans[0].profile_id) + ". Nothing started.")
         if spec_req == "dflash2" and not L.swarm_dflash2_ok(prof):
             raise CliError(L.swarm_dflash2_refusal(prof) + ". Nothing started.")
+        if spec_req == "dmtp" and not L.swarm_dmtp_ok(prof):
+            raise CliError(L.swarm_dmtp_refusal(prof) + ". Nothing started.")
         sizes = sorted(set(ranks))
         if len(sizes) != 1:
             raise CliError(f"--swarm: these servers have different rank counts ({' / '.join(map(str, sizes))}), so one KV RAM "
@@ -2091,6 +2132,19 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
                 f"{'default drafter, --spec dflash2' if row_default else '--spec dflash2'}: drafter {d} ({where}); {dflash2_why(model=name)}")
             if gone:
                 plans[0].warnings.append("dflash2: " + fix)
+        elif spec_env.get("SPEC") == "dmtp" or (
+            plans[0].vllm is not None and plans[0].vllm.caller_env.get("SPEC") == "dmtp"
+        ):
+            d = Path(spec_env.get("DMTP_MODEL") or plans[0].vllm.caller_env["DMTP_MODEL"])
+            where = dmtp_location(ckpt, model=name)[1]
+            gone = dflash2_missing(d)
+            fix = (f"the DMTP drafter is not in {d} (missing {', '.join(gone)}): "
+                   f"merlin pull {name} --spec dmtp downloads {QWEN4_DMTP_REPO} there, or set DMTP_MODEL to your copy")
+            if gone and not args.dry_run:
+                raise CliError(fix + ". Nothing started.")
+            plans[0].notes.append(f"--spec dmtp: drafter {d} ({where}); {QWEN4_DMTP_REPO} (opt-in BF16 MTP + HC DFlash2)")
+            if gone:
+                plans[0].warnings.append("dmtp: " + fix)
     except CliError as e:
         print(f"merlin: {e}", file=sys.stderr)
         return e.code
@@ -2587,8 +2641,8 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
     s.add_argument("--ple-store", choices=("ram", "disk"), default=None, help="Flash-Next: where the PLE table lives, ram (the default) or "
                    "disk (experimental: read from the checkpoint's own files, on NVMe; frees the table's host RAM, but first reads are much "
                    "slower; see docs/how-to-serve.md). Other storage warns and runs")
-    s.add_argument("--spec", choices=SPEC_CHOICES, help="the drafter: mtp (default; dflash2 on every Qwen4-35B-A3B row) or dflash2 (Flash-Next family, rows "
-                   f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}, the default on every one of its rows, where --spec mtp selects the MTP head)")
+    s.add_argument("--spec", choices=SPEC_CHOICES, help="the drafter: mtp (default; dflash2 on every Qwen4-35B-A3B row), dflash2 (Flash-Next family, rows "
+                   f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}), or dmtp (opt-in Qwen4-35B-A3B 1-step MTP + 6-slot HC DFlash2: {QWEN4_DMTP_REPO})")
     s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental; with --spec dflash2 only on a Qwen 4 row qualified for it or on fn-quad-3090, at the qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini and Hy4 Flash: a host-RAM cache for prefix KV blocks the GPU pool evicts "
                    "(restored instead of recomputed; adds no context and does not change the session cap (--swarm does); host RAM; an optional NVMe level can sit under it (--kv-disk-cache); ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = host RAM per "
                    f"server (24g, 24gib or 24 = GiB; 0 = off), split over its TP x PP ranks into {KV_HOST_TIER_ENV} (rounded down to whole GiB per rank)")

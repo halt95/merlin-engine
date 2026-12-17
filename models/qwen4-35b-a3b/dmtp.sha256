@@ -1,0 +1,4 @@
+# SHA-256 of the 2 serving files of Piggy12/Qwen4-35B-A3B-dmtp (Hugging Face revision dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe), the DMTP drafter of `--spec dmtp` for Qwen4-35B-A3B (opt-in);
+# run 'sha256sum -c' inside the drafter directory.
+2c94bf59925f95942182737c0875e79b4a50ddf47cdbf02ad842a7db7e57eaaa  config.json
+63b3df9128975077d50b8242fa595bb0608e8fea17b44f04013b424acfbe4c6a  model.safetensors
