@@ -671,6 +671,10 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
         self._loaded_weights: set[str] = set()
         self._load_config = vllm_config.load_config
 
+        from vllm.merlin.hy4_skinny_gemm import install_lm_head
+
+        install_lm_head(self)
+
     @staticmethod
     def get_model_state_cls():
         from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
