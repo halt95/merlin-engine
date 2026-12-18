@@ -119,10 +119,10 @@ def stand_down_reason(owner):
     if envs.VLLM_BATCH_INVARIANT:
         return "batch-invariant mode is on"
     cfg = owner.experts.moe_config
-    if cfg.tp_size != 1 or cfg.ep_size != 2 or cfg.dp_size != 1 or cfg.pcp_size != 1:
+    if cfg.tp_size != 1 or cfg.ep_size not in (2, 4) or cfg.dp_size != 1 or cfg.pcp_size != 1:
         return (
             f"MoE layout is tp={cfg.tp_size}/ep={cfg.ep_size}"
-            f"/dp={cfg.dp_size}/pcp={cfg.pcp_size}, not tp=1/ep=2/dp=1/pcp=1"
+            f"/dp={cfg.dp_size}/pcp={cfg.pcp_size}, not tp=1/ep={{2,4}}/dp=1/pcp=1"
         )
     if cfg.is_sequence_parallel or owner.experts.enable_dbo:
         return "sequence parallel or DBO is enabled"
