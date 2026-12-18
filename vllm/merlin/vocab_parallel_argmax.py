@@ -130,7 +130,14 @@ def vocab_parallel_argmax(
         return pair[:, 1].long()
     pairs = pair
     if get_tensor_model_parallel_world_size() > 1:
-        pairs = tensor_model_parallel_all_gather(pair, dim=-1)
+        from vllm.merlin.argmax_ipc import maybe_all_gather
+
+        gathered = maybe_all_gather(pair)
+        pairs = (
+            gathered
+            if gathered is not None
+            else tensor_model_parallel_all_gather(pair, dim=-1)
+        )
     return argmax_from_pairs(pairs, nan_mode)
 
 
