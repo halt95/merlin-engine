@@ -78,11 +78,15 @@ def warm_tp_pcie_ipc_communicator(device: torch.device) -> None:
     lazily right there and can fail for lack of memory (20 GB cards). This
     function issues the same all_gather on the same group, only when that
     backend is on, so other rows don't create a communicator they never use."""
-    from vllm.distributed.parallel_state import get_tp_group
+    from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 
     tp = get_tp_group()
     if tp.world_size <= 1:
         return
+    if get_pp_group().is_last_rank:
+        from vllm.merlin.argmax_ipc import warm_argmax_ipc
+
+        warm_argmax_ipc(device)
     fi_comm = getattr(tp.device_communicator, "fi_pcie_ipc_ar_comm", None)
     if fi_comm is None or getattr(fi_comm, "disabled", False):
         return

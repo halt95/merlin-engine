@@ -910,6 +910,9 @@ if TYPE_CHECKING:
     # Experimental sm86 BF16 M=4/6 table. Default off.
     # AOT/CAPTURE: yes; the derived on-only factor preserves the off key.
     MERLIN_HY4_BF16_GEMM: bool = False
+    # 1 = CUDA P2P IPC AllGather for small-row vocab_parallel_argmax.
+    # Default off. AOT/CAPTURE: on-only compile factor.
+    MERLIN_HY4_ARGMAX_IPC: bool = False
     # 1 = fused FWHT/FP8 kernel (bitwise) and
     # tile-skipping IndexPool scoring, stable expansion and RoPE.
     MERLIN_HY4_INDEXER_FAST: str | None = None
@@ -1928,6 +1931,7 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     ),
     "MERLIN_HY4_ATTN_GATE": lambda: _e2_strict_switch("MERLIN_HY4_ATTN_GATE"),
     "MERLIN_HY4_BF16_GEMM": lambda: _e2_strict_switch("MERLIN_HY4_BF16_GEMM"),
+    "MERLIN_HY4_ARGMAX_IPC": lambda: _e2_strict_switch("MERLIN_HY4_ARGMAX_IPC"),
 
     "MERLIN_HY4_INDEXER_FAST": lambda: os.getenv("MERLIN_HY4_INDEXER_FAST", None),
     "MERLIN_HY4_INDEXER_FAST2": lambda: os.getenv("MERLIN_HY4_INDEXER_FAST2", None),
@@ -2333,6 +2337,7 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_HY4_ENGRAM_LOOKUP_NORM",
     "MERLIN_HY4_ATTN_GATE",
     "MERLIN_HY4_BF16_GEMM",  # on-only compile factor, below
+    "MERLIN_HY4_ARGMAX_IPC",  # on-only compile factor, below
     # Preserve the flag-off cache key; the
     # enabled value is added in add_merlin_compile_factors.
     "MERLIN_HY4_DFLY_SKIP_UNUSED_CLEAR",
@@ -2799,6 +2804,8 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
             factors[name] = True
     if MERLIN_ENV["MERLIN_HY4_BF16_GEMM"]():
         factors["MERLIN_HY4_BF16_GEMM"] = True
+    if MERLIN_ENV["MERLIN_HY4_ARGMAX_IPC"]():
+        factors["MERLIN_HY4_ARGMAX_IPC"] = True
     # Swaps the captured DCP collectives; only when on.
     if MERLIN_ENV["MERLIN_HY4_DCP_IPC"]():
         factors["MERLIN_HY4_DCP_IPC"] = True
