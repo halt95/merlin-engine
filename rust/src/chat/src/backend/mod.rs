@@ -110,6 +110,12 @@ pub struct LoadModelBackendsOptions {
     pub chat_template: Option<String>,
     /// Whether requests may override the chat template.
     pub trust_request_chat_template: bool,
+    /// Encode control tokens found in user-supplied chat content as plain text
+    /// (Transformers 5.20+ `sanitize_control_tokens`).
+    pub sanitize_control_tokens: bool,
+    /// Additional added tokens included in the control-token sanitization set
+    /// (`VLLM_MERLIN_EXTRA_CONTROL_TOKENS`).
+    pub extra_control_tokens: Vec<String>,
     /// Server-default keyword arguments. HF merges these before request kwargs;
     /// native renderers inherit supported reasoning controls below request controls.
     pub default_chat_template_kwargs: HashMap<String, Value>,

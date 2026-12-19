@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::Path;
 
 use thiserror_ext::AsReport as _;
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
 use crate::error::{BenchError, Result};
 use crate::tiktoken::TiktokenTokenizer;
@@ -168,8 +168,9 @@ impl TokenizerKind {
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
         match self {
             TokenizerKind::Local(tok) => tok
-                .encode(text, add_special_tokens)
-                .map(|enc| enc.get_ids().to_vec())
+                .encode(text, &EncodeOptions::default().with_add_special_tokens(add_special_tokens))
+                .wait()
+                .map(|enc| enc[0].ids().to_vec())
                 .map_err(|e| BenchError::Tokenizer(format!("Encode failed: {e}"))),
             TokenizerKind::Tiktoken(tok) => Ok(tok.encode(text)),
             TokenizerKind::Server(srv) => srv.encode_inner(text),
@@ -179,7 +180,10 @@ impl TokenizerKind {
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         match self {
             TokenizerKind::Local(tok) => tok
-                .decode(ids, skip_special_tokens)
+                .decode(
+                    ids,
+                    &DecodeOptions::default().with_skip_special_tokens(skip_special_tokens),
+                )
                 .map_err(|e| BenchError::Tokenizer(format!("Decode failed: {e}"))),
             TokenizerKind::Tiktoken(tok) => tok.decode(ids),
             TokenizerKind::Server(srv) => srv.decode_inner(ids),
@@ -196,8 +200,8 @@ impl TokenizerKind {
 
     pub fn num_special_tokens_to_add(&self) -> usize {
         match self {
-            TokenizerKind::Local(tok) => match tok.encode("", true) {
-                Ok(enc) => enc.get_ids().len(),
+            TokenizerKind::Local(tok) => match tok.encode("", &EncodeOptions::default()).wait() {
+                Ok(enc) => enc[0].ids().len(),
                 Err(_) => 0,
             },
             TokenizerKind::Tiktoken(_) | TokenizerKind::Server(_) => 0,
@@ -209,7 +213,7 @@ impl TokenizerKind {
             TokenizerKind::Local(tok) => {
                 let vs = tok.get_vocab_size(true) as u32;
                 let mut special_ids = HashSet::new();
-                for (id, token) in tok.get_added_tokens_decoder() {
+                for (id, token) in tok.get_added_vocabulary().get_added_tokens_decoder() {
                     if token.special {
                         special_ids.insert(id);
                     }
@@ -322,7 +326,7 @@ async fn try_load_local(model_id: &str) -> Result<Tokenizer> {
     // 1. Try local directory with tokenizer.json
     let local_path = Path::new(model_id).join("tokenizer.json");
     if local_path.exists() {
-        return Tokenizer::from_file(&local_path).map_err(|e| {
+        return tokenizers::from_file(&local_path).map_err(|e| {
             BenchError::Tokenizer(format!(
                 "Failed to load tokenizer from {}: {e}",
                 local_path.display()
@@ -332,7 +336,7 @@ async fn try_load_local(model_id: &str) -> Result<Tokenizer> {
 
     // 2. Try direct path to tokenizer.json
     if Path::new(model_id).exists() && model_id.ends_with("tokenizer.json") {
-        return Tokenizer::from_file(model_id)
+        return tokenizers::from_file(model_id)
             .map_err(|e| BenchError::Tokenizer(format!("Failed to load tokenizer: {e}")));
     }
 
@@ -350,7 +354,7 @@ async fn try_load_local(model_id: &str) -> Result<Tokenizer> {
         .await
         .map_err(|e| BenchError::Tokenizer(format!("No tokenizer.json for '{model_id}': {e}")))?;
 
-    Tokenizer::from_file(&tokenizer_path)
+    tokenizers::from_file(&tokenizer_path)
         .map_err(|e| BenchError::Tokenizer(format!("Failed to load downloaded tokenizer: {e}")))
 }
 

@@ -332,6 +332,8 @@ fn serve_args_forward_python_flags_with_separator() {
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
+                        sanitize_control_tokens: true,
+                        extra_control_tokens: None,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
@@ -2583,6 +2585,8 @@ fn frontend_args_accept_json() {
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
+                        sanitize_control_tokens: true,
+                        extra_control_tokens: None,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
@@ -3930,6 +3934,27 @@ fn frontend_args_json_rejects_mm_processor_cache_type() {
 }
 
 #[test]
+fn frontend_args_json_allows_zero_mm_processor_cache_gb() {
+    let args_json = r#"{"model_tag":"Qwen/Qwen3-0.6B","mm_processor_cache_gb":0}"#;
+    let parsed = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "4",
+        "--output-listener-fd",
+        "5",
+        "--args-json",
+        args_json,
+    ]);
+    assert!(parsed.is_ok(), "{parsed:?}");
+
+    let serve = parse_serve_flags(&["--mm-processor-cache-gb", "0"]).unwrap();
+    assert_eq!(serve.runtime.mm_processor_cache_gb, 0.0);
+}
+
+#[test]
 fn frontend_args_json_validates_mm_processor_cache_options() {
     for (cache_args, expected) in [
         (r#""mm_processor_cache_gb":-1"#, "must be non-negative"),
@@ -4170,6 +4195,8 @@ fn serve_args_accept_handshake_aliases() {
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
+                        sanitize_control_tokens: true,
+                        extra_control_tokens: None,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
@@ -4496,6 +4523,8 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 default_chat_template_kwargs: None,
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
+                sanitize_control_tokens: true,
+                extra_control_tokens: [],
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
@@ -4658,6 +4687,8 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 default_chat_template_kwargs: None,
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
+                sanitize_control_tokens: true,
+                extra_control_tokens: [],
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
@@ -4923,6 +4954,8 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 default_chat_template_kwargs: None,
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
+                sanitize_control_tokens: true,
+                extra_control_tokens: [],
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},

@@ -107,6 +107,7 @@ impl HfChatBackend {
                 &files,
                 options,
                 multimodal_render_info,
+                Some(tokenizer.clone()),
             )?),
             RendererSelection::DeepSeekV32 => Arc::new(DeepSeekV32ChatRenderer::new(
                 options.default_chat_template_kwargs,
@@ -365,6 +366,8 @@ mod tests {
                 chat_template_content_format: Default::default(),
                 chat_template: chat_template.map(str::to_string),
                 trust_request_chat_template: false,
+                sanitize_control_tokens: false,
+                extra_control_tokens: Vec::new(),
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),

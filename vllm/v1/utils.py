@@ -310,6 +310,7 @@ _RUST_FRONTEND_ENV_ARGS = {
     "video_loader_backend": "VLLM_VIDEO_LOADER_BACKEND",
     "media_connector": "VLLM_MEDIA_CONNECTOR",
     "max_media_preprocessing_bytes": "VLLM_MAX_MEDIA_PREPROCESSING_BYTES",
+    "extra_control_tokens": "VLLM_MERLIN_EXTRA_CONTROL_TOKENS",
 }
 
 
