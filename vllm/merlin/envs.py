@@ -116,6 +116,12 @@ if TYPE_CHECKING:
     # on top of Transformers' own control set. Empty = Transformers' set only.
     # The Ornith launcher sets the six FIM tokens. AOT: no. CAPTURE: no.
     VLLM_MERLIN_EXTRA_CONTROL_TOKENS: str = ""
+    # API-server tokenizer shim: accelerate HF fast tokenizers using the hybrid
+    # Rust `_rust_merlin_tokenizer` extension (`fastokens` for encode,
+    # `tokenizers` v1.0 for decode/DecodeStream, `0.23.x` fallback for offsets
+    # and mutations), bypassing `maybe_make_thread_pool` deep-copies.
+    # AOT: no. CAPTURE: no.
+    VLLM_MERLIN_RUST_TOKENIZER: bool = False
     VLLM_MERLIN_PROMPT_LOGPROBS_TENSOR_BUDGET_MIB: int = 384
     # Host MiB the scheduler lets retained prompt scores occupy at once, counted
     # as the preallocated result of every tensor-parallel rank at pinned-
@@ -1974,6 +1980,9 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "VLLM_MERLIN_EXTRA_CONTROL_TOKENS": lambda: os.environ.get(
         "VLLM_MERLIN_EXTRA_CONTROL_TOKENS", ""
     ),
+    "VLLM_MERLIN_RUST_TOKENIZER": lambda: _e2_strict_switch(
+        "VLLM_MERLIN_RUST_TOKENIZER", default=False, legacy="eq1"
+    ),
     # 0 disables chunking; negative/malformed values fail closed.
     "VLLM_MERLIN_VISION_CHUNK_ROWS": lambda: _e2_nonneg_int(
         "VLLM_MERLIN_VISION_CHUNK_ROWS", default=8192
@@ -3070,6 +3079,8 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # API-server chat rendering only (sanitize_control_tokens); no compiled or
     # captured operations.
     "VLLM_MERLIN_EXTRA_CONTROL_TOKENS",
+    # API-server tokenizer shim only; no compiled or captured operations.
+    "VLLM_MERLIN_RUST_TOKENIZER",
     "VLLM_MERLIN_PROMPT_LOGPROBS_TENSOR_BUDGET_MIB",
     # Scheduler-side host admission for retained prompt scores; no compiled or
     # captured operations.
