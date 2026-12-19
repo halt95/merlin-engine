@@ -190,6 +190,8 @@ pub fn resolve_chat_template(chat_template: &str) -> Result<String> {
 pub(super) struct CompiledChatTemplate {
     /// Cached, fully-configured environment for one compiled template.
     env: Environment<'static>,
+    /// Original template source used to infer control tokens.
+    source: String,
     content_format: ContentFormatSelection,
     developer_role: DeveloperRole,
 }
@@ -215,6 +217,7 @@ impl CompiledChatTemplate {
         fuel: Option<u64>,
         probe: &ProbeContext<'_>,
     ) -> Result<Self> {
+        let source = template.clone();
         let template = rewrite_generation_blocks(template)?;
         let mut env = build_environment(template)?;
         env.set_fuel(fuel);
@@ -236,6 +239,7 @@ impl CompiledChatTemplate {
         );
         Ok(Self {
             env,
+            source,
             content_format,
             developer_role,
         })
@@ -258,6 +262,11 @@ impl CompiledChatTemplate {
     /// How developer messages reach this template.
     pub fn developer_role(&self) -> DeveloperRole {
         self.developer_role
+    }
+
+    /// Original template source before rewriting generation blocks.
+    pub fn source(&self) -> &str {
+        &self.source
     }
 }
 

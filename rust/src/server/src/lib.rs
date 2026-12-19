@@ -146,6 +146,8 @@ async fn build_state(
             language_model_only: config.language_model_only,
             chat_template: config.chat_template.clone(),
             trust_request_chat_template: config.trust_request_chat_template,
+            sanitize_control_tokens: config.sanitize_control_tokens,
+            extra_control_tokens: config.extra_control_tokens.clone(),
             chat_template_content_format: config.chat_template_content_format,
             default_chat_template_kwargs: config
                 .default_chat_template_kwargs
