@@ -227,6 +227,19 @@ pub struct RenderArgs {
     /// them.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     trust_request_chat_template: bool,
+    /// Encode control tokens found in user-supplied chat content as plain text.
+    #[arg(
+        long,
+        action = ArgAction::Set,
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1
+    )]
+    sanitize_control_tokens: bool,
+    /// Comma-separated added tokens to include in the control-token sanitization
+    /// set (`VLLM_MERLIN_EXTRA_CONTROL_TOKENS`).
+    #[arg(long, env = "VLLM_MERLIN_EXTRA_CONTROL_TOKENS", hide = true)]
+    extra_control_tokens: Option<String>,
     /// Exclude tool definitions from the prompt when `tool_choice` is `none`.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     exclude_tools_when_tool_choice_none: bool,
@@ -312,6 +325,10 @@ impl RenderArgs {
             default_chat_template_kwargs: self.default_chat_template_kwargs.unwrap_or_default(),
             reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
             trust_request_chat_template: self.trust_request_chat_template,
+            sanitize_control_tokens: self.sanitize_control_tokens,
+            extra_control_tokens: vllm_chat::parse_extra_control_tokens(
+                self.extra_control_tokens.as_deref(),
+            ),
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             chat_template_content_format: self.chat_template_content_format,
             max_model_len: self.max_model_len,
@@ -551,6 +568,24 @@ pub struct SharedRuntimeArgs {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub trust_request_chat_template: bool,
+
+    /// Encode control tokens found in user-supplied chat content as plain text
+    /// (Transformers 5.20+ `sanitize_control_tokens`).
+    #[arg(
+        long,
+        action = ArgAction::Set,
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1
+    )]
+    #[serde(default = "default_sanitize_control_tokens")]
+    pub sanitize_control_tokens: bool,
+
+    /// Comma-separated added tokens to include in the control-token sanitization
+    /// set (`VLLM_MERLIN_EXTRA_CONTROL_TOKENS`).
+    #[arg(long, env = "VLLM_MERLIN_EXTRA_CONTROL_TOKENS", hide = true)]
+    #[serde(default)]
+    pub extra_control_tokens: Option<String>,
 
     /// If specified, exclude tool definitions in prompts when
     /// tool_choice='none'.
@@ -1150,7 +1185,9 @@ impl SharedRuntimeArgs {
         if self.mm_processor_cache_type == Some(MmProcessorCacheType::Shm) {
             return Ok(());
         }
-        if self.mm_processor_cache_gb != default_mm_processor_cache_gb() {
+        if self.mm_processor_cache_gb != 0.0
+            && self.mm_processor_cache_gb != default_mm_processor_cache_gb()
+        {
             return Err(
                 "`--mm-processor-cache-gb` requires `--mm-processor-cache-type shm`".to_string(),
             );
@@ -1242,6 +1279,10 @@ impl SharedRuntimeArgs {
             default_chat_template_kwargs: self.default_chat_template_kwargs.clone(),
             reasoning_effort_map: self.reasoning_effort_map.clone().unwrap_or_default(),
             trust_request_chat_template: self.trust_request_chat_template,
+            sanitize_control_tokens: self.sanitize_control_tokens,
+            extra_control_tokens: vllm_chat::parse_extra_control_tokens(
+                self.extra_control_tokens.as_deref(),
+            ),
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
@@ -1406,6 +1447,10 @@ fn default_engine_ready_timeout_secs() -> u64 {
 }
 
 fn default_enable_log_deltas() -> bool {
+    true
+}
+
+fn default_sanitize_control_tokens() -> bool {
     true
 }
 

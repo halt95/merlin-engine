@@ -131,6 +131,8 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         default_chat_template_kwargs: None,
         reasoning_effort_map: HashMap::new(),
         trust_request_chat_template: false,
+        sanitize_control_tokens: true,
+        extra_control_tokens: Vec::new(),
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),

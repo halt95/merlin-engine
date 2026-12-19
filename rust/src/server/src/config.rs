@@ -415,6 +415,10 @@ pub struct ServerConfig {
     pub reasoning_effort_map: HashMap<ReasoningEffort, String>,
     /// Whether requests may supply their own chat template.
     pub trust_request_chat_template: bool,
+    /// Encode control tokens found in user-supplied chat content as plain text.
+    pub sanitize_control_tokens: bool,
+    /// Additional added tokens included in the control-token sanitization set.
+    pub extra_control_tokens: Vec<String>,
     /// Whether request-level tools are left out of the prompt when
     /// `tool_choice` is `none`.
     pub exclude_tools_when_tool_choice_none: bool,
