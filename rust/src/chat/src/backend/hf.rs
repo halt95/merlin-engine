@@ -101,14 +101,23 @@ impl HfChatBackend {
         if renderer != RendererSelection::Hf && options.chat_template.is_some() {
             return Err(Error::UnsupportedChatTemplateOption { renderer });
         }
+        let is_qwen4 = matches!(
+            &output_parsers,
+            OutputParsers::Default(parsers)
+                if parsers.tool_call_parser_name() == Some("qwen4")
+                    || parsers.reasoning_parser_name() == Some("qwen4")
+        );
         let chat_renderer: DynChatRenderer = match renderer {
             RendererSelection::Auto => unreachable!("renderer auto should be resolved above"),
-            RendererSelection::Hf => Arc::new(HfChatRenderer::load(
-                &files,
-                options,
-                multimodal_render_info,
-                Some(tokenizer.clone()),
-            )?),
+            RendererSelection::Hf => Arc::new(
+                HfChatRenderer::load(
+                    &files,
+                    options,
+                    multimodal_render_info,
+                    Some(tokenizer.clone()),
+                )?
+                .with_qwen4_template_kwargs(is_qwen4),
+            ),
             RendererSelection::DeepSeekV32 => Arc::new(DeepSeekV32ChatRenderer::new(
                 options.default_chat_template_kwargs,
             )),

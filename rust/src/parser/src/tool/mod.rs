@@ -42,7 +42,7 @@ pub use minimax_m2::MinimaxM2ToolParser;
 pub use minimax_m3::MinimaxM3ToolParser;
 pub use mistral::MistralToolParser;
 pub(crate) use parameters::{ToolSchemas, convert_integer_text, convert_number_text};
-pub use qwen_coder::Qwen3CoderToolParser;
+pub use qwen_coder::{Qwen3CoderToolParser, Qwen4ToolParser};
 pub use seed_oss::SeedOssToolParser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

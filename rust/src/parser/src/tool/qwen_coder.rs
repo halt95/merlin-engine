@@ -38,6 +38,9 @@ pub(crate) struct QwenCoderConfig {
     pub(crate) tool_call_end: &'static str,
     /// Consume one template-inserted newline at each parameter value boundary.
     pub(crate) trim_parameter_newlines: bool,
+    /// Treat `<function=...>` and `</function>` inside parameter values as
+    /// literal text (Qwen4 control-token semantics).
+    pub(crate) lenient_inner_tags: bool,
 }
 
 const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
@@ -47,6 +50,17 @@ const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
     next_tool_call_start: "\n<tool_call>",
     tool_call_end: TOOL_CALL_END,
     trim_parameter_newlines: true,
+    lenient_inner_tags: false,
+};
+
+const QWEN4_CONFIG: QwenCoderConfig = QwenCoderConfig {
+    parser_name: "Qwen4",
+    tool_call_start: TOOL_CALL_START,
+    first_tool_call_start: "\n\n<tool_call>",
+    next_tool_call_start: "\n<tool_call>",
+    tool_call_end: TOOL_CALL_END,
+    trim_parameter_newlines: true,
+    lenient_inner_tags: true,
 };
 
 type QwenCoderInput<'i> = Partial<&'i str>;
@@ -195,6 +209,50 @@ impl ToolParser for Qwen3CoderToolParser {
     }
 }
 
+/// Tool parser for Qwen4 XML-style tool calls.
+///
+/// Shares the Qwen3 Coder `<tool_call>` / `<function=...>` / `<parameter=...>`
+/// framing, except that `<function=...>` and `</function>` inside parameter
+/// values (e.g. heredocs or docs quoting a tool call) stay literal text and
+/// only `</tool_call>` closes the call (matching `vllm/parser/qwen4.py`).
+pub struct Qwen4ToolParser {
+    inner: Qwen3CoderToolParser,
+}
+
+impl Qwen4ToolParser {
+    /// Create a Qwen4 tool parser.
+    fn new(tools: &[Tool]) -> Self {
+        Self {
+            inner: Qwen3CoderToolParser::with_config(tools, QWEN4_CONFIG),
+        }
+    }
+}
+
+impl ToolParser for Qwen4ToolParser {
+    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
+    where
+        Self: Sized + 'static,
+    {
+        Ok(Box::new(Self::new(tools)))
+    }
+
+    fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
+        Some(xgrammar_structural_tag::Model::Qwen3Coder.builder())
+    }
+
+    fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
+        self.inner.parse_into(chunk, output)
+    }
+
+    fn finish(&mut self) -> Result<ToolParserOutput> {
+        self.inner.finish()
+    }
+
+    fn reset(&mut self) -> String {
+        self.inner.reset()
+    }
+}
+
 /// Parse a Qwen Coder event for the current parser mode.
 fn parse_next_qwen_coder_event(
     input: &mut QwenCoderInput<'_>,
@@ -245,7 +303,11 @@ fn tool_call_event(
     )
     .parse_next(input)?;
 
-    parse_tool_call_body(body, config.trim_parameter_newlines)
+    parse_tool_call_body(
+        body,
+        config.trim_parameter_newlines,
+        config.lenient_inner_tags,
+    )
 }
 
 /// Parse a Qwen Coder function block.
@@ -286,7 +348,14 @@ fn parameter(input: &mut &str, trim_newlines: bool) -> ModalResult<(String, Stri
 }
 
 /// Parse a Qwen Coder tool-call body.
-fn parse_tool_call_body(body: &str, trim_parameter_newlines: bool) -> ModalResult<QwenCoderEvent> {
+fn parse_tool_call_body(
+    body: &str,
+    trim_parameter_newlines: bool,
+    lenient_inner_tags: bool,
+) -> ModalResult<QwenCoderEvent> {
+    if lenient_inner_tags {
+        return parse_lenient_tool_call_body(body, trim_parameter_newlines);
+    }
     let mut input = body;
     delimited(
         ws0,
@@ -294,6 +363,61 @@ fn parse_tool_call_body(body: &str, trim_parameter_newlines: bool) -> ModalResul
         (ws0, eof),
     )
     .parse_next(&mut input)
+}
+
+/// Parse a Qwen4 tool-call body where `<function=...>` and `</function>` inside
+/// parameter values are literal text (matching `vllm/parser/qwen4.py`).
+///
+/// The call's own closer `</function>` is stripped from the end of the body
+/// before scanning parameters, and a `</parameter>` closes a parameter only
+/// when followed by whitespace and either another `<parameter=` or the end of
+/// the body.
+fn parse_lenient_tool_call_body(
+    body: &str,
+    trim_parameter_newlines: bool,
+) -> ModalResult<QwenCoderEvent> {
+    let fail = || winnow::error::ErrMode::Backtrack(winnow::error::ContextError::new());
+
+    let trimmed = body.trim();
+    let after_fn_start = trimmed.strip_prefix(FUNCTION_START).ok_or_else(fail)?;
+    let (name, rest) = after_fn_start.split_once('>').ok_or_else(fail)?;
+    if name.is_empty() {
+        return Err(fail());
+    }
+
+    let rest = rest.trim_end();
+    let rest = rest.strip_suffix(FUNCTION_END).unwrap_or(rest);
+    let mut rest = rest.trim_start();
+    let mut raw_params = Vec::new();
+
+    while !rest.is_empty() {
+        let after_param_start = rest.strip_prefix(PARAMETER_START).ok_or_else(fail)?;
+        let (param_name, after_open) = after_param_start.split_once('>').ok_or_else(fail)?;
+        if param_name.is_empty() {
+            return Err(fail());
+        }
+
+        let Some((close_pos, _)) = after_open.match_indices(PARAMETER_END).find(|(pos, _)| {
+            let tail = after_open[pos + PARAMETER_END.len()..].trim_start();
+            tail.is_empty() || tail.starts_with(PARAMETER_START)
+        }) else {
+            return Err(fail());
+        };
+
+        let raw_value = &after_open[..close_pos];
+        let value = if trim_parameter_newlines {
+            trim_one_wrapping_newline(raw_value)
+        } else {
+            raw_value
+        };
+        raw_params.push((param_name.to_string(), value.to_string()));
+        rest = after_open[close_pos + PARAMETER_END.len()..].trim_start();
+    }
+
+    Ok(QwenCoderEvent::ToolCall {
+        name: name.to_string(),
+        raw_params,
+    })
 }
 
 /// Trim a single leading and trailing newline from a parameter value.
@@ -821,5 +945,79 @@ mod tests {
             "\n\n",
             "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
         );
+    }
+
+    #[test]
+    fn qwen4_preserves_literal_function_end_in_parameter_value() {
+        let mut parser = super::Qwen4ToolParser::new(&test_tools());
+        let heredoc = "cat <<'EOF'\n</function>\nEOF";
+        let output = parser
+            .parse_complete(&build_tool_call("run_bash", &[("cmd", heredoc)]))
+            .unwrap();
+
+        assert!(output.normal_text().is_empty());
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("run_bash"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "cmd": heredoc })
+        );
+    }
+
+    #[test]
+    fn qwen4_preserves_quoted_nested_tool_call_with_following_param() {
+        let quoted = "<function=inner>\n<parameter=x>\n1\n</parameter>\n</function>";
+        let text = build_tool_call("write_doc", &[("body", quoted), ("path", "doc.md")]);
+        let mut parser = super::Qwen4ToolParser::new(&test_tools());
+        let output = parser.parse_complete(&text).unwrap();
+
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("write_doc"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "body": quoted, "path": "doc.md" })
+        );
+    }
+
+    #[test]
+    fn qwen4_preserves_quoted_nested_tool_call_as_sole_param() {
+        let quoted = "<function=inner>\n<parameter=x>\n1\n</parameter>\n</function>";
+        let text = build_tool_call("write_doc", &[("body", quoted)]);
+        let mut parser = super::Qwen4ToolParser::new(&test_tools());
+        let output = parser.parse_complete(&text).unwrap();
+
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "body": quoted })
+        );
+    }
+
+    #[test]
+    fn qwen4_streaming_heredoc_split_across_chunks() {
+        let heredoc = "cat <<'EOF'\n<function=fake>\n<parameter=a>1</parameter>\n</function>\nEOF";
+        let text = build_tool_call("run_bash", &[("cmd", heredoc), ("timeout", "30")]);
+        let chunks = split_by_chars(&text, 5);
+        let mut parser = super::Qwen4ToolParser::new(&test_tools());
+        let output = collect_stream(&mut parser, &chunks);
+
+        assert!(output.normal_text().is_empty());
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+            json!({ "cmd": heredoc, "timeout": "30" })
+        );
+    }
+
+    #[test]
+    fn qwen4_malformed_and_incomplete_calls_fail() {
+        let mut parser = super::Qwen4ToolParser::new(&test_tools());
+        assert!(parser.parse_chunk("<tool_call>\n<bad>\n</tool_call>").is_err());
+
+        let mut parser = super::Qwen4ToolParser::new(&test_tools());
+        parser
+            .parse_chunk("<tool_call>\n<function=get_weather>\n<parameter=location>SF</parameter>")
+            .unwrap();
+        assert!(parser.finish().is_err());
     }
 }
