@@ -258,7 +258,11 @@ def get_tokenizer(
     **kwargs,
 ) -> _T:
     """Gets a tokenizer for the given model name via HuggingFace or ModelScope."""
-    if envs.VLLM_USE_FASTOKENS:
+    if envs.VLLM_MERLIN_RUST_TOKENIZER:
+        from vllm.merlin.rust_tokenizer import apply_rust_tokenizer_patch
+
+        apply_rust_tokenizer_patch()
+    elif envs.VLLM_USE_FASTOKENS:
         # Process-global, idempotent patch that swaps the Rust BPE backend
         # of any HF fast tokenizer loaded afterwards. No-op for non-HF modes.
         from .fastokens import apply_fastokens_patch
