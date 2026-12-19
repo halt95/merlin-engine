@@ -69,6 +69,12 @@ pub struct AppState {
     has_engine_core_client: bool,
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     decisions: Option<NextTokenReads>,
+    /// Cached result of probing whether the chat template requires merging
+    /// inline `system` messages into the leading system prompt.
+    anthropic_merge_inline_system: OnceLock<bool>,
+    /// Cached `reasoning_effort` used when Anthropic `thinking.type` is
+    /// `disabled` or `between_tools`.
+    anthropic_disabled_thinking_effort: OnceLock<&'static str>,
 }
 
 impl AppState {
@@ -101,6 +107,8 @@ impl AppState {
             profiler: None,
             has_engine_core_client: false,
             decisions: None,
+            anthropic_merge_inline_system: OnceLock::new(),
+            anthropic_disabled_thinking_effort: OnceLock::new(),
         }
     }
 
@@ -119,6 +127,16 @@ impl AppState {
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     pub(crate) fn decisions(&self) -> Option<&NextTokenReads> {
         self.decisions.as_ref()
+    }
+
+    /// Cached cell for the Anthropic inline-system merge probe.
+    pub(crate) fn anthropic_merge_inline_system_cell(&self) -> &OnceLock<bool> {
+        &self.anthropic_merge_inline_system
+    }
+
+    /// Cached cell for the Anthropic disabled-thinking effort probe.
+    pub(crate) fn anthropic_disabled_thinking_effort_cell(&self) -> &OnceLock<&'static str> {
+        &self.anthropic_disabled_thinking_effort
     }
 
     /// Set the `system_fingerprint` of chat and completion responses.

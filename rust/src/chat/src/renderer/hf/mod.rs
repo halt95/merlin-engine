@@ -38,14 +38,66 @@ pub use template::{load_chat_template, resolve_chat_template};
 
 pub use self::format::ChatTemplateContentFormatOption;
 
+fn json_truthy(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Null => false,
+        JsonValue::Bool(b) => *b,
+        JsonValue::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        JsonValue::String(s) => !s.is_empty(),
+        JsonValue::Array(a) => !a.is_empty(),
+        JsonValue::Object(o) => !o.is_empty(),
+    }
+}
+
 /// Extract the effective chat-template kwargs visible to the renderer from the request,
 /// using the provided defaults as the base.
 fn effective_template_kwargs(
     default_template_kwargs: &HashMap<String, JsonValue>,
     request: &ChatRequest,
+    normalize_qwen4_kwargs: bool,
 ) -> HashMap<String, JsonValue> {
     let mut kwargs = default_template_kwargs.clone();
     kwargs.extend(request.chat_options.template_kwargs.clone());
+
+    if normalize_qwen4_kwargs {
+        // Typed request field wins over default/kwarg, matching HF precedence.
+        if let Some(reasoning_effort) = &request.chat_options.reasoning_effort {
+            kwargs.insert(
+                "reasoning_effort".to_string(),
+                serde_json::json!(reasoning_effort),
+            );
+        }
+        // Mirror `vllm/parser/qwen4.py:qwen4_template_kwargs`.
+        let thinking = kwargs.remove("thinking").filter(|v| !v.is_null());
+        if let Some(val) = thinking {
+            kwargs.insert("enable_thinking".to_string(), JsonValue::Bool(json_truthy(&val)));
+        } else if let Some(val) = kwargs.get("enable_thinking").cloned()
+            && !val.is_null()
+        {
+            kwargs.insert("enable_thinking".to_string(), JsonValue::Bool(json_truthy(&val)));
+        }
+        if matches!(
+            kwargs.get("reasoning_effort").and_then(JsonValue::as_str),
+            Some("off" | "none")
+        ) {
+            kwargs.remove("reasoning_effort");
+            kwargs.insert("enable_thinking".to_string(), JsonValue::Bool(false));
+        }
+        if kwargs.get("enable_thinking") == Some(&JsonValue::Bool(false)) {
+            kwargs.remove("reasoning_effort");
+        } else if let Some(mapped) = match kwargs.get("reasoning_effort").and_then(JsonValue::as_str)
+        {
+            Some("medium") => Some("high"),
+            Some("minimal") => Some("low"),
+            _ => None,
+        } {
+            kwargs.insert(
+                "reasoning_effort".to_string(),
+                JsonValue::String(mapped.to_string()),
+            );
+        }
+        return kwargs;
+    }
 
     if let Some(thinking) = kwargs.get("thinking").and_then(JsonValue::as_bool)
         && !request.chat_options.template_kwargs.contains_key("enable_thinking")
@@ -107,6 +159,9 @@ pub struct HfChatRenderer {
     default_sanitizer: Option<ControlTokenSanitizer>,
     /// Precompiled sanitizer for `tool_use_template`.
     tool_use_sanitizer: Option<ControlTokenSanitizer>,
+    /// Apply Qwen4 `thinking`/`reasoning_effort` normalization matching
+    /// `vllm/parser/qwen4.py:qwen4_template_kwargs`.
+    normalize_qwen4_kwargs: bool,
 }
 
 impl HfChatRenderer {
@@ -138,6 +193,7 @@ impl HfChatRenderer {
             extra_control_tokens: Vec::new(),
             default_sanitizer: None,
             tool_use_sanitizer: None,
+            normalize_qwen4_kwargs: false,
         };
         renderer.default_template =
             template.map(|template| renderer.compile_template(template, None)).transpose()?;
@@ -176,6 +232,13 @@ impl HfChatRenderer {
     /// (`--trust-request-chat-template`).
     pub fn with_trust_request_chat_template(mut self, trust_request_chat_template: bool) -> Self {
         self.trust_request_chat_template = trust_request_chat_template;
+        self
+    }
+
+    /// Normalize `thinking`, `enable_thinking`, and `reasoning_effort` kwargs
+    /// using Qwen4 rules (`vllm/parser/qwen4.py:qwen4_template_kwargs`).
+    pub fn with_qwen4_template_kwargs(mut self, enabled: bool) -> Self {
+        self.normalize_qwen4_kwargs = enabled;
         self
     }
 
@@ -380,8 +443,11 @@ impl HfChatRenderer {
             "applying chat template"
         );
 
-        let effective_template_kwargs =
-            effective_template_kwargs(&self.default_template_kwargs, request);
+        let effective_template_kwargs = effective_template_kwargs(
+            &self.default_template_kwargs,
+            request,
+            self.normalize_qwen4_kwargs,
+        );
         let prompt = effective_template
             .apply(TemplateContext {
                 messages: &messages,
@@ -1956,6 +2022,86 @@ mod tests {
                 request.chat_options.template_kwargs
             );
         }
+    }
+
+    #[test]
+    fn qwen4_template_kwargs_normalizes_effort_and_thinking_off() {
+        let template = concat!(
+            "{%- if enable_thinking is defined and enable_thinking is false and reasoning_effort is defined -%}",
+            "{{ raise_exception('cannot pass both') }}",
+            "{%- endif -%}",
+            "{{ enable_thinking|default('unset') }}|{{ reasoning_effort|default('unset') }}",
+        );
+        let defaults = HashMap::from([(
+            "reasoning_effort".to_string(),
+            Value::String("high".to_string()),
+        )]);
+        let renderer = HfChatRenderer::new(
+            Some(template.to_string()),
+            defaults.clone(),
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap()
+        .with_qwen4_template_kwargs(true);
+
+        // `enable_thinking=false` drops the server default `reasoning_effort="high"`.
+        let mut req = sample_request(vec![ChatMessage::user("hello")]);
+        req.chat_options
+            .template_kwargs
+            .insert("enable_thinking".to_string(), Value::Bool(false));
+        let rendered = renderer.render(&req).unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("False|unset".to_string()));
+        assert!(!rendered.effective_template_kwargs.contains_key("reasoning_effort"));
+
+        // `thinking: 0` wins over `enable_thinking: true` and drops `reasoning_effort`.
+        let mut req = sample_request(vec![ChatMessage::user("hello")]);
+        req.chat_options
+            .template_kwargs
+            .insert("thinking".to_string(), serde_json::json!(0));
+        req.chat_options
+            .template_kwargs
+            .insert("enable_thinking".to_string(), Value::Bool(true));
+        let rendered = renderer.render(&req).unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("False|unset".to_string()));
+
+        // `reasoning_effort="off"` / `"none"` disable thinking and drop the effort.
+        for off in ["off", "none"] {
+            let mut req = sample_request(vec![ChatMessage::user("hello")]);
+            req.chat_options.reasoning_effort = Some(EffortValue::from(off));
+            let rendered = renderer.render(&req).unwrap();
+            assert_eq!(rendered.prompt, Prompt::Text("False|unset".to_string()));
+            assert_eq!(
+                rendered.effective_template_kwargs.get("enable_thinking"),
+                Some(&Value::Bool(false))
+            );
+            assert!(!rendered.effective_template_kwargs.contains_key("reasoning_effort"));
+        }
+
+        // `medium -> high`, `minimal -> low`.
+        for (input, expected) in [("medium", "high"), ("minimal", "low"), ("xhigh", "xhigh")] {
+            let mut req = sample_request(vec![ChatMessage::user("hello")]);
+            req.chat_options.reasoning_effort = Some(EffortValue::from(input));
+            let rendered = renderer.render(&req).unwrap();
+            assert_eq!(rendered.prompt, Prompt::Text(format!("unset|{expected}")));
+            assert_eq!(
+                rendered.effective_template_kwargs.get("reasoning_effort"),
+                Some(&Value::String(expected.to_string()))
+            );
+        }
+
+        // Non-Qwen4 renderer (flash-next) keeps `medium` unchanged.
+        let non_qwen4 = HfChatRenderer::new(
+            Some("{{ reasoning_effort|default('unset') }}".to_string()),
+            defaults,
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let mut req = sample_request(vec![ChatMessage::user("hello")]);
+        req.chat_options.reasoning_effort = Some(EffortValue::from("medium"));
+        let rendered = non_qwen4.render(&req).unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("medium".to_string()));
     }
 
     #[test]
