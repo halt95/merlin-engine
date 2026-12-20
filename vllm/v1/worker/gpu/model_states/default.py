@@ -290,5 +290,6 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            seq_lens_cpu_exact=None if for_capture else input_batch.seq_lens_cpu_exact,
         )
         return attn_metadata

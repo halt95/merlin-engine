@@ -329,6 +329,11 @@ class CustomAllreduce:
             8 * 1024 * 1024, dtype=torch.uint8, device=self.device
         )
         self.max_size = max_size
+        from vllm.merlin.envs import read_registered
+
+        self._prefill_chunk_ar = bool(
+            read_registered("MERLIN_CUSTOM_AR_PREFILL_CHUNK")
+        )
         self.max_all_gather_size = max_all_gather_size
         if max_mnnvl_all_gather_size is None:
             max_mnnvl_all_gather_size = self._DEFAULT_MNNVL_ALL_GATHER_MAX_SIZES[
@@ -522,7 +527,11 @@ class CustomAllreduce:
         # for 4 or more non NVLink-capable GPUs, custom allreduce provides
         # little performance improvement over NCCL.
         if self.world_size == 2 or self.fully_connected:
-            return self.batch_invariant or inp_size < self.max_size
+            return (
+                self.batch_invariant
+                or inp_size < self.max_size
+                or (self.world_size == 2 and self._prefill_chunk_ar)
+            )
         return False
 
     def all_reduce(

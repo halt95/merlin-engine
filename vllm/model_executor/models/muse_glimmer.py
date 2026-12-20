@@ -1340,15 +1340,36 @@ class MuseGlimmerAttention(nn.Module):
         # Weightless, computed in fp32, applied per head over head_dim.
         self.qk_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, has_weight=False)
 
-        self.qkv_proj = QKVParallelLinear(
-            self.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
+        self.use_fused_qkv_gate = (
+            bool(read_registered("MERLIN_MUSE_FUSED_QKV_GATE"))
+            and self.total_num_kv_heads >= tp_size
         )
+        if self.use_fused_qkv_gate:
+            self.qkv_gate_proj = MergedColumnParallelLinear(
+                self.hidden_size,
+                [
+                    self.total_num_heads * self.head_dim,
+                    self.total_num_kv_heads * self.head_dim,
+                    self.total_num_kv_heads * self.head_dim,
+                    self.total_num_heads * self.head_dim,
+                ],
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_gate_proj",
+            )
+            self.qkv_proj = None
+            self.output_gate_proj = None
+        else:
+            self.qkv_gate_proj = None
+            self.qkv_proj = QKVParallelLinear(
+                self.hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
@@ -1357,14 +1378,15 @@ class MuseGlimmerAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
 
-        self.output_gate_proj = ColumnParallelLinear(
-            self.hidden_size,
-            self.total_num_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.output_gate_proj",
-        )
+        if not self.use_fused_qkv_gate:
+            self.output_gate_proj = ColumnParallelLinear(
+                self.hidden_size,
+                self.total_num_heads * self.head_dim,
+                bias=False,
+                gather_output=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.output_gate_proj",
+            )
 
         self.rotary_emb = (
             get_rope(
@@ -1398,7 +1420,13 @@ class MuseGlimmerAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        if self.use_fused_qkv_gate:
+            qkvg, _ = self.qkv_gate_proj(hidden_states)
+            qkv = qkvg[:, : self.q_size + 2 * self.kv_size]
+            gate = qkvg[:, self.q_size + 2 * self.kv_size :]
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            gate = None
         if self.use_fused_qknorm_rope and qkv.is_cuda:
             from vllm.merlin.muse_glimmer_kernels import muse_glimmer_qknorm_rope
 
@@ -1436,7 +1464,8 @@ class MuseGlimmerAttention(nn.Module):
         attn_output = self.attn(q, k, v)
 
         # Gate reads the layer input hidden states (not the attn output).
-        gate, _ = self.output_gate_proj(hidden_states)
+        if gate is None:
+            gate, _ = self.output_gate_proj(hidden_states)
         attn_output = torch.sigmoid(gate) * attn_output
 
         output, _ = self.o_proj(attn_output)
@@ -1535,7 +1564,7 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             config.hidden_size, eps=config.rms_norm_eps, dtype=torch.float32
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states"], config.hidden_size
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1557,7 +1586,7 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
-            residual = intermediate_tensors["residual"]
+            residual = None
         aux_hidden_states: list[torch.Tensor] = []
         if get_pp_group().is_first_rank:
             self._maybe_add_hidden_state(
@@ -1575,7 +1604,6 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             return IntermediateTensors(
                 {
                     "hidden_states": hidden_states,
-                    "residual": residual,
                     **self.pack_local_aux_hidden_states(aux_hidden_states),
                 }
             )
@@ -1676,8 +1704,26 @@ class MuseGlimmerForCausalLM(
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "qkv_gate_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
+
+    fused_qkv_gate_mapper = WeightsMapper(
+        orig_to_new_regex=hf_to_vllm_mapper.orig_to_new_regex,
+        orig_to_new_substr=hf_to_vllm_mapper.orig_to_new_substr,
+        orig_to_new_prefix=hf_to_vllm_mapper.orig_to_new_prefix,
+        orig_to_new_stacked={
+            ".self_attn.q_proj": (".self_attn.qkv_gate_proj", 0),
+            ".self_attn.k_proj": (".self_attn.qkv_gate_proj", 1),
+            ".self_attn.v_proj": (".self_attn.qkv_gate_proj", 2),
+            ".self_attn.output_gate_proj": (".self_attn.qkv_gate_proj", 3),
+            ".q_proj": (".qkv_proj", "q"),
+            ".k_proj": (".qkv_proj", "k"),
+            ".v_proj": (".qkv_proj", "v"),
+            ".gate_proj": (".gate_up_proj", 0),
+            ".up_proj": (".gate_up_proj", 1),
+        },
+    )
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -1872,7 +1918,13 @@ class MuseGlimmerForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        use_fused = (
+            bool(read_registered("MERLIN_MUSE_FUSED_QKV_GATE"))
+            and self.text_config.num_key_value_heads
+            >= get_tensor_model_parallel_world_size()
+        )
+        mapper = self.fused_qkv_gate_mapper if use_fused else self.hf_to_vllm_mapper
+        return loader.load_weights(weights, mapper=mapper)
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefix in multimodal models"""

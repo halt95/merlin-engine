@@ -1251,6 +1251,13 @@ if TYPE_CHECKING:
     # MuseGlimmerAttention (head_dim=128). Strict 0/1, default off.
     # In MERLIN_IGNORED; added to compile factors only while on.
     MERLIN_MUSE_FUSED_QKNORM_ROPE: bool = False
+    # Fused QKV + attention output gate MergedColumnParallelLinear for
+    # MuseGlimmerAttention (when total_num_kv_heads >= tp_size). Strict 0/1,
+    # default off. In MERLIN_IGNORED; added to compile factors only while on.
+    MERLIN_MUSE_FUSED_QKV_GATE: bool = False
+    # Allow chunked CustomAllreduce for TP=2 tensors >= max_size (prefill).
+    # Strict 0/1, default off. AOT: no. CAPTURE: no. Runtime-only (MERLIN_IGNORED).
+    MERLIN_CUSTOM_AR_PREFILL_CHUNK: bool = False
     # Boot-memory helpers, both around post-load weight processing:
     # MERLIN_REPACK_RELEASE (default on, 0 = stock) empty_caches the allocator
     # after a module's repack (vllm/merlin/repack_release.py);
@@ -2345,6 +2352,12 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_MUSE_FUSED_QKNORM_ROPE": lambda: _e2_strict_switch(
         "MERLIN_MUSE_FUSED_QKNORM_ROPE", default=False
     ),
+    "MERLIN_MUSE_FUSED_QKV_GATE": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_FUSED_QKV_GATE", default=False
+    ),
+    "MERLIN_CUSTOM_AR_PREFILL_CHUNK": lambda: _e2_strict_switch(
+        "MERLIN_CUSTOM_AR_PREFILL_CHUNK", default=False
+    ),
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP": lambda: _e2_strict_switch(
         "MERLIN_HY4_ROUTER_DOWN_OVERLAP"
     ),
@@ -2881,6 +2894,8 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_HY4_TARGET_ARGMAX",
     "MERLIN_MUSE_TARGET_ARGMAX",
     "MERLIN_MUSE_FUSED_QKNORM_ROPE",  # on-only compile factor, below
+    "MERLIN_MUSE_FUSED_QKV_GATE",  # on-only compile factor, below
+    "MERLIN_CUSTOM_AR_PREFILL_CHUNK",
     "MERLIN_HY4_DFLY_HEAD_BATCH",  # on-only compile factor, below
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP",  # on-only compile factor, below
     "MERLIN_HY4_MLA_OUTPUT_BUFFER",  # on-only compile factor, below
@@ -3420,6 +3435,8 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
         factors["MERLIN_NEMOCHONK_W8A16_LM_HEAD"] = True
     if MERLIN_ENV["MERLIN_MUSE_FUSED_QKNORM_ROPE"]():
         factors["MERLIN_MUSE_FUSED_QKNORM_ROPE"] = True
+    if MERLIN_ENV["MERLIN_MUSE_FUSED_QKV_GATE"]():
+        factors["MERLIN_MUSE_FUSED_QKV_GATE"] = True
 
 # Retired MERLIN_* knobs a published release read and this one ignores
 # (name -> reason). ``validate_environ`` names them retired instead of

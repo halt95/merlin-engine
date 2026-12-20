@@ -145,3 +145,109 @@ def test_warmup_memory_resets_peak_stats():
     ).read_text()
     assert "record_transient_peak()" in src
     assert "reset_peak_memory_stats(" in src
+
+
+def test_muse_fused_qkv_gate_switch_and_compile_factor(monkeypatch):
+    monkeypatch.delenv("MERLIN_MUSE_FUSED_QKV_GATE", raising=False)
+    assert merlin_envs.MERLIN_ENV["MERLIN_MUSE_FUSED_QKV_GATE"]() is False
+    assert "MERLIN_MUSE_FUSED_QKV_GATE" in merlin_envs.MERLIN_IGNORED
+    factors_off: dict = {}
+    merlin_envs.add_merlin_compile_factors(factors_off)
+    assert "MERLIN_MUSE_FUSED_QKV_GATE" not in factors_off
+
+    monkeypatch.setenv("MERLIN_MUSE_FUSED_QKV_GATE", "invalid")
+    with pytest.raises(ValueError):
+        merlin_envs.MERLIN_ENV["MERLIN_MUSE_FUSED_QKV_GATE"]()
+
+    monkeypatch.setenv("MERLIN_MUSE_FUSED_QKV_GATE", "1")
+    assert merlin_envs.MERLIN_ENV["MERLIN_MUSE_FUSED_QKV_GATE"]() is True
+    factors_on: dict = {}
+    merlin_envs.add_merlin_compile_factors(factors_on)
+    assert factors_on.get("MERLIN_MUSE_FUSED_QKV_GATE") is True
+
+
+def test_muse_uniform_verify_flashinfer_wiring(monkeypatch):
+    from pathlib import Path
+    import vllm.envs as envs
+    from vllm.v1 import qwen35_series
+
+    def _cfg(arch: str):
+        return SimpleNamespace(model_config=SimpleNamespace(architecture=arch))
+
+    monkeypatch.setattr(qwen35_series, "_executes_on_sm86", lambda device=None: True)
+    monkeypatch.setattr(qwen35_series, "_MUSE_UV_LOGGED", True)
+    monkeypatch.setattr(envs, "MERLIN_MUSE_UNIFORM_VERIFY", True)
+    assert (
+        qwen35_series.muse_uniform_verify_active(
+            _cfg("MuseGlimmerForConditionalGeneration"), device=0
+        )
+        is True
+    )
+    assert qwen35_series.muse_uniform_verify_active(_cfg("Qwen3_5ForCausalLM"), device=0) is False
+
+    fi_src = (
+        Path(__file__).resolve().parents[2]
+        / "vllm"
+        / "v1"
+        / "attention"
+        / "backends"
+        / "flashinfer.py"
+    ).read_text()
+    assert "muse_uniform_verify_active" in fi_src
+    assert "self._muse_uniform_verify = muse_uniform_verify_active(" in fi_src
+    assert "self._qwen35_series or self._muse_uniform_verify" in fi_src
+
+
+def test_muse_glimmer_pp_drops_residual_and_has_qkv_gate_mapping():
+    from pathlib import Path
+
+    src = (
+        Path(__file__).resolve().parents[2]
+        / "vllm"
+        / "model_executor"
+        / "models"
+        / "muse_glimmer.py"
+    ).read_text()
+    assert '"qkv_gate_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"]' in src
+    assert 'make_empty_intermediate_tensors_factory(\n            ["hidden_states"], config.hidden_size' in src
+    assert '"residual": residual,' not in src
+
+
+def test_custom_ar_prefill_chunk_switch(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.delenv("MERLIN_CUSTOM_AR_PREFILL_CHUNK", raising=False)
+    assert merlin_envs.MERLIN_ENV["MERLIN_CUSTOM_AR_PREFILL_CHUNK"]() is False
+    assert "MERLIN_CUSTOM_AR_PREFILL_CHUNK" in merlin_envs.MERLIN_IGNORED
+    monkeypatch.setenv("MERLIN_CUSTOM_AR_PREFILL_CHUNK", "yes")
+    with pytest.raises(ValueError):
+        merlin_envs.MERLIN_ENV["MERLIN_CUSTOM_AR_PREFILL_CHUNK"]()
+    monkeypatch.setenv("MERLIN_CUSTOM_AR_PREFILL_CHUNK", "1")
+    assert merlin_envs.MERLIN_ENV["MERLIN_CUSTOM_AR_PREFILL_CHUNK"]() is True
+    car_src = (
+        Path(__file__).resolve().parents[2]
+        / "vllm"
+        / "distributed"
+        / "device_communicators"
+        / "custom_all_reduce.py"
+    ).read_text()
+    assert "MERLIN_CUSTOM_AR_PREFILL_CHUNK" in car_src
+    assert "self.world_size == 2 and self._prefill_chunk_ar" in car_src
+
+
+def test_default_model_state_forwards_seq_lens_cpu_exact():
+    from pathlib import Path
+
+    src = (
+        Path(__file__).resolve().parents[2]
+        / "vllm"
+        / "v1"
+        / "worker"
+        / "gpu"
+        / "model_states"
+        / "default.py"
+    ).read_text()
+    assert (
+        "seq_lens_cpu_exact=None if for_capture else input_batch.seq_lens_cpu_exact,"
+        in src
+    )

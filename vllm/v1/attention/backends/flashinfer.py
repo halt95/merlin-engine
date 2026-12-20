@@ -31,8 +31,11 @@ from flashinfer.utils import (
 )
 from typing_extensions import override
 
-from vllm.v1.qwen35_series import series_active
-from vllm.v1.qwen35_series import uniform_verify_active
+from vllm.v1.qwen35_series import (
+    muse_uniform_verify_active,
+    series_active,
+    uniform_verify_active,
+)
 from vllm import _custom_ops as custom_ops
 from vllm import envs
 from vllm.config import (
@@ -1277,17 +1280,23 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         )
         self._decode_wrappers_smallq: dict[int, Any] = {}
         # The wider uniform-verify gate (it also admits Qwen3.5 MoE with
-        # MERLIN_MOE_UNIFORM_VERIFY=1); only the spec-as-decode clause below asks it.
+        # MERLIN_MOE_UNIFORM_VERIFY=1 and Muse Glimmer with
+        # MERLIN_MUSE_UNIFORM_VERIFY=1); only the spec-as-decode clause below asks it.
         self._uniform_verify = uniform_verify_active(vllm_config, device=device)
+        self._muse_uniform_verify = muse_uniform_verify_active(
+            vllm_config, device=device
+        )
         # VLLM_DRAFT_BOUNDED_PLAN (same family/device gate as the other series patches);
         # cleared for good if a plan ever disagrees with the CPU schedule replica.
         self._bounded_plan_ok = self._qwen35_series and bool(
             envs.VLLM_DRAFT_BOUNDED_PLAN
         )
         self._bp_fired = False
-        # VLLM_TARGET_SEQ_LENS_ASYNC (same family/device gate as the other series patches);
+        # VLLM_TARGET_SEQ_LENS_ASYNC (dense Qwen3.5 or opted-in Muse Glimmer on sm_86);
         # cleared for good on a VERIFY mismatch.
-        self._tsl_ok = self._qwen35_series and bool(envs.VLLM_TARGET_SEQ_LENS_ASYNC)
+        self._tsl_ok = (
+            self._qwen35_series or self._muse_uniform_verify
+        ) and bool(envs.VLLM_TARGET_SEQ_LENS_ASYNC)
         self._tsl_fired = False
         self.cache_config = vllm_config.cache_config
         self.model_config = vllm_config.model_config
@@ -2033,8 +2042,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     f"bs={batch_size} q={q_len_per_req}",
                     logger.info,
                 )
-            # plan cache (27B series) only on dense Qwen3.5 / sm_86 wrappers
-            decode_wrapper._vllm_plan_cache_ok = self._qwen35_series
+            # plan cache (27B series) on dense Qwen3.5 or opted-in Muse Glimmer / sm_86 wrappers
+            decode_wrapper._vllm_plan_cache_ok = (
+                self._qwen35_series or self._muse_uniform_verify
+            )
 
             # save the decode wrapper
             if use_cudagraph:
