@@ -33,7 +33,7 @@ use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
 use vllm_chat::ToolStrictLevel;
 use vllm_chat::multimodal::MmLimitPerPrompt;
-use vllm_engine_core_client::TransportMode;
+use vllm_engine_core_client::{DEFAULT_HEALTH_STALL_TIMEOUT_S, TransportMode};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_managed_engine::ManagedEngineConfig;
@@ -43,9 +43,11 @@ use vllm_managed_engine::cli::{
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
-    AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
-    CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
+    AccessLogConfig, AdmissionLimits, AnthropicDisabledThinkingEffort, ApiServerOptions,
+    ChatTemplateContentFormatOption, CoordinatorMode, CorsConfig, CustomHistogramBuckets,
+    DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS,
+    DEFAULT_MAX_N_SEQUENCES, DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_ITEMS,
+    DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_TOKENS, DEFAULT_MERLIN_STRICT_WS_CAP,
     DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
     FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
     ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
@@ -240,6 +242,25 @@ pub struct RenderArgs {
     /// set (`VLLM_MERLIN_EXTRA_CONTROL_TOKENS`).
     #[arg(long, env = "VLLM_MERLIN_EXTRA_CONTROL_TOKENS", hide = true)]
     extra_control_tokens: Option<String>,
+    /// Cap consecutive whitespace runs in strict tool structural tags
+    /// (`VLLM_MERLIN_STRICT_WS_CAP`, valid range `1..=128`, default `64`).
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_MERLIN_STRICT_WS_CAP",
+        value_parser = parse_strict_ws_cap,
+        allow_negative_numbers = true
+    )]
+    merlin_strict_ws_cap: Option<i32>,
+    /// Enable Merlin literal-span rules in Qwen3/Qwen4 tool parsers
+    /// (`MERLIN_QWEN3_LITERAL_SPANS`, default `1`).
+    #[arg(
+        long,
+        hide = true,
+        env = "MERLIN_QWEN3_LITERAL_SPANS",
+        value_parser = parse_truthy_flag
+    )]
+    merlin_qwen3_literal_spans: Option<bool>,
     /// Exclude tool definitions from the prompt when `tool_choice` is `none`.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     exclude_tools_when_tool_choice_none: bool,
@@ -338,6 +359,9 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
+            max_image_pixels: self.media.resolved_max_image_pixels(),
+            strict_ws_cap: Some(self.merlin_strict_ws_cap.unwrap_or(DEFAULT_MERLIN_STRICT_WS_CAP)),
+            qwen3_literal_spans: self.merlin_qwen3_literal_spans.unwrap_or(true),
             tls,
         }
     }
@@ -586,6 +610,68 @@ pub struct SharedRuntimeArgs {
     #[arg(long, env = "VLLM_MERLIN_EXTRA_CONTROL_TOKENS", hide = true)]
     #[serde(default)]
     pub extra_control_tokens: Option<String>,
+
+    /// Upper bound on items in one `/generative_scoring` request
+    /// (`MERLIN_GENERATIVE_SCORING_MAX_ITEMS`, default 32).
+    #[arg(
+        long,
+        hide = true,
+        env = "MERLIN_GENERATIVE_SCORING_MAX_ITEMS",
+        value_parser = parse_positive_usize
+    )]
+    #[serde(default, deserialize_with = "deserialize_opt_positive_usize")]
+    pub merlin_generative_scoring_max_items: Option<usize>,
+
+    /// Upper bound on total tokens in one `/generative_scoring` request
+    /// (`MERLIN_GENERATIVE_SCORING_MAX_TOKENS`, default 32768).
+    #[arg(
+        long,
+        hide = true,
+        env = "MERLIN_GENERATIVE_SCORING_MAX_TOKENS",
+        value_parser = parse_positive_usize
+    )]
+    #[serde(default, deserialize_with = "deserialize_opt_positive_usize")]
+    pub merlin_generative_scoring_max_tokens: Option<usize>,
+
+    /// Effort value sent when Anthropic Messages disables thinking
+    /// (`--anthropic-disabled-thinking-effort`, default `auto`).
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffortArg,
+
+    /// EngineCore step-progress stall watchdog timeout in seconds
+    /// (`VLLM_MERLIN_HEALTH_STALL_S`, default 120; `0` disables).
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_MERLIN_HEALTH_STALL_S",
+        value_parser = parse_nonneg_u64
+    )]
+    #[serde(default)]
+    pub merlin_health_stall_s: Option<u64>,
+
+    /// Cap consecutive whitespace runs in strict tool structural tags
+    /// (`VLLM_MERLIN_STRICT_WS_CAP`, valid range `1..=128`, default `64`).
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_MERLIN_STRICT_WS_CAP",
+        value_parser = parse_strict_ws_cap,
+        allow_negative_numbers = true
+    )]
+    #[serde(default, deserialize_with = "deserialize_opt_strict_ws_cap")]
+    pub merlin_strict_ws_cap: Option<i32>,
+
+    /// Enable Merlin literal-span rules in Qwen3/Qwen4 tool parsers
+    /// (`MERLIN_QWEN3_LITERAL_SPANS`, default `1`).
+    #[arg(
+        long,
+        hide = true,
+        env = "MERLIN_QWEN3_LITERAL_SPANS",
+        value_parser = parse_truthy_flag
+    )]
+    #[serde(default)]
+    pub merlin_qwen3_literal_spans: Option<bool>,
 
     /// If specified, exclude tool definitions in prompts when
     /// tool_choice='none'.
@@ -1286,6 +1372,9 @@ impl SharedRuntimeArgs {
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            max_image_pixels: self.media.resolved_max_image_pixels(),
+            strict_ws_cap: Some(self.merlin_strict_ws_cap.unwrap_or(DEFAULT_MERLIN_STRICT_WS_CAP)),
+            qwen3_literal_spans: self.merlin_qwen3_literal_spans.unwrap_or(true),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
@@ -1321,6 +1410,13 @@ impl SharedRuntimeArgs {
             disable_request_id_randomization: self.disable_request_id_randomization,
             manages_engine,
             profiler: self.profiler(),
+            health_stall_timeout: match self
+                .merlin_health_stall_s
+                .unwrap_or(DEFAULT_HEALTH_STALL_TIMEOUT_S)
+            {
+                0 => None,
+                secs => Some(Duration::from_secs(secs)),
+            },
         }
     }
 
@@ -1371,6 +1467,13 @@ impl SharedRuntimeArgs {
                 // Like Python, a name that is no logging level logs no bodies.
                 Some(name) => name.parse().ok(),
             },
+            merlin_generative_scoring_max_items: self
+                .merlin_generative_scoring_max_items
+                .unwrap_or(DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_ITEMS),
+            merlin_generative_scoring_max_tokens: self
+                .merlin_generative_scoring_max_tokens
+                .unwrap_or(DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_TOKENS),
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort.into(),
         }
     }
 
@@ -1575,6 +1678,86 @@ fn parse_int_flag(value: &str) -> Result<bool, String> {
 /// `value.strip().lower() in ("1", "true")`; any other value is `false`.
 fn parse_truthy_flag(value: &str) -> Result<bool, String> {
     Ok(matches!(value.trim().to_lowercase().as_str(), "1" | "true"))
+}
+
+/// CLI/JSON wrapper for `--anthropic-disabled-thinking-effort`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnthropicDisabledThinkingEffortArg {
+    #[default]
+    Auto,
+    None,
+    Minimal,
+    Low,
+}
+
+impl From<AnthropicDisabledThinkingEffortArg> for AnthropicDisabledThinkingEffort {
+    fn from(value: AnthropicDisabledThinkingEffortArg) -> Self {
+        match value {
+            AnthropicDisabledThinkingEffortArg::Auto => Self::Auto,
+            AnthropicDisabledThinkingEffortArg::None => Self::None,
+            AnthropicDisabledThinkingEffortArg::Minimal => Self::Minimal,
+            AnthropicDisabledThinkingEffortArg::Low => Self::Low,
+        }
+    }
+}
+
+fn parse_positive_usize(value: &str) -> Result<usize, String> {
+    let parsed: usize = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("expected a positive integer, got `{value}`"))?;
+    if parsed == 0 {
+        return Err("value must be greater than 0".to_string());
+    }
+    Ok(parsed)
+}
+
+fn deserialize_opt_positive_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<usize> = Option::deserialize(deserializer)?;
+    if matches!(value, Some(0)) {
+        return Err(serde::de::Error::custom("value must be greater than 0"));
+    }
+    Ok(value)
+}
+
+fn parse_nonneg_u64(value: &str) -> Result<u64, String> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| format!("expected a non-negative integer, got `{value}`"))
+}
+
+fn validate_strict_ws_cap(value: i32) -> Result<i32, String> {
+    if (1..=128).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "VLLM_MERLIN_STRICT_WS_CAP must be a whole number from 1 to 128, got {value}"
+        ))
+    }
+}
+
+fn parse_strict_ws_cap(value: &str) -> Result<i32, String> {
+    let parsed: i32 = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("VLLM_MERLIN_STRICT_WS_CAP must be a whole number from 1 to 128, got `{value}`"))?;
+    validate_strict_ws_cap(parsed)
+}
+
+fn deserialize_opt_strict_ws_cap<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<i32> = Option::deserialize(deserializer)?;
+    value
+        .map(validate_strict_ws_cap)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 /// Parse a byte count environment variable as a non-negative decimal integer.

@@ -74,6 +74,7 @@ impl HfChatBackend {
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
             )?
+            .map(|info| info.with_max_image_pixels(options.max_image_pixels))
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
@@ -211,10 +212,12 @@ impl ChatBackend for HfChatBackend {
     ) -> Result<DynChatOutputProcessor> {
         Ok(match &self.output_parsers {
             OutputParsers::Harmony => Box::new(HarmonyChatOutputProcessor::new(request)?),
-            OutputParsers::Default(parsers) => Box::new(DefaultChatOutputProcessor::new(
+            OutputParsers::Default(parsers) => Box::new(DefaultChatOutputProcessor::new_with_options(
                 request,
                 parsers,
                 options.tool_strict_level,
+                options.strict_ws_cap,
+                options.qwen3_literal_spans,
             )?),
         })
     }
@@ -382,6 +385,7 @@ mod tests {
                 mm_processor_kwargs: HashMap::new(),
                 skip_tokenizer_init: false,
                 hf_token: None,
+                max_image_pixels: None,
             },
             test_tokenizer(),
         )
@@ -910,6 +914,7 @@ mod tests {
                 &mut request_with_user_text("hello"),
                 NewChatOutputProcessorOptions {
                     tool_strict_level: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1036,6 +1041,7 @@ mod tests {
                     &mut request,
                     NewChatOutputProcessorOptions {
                         tool_strict_level: None,
+                        ..Default::default()
                     },
                 )
                 .err()

@@ -13,6 +13,10 @@ use serde::Deserialize;
 use super::unsupported::{AtMost, Fixed, Noop, Unsupported};
 use super::{parse_int, parse_int_flag};
 
+/// Default maximum decoded pixels of an image or video frame, matching Python's
+/// `vllm/envs.py` (`VLLM_MAX_IMAGE_PIXELS`, PIL's `MAX_IMAGE_PIXELS`).
+pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 178_956_970;
+
 /// Python's media settings, each set only through its environment variable,
 /// shared by the frontend and the render server, which both fetch media.
 #[derive(Clone, Debug, Default, Args, PartialEq, Eq, Deserialize)]
@@ -60,11 +64,17 @@ pub struct MediaArgs {
     #[serde(default)]
     pub max_media_preprocessing_bytes: Option<AtMost<0>>,
 
-    /// Maximum decoded pixels of an image or a video frame. llm-multimodal
-    /// applies its own decode limits, so no value is accepted.
-    #[arg(long, hide = true, env = "VLLM_MAX_IMAGE_PIXELS")]
+    /// Maximum decoded pixels of an image or a video frame (`VLLM_MAX_IMAGE_PIXELS`).
+    /// Zero or negative disables the limit; unset uses Python's default (`178956970`).
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_MAX_IMAGE_PIXELS",
+        value_parser = parse_int,
+        allow_negative_numbers = true
+    )]
     #[serde(default)]
-    pub max_image_pixels: Option<Unsupported>,
+    pub max_image_pixels: Option<i64>,
 
     /// Maximum decoded duration of an audio clip, in seconds.
     #[arg(long, hide = true, env = "VLLM_MAX_AUDIO_DECODE_DURATION_S")]
@@ -86,6 +96,20 @@ pub struct MediaArgs {
     #[arg(long, hide = true, env = "VLLM_MEDIA_CONNECTOR")]
     #[serde(default)]
     pub media_connector: Option<MediaConnector>,
+}
+
+impl MediaArgs {
+    /// Resolve `max_image_pixels` to an optional positive pixel limit.
+    ///
+    /// `None` (unset) uses [`DEFAULT_MAX_IMAGE_PIXELS`]; `Some(n)` with `n <= 0`
+    /// disables the cap.
+    pub fn resolved_max_image_pixels(&self) -> Option<u64> {
+        match self.max_image_pixels {
+            None => Some(DEFAULT_MAX_IMAGE_PIXELS),
+            Some(n) if n > 0 => Some(n as u64),
+            Some(_) => None,
+        }
+    }
 }
 
 /// The video loaders the Rust frontend implements: it decodes with ffmpeg and

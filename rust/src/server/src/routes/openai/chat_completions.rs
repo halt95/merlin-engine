@@ -297,10 +297,11 @@ async fn collect_chat_completion(
         spec_decode_metrics,
         None,
     );
-    let usage = Usage::from_token_usage(
+    let usage = Usage::from_token_usage_with_multimodal(
         usage.engine,
         enable_prompt_tokens_details,
         count_reasoning_tokens.then_some(usage.reasoning_tokens),
+        usage.multimodal_tokens,
     );
 
     if enable_log_requests {
@@ -665,10 +666,11 @@ async fn chat_completion_chunk_stream(
                     );
                     y.yield_ok(usage_chunk(
                         &envelope,
-                        Usage::from_token_usage(
+                        Usage::from_token_usage_with_multimodal(
                             final_usage.engine,
                             enable_prompt_tokens_details,
                             count_reasoning_tokens.then_some(final_usage.reasoning_tokens),
+                            final_usage.multimodal_tokens,
                         ),
                         metrics,
                         system_fingerprint,
@@ -1972,6 +1974,7 @@ mod tests {
                         prompt_cache_usage: Default::default(),
                     },
                     reasoning_tokens: 2,
+                    multimodal_tokens: None,
                 },
                 timestamps: Default::default(),
                 first_content_token_ts: None,
@@ -2051,6 +2054,7 @@ mod tests {
                         prompt_cache_usage: Default::default(),
                     },
                     reasoning_tokens: 2,
+                    multimodal_tokens: None,
                 },
                 timestamps: Default::default(),
                 first_content_token_ts: None,

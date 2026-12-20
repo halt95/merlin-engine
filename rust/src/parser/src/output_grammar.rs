@@ -63,6 +63,77 @@ impl BuiltOutputGrammar {
     }
 }
 
+/// Cap unbounded whitespace runs inside a strict tool-call structural tag
+/// (`VLLM_MERLIN_STRICT_WS_CAP`), mirroring
+/// `vllm/tool_parsers/structural_tag_registry.py`.
+///
+/// Sets `max_whitespace_cnt = Some(cap)` on every [`Format::JsonSchema`] node
+/// that does not already specify a limit, and replaces unbounded whitespace
+/// regexes with `(?:[ ]|\t|\n|\r){0,<cap>}`.
+pub fn apply_strict_ws_cap(format: &mut Format, cap: i32) {
+    match format {
+        Format::JsonSchema(schema) => {
+            if schema.max_whitespace_cnt.is_none() {
+                schema.max_whitespace_cnt = Some(cap);
+            }
+        }
+        Format::Regex(regex) => {
+            if matches!(
+                regex.pattern.as_str(),
+                "(?:[ ]|\\t|\\n|\\r)*" | "\\s*" | "[ \\t\\n\\r]*" | "[ \\t\\r\\n]*" | "[\\s]*"
+            ) {
+                regex.pattern = format!("(?:[ ]|\\t|\\n|\\r){{0,{cap}}}");
+            }
+        }
+        Format::Sequence(seq) => {
+            for element in &mut seq.elements {
+                apply_strict_ws_cap(element, cap);
+            }
+        }
+        Format::Or(or_fmt) => {
+            for element in &mut or_fmt.elements {
+                apply_strict_ws_cap(element, cap);
+            }
+        }
+        Format::Optional(opt) => apply_strict_ws_cap(&mut opt.content, cap),
+        Format::Plus(plus) => apply_strict_ws_cap(&mut plus.content, cap),
+        Format::Star(star) => apply_strict_ws_cap(&mut star.content, cap),
+        Format::Repeat(repeat) => apply_strict_ws_cap(&mut repeat.content, cap),
+        Format::Tag(tag) => apply_strict_ws_cap(&mut tag.content, cap),
+        Format::TriggeredTags(triggered) => {
+            for tag in &mut triggered.tags {
+                apply_strict_ws_cap(&mut tag.content, cap);
+            }
+        }
+        Format::TokenTriggeredTags(triggered) => {
+            for tag in &mut triggered.tags {
+                apply_strict_ws_cap(&mut tag.content, cap);
+            }
+        }
+        Format::TagsWithSeparator(tags) => {
+            for tag in &mut tags.tags {
+                apply_strict_ws_cap(&mut tag.content, cap);
+            }
+        }
+        Format::Dispatch(dispatch) => {
+            for (_, inner) in &mut dispatch.rules {
+                apply_strict_ws_cap(inner, cap);
+            }
+        }
+        Format::TokenDispatch(dispatch) => {
+            for (_, inner) in &mut dispatch.rules {
+                apply_strict_ws_cap(inner, cap);
+            }
+        }
+        Format::ConstString(_)
+        | Format::AnyText(_)
+        | Format::Grammar(_)
+        | Format::Token(_)
+        | Format::ExcludeToken(_)
+        | Format::AnyTokens(_) => {}
+    }
+}
+
 /// Server-side floor for tool-call structural tags (`--tool-strict-level`).
 #[derive(
     Debug,
@@ -502,5 +573,83 @@ mod tests {
         );
         assert!("off".parse::<ToolStrictLevel>().is_err());
         assert!("strict".parse::<ToolStrictLevel>().is_err());
+    }
+
+    #[test]
+    fn apply_strict_ws_cap_bounds_schemas_and_whitespace_regexes() {
+        use xgrammar_structural_tag::format::{Format, JsonSchemaFormat, TagFormat, TriggeredTagsFormat};
+
+        use super::apply_strict_ws_cap;
+
+        let mut existing_cap = JsonSchemaFormat::new(json!({"type": "object"}));
+        existing_cap.max_whitespace_cnt = Some(7);
+
+        let mut format = Format::sequence(vec![
+            Format::JsonSchema(JsonSchemaFormat::new(json!({"type": "object"}))),
+            Format::JsonSchema(existing_cap),
+            Format::regex(r"(?:[ ]|\t|\n|\r)*"),
+            Format::regex(r"\s*"),
+            Format::regex(r"[ \t\n\r]*"),
+            Format::regex(r"[a-z]+"),
+            Format::or(vec![Format::optional(Format::tag(
+                "<call>",
+                Format::TriggeredTags(TriggeredTagsFormat {
+                    triggers: vec!["<call>".to_string()],
+                    tags: vec![TagFormat::new(
+                        "<fn>",
+                        Format::JsonSchema(JsonSchemaFormat::new(json!({"type": "string"}))),
+                        "</fn>",
+                    )],
+                    excludes: vec![],
+                    at_least_one: false,
+                    stop_after_first: false,
+                }),
+                "</call>",
+            ))]),
+        ]);
+
+        apply_strict_ws_cap(&mut format, 32);
+
+        let Format::Sequence(seq) = format else {
+            panic!("expected sequence");
+        };
+        let Format::JsonSchema(s0) = &seq.elements[0] else {
+            panic!("expected json schema");
+        };
+        assert_eq!(s0.max_whitespace_cnt, Some(32));
+
+        let Format::JsonSchema(s1) = &seq.elements[1] else {
+            panic!("expected json schema");
+        };
+        // Existing explicit cap is preserved.
+        assert_eq!(s1.max_whitespace_cnt, Some(7));
+
+        for idx in 2..=4 {
+            let Format::Regex(r) = &seq.elements[idx] else {
+                panic!("expected regex at {idx}");
+            };
+            assert_eq!(r.pattern, r"(?:[ ]|\t|\n|\r){0,32}");
+        }
+        let Format::Regex(non_ws) = &seq.elements[5] else {
+            panic!("expected regex");
+        };
+        assert_eq!(non_ws.pattern, r"[a-z]+");
+
+        let Format::Or(or_fmt) = &seq.elements[6] else {
+            panic!("expected or");
+        };
+        let Format::Optional(opt) = &or_fmt.elements[0] else {
+            panic!("expected optional");
+        };
+        let Format::Tag(tag) = opt.content.as_ref() else {
+            panic!("expected tag");
+        };
+        let Format::TriggeredTags(triggered) = tag.content.as_ref() else {
+            panic!("expected triggered tags");
+        };
+        let Format::JsonSchema(nested) = triggered.tags[0].content.as_ref() else {
+            panic!("expected nested json schema");
+        };
+        assert_eq!(nested.max_whitespace_cnt, Some(32));
     }
 }

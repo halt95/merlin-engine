@@ -60,6 +60,10 @@ pub use self::timing::{mm_request_span, mm_timing_layer};
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<(MmKwargsItem, Arc<PromptReplacement>)>;
 
+/// Default maximum decoded pixels of an image or video frame, matching Python's
+/// `vllm/envs.py` (`VLLM_MAX_IMAGE_PIXELS`, PIL's `MAX_IMAGE_PIXELS`).
+pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 178_956_970;
+
 /// Resolved multimodal support for one loaded model.
 #[derive(Clone)]
 pub struct MultimodalModelInfo {
@@ -76,6 +80,9 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    /// Maximum decoded pixels of an image or video frame (`VLLM_MAX_IMAGE_PIXELS`).
+    /// `None` disables the limit.
+    max_image_pixels: Option<u64>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -454,6 +461,51 @@ struct FetchedMedia {
     audio_uuids: Vec<Option<String>>,
 }
 
+/// Reject an image or video frame whose pixel count exceeds `max_pixels`.
+fn check_image_pixels(width: u32, height: u32, max_pixels: Option<u64>) -> Result<()> {
+    if let Some(max) = max_pixels {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > max {
+            return Err(Error::ImagePixelsExceeded {
+                width,
+                height,
+                pixels,
+                max,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Enforce `VLLM_MAX_IMAGE_PIXELS` on every fetched image and video frame.
+fn validate_fetched_image_pixels(fetched: &FetchedMedia, max_pixels: Option<u64>) -> Result<()> {
+    let Some(max) = max_pixels else {
+        return Ok(());
+    };
+    for frame in &fetched.images {
+        let image = frame.image()?;
+        check_image_pixels(image.width(), image.height(), Some(max))?;
+    }
+    for clip in &fetched.videos {
+        if let Some(rgb_video) = clip.rgb_video()
+            && let Ok(frame_refs) = rgb_video.frame_refs()
+        {
+            for frame in &frame_refs {
+                check_image_pixels(frame.width, frame.height, Some(max))?;
+            }
+            continue;
+        }
+        for frame in clip
+            .materialized_frames()
+            .map_err(|error| multimodal!("{error}"))?
+            .iter()
+        {
+            check_image_pixels(frame.width(), frame.height(), Some(max))?;
+        }
+    }
+    Ok(())
+}
+
 /// One modality's preprocessed output, ready for the shared expansion and
 /// feature-assembly tail.
 struct PreparedMedia {
@@ -706,7 +758,20 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            max_image_pixels: Some(DEFAULT_MAX_IMAGE_PIXELS),
         }))
+    }
+
+    /// Override the maximum decoded pixels allowed for each image or video frame.
+    /// Pass `None` to disable the limit.
+    pub fn with_max_image_pixels(mut self, max_image_pixels: Option<u64>) -> Self {
+        self.max_image_pixels = max_image_pixels;
+        self
+    }
+
+    /// Configured maximum decoded pixels per image or video frame (`None` = unlimited).
+    pub fn max_image_pixels(&self) -> Option<u64> {
+        self.max_image_pixels
     }
 
     /// The error for a request carrying `modality`, which no lane serves.
@@ -1236,6 +1301,7 @@ impl MultimodalModelInfo {
         self.validate_mm_limits(&media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
         let fetched = self.fetch_media(media_parts).await?;
+        validate_fetched_image_pixels(&fetched, self.max_image_pixels)?;
 
         let mut prepared = Vec::new();
         if !fetched.images.is_empty() {
@@ -3351,5 +3417,117 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn check_image_pixels_enforces_cap_and_handles_overflow() {
+        use super::check_image_pixels;
+
+        // Under and exactly at the cap succeed.
+        assert!(check_image_pixels(100, 100, Some(10_001)).is_ok());
+        assert!(check_image_pixels(100, 100, Some(10_000)).is_ok());
+
+        // Over the cap fails with an actionable 400-class error message.
+        let err = check_image_pixels(101, 100, Some(10_000)).unwrap_err();
+        assert!(err.kind().is_invalid_request(), "{:?}", err.kind());
+        let msg = err.to_string();
+        assert!(msg.contains("101x100"), "{msg}");
+        assert!(msg.contains("10100 pixels"), "{msg}");
+        assert!(msg.contains("10000 pixels"), "{msg}");
+        assert!(msg.contains("VLLM_MAX_IMAGE_PIXELS"), "{msg}");
+
+        // None disables the limit.
+        assert!(check_image_pixels(u32::MAX, u32::MAX, None).is_ok());
+
+        // Overflow safety: u32::MAX * u32::MAX fits cleanly in u64.
+        let err = check_image_pixels(u32::MAX, u32::MAX, Some(100)).unwrap_err();
+        assert!(err.to_string().contains("18446744065119617025 pixels"));
+    }
+
+    #[tokio::test]
+    async fn validate_fetched_image_pixels_checks_images_and_videos() {
+        use ::image::{DynamicImage, Rgb, RgbImage};
+        use llm_multimodal::{
+            VideoSource,
+            types::{DecodedRgbFrame, DecodedRgbVideo},
+        };
+
+        use super::{FetchedMedia, VideoClip, validate_fetched_image_pixels};
+
+        let mut png = Vec::new();
+        ::image::RgbImage::from_pixel(8, 8, Rgb([10, 20, 30]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        let info = qwen3_vl_info();
+        let fetched = info
+            .fetch_media(vec![MediaContentPart::ImageData {
+                data: png,
+                mime_type: Some("image/png".to_string()),
+                uuid: None,
+                detail: None,
+            }])
+            .await
+            .unwrap();
+        assert!(validate_fetched_image_pixels(&fetched, Some(64)).is_ok());
+        assert!(validate_fetched_image_pixels(&fetched, None).is_ok());
+        let err = validate_fetched_image_pixels(&fetched, Some(63)).unwrap_err();
+        assert!(err.to_string().contains("8x8 (64 pixels)"), "{err}");
+
+        // RGB video fast path.
+        let frame_len = 3 * 10 * 10;
+        let rgb_video = DecodedRgbVideo::new(
+            bytes::Bytes::from(vec![0; frame_len]),
+            vec![DecodedRgbFrame {
+                width: 10,
+                height: 10,
+                offset: 0,
+                len: frame_len,
+            }],
+        );
+        let rgb_clip = Arc::new(VideoClip::new_rgb_with_sample_fps(
+            rgb_video,
+            bytes::Bytes::new(),
+            VideoSource::InlineBytes,
+            "rgb-clip".to_owned(),
+            1.0,
+        ));
+        let fetched_rgb_video = FetchedMedia {
+            images: vec![],
+            image_uuids: vec![],
+            videos: vec![rgb_clip],
+            video_uuids: vec![None],
+            audios: vec![],
+            audio_uuids: vec![],
+        };
+        assert!(validate_fetched_image_pixels(&fetched_rgb_video, Some(100)).is_ok());
+        let err = validate_fetched_image_pixels(&fetched_rgb_video, Some(99)).unwrap_err();
+        assert!(err.to_string().contains("10x10 (100 pixels)"), "{err}");
+
+        // Materialized video frames fallback path.
+        let mat_clip = Arc::new(VideoClip::new_with_sample_fps(
+            vec![DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                12,
+                10,
+                Rgb([0, 0, 0]),
+            ))],
+            bytes::Bytes::new(),
+            VideoSource::InlineBytes,
+            "mat-clip".to_owned(),
+            1.0,
+        ));
+        let fetched_mat_video = FetchedMedia {
+            images: vec![],
+            image_uuids: vec![],
+            videos: vec![mat_clip],
+            video_uuids: vec![None],
+            audios: vec![],
+            audio_uuids: vec![],
+        };
+        assert!(validate_fetched_image_pixels(&fetched_mat_video, Some(120)).is_ok());
+        let err = validate_fetched_image_pixels(&fetched_mat_video, Some(119)).unwrap_err();
+        assert!(err.to_string().contains("12x10 (120 pixels)"), "{err}");
     }
 }

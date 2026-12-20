@@ -610,3 +610,35 @@ async fn anthropic_multi_turn_tool_result_refs_images_and_tool_changes() {
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["content"], json!([{"type": "text", "text": "done"}]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn anthropic_disabled_thinking_effort_explicit_overrides_probe() {
+    use crate::AnthropicDisabledThinkingEffort;
+    use crate::routes::anthropic::{AnthropicThinkingConfig, resolve_disabled_thinking_effort};
+
+    for (mode, expected) in [
+        (AnthropicDisabledThinkingEffort::None, "none"),
+        (AnthropicDisabledThinkingEffort::Minimal, "minimal"),
+        (AnthropicDisabledThinkingEffort::Low, "low"),
+    ] {
+        let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+            b"engine-anthropic-effort",
+            default_stream_output_specs(),
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let state = Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_api_server_options(ApiServerOptions {
+                    anthropic_disabled_thinking_effort: mode,
+                    ..ApiServerOptions::default()
+                }),
+        );
+        let got =
+            resolve_disabled_thinking_effort(&state, Some(&AnthropicThinkingConfig::Disabled)).await;
+        assert_eq!(got, expected, "{mode:?}");
+        // Probe cell must stay untouched when an explicit effort is configured.
+        assert!(state.anthropic_disabled_thinking_effort_cell().get().is_none());
+    }
+}
