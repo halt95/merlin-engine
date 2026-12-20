@@ -236,6 +236,13 @@ impl ToolParser for Qwen4ToolParser {
         Ok(Box::new(Self::new(tools)))
     }
 
+    /// Qwen4 checkpoints mark `<tool_call>` and `</tool_call>` as tokenizer
+    /// special tokens (`special = true`), which `skip_special_tokens = true`
+    /// would drop before the parser sees them.
+    fn preserve_special_tokens(&self) -> bool {
+        true
+    }
+
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
         Some(xgrammar_structural_tag::Model::Qwen3Coder.builder())
     }
@@ -1019,5 +1026,14 @@ mod tests {
             .parse_chunk("<tool_call>\n<function=get_weather>\n<parameter=location>SF</parameter>")
             .unwrap();
         assert!(parser.finish().is_err());
+    }
+
+    #[test]
+    fn qwen4_preserves_special_tokens_unlike_qwen3_coder() {
+        let qwen3_coder = super::Qwen3CoderToolParser::new(&test_tools());
+        let qwen4 = super::Qwen4ToolParser::new(&test_tools());
+
+        assert!(!qwen3_coder.preserve_special_tokens());
+        assert!(qwen4.preserve_special_tokens());
     }
 }

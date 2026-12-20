@@ -51,6 +51,7 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    Off,
     None,
     Minimal,
     Low,
@@ -63,6 +64,7 @@ pub enum ReasoningEffort {
 impl ReasoningEffort {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Off => "off",
             Self::None => "none",
             Self::Minimal => "minimal",
             Self::Low => "low",

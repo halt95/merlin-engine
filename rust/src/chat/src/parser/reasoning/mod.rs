@@ -10,8 +10,9 @@ pub use vllm_parser::reasoning::{
     DeepSeekV4ReasoningParser, DeepSeekV41ReasoningParser, Glm45ReasoningParser,
     Glm47ReasoningParser, KimiK2ReasoningParser, KimiReasoningParser, MiMoReasoningParser,
     MiniMaxM2ReasoningParser, MiniMaxM3ReasoningParser, MistralReasoningParser,
-    NemotronV3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta, ReasoningError,
-    ReasoningParser, SeedOssReasoningParser, Step3ReasoningParser, Step3p5ReasoningParser,
+    NemotronV3ReasoningParser, Qwen3ReasoningParser, Qwen4ReasoningParser, ReasoningDelta,
+    ReasoningError, ReasoningParser, SeedOssReasoningParser, Step3ReasoningParser,
+    Step3p5ReasoningParser,
 };
 use vllm_tokenizer::DynTokenizer;
 
@@ -79,7 +80,7 @@ impl ReasoningParserFactory {
             .register_parser::<MistralReasoningParser>(names::MISTRAL)
             .register_parser::<NemotronV3ReasoningParser>(names::NEMOTRON_V3)
             .register_parser::<Qwen3ReasoningParser>(names::QWEN3)
-            .register_parser::<Qwen3ReasoningParser>(names::QWEN4)
+            .register_parser::<Qwen4ReasoningParser>(names::QWEN4)
             .register_parser::<SeedOssReasoningParser>(names::SEED_OSS)
             .register_parser::<Step3ReasoningParser>(names::STEP3)
             .register_parser::<Step3p5ReasoningParser>(names::STEP3P5)
