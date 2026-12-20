@@ -41,9 +41,9 @@ use self::audio::MuseSparkAudioProcessor;
 use self::processor::MuseSparkVisionProcessor;
 
 mod audio;
-mod processor;
+pub(super) mod processor;
 mod resample;
-mod transform;
+pub(super) mod transform;
 
 const PATCH_TOKEN: &str = "<|patch|>";
 const VIDEO_TOKEN: &str = "<|video|>";

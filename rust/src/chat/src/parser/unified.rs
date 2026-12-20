@@ -26,6 +26,8 @@ pub mod names {
     pub const MUSE: &str = "muse";
     /// Alias of [`MUSE`]: the parser name of the original Muse Spark plugin.
     pub const MUSE_SPARK: &str = "musespark";
+    /// Alias of [`MUSE`]: the parser name used by Muse Glimmer serving recipes.
+    pub const MUSE_GLIMMER: &str = "muse_glimmer";
 
     /// Executes the checkpoint's Hugging Face `response_template`; built from the
     /// model's template, never by the parser's named constructor.
@@ -66,6 +68,7 @@ impl UnifiedParserFactory {
         factory.register_parser::<KimiK3UnifiedParser>(names::KIMI_K3);
         factory.register_parser::<MuseUnifiedParser>(names::MUSE);
         factory.register_alias(names::MUSE_SPARK, names::MUSE);
+        factory.register_alias(names::MUSE_GLIMMER, names::MUSE);
         // Opt-in only: no model patterns map to it.
         factory.register_creator(names::HF, |tools, tokenizer, response_template| {
             Ok(Box::new(HfUnifiedParser::new(
@@ -237,7 +240,7 @@ mod tests {
             factory.resolve_name_for_model("meta-models/Muse-Glimmer-30B"),
             None
         );
-        for name in [names::MUSE, names::MUSE_SPARK] {
+        for name in [names::MUSE, names::MUSE_SPARK, names::MUSE_GLIMMER] {
             factory
                 .create(
                     name,

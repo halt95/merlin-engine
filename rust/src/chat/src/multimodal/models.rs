@@ -19,6 +19,7 @@ use super::MmModality;
 
 mod hy_v4_vl;
 mod inkling2;
+mod muse_glimmer;
 mod muse_spark;
 mod step3_vl;
 
@@ -26,7 +27,8 @@ mod step3_vl;
 /// submodule.
 static SPECS: &[&dyn ModelProcessorSpec] = &[
     &step3_vl::Step3VLVisionSpec, // Step3-VL, Step5-VL
-    &muse_spark::MuseSparkSpec,   // MuseSpark (image + video + audio)
+    &muse_spark::MuseSparkSpec,     // MuseSpark (image + video + audio)
+    &muse_glimmer::MuseGlimmerSpec, // MuseGlimmer 1.0 / 1.5 (image + video)
     &hy_v4_vl::Hy4VLSpec,         // HY4-VL (image + video)
     &inkling2::Inkling2Spec,      // Inkling2 (image)
 ];
