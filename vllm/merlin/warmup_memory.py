@@ -57,6 +57,9 @@ def disposable_attention_caches(runner):
     # Other backends must not acquire a FlashInfer dependency.
     module = sys.modules.get("vllm.v1.attention.backends.flashinfer")
     before = torch.cuda.memory_allocated(runner.device)
+    kv_cache = getattr(runner, "extensible_kv_cache", None)
+    if kv_cache is not None:
+        kv_cache.record_transient_peak()
     try:
         with ExitStack() as stack:
             if module is not None:
@@ -73,6 +76,7 @@ def disposable_attention_caches(runner):
         gc.collect()
         with torch.cuda.device(runner.device):
             torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(runner.device)
         logger.info(
             "MERLIN_WARMUP_RELEASE allocated_before=%d allocated_after=%d "
             "reserved_after=%d free_after=%d",

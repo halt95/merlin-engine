@@ -56,6 +56,7 @@ from vllm.distributed import (
 )
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
+from vllm.merlin.envs import read_registered
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -1321,15 +1322,23 @@ class MuseGlimmerAttention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         # MuseGlimmer overrides Gemma2's query_pre_attn_scalar scaling with the
         # standard 1/sqrt(head_dim). The query is *additionally* pre-scaled by
-        # scale_query_by after QK-norm (see forward).
-        self.scaling = self.head_dim**-0.5
+        # scale_query_by after QK-norm (or folded into softmax_scale when the
+        # fused QK-norm + RoPE kernel is enabled).
+        self.scale_query_by = config.qk_scale_factor
+        self.use_fused_qknorm_rope = (
+            bool(read_registered("MERLIN_MUSE_FUSED_QKNORM_ROPE"))
+            and self.head_dim == 128
+        )
+        if self.use_fused_qknorm_rope:
+            self.scaling = self.scale_query_by * (self.head_dim**-0.5)
+        else:
+            self.scaling = self.head_dim**-0.5
 
         # iRoPE: layers with a zero RoPE theta are NoPE
         self.use_rope = bool(config.layer_rope_theta[self.layer_idx])
 
         # Weightless, computed in fp32, applied per head over head_dim.
         self.qk_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, has_weight=False)
-        self.scale_query_by = config.qk_scale_factor
 
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
@@ -1390,18 +1399,39 @@ class MuseGlimmerAttention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if self.use_fused_qknorm_rope and qkv.is_cuda:
+            from vllm.merlin.muse_glimmer_kernels import muse_glimmer_qknorm_rope
 
-        # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
-        q = q.reshape(-1, self.head_dim)
-        q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
-        k = k.reshape(-1, self.head_dim)
-        k = self.qk_norm(k).reshape(-1, self.kv_size)
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
+            use_rope = self.rotary_emb is not None
+            cos_sin = (
+                self.rotary_emb.cos_sin_cache
+                if use_rope
+                else positions.new_empty((0, self.head_dim), dtype=torch.float32)
+            )
+            q, k = muse_glimmer_qknorm_rope(
+                qkv,
+                positions,
+                cos_sin,
+                self.q_size,
+                self.kv_size,
+                self.head_dim,
+                self.config.rms_norm_eps,
+                use_rope,
+            )
+            v = qkv[:, self.q_size + self.kv_size :]
+        else:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
+            # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
+            q = q.reshape(-1, self.head_dim)
+            q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
+            k = k.reshape(-1, self.head_dim)
+            k = self.qk_norm(k).reshape(-1, self.kv_size)
+            q = q.to(v.dtype)
+            k = k.to(v.dtype)
+
+            if self.rotary_emb is not None:
+                q, k = self.rotary_emb(positions, q, k)
 
         attn_output = self.attn(q, k, v)
 
@@ -1471,6 +1501,8 @@ class MuseGlimmerDecoderLayer(nn.Module):
 
 @support_torch_compile
 class MuseGlimmerModel(nn.Module, EagleModelMixin):
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = _text_config(vllm_config.model_config.hf_config)
@@ -1526,9 +1558,11 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
-        aux_hidden_states = self._maybe_add_hidden_state(
-            [], self.start_layer, hidden_states, None
-        )
+        aux_hidden_states: list[torch.Tensor] = []
+        if get_pp_group().is_first_rank:
+            self._maybe_add_hidden_state(
+                aux_hidden_states, self.start_layer, hidden_states, None
+            )
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
@@ -1539,7 +1573,11 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             )
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
             )
         hidden_states = self.norm(hidden_states)
         if len(aux_hidden_states) > 0:
@@ -1555,6 +1593,7 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
 class MuseGlimmerForCausalLM(
     nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP, SupportsEagle3
 ):
+    vocab_parallel_argmax_env = "MERLIN_MUSE_TARGET_ARGMAX"
     # Weight-name normalization. Two checkpoint conventions are supported:
     #
     #   * HF MuseGlimmer export (``convert_muse_glimmer_weights_to_hf.py``): the
@@ -1797,10 +1836,34 @@ class MuseGlimmerForCausalLM(
     ) -> torch.Tensor | IntermediateTensors:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
+    def compute_greedy_tokens(
+        self, hidden_states: torch.Tensor, nan_mode: str = "legacy"
+    ) -> torch.Tensor:
+        """Greedy token IDs from local vocab shards (without full AllGather)."""
+        logits = self.logits_processor(
+            self.lm_head, hidden_states, skip_gather=True
+        )
+        assert logits is not None
+        if self.output_multiplier < 0:
+            logits = logits * self.output_multiplier
+        from vllm.merlin.vocab_parallel_argmax import vocab_parallel_argmax
+
+        return vocab_parallel_argmax(logits, self.text_config.vocab_size, nan_mode)
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         logits = self.logits_processor(self.lm_head, hidden_states)
         if logits is None:
             return None
+        if (
+            self.final_logit_softcapping is not None
+            and logits.is_cuda
+            and logits.is_contiguous()
+        ):
+            from vllm.merlin.muse_glimmer_kernels import fused_mul_tanh_softcap_
+
+            return fused_mul_tanh_softcap_(
+                logits, self.output_multiplier, self.final_logit_softcapping
+            )
         logits = logits * self.output_multiplier
         if self.final_logit_softcapping is not None:
             cap = self.final_logit_softcapping

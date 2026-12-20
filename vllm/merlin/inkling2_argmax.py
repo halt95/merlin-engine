@@ -12,6 +12,7 @@ from vllm.merlin.vocab_parallel_argmax import (
 )
 
 HY4_TARGET_ARGMAX_ENV = "MERLIN_HY4_TARGET_ARGMAX"
+MUSE_TARGET_ARGMAX_ENV = "MERLIN_MUSE_TARGET_ARGMAX"
 _INKLING2_ARCHS = frozenset({
     "Inkling2ForConditionalGeneration",
     "Inkling2LoopForConditionalGeneration",
@@ -36,6 +37,13 @@ def _is_hy4_model(runner) -> bool:
     if model is None:
         return False
     return getattr(model, "vocab_parallel_argmax_env", None) == HY4_TARGET_ARGMAX_ENV
+
+
+def _is_muse_model(runner) -> bool:
+    model = getattr(runner, "model", None)
+    if model is None:
+        return False
+    return getattr(model, "vocab_parallel_argmax_env", None) == MUSE_TARGET_ARGMAX_ENV
 
 
 def _is_inkling2_model(runner) -> bool:
@@ -68,6 +76,15 @@ def vocab_parallel_argmax_enabled(runner) -> bool:
         from vllm.merlin.envs import read_registered
 
         if not bool(read_registered(HY4_TARGET_ARGMAX_ENV)):
+            return False
+        parallel = getattr(
+            getattr(runner, "vllm_config", None), "parallel_config", None
+        )
+        return getattr(parallel, "tensor_parallel_size", 1) > 1
+    if _is_muse_model(runner):
+        from vllm.merlin.envs import read_registered
+
+        if not bool(read_registered(MUSE_TARGET_ARGMAX_ENV)):
             return False
         parallel = getattr(
             getattr(runner, "vllm_config", None), "parallel_config", None
@@ -165,7 +182,7 @@ def try_vocab_parallel_sample(runner, hidden_states, input_batch, grammar_output
 
     global _VOCAB_PARALLEL_SAMPLE_COUNT
     rows = hidden_states[input_batch.logits_indices]
-    if _is_hy4_model(runner):
+    if _is_hy4_model(runner) or _is_muse_model(runner):
         # Order all-NaN blocks like the sampler this path replaces.
         target = compute(rows, nan_mode=NAN_REJECTION if verify else NAN_SAMPLER)
     else:

@@ -28,9 +28,16 @@ def is_dense_qwen35(architecture: str | None) -> bool:
 # FULL-graph MTP verify path (and only that path; see uniform_verify_active).
 QWEN35_MOE_ARCHS = qwen35_family.moe_archs()
 
+# Muse Glimmer 1.5 may opt into the FULL-graph verify path via
+# MERLIN_MUSE_UNIFORM_VERIFY=1 (and only that path; see uniform_verify_active).
+MUSE_GLIMMER_ARCHS = frozenset(
+    {"MuseGlimmerForCausalLM", "MuseGlimmerForConditionalGeneration"}
+)
+
 
 _UNRESOLVED_WARNED = False
 _UV_LOGGED = False
+_MUSE_UV_LOGGED = False
 _CAP_QUERY_WARNED = False
 # series_active() calls that failed closed because the capability query raised.
 CAP_QUERY_FAILURES = 0
@@ -88,25 +95,46 @@ def uniform_verify_active(vllm_config, device=None) -> bool:
     if series_active(vllm_config, device=device):
         return True
     model_config = getattr(vllm_config, "model_config", None)
-    if model_config is None or model_config.architecture not in QWEN35_MOE_ARCHS:
+    if model_config is None:
         return False
-    import vllm.envs as envs
+    arch = model_config.architecture
+    if arch in QWEN35_MOE_ARCHS:
+        import vllm.envs as envs
 
-    if not envs.MERLIN_MOE_UNIFORM_VERIFY:
-        return False
-    active = _executes_on_sm86(device)
-    global _UV_LOGGED
-    if device is not None and not _UV_LOGGED:
-        _UV_LOGGED = True
-        from vllm.logger import init_logger
+        if not envs.MERLIN_MOE_UNIFORM_VERIFY:
+            return False
+        active = _executes_on_sm86(device)
+        global _UV_LOGGED
+        if device is not None and not _UV_LOGGED:
+            _UV_LOGGED = True
+            from vllm.logger import init_logger
 
-        init_logger(__name__).info(
-            "MERLIN_MOE_UNIFORM_VERIFY=1: FULL-graph MTP verify %s",
-            "active"
-            if active
-            else "OFF (sm_86 only; device is not sm_86 or unresolved)",
-        )
-    return active
+            init_logger(__name__).info(
+                "MERLIN_MOE_UNIFORM_VERIFY=1: FULL-graph MTP verify %s",
+                "active"
+                if active
+                else "OFF (sm_86 only; device is not sm_86 or unresolved)",
+            )
+        return active
+    elif arch in MUSE_GLIMMER_ARCHS:
+        import vllm.envs as envs
+
+        if not envs.MERLIN_MUSE_UNIFORM_VERIFY:
+            return False
+        active = _executes_on_sm86(device)
+        global _MUSE_UV_LOGGED
+        if device is not None and not _MUSE_UV_LOGGED:
+            _MUSE_UV_LOGGED = True
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info(
+                "MERLIN_MUSE_UNIFORM_VERIFY=1: FULL-graph verify %s",
+                "active"
+                if active
+                else "OFF (sm_86 only; device is not sm_86 or unresolved)",
+            )
+        return active
+    return False
 
 
 def _executes_on_sm86(device=None) -> bool:

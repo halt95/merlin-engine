@@ -545,6 +545,9 @@ if TYPE_CHECKING:
     # FULL-graph MTP verify on Qwen3.5 MoE / sm_86
     # (v1/qwen35_series.uniform_verify_active). Runtime-only (MERLIN_IGNORED).
     MERLIN_MOE_UNIFORM_VERIFY: bool = False
+    # FULL-graph DFlash verify on Muse Glimmer / sm_86
+    # (v1/qwen35_series.uniform_verify_active). Runtime-only (MERLIN_IGNORED).
+    MERLIN_MUSE_UNIFORM_VERIFY: bool = False
     # MTP drafter reuses the target's FlashInfer float workspace
     # (merlin/draft_workspace.py). Runtime-only (MERLIN_IGNORED).
     MERLIN_SHARE_DRAFT_WORKSPACE: bool = False
@@ -1241,6 +1244,13 @@ if TYPE_CHECKING:
     # AOT: no. CAPTURE: no -- runs eagerly in ModelRunner.sample() outside
     # compiled regions and CUDA graphs. Runtime-only (MERLIN_IGNORED).
     MERLIN_HY4_TARGET_ARGMAX: bool = False
+    # Target greedy vocab-parallel argmax for MuseGlimmerForCausalLM (TP > 1).
+    # Strict 0/1, default off. AOT: no. CAPTURE: no. Runtime-only (MERLIN_IGNORED).
+    MERLIN_MUSE_TARGET_ARGMAX: bool = False
+    # Fused weightless fp32 QK-norm + NEOX RoPE + folded query pre-scale for
+    # MuseGlimmerAttention (head_dim=128). Strict 0/1, default off.
+    # In MERLIN_IGNORED; added to compile factors only while on.
+    MERLIN_MUSE_FUSED_QKNORM_ROPE: bool = False
     # Boot-memory helpers, both around post-load weight processing:
     # MERLIN_REPACK_RELEASE (default on, 0 = stock) empty_caches the allocator
     # after a module's repack (vllm/merlin/repack_release.py);
@@ -1949,6 +1959,9 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     # --- end of the 27B lane knobs ---
     # --- Opt-in Qwen3.5 MoE / single-card memory knobs (off by default) ---
     "MERLIN_MOE_UNIFORM_VERIFY": lambda: _e2_strict_switch("MERLIN_MOE_UNIFORM_VERIFY"),
+    "MERLIN_MUSE_UNIFORM_VERIFY": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_UNIFORM_VERIFY"
+    ),
     "MERLIN_SHARE_DRAFT_WORKSPACE": lambda: _e2_strict_switch(
         "MERLIN_SHARE_DRAFT_WORKSPACE"
     ),
@@ -2325,6 +2338,12 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
 
     "MERLIN_HY4_TARGET_ARGMAX": lambda: _e2_strict_switch(
         "MERLIN_HY4_TARGET_ARGMAX", default=False
+    ),
+    "MERLIN_MUSE_TARGET_ARGMAX": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_TARGET_ARGMAX", default=False
+    ),
+    "MERLIN_MUSE_FUSED_QKNORM_ROPE": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_FUSED_QKNORM_ROPE", default=False
     ),
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP": lambda: _e2_strict_switch(
         "MERLIN_HY4_ROUTER_DOWN_OVERLAP"
@@ -2819,6 +2838,7 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # class and reorder threshold), outside compiled regions. CAPTURE: yes, like
     # VLLM_DRAFT_BOUNDED_PLAN.
     "MERLIN_MOE_UNIFORM_VERIFY",
+    "MERLIN_MUSE_UNIFORM_VERIFY",
     # AOT: no -- read by the FlashInfer metadata builder and the V2 graph
     # managers, outside compiled regions. CAPTURE: yes, so the ON value is added
     # back as a compile factor by add_merlin_compile_factors; unset and 0 leave
@@ -2859,6 +2879,8 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     # Eager post-forward sampling only,
     # outside compiled regions and CUDA graphs.
     "MERLIN_HY4_TARGET_ARGMAX",
+    "MERLIN_MUSE_TARGET_ARGMAX",
+    "MERLIN_MUSE_FUSED_QKNORM_ROPE",  # on-only compile factor, below
     "MERLIN_HY4_DFLY_HEAD_BATCH",  # on-only compile factor, below
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP",  # on-only compile factor, below
     "MERLIN_HY4_MLA_OUTPUT_BUFFER",  # on-only compile factor, below
@@ -3396,6 +3418,8 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
         factors["MERLIN_NEMOCHONK_W8A16_TRUNK"] = True
     if MERLIN_ENV["MERLIN_NEMOCHONK_W8A16_LM_HEAD"]():
         factors["MERLIN_NEMOCHONK_W8A16_LM_HEAD"] = True
+    if MERLIN_ENV["MERLIN_MUSE_FUSED_QKNORM_ROPE"]():
+        factors["MERLIN_MUSE_FUSED_QKNORM_ROPE"] = True
 
 # Retired MERLIN_* knobs a published release read and this one ignores
 # (name -> reason). ``validate_environ`` names them retired instead of
