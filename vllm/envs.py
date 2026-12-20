@@ -597,20 +597,49 @@ def get_vllm_port() -> int | None:
 logger = logging.getLogger(__name__)
 
 
+def _packaged_rust_cli_path() -> str | None:
+    """Return the packaged vllm-rs binary path when installed and executable."""
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    candidate = os.path.join(pkg_dir, "vllm-rs")
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def _use_rust_frontend() -> bool:
+    """Return whether the Rust frontend should be used.
+
+    Respects explicit VLLM_USE_RUST_FRONTEND=0/1. When unset, auto-enables
+    whenever the packaged vllm-rs binary (or an explicit executable
+    VLLM_RUST_FRONTEND_PATH) is present; callers fall back to Python if the
+    configured flags are unsupported.
+    """
+    raw = os.environ.get("VLLM_USE_RUST_FRONTEND")
+    if raw is not None:
+        return bool(int(raw))
+    raw_path = os.environ.get("VLLM_RUST_FRONTEND_PATH", "auto")
+    if raw_path.lower() in ("auto", "1", "true"):
+        return _packaged_rust_cli_path() is not None
+    return os.path.isfile(raw_path) and os.access(raw_path, os.X_OK)
+
+
 def _resolve_rust_cli_path() -> str | None:
     """Resolve the vllm-rs binary path.
 
-    Returns None unless VLLM_USE_RUST_FRONTEND or VLLM_USE_RUST_BENCH is enabled.
-    When enabled, resolves VLLM_RUST_FRONTEND_PATH ("auto" by default)
-    to the actual binary path.
+    Returns None unless the Rust frontend is enabled (explicitly or via
+    auto-detection of an installed binary) or VLLM_USE_RUST_BENCH is enabled.
+    Raises FileNotFoundError only when explicitly requested and missing.
     """
-    use_rust = bool(int(os.environ.get("VLLM_USE_RUST_FRONTEND", "0"))) or bool(
-        int(os.environ.get("VLLM_USE_RUST_BENCH", "0"))
-    )
+    explicit_frontend = os.environ.get("VLLM_USE_RUST_FRONTEND")
+    explicit_bench = os.environ.get("VLLM_USE_RUST_BENCH")
+    use_rust = _use_rust_frontend() or bool(int(explicit_bench or "0"))
     raw = os.environ.get("VLLM_RUST_FRONTEND_PATH", "auto")
 
     if not use_rust:
-        if os.environ.get("VLLM_RUST_FRONTEND_PATH") is not None:
+        if (
+            os.environ.get("VLLM_RUST_FRONTEND_PATH") is not None
+            and explicit_frontend is not None
+        ):
             logger.warning(
                 "VLLM_RUST_FRONTEND_PATH is set without enabling "
                 "VLLM_USE_RUST_FRONTEND or VLLM_USE_RUST_BENCH. "
@@ -619,16 +648,21 @@ def _resolve_rust_cli_path() -> str | None:
         return None
 
     if raw.lower() in ("auto", "1", "true"):
-        pkg_dir = os.path.dirname(os.path.abspath(__file__))
-        candidate = os.path.join(pkg_dir, "vllm-rs")
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        candidate = _packaged_rust_cli_path()
+        if candidate is not None:
             return candidate
-
-        raise FileNotFoundError(
-            "VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was "
-            f"not found at {candidate}. "
-            "Build with setuptools-rust or set the path explicitly."
-        )
+        explicit_required = (
+            explicit_frontend is not None and bool(int(explicit_frontend))
+        ) or (explicit_bench is not None and bool(int(explicit_bench)))
+        if explicit_required:
+            pkg_dir = os.path.dirname(os.path.abspath(__file__))
+            expected = os.path.join(pkg_dir, "vllm-rs")
+            raise FileNotFoundError(
+                "VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was "
+                f"not found at {expected}. "
+                "Build with setuptools-rust or set the path explicitly."
+            )
+        return None
     return raw
 
 
@@ -1585,10 +1619,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # parameters in custom ops.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
     # If set, use the Rust frontend binary instead of the Python API server
-    # process(es).
-    "VLLM_USE_RUST_FRONTEND": lambda: bool(
-        int(os.getenv("VLLM_USE_RUST_FRONTEND", "0"))
-    ),
+    # process(es). When unset, auto-enables if vllm-rs is installed and falls
+    # back to Python if the configured flags are unsupported.
+    "VLLM_USE_RUST_FRONTEND": lambda: _use_rust_frontend(),
     # If set, use the packaged Rust client for `vllm bench serve`.
     "VLLM_USE_RUST_BENCH": lambda: bool(int(os.getenv("VLLM_USE_RUST_BENCH", "0"))),
     # Path to the vllm-rs binary. Defaults to "auto" which discovers the

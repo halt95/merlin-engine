@@ -5774,12 +5774,16 @@ def _served_flashinfer_gap(imported: dict, purelib: Path, sums: Path) -> str | N
 def _external_rust_frontend(env) -> str | None:
     """The Rust frontend executable the serving environment selects instead of the packaged one, or None. Mirrors
     the engine's resolution (VLLM_USE_RUST_FRONTEND, VLLM_RUST_FRONTEND_PATH) without importing it."""
-    try:
-        enabled = bool(int(env.get("VLLM_USE_RUST_FRONTEND", "0")))
-    except ValueError:
-        return None  # the engine rejects the value itself
+    raw_enabled = env.get("VLLM_USE_RUST_FRONTEND")
+    if raw_enabled is not None:
+        try:
+            enabled = bool(int(raw_enabled))
+        except ValueError:
+            return None  # the engine rejects the value itself
+        if not enabled:
+            return None
     raw = env.get("VLLM_RUST_FRONTEND_PATH", "auto")
-    if not enabled or not raw or raw.lower() in ("auto", "1", "true"):
+    if not raw or raw.lower() in ("auto", "1", "true"):
         return None  # off, or the packaged frontend (checked with the engine's native products)
     return raw
 
