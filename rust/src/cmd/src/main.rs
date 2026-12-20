@@ -163,7 +163,16 @@ fn main() -> ExitCode {
 
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Frontend(args) => args.into_config().into_server().serve(shutdown_signal()).await,
+        Command::Frontend(args) => {
+            let validate_only = args.validate_only;
+            let config = args.into_config();
+            if validate_only {
+                config.server.validate()?;
+                config.engine_core.validate(&config.server)?;
+                return Ok(());
+            }
+            config.into_server().serve(shutdown_signal()).await
+        }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();
             vllm_bench::run(bench_args).await

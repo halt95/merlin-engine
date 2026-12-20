@@ -1918,6 +1918,11 @@ pub struct FrontendArgs {
     #[arg(long)]
     pub data_parallel_size: Option<usize>,
 
+    /// Validate `--args-json` and cross-field configuration without opening
+    /// sockets or loading the model, then exit.
+    #[arg(long)]
+    pub validate_only: bool,
+
     /// Shared frontend arguments as one JSON object.
     #[arg(long = "args-json", value_parser = RuntimeArgsJsonParser, value_name = "JSON")]
     pub runtime: SharedRuntimeArgs,

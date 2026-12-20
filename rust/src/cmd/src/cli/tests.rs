@@ -2557,6 +2557,7 @@ fn frontend_args_accept_json() {
                     engine_start_index: 0,
                     engine_count: 1,
                     data_parallel_size: None,
+                    validate_only: false,
                     runtime: SharedRuntimeArgs {
                         model: ModelArgs {
                             id: "Qwen/Qwen3-0.6B",
@@ -5502,4 +5503,68 @@ fn merlin_frontend_args_defaults_overrides_and_validation() {
         ])
         .is_err()
     );
+}
+
+#[test]
+fn frontend_validate_only_accepts_supported_and_rejects_unsupported() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--validate-only",
+        "--listen-fd",
+        "0",
+        "--input-listener-fd",
+        "0",
+        "--output-listener-fd",
+        "0",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","max_image_pixels":16777216,"merlin_strict_ws_cap":64,"anthropic_disabled_thinking_effort":"none"}"#,
+    ])
+    .unwrap();
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    assert!(args.validate_only);
+    let config = args.into_config();
+    config.server.validate().unwrap();
+    config.engine_core.validate(&config.server).unwrap();
+
+    // Unsupported flag fails at parse time before sockets are touched.
+    assert!(
+        Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--validate-only",
+            "--listen-fd",
+            "0",
+            "--input-listener-fd",
+            "0",
+            "--output-listener-fd",
+            "0",
+            "--args-json",
+            r#"{"model_tag":"Qwen/Qwen3-0.6B","allowed_local_media_path":"/tmp"}"#,
+        ])
+        .is_err()
+    );
+
+    // Cross-field failure fails validate().
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--validate-only",
+        "--listen-fd",
+        "0",
+        "--input-listener-fd",
+        "0",
+        "--output-listener-fd",
+        "0",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_log_outputs":true}"#,
+    ])
+    .unwrap();
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    let config = args.into_config();
+    assert!(config.server.validate().is_err());
 }

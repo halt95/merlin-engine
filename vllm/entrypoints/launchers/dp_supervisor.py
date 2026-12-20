@@ -30,6 +30,7 @@ from vllm.utils.system_utils import (
     set_process_title,
 )
 from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
+from vllm.v1.utils import resolve_serve_rust_frontend_path
 
 from .launcher import NoSignalServer
 from .utils.server_utils import get_uvicorn_log_config
@@ -264,7 +265,7 @@ def _run_vllm_dp_server(child_args: argparse.Namespace) -> None:
     name = f"APIServer_DP{child_args.data_parallel_rank}"
     set_process_title(name)
     decorate_logs(name)
-    if envs.VLLM_USE_RUST_FRONTEND and envs.VLLM_RUST_FRONTEND_PATH:
+    if resolve_serve_rust_frontend_path(child_args):
         _run_rust_vllm_dp_server(child_args)
     else:
         _run_python_vllm_dp_server(child_args)
