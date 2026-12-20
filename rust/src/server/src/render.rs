@@ -79,6 +79,15 @@ pub struct RenderConfig {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Maximum decoded pixels of an image or video frame (`VLLM_MAX_IMAGE_PIXELS`).
+    /// `None` disables the limit.
+    pub max_image_pixels: Option<u64>,
+    /// Optional cap on consecutive whitespace runs in strict tool structural tags
+    /// (`VLLM_MERLIN_STRICT_WS_CAP`, valid range `1..=128`, default `Some(64)`).
+    pub strict_ws_cap: Option<i32>,
+    /// Whether Qwen3/Qwen4 tool parsers apply Merlin literal-span rules
+    /// (`MERLIN_QWEN3_LITERAL_SPANS`).
+    pub qwen3_literal_spans: bool,
     pub tls: Option<TlsConfig>,
 }
 
@@ -212,6 +221,7 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
             default_chat_template_kwargs: config.default_chat_template_kwargs.clone(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+            max_image_pixels: config.max_image_pixels,
         },
     )
     .await
@@ -237,6 +247,8 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
         .with_max_logprobs(config.max_logprobs);
     let chat = ChatRequestProcessor::new(loaded.chat_backend, model_dtype, config.max_model_len)
         .with_tool_strict_level(config.tool_strict_level)
+        .with_strict_ws_cap(config.strict_ws_cap)
+        .with_qwen3_literal_spans(config.qwen3_literal_spans)
         .with_reasoning_effort_map(
             config
                 .reasoning_effort_map
@@ -437,6 +449,9 @@ mod tests {
             dtype: None,
             limit_mm_per_prompt: Default::default(),
             mm_processor_kwargs: Default::default(),
+            max_image_pixels: None,
+            strict_ws_cap: None,
+            qwen3_literal_spans: false,
             tls: None,
         }
     }

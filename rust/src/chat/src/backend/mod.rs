@@ -19,10 +19,17 @@ pub mod hf;
 mod tokenizerless;
 
 /// Options for creating a new chat output processor.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct NewChatOutputProcessorOptions {
     /// Server-side floor for tool-call structural tags, or `None` for the
     /// tool parser's default level.
     pub tool_strict_level: Option<ToolStrictLevel>,
+    /// Optional cap on consecutive whitespace runs in strict tool structural
+    /// tags (`VLLM_MERLIN_STRICT_WS_CAP`).
+    pub strict_ws_cap: Option<i32>,
+    /// Whether Qwen3/Qwen4 tool parsers apply Merlin literal-span rules
+    /// (`MERLIN_QWEN3_LITERAL_SPANS`).
+    pub qwen3_literal_spans: bool,
 }
 
 /// Minimal prompt-processing backend needed by `vllm-chat`.
@@ -124,6 +131,10 @@ pub struct LoadModelBackendsOptions {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Maximum decoded pixels of an image or video frame (`VLLM_MAX_IMAGE_PIXELS`).
+    /// `None` disables the limit; `ServerConfig` and `RenderConfig` populate
+    /// `Some(DEFAULT_MAX_IMAGE_PIXELS)` when unset.
+    pub max_image_pixels: Option<u64>,
 }
 
 /// Shared backends loaded from a model id.

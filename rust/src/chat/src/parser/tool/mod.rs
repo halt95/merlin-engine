@@ -152,6 +152,31 @@ impl ToolParserFactory {
         self.register_creator(name, Arc::new(T::create))
     }
 
+    /// Construct a parser from an exact name, optionally enabling Merlin
+    /// Qwen3/Qwen4 literal-span rules (`MERLIN_QWEN3_LITERAL_SPANS`).
+    pub fn create_with_options(
+        &self,
+        name: &str,
+        tools: &[ChatTool],
+        tokenizer: DynTokenizer,
+        qwen3_literal_spans: bool,
+    ) -> crate::Result<Box<dyn ToolParser>> {
+        if qwen3_literal_spans {
+            match name {
+                names::QWEN3_CODER | names::QWEN3_XML => {
+                    return Ok(Box::new(Qwen3CoderToolParser::with_literal_spans(
+                        tools, true,
+                    )));
+                }
+                names::QWEN4 => {
+                    return Ok(Box::new(Qwen4ToolParser::with_literal_spans(tools, true)));
+                }
+                _ => {}
+            }
+        }
+        self.create(name, tools, tokenizer)
+    }
+
     /// Construct a parser from an exact name.
     pub fn create(
         &self,

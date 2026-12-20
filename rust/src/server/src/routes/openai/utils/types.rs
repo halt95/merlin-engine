@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::slice;
@@ -771,6 +772,22 @@ impl Usage {
         enable_prompt_tokens_details: bool,
         reasoning_tokens: Option<usize>,
     ) -> Self {
+        Self::from_token_usage_with_multimodal(
+            usage,
+            enable_prompt_tokens_details,
+            reasoning_tokens,
+            None,
+        )
+    }
+
+    /// Create a Usage with prompt-token cache, multimodal, and reasoning-token
+    /// details.
+    pub fn from_token_usage_with_multimodal(
+        usage: TokenUsage,
+        enable_prompt_tokens_details: bool,
+        reasoning_tokens: Option<usize>,
+        multimodal_tokens: Option<BTreeMap<String, usize>>,
+    ) -> Self {
         let TokenUsage {
             prompt_token_count: prompt_tokens,
             output_token_count: completion_tokens,
@@ -787,6 +804,7 @@ impl Usage {
             prompt_tokens_details: enable_prompt_tokens_details.then_some(PromptTokenUsageInfo {
                 cached_tokens: cached_token_count,
                 created_cache_tokens: cache_creation_token_count,
+                multimodal_tokens: multimodal_tokens.filter(|m| !m.is_empty()),
             }),
             completion_tokens_details: reasoning_tokens
                 .map(|reasoning_tokens| CompletionTokenUsageInfo { reasoning_tokens }),
@@ -822,6 +840,12 @@ impl Usage {
         ) {
             details.cached_tokens += other.cached_tokens;
             details.created_cache_tokens += other.created_cache_tokens;
+            if let Some(other_mm) = &other.multimodal_tokens {
+                let target = details.multimodal_tokens.get_or_insert_with(BTreeMap::new);
+                for (modality, count) in other_mm {
+                    *target.entry(modality.clone()).or_default() += count;
+                }
+            }
         }
         self.add_choice(other);
     }
@@ -834,6 +858,10 @@ pub struct PromptTokenUsageInfo {
     /// Prompt tokens newly written to the prefix cache. Python reports it on
     /// chat only; Rust reports it wherever `cached_tokens` is reported.
     pub created_cache_tokens: usize,
+    /// Per-modality multimodal token breakdown (e.g. `{"image": 64}`), omitted
+    /// when no multimodal inputs are present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multimodal_tokens: Option<BTreeMap<String, usize>>,
 }
 
 /// Mirrors the Python vLLM `CompletionTokenUsageInfo` class.
@@ -907,6 +935,41 @@ mod usage_tests {
         assert_eq!(json(Some(3)), json!({"reasoning_tokens": 3}));
         assert_eq!(json(Some(0)), json!({"reasoning_tokens": 0}));
         assert_eq!(json(None), json!(null));
+    }
+
+    #[test]
+    fn token_usage_serializes_and_merges_multimodal_tokens() {
+        use std::collections::BTreeMap;
+
+        let mm = BTreeMap::from([("image".to_string(), 64), ("video".to_string(), 128)]);
+        let hidden = Usage::from_token_usage_with_multimodal(USAGE, false, None, Some(mm.clone()));
+        let hidden_json = serde_json::to_value(&hidden).expect("usage serializes");
+        assert!(hidden_json.get("prompt_tokens_details").is_none());
+
+        let mut shown =
+            Usage::from_token_usage_with_multimodal(USAGE, true, None, Some(mm.clone()));
+        let shown_json = serde_json::to_value(&shown).expect("usage serializes");
+        assert_eq!(
+            shown_json["prompt_tokens_details"],
+            json!({
+                "cached_tokens": 3,
+                "created_cache_tokens": 1,
+                "multimodal_tokens": {"image": 64, "video": 128}
+            })
+        );
+
+        let second = Usage::from_token_usage_with_multimodal(
+            USAGE,
+            true,
+            None,
+            Some(BTreeMap::from([("image".to_string(), 16)])),
+        );
+        shown.add_prompt(&second);
+        let merged_json = serde_json::to_value(&shown).expect("usage serializes");
+        assert_eq!(
+            merged_json["prompt_tokens_details"]["multimodal_tokens"],
+            json!({"image": 80, "video": 128})
+        );
     }
 }
 

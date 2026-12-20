@@ -1416,6 +1416,76 @@ async fn generative_scoring_rejects_invalid_requests_before_submission() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn generative_scoring_enforces_merlin_item_and_token_caps_before_submission() {
+    let requests = Arc::default();
+    let (state, _engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::new()),
+        |state| {
+            state.with_api_server_options(ApiServerOptions {
+                merlin_generative_scoring_max_items: 2,
+                merlin_generative_scoring_max_tokens: 10,
+                ..ApiServerOptions::default()
+            })
+        },
+        generative_scoring_script(vec![], Arc::clone(&requests)),
+    )
+    .await;
+    let mut app = build_router(state);
+
+    // Over item cap (3 > 2).
+    let (status, body) = post_json(
+        &mut app,
+        "/generative_scoring",
+        json!({"query": "q", "items": ["a", "b", "c"], "label_token_ids": [1]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("MERLIN_GENERATIVE_SCORING_MAX_ITEMS (2)"),
+        "{body}"
+    );
+
+    // Query alone overflows token cap: (5 + 1) * 2 = 12 > 10.
+    let (status, body) = post_json(
+        &mut app,
+        "/generative_scoring",
+        json!({"query": [1, 2, 3, 4, 5], "items": [[1], [2]], "label_token_ids": [1]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("MERLIN_GENERATIVE_SCORING_MAX_TOKENS (10)"),
+        "{body}"
+    );
+
+    // Cumulative item tokens overflow cap: (2 + 1) * 2 + 2 + 3 = 11 > 10.
+    let (status, body) = post_json(
+        &mut app,
+        "/generative_scoring",
+        json!({"query": [1, 2], "items": [[1, 2], [3, 4, 5]], "label_token_ids": [1]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("MERLIN_GENERATIVE_SCORING_MAX_TOKENS (10)"),
+        "{body}"
+    );
+
+    assert!(requests.lock().unwrap().is_empty(), "no request may be submitted on rejection");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn scale_out_generate_and_abort_routes_are_disabled_by_default() {
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-disabled",

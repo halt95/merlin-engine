@@ -136,6 +136,9 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
+        max_image_pixels: None,
+        strict_ws_cap: None,
+        qwen3_literal_spans: false,
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions {

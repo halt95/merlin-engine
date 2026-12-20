@@ -41,6 +41,8 @@ pub(crate) struct QwenCoderConfig {
     /// Treat `<function=...>` and `</function>` inside parameter values as
     /// literal text (Qwen4 control-token semantics).
     pub(crate) lenient_inner_tags: bool,
+    /// Enable Merlin literal-span rules (`MERLIN_QWEN3_LITERAL_SPANS`).
+    pub(crate) literal_spans: bool,
 }
 
 const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
@@ -51,6 +53,7 @@ const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
     tool_call_end: TOOL_CALL_END,
     trim_parameter_newlines: true,
     lenient_inner_tags: false,
+    literal_spans: false,
 };
 
 const QWEN4_CONFIG: QwenCoderConfig = QwenCoderConfig {
@@ -61,6 +64,7 @@ const QWEN4_CONFIG: QwenCoderConfig = QwenCoderConfig {
     tool_call_end: TOOL_CALL_END,
     trim_parameter_newlines: true,
     lenient_inner_tags: true,
+    literal_spans: false,
 };
 
 type QwenCoderInput<'i> = Partial<&'i str>;
@@ -99,18 +103,275 @@ enum QwenCoderEvent {
 ///
 /// Note: parallel calls are represented as repeated
 /// `<tool_call>...</tool_call>` blocks, not as multiple calls inside one tag.
+const HEADER_GATE_MAX: usize = 256;
+
+/// Tracks CommonMark code fences, inline backtick spans, mid-line opener
+/// suppression, unknown-tool header gating, and unclosed EOF openers
+/// (`MERLIN_QWEN3_LITERAL_SPANS`, mirroring `vllm/parser/qwen3.py`).
+#[derive(Debug, Clone)]
+struct LiteralSpanTracker {
+    line_start: bool,
+    indent: u8,
+    run_char: Option<char>,
+    run_len: usize,
+    run_at_start: bool,
+    fence_char: Option<char>,
+    fence_len: usize,
+    close_pending: bool,
+    tick_len: usize,
+    code_open: usize,
+    line_has_text: bool,
+    state: LiteralSpanState,
+}
+
+#[derive(Debug, Clone)]
+enum LiteralSpanState {
+    Text,
+    InlineCodeHold {
+        opener_tick: usize,
+        cur_tick: usize,
+        held: String,
+    },
+    HeaderGate {
+        buf: String,
+    },
+}
+
+impl Default for LiteralSpanTracker {
+    fn default() -> Self {
+        Self {
+            line_start: true,
+            indent: 0,
+            run_char: None,
+            run_len: 0,
+            run_at_start: false,
+            fence_char: None,
+            fence_len: 0,
+            close_pending: false,
+            tick_len: 0,
+            code_open: 0,
+            line_has_text: false,
+            state: LiteralSpanState::Text,
+        }
+    }
+}
+
+impl LiteralSpanTracker {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reset_line_after_tool_call(&mut self) {
+        self.line_start = true;
+        self.indent = 0;
+        self.run_char = None;
+        self.run_len = 0;
+        self.run_at_start = false;
+        self.close_pending = false;
+        self.tick_len = 0;
+        self.code_open = 0;
+        self.line_has_text = false;
+        self.state = LiteralSpanState::Text;
+    }
+
+    fn end_run(&mut self) {
+        let Some(ch) = self.run_char.take() else {
+            return;
+        };
+        let len = std::mem::take(&mut self.run_len);
+        let at_start = std::mem::take(&mut self.run_at_start);
+        self.line_start = false;
+        if len < 3 && ch == '`' {
+            self.inline_run(len);
+        }
+        if len < 3 || !at_start {
+            return;
+        }
+        if self.fence_char.is_none() {
+            self.fence_char = Some(ch);
+            self.fence_len = len;
+        } else if self.fence_char == Some(ch) && len >= self.fence_len {
+            self.close_pending = true;
+        }
+    }
+
+    fn end_tick(&mut self) {
+        let len = std::mem::take(&mut self.tick_len);
+        if len > 0 {
+            self.inline_run(len);
+        }
+    }
+
+    fn inline_run(&mut self, len: usize) {
+        if self.fence_char.is_some() {
+            return;
+        }
+        if self.code_open == 0 {
+            self.code_open = len;
+        } else if len == self.code_open {
+            self.code_open = 0;
+        }
+    }
+
+    fn track_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.track_char(ch);
+        }
+    }
+
+    fn track_char(&mut self, ch: char) {
+        if let Some(run_ch) = self.run_char {
+            if ch == run_ch {
+                self.run_len += 1;
+                return;
+            }
+            self.end_run();
+        }
+        if self.tick_len > 0 {
+            if ch == '`' {
+                self.tick_len += 1;
+                return;
+            }
+            self.end_tick();
+        }
+        if ch == '\n' {
+            if self.close_pending {
+                self.fence_char = None;
+                self.fence_len = 0;
+            }
+            self.close_pending = false;
+            self.line_start = true;
+            self.indent = 0;
+            self.code_open = 0;
+            self.line_has_text = false;
+            return;
+        }
+        if self.close_pending && !matches!(ch, ' ' | '\t' | '\r') {
+            self.close_pending = false;
+        }
+        if !ch.is_whitespace() {
+            self.line_has_text = true;
+        }
+        if self.line_start && matches!(ch, '`' | '~') {
+            self.run_char = Some(ch);
+            self.run_len = 1;
+            self.run_at_start = true;
+            return;
+        }
+        if self.line_start && ch == ' ' && self.indent < 3 {
+            self.indent += 1;
+            return;
+        }
+        if ch == '`' {
+            self.tick_len = 1;
+        }
+        self.line_start = false;
+    }
+
+    fn fence_open(&mut self) -> bool {
+        if self.run_char.is_some() {
+            self.end_run();
+        }
+        self.fence_char.is_some()
+    }
+
+    fn code_span_open(&mut self) -> bool {
+        if self.run_char.is_some() {
+            self.end_run();
+        }
+        if self.tick_len > 0 {
+            self.end_tick();
+        }
+        self.fence_char.is_none() && self.code_open > 0
+    }
+}
+
+/// Inspect a candidate `<tool_call>` header buffer against offered tool names.
+enum HeaderGateDecision<'a> {
+    /// Need more characters before deciding.
+    Wait,
+    /// Complete header naming a tool not in `offered_tools`.
+    UnknownTool,
+    /// Valid offered header (or non-header body); enter tool-call mode with body.
+    EnterToolCall(&'a str),
+}
+
+fn check_header_gate<'a>(
+    buf: &'a str,
+    opener: &str,
+    offered_tools: &[String],
+) -> HeaderGateDecision<'a> {
+    let Some(after_opener) = buf.strip_prefix(opener) else {
+        return HeaderGateDecision::EnterToolCall(buf);
+    };
+    let trimmed = after_opener.trim_start();
+    if trimmed.is_empty() {
+        return if buf.len() <= HEADER_GATE_MAX {
+            HeaderGateDecision::Wait
+        } else {
+            HeaderGateDecision::EnterToolCall(after_opener)
+        };
+    }
+    if FUNCTION_START.starts_with(trimmed) && trimmed.len() < FUNCTION_START.len() {
+        return HeaderGateDecision::Wait;
+    }
+    let Some(rest) = trimmed.strip_prefix(FUNCTION_START) else {
+        // Doesn't begin with `<function=`; let the tool parser handle/fail it.
+        return HeaderGateDecision::EnterToolCall(after_opener);
+    };
+    if let Some(gt) = rest.find('>') {
+        let name = rest[..gt].trim();
+        if name.contains('<') || name.contains('\n') {
+            return HeaderGateDecision::EnterToolCall(after_opener);
+        }
+        if offered_tools.iter().any(|t| t == name) {
+            return HeaderGateDecision::EnterToolCall(after_opener);
+        }
+        return HeaderGateDecision::UnknownTool;
+    }
+    if rest.contains('<') || rest.contains('\n') || buf.len() > HEADER_GATE_MAX {
+        return HeaderGateDecision::EnterToolCall(after_opener);
+    }
+    HeaderGateDecision::Wait
+}
+
+/// Length of the longest suffix of `text` that is a proper prefix of `marker`.
+fn trailing_partial_prefix_len(text: &str, marker: &str) -> usize {
+    let max_len = text.len().min(marker.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        let start = text.len() - len;
+        if text.is_char_boundary(start) && marker.starts_with(&text[start..]) {
+            return len;
+        }
+    }
+    0
+}
+
 pub struct Qwen3CoderToolParser {
     buffer: String,
     mode: QwenCoderMode,
     emitted_tool_count: usize,
     tool_parameters: ToolSchemas,
+    offered_tools: Vec<String>,
+    literal: LiteralSpanTracker,
     config: QwenCoderConfig,
 }
 
 impl Qwen3CoderToolParser {
-    /// Create a Qwen Coder tool parser.
+    /// Create a Qwen Coder tool parser (with literal spans off for upstream compatibility).
     fn new(tools: &[Tool]) -> Self {
         Self::with_config(tools, QWEN_CODER_CONFIG)
+    }
+
+    /// Create a Qwen Coder tool parser with explicit `MERLIN_QWEN3_LITERAL_SPANS` mode.
+    pub fn with_literal_spans(tools: &[Tool], literal_spans: bool) -> Self {
+        Self::with_config(
+            tools,
+            QwenCoderConfig {
+                literal_spans,
+                ..QWEN_CODER_CONFIG
+            },
+        )
     }
 
     /// Create a parser for a model that reuses the Qwen Coder grammar with a
@@ -121,6 +382,8 @@ impl Qwen3CoderToolParser {
             mode: QwenCoderMode::Text,
             emitted_tool_count: 0,
             tool_parameters: ToolSchemas::from_tools(tools),
+            offered_tools: tools.iter().map(|t| t.name.clone()).collect(),
+            literal: LiteralSpanTracker::default(),
             config,
         }
     }
@@ -155,9 +418,216 @@ impl Qwen3CoderToolParser {
         Ok(())
     }
 
+    fn parse_literal_stream(&mut self, eof: bool, output: &mut ToolParserOutput) -> Result<()> {
+        let opener = self.config.tool_call_start;
+        let config = self.config;
+
+        loop {
+            match &mut self.mode {
+                QwenCoderMode::ToolCall { .. } => {
+                    match parse_buffered_event(&self.buffer, |input| {
+                        parse_next_qwen_coder_event(
+                            input,
+                            &mut self.mode,
+                            config,
+                            self.emitted_tool_count > 0,
+                        )
+                    })? {
+                        Some((event, consumed_len)) => {
+                            let completed_call = matches!(event, QwenCoderEvent::ToolCall { .. });
+                            self.apply_event(event, output)?;
+                            self.buffer.drain(..consumed_len);
+                            if completed_call {
+                                self.literal.reset_line_after_tool_call();
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                QwenCoderMode::Text => {
+                    let state = std::mem::replace(&mut self.literal.state, LiteralSpanState::Text);
+                    match state {
+                        LiteralSpanState::InlineCodeHold {
+                            opener_tick,
+                            mut cur_tick,
+                            mut held,
+                        } => {
+                            let mut closed_as_literal = false;
+                            let mut broke_at_newline = false;
+                            let mut consumed = 0;
+                            let mut chars = self.buffer.char_indices().peekable();
+                            while let Some((idx, ch)) = chars.next() {
+                                if ch == '`' {
+                                    cur_tick += 1;
+                                    held.push(ch);
+                                    consumed = idx + ch.len_utf8();
+                                    continue;
+                                }
+                                if cur_tick > 0 && cur_tick == opener_tick {
+                                    // Matching closing run ended before `ch`.
+                                    output.push_text(&held);
+                                    self.literal.track_str(&held);
+                                    closed_as_literal = true;
+                                    break;
+                                }
+                                cur_tick = 0;
+                                if ch == '\n' {
+                                    broke_at_newline = true;
+                                    break;
+                                }
+                                held.push(ch);
+                                consumed = idx + ch.len_utf8();
+                            }
+                            self.buffer.drain(..consumed);
+                            if closed_as_literal {
+                                self.literal.state = LiteralSpanState::Text;
+                                continue;
+                            }
+                            if broke_at_newline || (eof && cur_tick != opener_tick) {
+                                // Not a closed inline span: replay held text
+                                // through the non-inline-code path.
+                                let after = std::mem::take(&mut self.buffer);
+                                let rest = held
+                                    .strip_prefix(opener)
+                                    .map(str::to_owned)
+                                    .unwrap_or(held);
+                                if !self.offered_tools.is_empty() {
+                                    self.literal.state = LiteralSpanState::HeaderGate {
+                                        buf: format!("{opener}{rest}"),
+                                    };
+                                    self.buffer = after;
+                                } else {
+                                    self.mode = QwenCoderMode::ToolCall {
+                                        end_marker_scan: MarkerScanState::default(),
+                                    };
+                                    self.buffer = format!("{rest}{after}");
+                                }
+                                continue;
+                            }
+                            if eof && cur_tick == opener_tick {
+                                output.push_text(&held);
+                                self.literal.track_str(&held);
+                                self.literal.state = LiteralSpanState::Text;
+                                break;
+                            }
+                            self.literal.state = LiteralSpanState::InlineCodeHold {
+                                opener_tick,
+                                cur_tick,
+                                held,
+                            };
+                            break;
+                        }
+                        LiteralSpanState::HeaderGate { mut buf } => {
+                            let take_len = if self.buffer.len() + buf.len() <= HEADER_GATE_MAX + 64
+                            {
+                                self.buffer.len()
+                            } else {
+                                let max = (HEADER_GATE_MAX + 64).saturating_sub(buf.len());
+                                let mut n = max.min(self.buffer.len());
+                                while !self.buffer.is_char_boundary(n) {
+                                    n -= 1;
+                                }
+                                n
+                            };
+                            let slice: String = self.buffer.drain(..take_len).collect();
+                            buf.push_str(&slice);
+
+                            match check_header_gate(&buf, opener, &self.offered_tools) {
+                                HeaderGateDecision::Wait if !eof => {
+                                    self.literal.state = LiteralSpanState::HeaderGate { buf };
+                                    break;
+                                }
+                                HeaderGateDecision::UnknownTool | HeaderGateDecision::Wait => {
+                                    // Unknown tool or unclosed header at EOF -> literal text.
+                                    output.push_text(&buf);
+                                    self.literal.track_str(&buf);
+                                    self.literal.state = LiteralSpanState::Text;
+                                    continue;
+                                }
+                                HeaderGateDecision::EnterToolCall(body) => {
+                                    let rest = std::mem::take(&mut self.buffer);
+                                    let new_buf = format!("{body}{rest}");
+                                    self.buffer = new_buf;
+                                    self.mode = QwenCoderMode::ToolCall {
+                                        end_marker_scan: MarkerScanState::default(),
+                                    };
+                                    self.literal.state = LiteralSpanState::Text;
+                                    continue;
+                                }
+                            }
+                        }
+                        LiteralSpanState::Text => {
+                            if self.buffer.is_empty() {
+                                break;
+                            }
+                            if let Some(pos) = self.buffer.find(opener) {
+                                if pos > 0 {
+                                    let prefix: String = self.buffer.drain(..pos).collect();
+                                    output.push_text(&prefix);
+                                    self.literal.track_str(&prefix);
+                                }
+                                // `self.buffer` now starts with `opener`.
+                                let in_fence = self.literal.fence_open();
+                                let in_code = self.literal.code_span_open();
+                                let mid_line = self.literal.line_has_text;
+                                if in_fence {
+                                    let lit: String = self.buffer.drain(..opener.len()).collect();
+                                    output.push_text(&lit);
+                                    self.literal.track_str(&lit);
+                                    continue;
+                                }
+                                if in_code {
+                                    let lit: String = self.buffer.drain(..opener.len()).collect();
+                                    let opener_tick = self.literal.code_open;
+                                    self.literal.state = LiteralSpanState::InlineCodeHold {
+                                        opener_tick,
+                                        cur_tick: 0,
+                                        held: lit,
+                                    };
+                                    continue;
+                                }
+                                if mid_line {
+                                    let lit: String = self.buffer.drain(..opener.len()).collect();
+                                    output.push_text(&lit);
+                                    self.literal.track_str(&lit);
+                                    continue;
+                                }
+                                if !self.offered_tools.is_empty() {
+                                    let lit: String = self.buffer.drain(..opener.len()).collect();
+                                    self.literal.state = LiteralSpanState::HeaderGate { buf: lit };
+                                    continue;
+                                }
+                                self.buffer.drain(..opener.len());
+                                self.mode = QwenCoderMode::ToolCall {
+                                    end_marker_scan: MarkerScanState::default(),
+                                };
+                                continue;
+                            }
+
+                            let hold = if eof {
+                                0
+                            } else {
+                                trailing_partial_prefix_len(&self.buffer, opener)
+                            };
+                            let emit_len = self.buffer.len() - hold;
+                            if emit_len == 0 {
+                                break;
+                            }
+                            let emit: String = self.buffer.drain(..emit_len).collect();
+                            output.push_text(&emit);
+                            self.literal.track_str(&emit);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) -> String {
         self.mode = QwenCoderMode::Text;
         self.emitted_tool_count = 0;
+        self.literal.reset();
         std::mem::take(&mut self.buffer)
     }
 }
@@ -176,6 +646,9 @@ impl ToolParser for Qwen3CoderToolParser {
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
         self.buffer.push_str(&chunk.text);
+        if self.config.literal_spans {
+            return self.parse_literal_stream(false, output);
+        }
         let config = self.config;
 
         while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer, |input| {
@@ -190,6 +663,20 @@ impl ToolParser for Qwen3CoderToolParser {
 
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
+        if self.config.literal_spans {
+            self.parse_literal_stream(true, &mut output)?;
+            if matches!(self.mode, QwenCoderMode::ToolCall { .. }) {
+                // Unclosed opener at EOF stays literal text under MERLIN_QWEN3_LITERAL_SPANS.
+                output.push_text(self.config.tool_call_start);
+                output.push_text(&self.buffer);
+                self.buffer.clear();
+            } else if !self.buffer.is_empty() {
+                output.push_text(&self.buffer);
+                self.buffer.clear();
+            }
+            let _ = self.reset();
+            return Ok(output);
+        }
         if !self.buffer.is_empty() {
             if matches!(self.mode, QwenCoderMode::ToolCall { .. })
                 || self.buffer.starts_with(self.config.tool_call_start)
@@ -220,10 +707,23 @@ pub struct Qwen4ToolParser {
 }
 
 impl Qwen4ToolParser {
-    /// Create a Qwen4 tool parser.
+    /// Create a Qwen4 tool parser (with literal spans off for upstream compatibility).
     fn new(tools: &[Tool]) -> Self {
         Self {
             inner: Qwen3CoderToolParser::with_config(tools, QWEN4_CONFIG),
+        }
+    }
+
+    /// Create a Qwen4 tool parser with explicit `MERLIN_QWEN3_LITERAL_SPANS` mode.
+    pub fn with_literal_spans(tools: &[Tool], literal_spans: bool) -> Self {
+        Self {
+            inner: Qwen3CoderToolParser::with_config(
+                tools,
+                QwenCoderConfig {
+                    literal_spans,
+                    ..QWEN4_CONFIG
+                },
+            ),
         }
     }
 }
@@ -1035,5 +1535,121 @@ mod tests {
 
         assert!(!qwen3_coder.preserve_special_tokens());
         assert!(qwen4.preserve_special_tokens());
+    }
+
+    #[test]
+    fn literal_spans_keep_code_fences_literal_and_parse_after_close() {
+        let call = build_tool_call("get_weather", &[("location", "SF")]);
+        for fence in ["```", "````", "~~~"] {
+            let text = format!("{fence}\n{call}\n{fence}\n{call}");
+            for chunk_size in [text.len(), 3, 1] {
+                let chunks = split_by_chars(&text, chunk_size);
+                let mut q3 = Qwen3CoderToolParser::with_literal_spans(&test_tools(), true);
+                let out3 = collect_stream(&mut q3, &chunks);
+                assert_eq!(out3.calls().len(), 1, "q3 fence={fence} chunk={chunk_size}");
+                assert_eq!(out3.calls()[0].name.as_deref(), Some("get_weather"));
+                assert!(out3.normal_text().contains(&call), "q3 text missing fenced call");
+
+                let mut q4 = super::Qwen4ToolParser::with_literal_spans(&test_tools(), true);
+                let out4 = collect_stream(&mut q4, &chunks);
+                assert_eq!(out4.calls().len(), 1, "q4 fence={fence} chunk={chunk_size}");
+                assert!(out4.normal_text().contains(&call));
+            }
+        }
+    }
+
+    #[test]
+    fn literal_spans_keep_unclosed_code_fence_literal() {
+        let call = build_tool_call("get_weather", &[("location", "NYC")]);
+        let text = format!("Example:\n```xml\n{call}\n");
+        let mut parser = Qwen3CoderToolParser::with_literal_spans(&test_tools(), true);
+        let out = collect_stream(&mut parser, &split_by_chars(&text, 2));
+        assert!(out.calls().is_empty());
+        assert_eq!(out.normal_text(), text);
+    }
+
+    #[test]
+    fn literal_spans_handle_inline_backtick_spans_across_chunks() {
+        let call = build_tool_call("get_weather", &[("location", "SF")]);
+        for ticks in ["`", "``"] {
+            let text = format!("{ticks}<tool_call>{ticks} is the tag.\n{call}");
+            for chunk_size in [text.len(), 3, 1] {
+                let mut parser = Qwen3CoderToolParser::with_literal_spans(&test_tools(), true);
+                let out = collect_stream(&mut parser, &split_by_chars(&text, chunk_size));
+                assert_eq!(out.calls().len(), 1, "ticks={ticks} chunk={chunk_size}");
+                assert_eq!(
+                    out.normal_text(),
+                    format!("{ticks}<tool_call>{ticks} is the tag.\n")
+                );
+            }
+        }
+
+        // Unclosed backtick before newline releases the opener as a real tool call.
+        let unclosed = format!("`<tool_call>\n<function=get_weather>\n<parameter=location>SF</parameter>\n</function>\n</tool_call>");
+        let mut parser = Qwen3CoderToolParser::with_literal_spans(&test_tools(), true);
+        let out = collect_stream(&mut parser, &split_by_chars(&unclosed, 2));
+        assert_eq!(out.calls().len(), 1);
+        assert_eq!(out.normal_text(), "`");
+    }
+
+    #[test]
+    fn literal_spans_suppress_mid_line_openers_and_allow_line_start_and_back_to_back() {
+        let call = build_tool_call("get_weather", &[("location", "LA")]);
+        let mid_line = format!("Use {call}");
+        let mut parser = Qwen3CoderToolParser::with_literal_spans(&test_tools(), true);
+        let out = collect_stream(&mut parser, &split_by_chars(&mid_line, 3));
+        assert!(out.calls().is_empty());
+        assert_eq!(out.normal_text(), mid_line);
+
+        let line_start = format!("Intro.\n{call}{call}");
+        let mut parser = Qwen3CoderToolParser::with_literal_spans(&test_tools(), true);
+        let out = collect_stream(&mut parser, &split_by_chars(&line_start, 3));
+        assert_eq!(out.calls().len(), 2);
+        assert_eq!(out.normal_text(), "Intro.\n");
+    }
+
+    #[test]
+    fn literal_spans_gate_unknown_tools_and_keep_unclosed_eof_literal() {
+        let unknown = build_tool_call("not_offered", &[("x", "1")]);
+        for chunk_size in [unknown.len(), 2, 1] {
+            let mut parser = Qwen3CoderToolParser::with_literal_spans(&test_tools(), true);
+            let out = collect_stream(&mut parser, &split_by_chars(&unknown, chunk_size));
+            assert!(out.calls().is_empty());
+            assert_eq!(out.normal_text(), unknown);
+        }
+
+        // Unclosed opener at EOF stays literal text with literal_spans=true...
+        let incomplete = "<tool_call>\n<function=get_weather>\n<parameter=location>SF</parameter>";
+        let mut q3_on = Qwen3CoderToolParser::with_literal_spans(&test_tools(), true);
+        let out = collect_stream(&mut q3_on, &[incomplete]);
+        assert!(out.calls().is_empty());
+        assert_eq!(out.normal_text(), incomplete);
+
+        let mut q4_on = super::Qwen4ToolParser::with_literal_spans(&test_tools(), true);
+        let out = collect_stream(&mut q4_on, &[incomplete]);
+        assert!(out.calls().is_empty());
+        assert_eq!(out.normal_text(), incomplete);
+
+        // ...and still errors when literal_spans=false (MERLIN_QWEN3_LITERAL_SPANS=0).
+        let mut q3_off = Qwen3CoderToolParser::with_literal_spans(&test_tools(), false);
+        q3_off.parse_chunk(incomplete).unwrap();
+        assert!(q3_off.finish().is_err());
+
+        // With literal_spans=false, fenced and mid-line calls are parsed as before.
+        let fenced = format!("```\n{}\n```", build_tool_call("get_weather", &[("location", "SF")]));
+        let mut q3_off = Qwen3CoderToolParser::with_literal_spans(&test_tools(), false);
+        let out = collect_stream(&mut q3_off, &[&fenced]);
+        assert_eq!(out.calls().len(), 1);
+    }
+
+    #[test]
+    fn literal_spans_reset_clears_fence_and_line_state() {
+        let call = build_tool_call("get_weather", &[("location", "SF")]);
+        let mut parser = Qwen3CoderToolParser::with_literal_spans(&test_tools(), true);
+        let _ = parser.parse_chunk("```unclosed\nmid line ").unwrap();
+        let _ = parser.reset();
+        let out = collect_stream(&mut parser, &[&call]);
+        assert_eq!(out.calls().len(), 1);
+        assert!(out.normal_text().is_empty());
     }
 }

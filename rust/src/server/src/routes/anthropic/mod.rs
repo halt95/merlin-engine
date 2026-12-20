@@ -32,8 +32,12 @@ use self::stream::{anthropic_sse_stream, build_anthropic_usage, to_anthropic_sto
 use self::types::{
     AnthropicContextManagement, AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicErrorResponse, AnthropicMessagesRequest, AnthropicMessagesResponse,
-    AnthropicOutputBlock, AnthropicThinkingConfig,
+    AnthropicOutputBlock,
 };
+#[cfg(test)]
+pub(crate) use self::types::AnthropicThinkingConfig;
+#[cfg(not(test))]
+use self::types::AnthropicThinkingConfig;
 use crate::error::{ApiError, chat_request_error, text_request_error};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::state::AppState;
@@ -153,7 +157,7 @@ async fn resolve_merge_inline_system(state: &Arc<AppState>) -> bool {
 
 /// Probe (once per server) whether `reasoning_effort="none"` actually disables
 /// thinking; falls back to `"low"` when rejected or ignored.
-async fn resolve_disabled_thinking_effort(
+pub(crate) async fn resolve_disabled_thinking_effort(
     state: &Arc<AppState>,
     thinking: Option<&AnthropicThinkingConfig>,
 ) -> &'static str {
@@ -162,6 +166,13 @@ async fn resolve_disabled_thinking_effort(
         Some(AnthropicThinkingConfig::Disabled | AnthropicThinkingConfig::BetweenTools)
     ) {
         return "none";
+    }
+    if let Some(explicit) = state
+        .api_server_options
+        .anthropic_disabled_thinking_effort
+        .explicit_effort()
+    {
+        return explicit;
     }
     if let Some(&cached) = state.anthropic_disabled_thinking_effort_cell().get() {
         return cached;

@@ -311,6 +311,11 @@ _RUST_FRONTEND_ENV_ARGS = {
     "media_connector": "VLLM_MEDIA_CONNECTOR",
     "max_media_preprocessing_bytes": "VLLM_MAX_MEDIA_PREPROCESSING_BYTES",
     "extra_control_tokens": "VLLM_MERLIN_EXTRA_CONTROL_TOKENS",
+    "merlin_generative_scoring_max_items": "MERLIN_GENERATIVE_SCORING_MAX_ITEMS",
+    "merlin_generative_scoring_max_tokens": "MERLIN_GENERATIVE_SCORING_MAX_TOKENS",
+    "merlin_health_stall_s": "VLLM_MERLIN_HEALTH_STALL_S",
+    "merlin_strict_ws_cap": "VLLM_MERLIN_STRICT_WS_CAP",
+    "merlin_qwen3_literal_spans": "MERLIN_QWEN3_LITERAL_SPANS",
 }
 
 
