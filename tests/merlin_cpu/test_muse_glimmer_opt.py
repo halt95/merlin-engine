@@ -208,7 +208,7 @@ def test_muse_glimmer_pp_drops_residual_and_has_qkv_gate_mapping():
         / "models"
         / "muse_glimmer.py"
     ).read_text()
-    assert '"qkv_gate_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"]' in src
+    assert '"qkv_gate_proj": ["q_proj", "k_proj", "v_proj", "output_gate_proj"]' in src
     assert 'make_empty_intermediate_tensors_factory(\n            ["hidden_states"], config.hidden_size' in src
     assert '"residual": residual,' not in src
 
@@ -353,3 +353,248 @@ def test_muse_suffix_and_adaptive_w_gating(monkeypatch):
     cfg_pp2 = _make_cfg(pp=2)
     qwen4_suffix_draft.apply_engine_width(cfg_pp2)
     assert qwen4_adaptive_w.widths(cfg_pp2) is None
+
+
+def test_muse_mxfp4_compressed_tensors_mapping_and_schemes(monkeypatch):
+    from compressed_tensors.quantization import (
+        QuantizationArgs,
+        QuantizationStrategy,
+        QuantizationType,
+    )
+
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_embedding import (  # noqa: E501
+        CompressedTensorsEmbeddingMxfp4,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        CompressedTensorsW4A4Mxfp4,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        compressed_tensors_w4a4_mxfp4 as mxfp4_scheme_mod,
+    )
+    from vllm.model_executor.models.muse_glimmer import MuseGlimmerForCausalLM
+
+    monkeypatch.setattr(
+        mxfp4_scheme_mod,
+        "init_mxfp4_linear_kernel",
+        lambda activation_quant_key=None: SimpleNamespace(
+            config=SimpleNamespace(activation_quant_key=activation_quant_key)
+        ),
+    )
+
+    assert MuseGlimmerForCausalLM.packed_modules_mapping["qkv_gate_proj"] == [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "output_gate_proj",
+    ]
+
+    mxfp4_w = QuantizationArgs(
+        num_bits=4,
+        type=QuantizationType.FLOAT,
+        strategy=QuantizationStrategy.GROUP,
+        group_size=32,
+        symmetric=True,
+        dynamic=False,
+    )
+    mxfp4_a = QuantizationArgs(
+        num_bits=4,
+        type=QuantizationType.FLOAT,
+        strategy=QuantizationStrategy.GROUP,
+        group_size=32,
+        symmetric=True,
+        dynamic=True,
+    )
+    cfg = CompressedTensorsConfig(
+        target_scheme_map={
+            "model.language_model.embed_tokens": {"weights": mxfp4_w},
+            "model.language_model.layers.0.self_attn.gate_proj": {"weights": mxfp4_w},
+            "model.language_model.layers.0.mlp.down_proj": {
+                "weights": mxfp4_w,
+                "input_activations": mxfp4_a,
+            },
+            "model.vision_tower.layers.0.attn.proj": {"weights": mxfp4_w},
+            "model.vision_tower.layers.0.mlp.fc1": {"weights": mxfp4_w},
+            "model.vision_tower.layers.0.mlp.fc2": {"weights": mxfp4_w},
+        },
+        ignore=[
+            "model.vision_adapter.fc1",
+            "model.vision_tower.patch_embedder.patch_embedding",
+        ],
+        quant_format="mixed-precision",
+    )
+    cfg.apply_vllm_mapper(MuseGlimmerForCausalLM.hf_to_vllm_mapper)
+
+    assert "model.embed_tokens" in cfg.target_scheme_map
+    assert "model.layers.0.self_attn.output_gate_proj" in cfg.target_scheme_map
+    assert "vision_encoder.transformer.0.attn.o_proj" in cfg.target_scheme_map
+    assert "vision_encoder.transformer.0.mlp.c_fc" in cfg.target_scheme_map
+    assert "vision_encoder.transformer.0.mlp.c_proj" in cfg.target_scheme_map
+    assert "vision_adapter.c_fc" in cfg.ignore
+    assert "vision_encoder.conv1_linear" in cfg.ignore
+
+    w4a16_scheme = cfg._get_scheme_from_parts(mxfp4_w, None)
+    assert isinstance(w4a16_scheme, CompressedTensorsW4A4Mxfp4)
+    assert w4a16_scheme.kernel.config.activation_quant_key is None
+
+    w4a4_scheme = cfg._get_scheme_from_parts(mxfp4_w, mxfp4_a)
+    assert isinstance(w4a4_scheme, CompressedTensorsW4A4Mxfp4)
+    assert w4a4_scheme.kernel.config.activation_quant_key is not None
+
+    emb = CompressedTensorsEmbeddingMxfp4(mxfp4_w)
+    assert emb.group_size == 32
+
+
+def test_muse_mxfp4_embedding_cpu_parity_and_pp_finder(tmp_path, monkeypatch):
+    import json
+
+    import torch
+    from compressed_tensors.quantization import (
+        QuantizationArgs,
+        QuantizationStrategy,
+        QuantizationType,
+    )
+    from safetensors.torch import save_file
+
+    import vllm.model_executor.parameter as param_mod
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_embedding import (  # noqa: E501
+        CompressedTensorsEmbeddingMxfp4,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        dequantize_mxfp4_e8m0,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+        _find_target_mxfp4_embed_tensors,
+    )
+
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    mxfp4_w = QuantizationArgs(
+        num_bits=4,
+        type=QuantizationType.FLOAT,
+        strategy=QuantizationStrategy.GROUP,
+        group_size=32,
+        symmetric=True,
+        dynamic=False,
+    )
+    method = CompressedTensorsEmbeddingMxfp4(mxfp4_w)
+    layer = torch.nn.Module()
+    method.create_weights(
+        layer,
+        input_size_per_partition=64,
+        output_partition_sizes=[16],
+        input_size=64,
+        output_size=16,
+        params_dtype=torch.bfloat16,
+        weight_loader=lambda *a, **kw: None,
+    )
+    assert hasattr(layer, "weight_packed")
+    assert hasattr(layer, "weight_scale")
+    assert not hasattr(layer, "weight_shape")
+    with torch.no_grad():
+        layer.weight_packed.copy_(torch.randint(0, 256, (16, 32), dtype=torch.uint8))
+        scales = torch.randint(100, 140, (16, 2), dtype=torch.uint8)
+        scales[0, 0] = 0
+        scales[1, 1] = 1
+        scales[2, 0] = 254
+        layer.weight_scale.copy_(scales)
+    ids = torch.tensor([0, 1, 2, 15, 7], dtype=torch.long)
+    got = method.embedding(layer, ids)
+    ref = dequantize_mxfp4_e8m0(
+        layer.weight_packed[ids], layer.weight_scale[ids], torch.bfloat16
+    )
+    assert got.dtype == torch.bfloat16
+    assert torch.equal(got, ref)
+
+    st_path = tmp_path / "model-00001.safetensors"
+    save_file(
+        {
+            "model.language_model.embed_tokens.weight_packed": torch.zeros(
+                (4, 32), dtype=torch.uint8
+            ),
+            "model.language_model.embed_tokens.weight_scale": torch.zeros(
+                (4, 2), dtype=torch.uint8
+            ),
+        },
+        str(st_path),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.language_model.embed_tokens.weight_packed": st_path.name,
+                    "model.language_model.embed_tokens.weight_scale": st_path.name,
+                }
+            }
+        )
+    )
+    found = _find_target_mxfp4_embed_tensors(str(tmp_path))
+    assert found is not None
+    assert found[1] == "model.language_model.embed_tokens.weight_packed"
+    assert found[3] == "model.language_model.embed_tokens.weight_scale"
+
+
+def test_muse_mxfp4_opt_bc_switches_strict_default_off(monkeypatch):
+    for f in ("MERLIN_MUSE_CROSS_LAYER_NORM", "MERLIN_MUSE_FUSED_GATE_MUL"):
+        monkeypatch.delenv(f, raising=False)
+        assert merlin_envs.MERLIN_ENV[f]() is False, f
+        assert f in merlin_envs.MERLIN_IGNORED, f
+        monkeypatch.setenv(f, "yes")
+        with pytest.raises(ValueError):
+            merlin_envs.MERLIN_ENV[f]()
+        monkeypatch.setenv(f, "1")
+        assert merlin_envs.MERLIN_ENV[f]() is True, f
+
+    for f in ("MERLIN_MUSE_CROSS_LAYER_NORM", "MERLIN_MUSE_FUSED_GATE_MUL"):
+        monkeypatch.delenv(f, raising=False)
+    off_factors: dict = {}
+    merlin_envs.add_merlin_compile_factors(off_factors)
+    assert "MERLIN_MUSE_CROSS_LAYER_NORM" not in off_factors
+    assert "MERLIN_MUSE_FUSED_GATE_MUL" not in off_factors
+
+    for f in ("MERLIN_MUSE_CROSS_LAYER_NORM", "MERLIN_MUSE_FUSED_GATE_MUL"):
+        monkeypatch.setenv(f, "1")
+    on_factors: dict = {}
+    merlin_envs.add_merlin_compile_factors(on_factors)
+    assert on_factors.get("MERLIN_MUSE_CROSS_LAYER_NORM") is True
+    assert on_factors.get("MERLIN_MUSE_FUSED_GATE_MUL") is True
+
+
+def test_muse_i8_ar_switch_and_guards(monkeypatch):
+    from vllm.merlin import dflash_sm86_linear, muse_i8_ar
+
+    monkeypatch.delenv("MERLIN_MUSE_I8_AR", raising=False)
+    assert merlin_envs.MERLIN_ENV["MERLIN_MUSE_I8_AR"]() is False
+    assert "MERLIN_MUSE_I8_AR" in merlin_envs.MERLIN_IGNORED
+    monkeypatch.setenv("MERLIN_MUSE_I8_AR", "bad")
+    with pytest.raises(ValueError):
+        merlin_envs.MERLIN_ENV["MERLIN_MUSE_I8_AR"]()
+    monkeypatch.setenv("MERLIN_MUSE_I8_AR", "1")
+    assert merlin_envs.MERLIN_ENV["MERLIN_MUSE_I8_AR"]() is True
+    on_factors: dict = {}
+    merlin_envs.add_merlin_compile_factors(on_factors)
+    assert on_factors.get("MERLIN_MUSE_I8_AR") is True
+
+    # Guard logic on mock tensors
+    import torch
+
+    cpu_t = torch.empty((64, 6656), dtype=torch.bfloat16)
+    assert (
+        muse_i8_ar.should_use_muse_i8_ar(cpu_t, world_size=2, disabled=False) is False
+    )
+    assert dflash_sm86_linear.should_route_sm86_draft_linear(16, 6656, 33280) == "cublas"
+    assert dflash_sm86_linear.should_route_sm86_draft_linear(16, 6656, 9984) == "det"
+    assert dflash_sm86_linear.should_route_sm86_draft_linear(1, 6656, 33280) == "det"
+
+
+def test_container_dockerfile_installs_ffmpeg():
+    from pathlib import Path
+
+    dockerfile = Path(__file__).resolve().parents[2] / "container" / "Dockerfile"
+    text = dockerfile.read_text(encoding="utf-8")
+    assert "apt-get install" in text
+    install_block = text.split("apt-get install", 1)[1].split("&&", 1)[0]
+    assert "ffmpeg" in install_block.split()

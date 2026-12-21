@@ -1273,6 +1273,18 @@ if TYPE_CHECKING:
     # Multithreaded CPU PIL resize (bit-exact LANCZOS) for MuseGlimmer video frames.
     # Strict 0/1, default off. Runtime-only (MERLIN_IGNORED).
     MERLIN_MUSE_FAST_VIDEO_RESIZE: bool = False
+    # Cross-layer GemmaRMSNorm sandwich fusion (post_ffn + residual + next.input_ln)
+    # for MuseGlimmer. Strict 0/1, default off. In MERLIN_IGNORED; added to compile
+    # factors only while on.
+    MERLIN_MUSE_CROSS_LAYER_NORM: bool = False
+    # Fused Triton sigmoid(gate) * attn_output reading strided gate slice directly
+    # for MuseGlimmerAttention. Strict 0/1, default off. In MERLIN_IGNORED; added to
+    # compile factors only while on.
+    MERLIN_MUSE_FUSED_GATE_MUL: bool = False
+    # Symmetric TP=2 P2P posted-write per-128 INT8 All-Reduce for PCIe-bound
+    # tensors (M >= 64). Strict 0/1, default off. In MERLIN_IGNORED; added to
+    # compile factors only while on.
+    MERLIN_MUSE_I8_AR: bool = False
     # Boot-memory helpers, both around post-load weight processing:
     # MERLIN_REPACK_RELEASE (default on, 0 = stock) empty_caches the allocator
     # after a module's repack (vllm/merlin/repack_release.py);
@@ -2388,6 +2400,15 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_MUSE_FAST_VIDEO_RESIZE": lambda: _e2_strict_switch(
         "MERLIN_MUSE_FAST_VIDEO_RESIZE", default=False
     ),
+    "MERLIN_MUSE_CROSS_LAYER_NORM": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_CROSS_LAYER_NORM", default=False
+    ),
+    "MERLIN_MUSE_FUSED_GATE_MUL": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_FUSED_GATE_MUL", default=False
+    ),
+    "MERLIN_MUSE_I8_AR": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_I8_AR", default=False
+    ),
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP": lambda: _e2_strict_switch(
         "MERLIN_HY4_ROUTER_DOWN_OVERLAP"
     ),
@@ -2931,6 +2952,9 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_MUSE_SUFFIX_DRAFT",
     "MERLIN_MUSE_ADAPTIVE_W",
     "MERLIN_MUSE_FAST_VIDEO_RESIZE",
+    "MERLIN_MUSE_CROSS_LAYER_NORM",  # on-only compile factor, below
+    "MERLIN_MUSE_FUSED_GATE_MUL",  # on-only compile factor, below
+    "MERLIN_MUSE_I8_AR",  # on-only compile factor, below
     "MERLIN_HY4_DFLY_HEAD_BATCH",  # on-only compile factor, below
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP",  # on-only compile factor, below
     "MERLIN_HY4_MLA_OUTPUT_BUFFER",  # on-only compile factor, below
@@ -3474,6 +3498,12 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
         factors["MERLIN_MUSE_FUSED_QKV_GATE"] = True
     if MERLIN_ENV["MERLIN_MUSE_FUSED_SANDWICH_NORM"]():
         factors["MERLIN_MUSE_FUSED_SANDWICH_NORM"] = True
+    if MERLIN_ENV["MERLIN_MUSE_CROSS_LAYER_NORM"]():
+        factors["MERLIN_MUSE_CROSS_LAYER_NORM"] = True
+    if MERLIN_ENV["MERLIN_MUSE_FUSED_GATE_MUL"]():
+        factors["MERLIN_MUSE_FUSED_GATE_MUL"] = True
+    if MERLIN_ENV["MERLIN_MUSE_I8_AR"]():
+        factors["MERLIN_MUSE_I8_AR"] = True
 
 # Retired MERLIN_* knobs a published release read and this one ignores
 # (name -> reason). ``validate_environ`` names them retired instead of

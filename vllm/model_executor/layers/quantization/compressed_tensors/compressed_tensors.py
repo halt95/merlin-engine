@@ -34,6 +34,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_embedding import (  # noqa: E501
+    CompressedTensorsEmbeddingMxfp4,
     CompressedTensorsEmbeddingWNA16Int,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
@@ -288,7 +289,13 @@ class CompressedTensorsConfig(QuantizationConfig):
                     return None
                 return "re:" + mapped
             if "." in target:
-                return hf_to_vllm_mapper._map_name(target)
+                mapped = hf_to_vllm_mapper._map_name(target + ".")
+                if mapped is None:
+                    return None
+                mapped = mapped.removesuffix(".")
+                if mapped == target:
+                    return hf_to_vllm_mapper._map_name(target)
+                return mapped
             return target
 
         def _apply_dict(d: dict) -> dict:
@@ -345,6 +352,10 @@ class CompressedTensorsConfig(QuantizationConfig):
             weight_quant = scheme_dict.get("weights") if scheme_dict else None
             if weight_quant is None:
                 return None  # unquantized embedding
+            if isinstance(weight_quant, QuantizationArgs) and self._is_mxfp4(
+                weight_quant
+            ):
+                return CompressedTensorsEmbeddingMxfp4(weight_quant)
             if not (
                 isinstance(weight_quant, QuantizationArgs)
                 and self._is_wNa16_group_channel(weight_quant, None)
@@ -956,6 +967,13 @@ class CompressedTensorsConfig(QuantizationConfig):
             )
 
         if self._is_mxfp4(weight_quant):
+            if input_quant is None:
+                return CompressedTensorsW4A4Mxfp4(activation_quant_key=None)
+            if not self._is_mxfp4(input_quant):
+                raise ValueError(
+                    "For MXFP4 weights, input quantization must also be MXFP4 "
+                    "format, or None for MXFP4 W4A16"
+                )
             return CompressedTensorsW4A4Mxfp4()
 
         if self._is_mxfp6(weight_quant):

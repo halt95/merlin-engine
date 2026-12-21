@@ -488,3 +488,87 @@ def fused_pair_reduce_greedy_verify(
         num_warps=1,
     )
     return sampled, counts
+
+
+# ---------------------------------------------------------------------------
+# Fused sigmoid(gate) * attn_output reading strided gate slice directly
+# ---------------------------------------------------------------------------
+@triton.jit
+def _muse_glimmer_sigmoid_mul_kernel(
+    gate_ptr,
+    attn_ptr,
+    out_ptr,
+    gate_stride_row,
+    attn_stride_row,
+    out_stride_row,
+    N,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = col < N
+    g = tl.load(gate_ptr + row * gate_stride_row + col, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    a = tl.load(attn_ptr + row * attn_stride_row + col, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    y = tl.sigmoid(g) * a
+    tl.store(
+        out_ptr + row * out_stride_row + col,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def muse_glimmer_sigmoid_mul_impl(
+    gate: torch.Tensor,
+    attn_output: torch.Tensor,
+) -> torch.Tensor:
+    m, n = attn_output.shape
+    out = torch.empty_like(attn_output)
+    if m == 0:
+        return out
+    if (
+        not attn_output.is_cuda
+        or gate.stride(-1) != 1
+        or attn_output.stride(-1) != 1
+    ):
+        return torch.sigmoid(gate) * attn_output
+    block_n = min(triton.next_power_of_2(n), 1024)
+    grid = (m, triton.cdiv(n, block_n))
+    _muse_glimmer_sigmoid_mul_kernel[grid](
+        gate,
+        attn_output,
+        out,
+        gate.stride(0),
+        attn_output.stride(0),
+        out.stride(0),
+        n,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+    return out
+
+
+def muse_glimmer_sigmoid_mul_fake(
+    gate: torch.Tensor,
+    attn_output: torch.Tensor,
+) -> torch.Tensor:
+    return torch.empty_like(attn_output)
+
+
+direct_register_custom_op(
+    op_name="muse_glimmer_sigmoid_mul",
+    op_func=muse_glimmer_sigmoid_mul_impl,
+    fake_impl=muse_glimmer_sigmoid_mul_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def muse_glimmer_sigmoid_mul(
+    gate: torch.Tensor,
+    attn_output: torch.Tensor,
+) -> torch.Tensor:
+    """Fused ``sigmoid(gate) * attn_output`` reading strided ``gate`` directly."""
+    return torch.ops.vllm.muse_glimmer_sigmoid_mul(gate, attn_output)

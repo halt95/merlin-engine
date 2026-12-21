@@ -88,10 +88,11 @@ LOG_EVERY = 500
 
 MUSE_SWITCH = "MERLIN_MUSE_ADAPTIVE_W"
 MUSE_NARROW_WIDTHS = (4, 6, 8, 12)
-# Linear fit from opt3b_2x (2x RTX 3090 TP=2, DFlash2 K=15):
-# c=1 (16 rows) = 19.96 ms, c=8 (128 rows) = 75.5 ms -> 12.0 ms + 0.50 ms/row.
-MUSE_STEP_FIXED_MS = 12.0
-MUSE_ROW_MS = 0.50
+# Linear fit from exp2b_i8ar_2x (2x RTX 3090 TP=2, MXFP4+Humming+I8-AR, DFlash2 K=15):
+# c=1 (16 rows) = 20.85 ms, c=2 (32) = 25.72 ms, c=4 (64) = 35.17 ms,
+# c=8 (128 rows) = 56.74 ms -> 15.7 ms + 0.32 ms/row.
+MUSE_STEP_FIXED_MS = 15.7
+MUSE_ROW_MS = 0.32
 _ATTR = "_merlin_qwen4_adaptive_w"
 _PARAMS_ATTR = "_merlin_qwen4_adaptive_w_params"
 _REQ_ATTR = "_merlin_aw_cond"

@@ -47,6 +47,8 @@ def should_route_sm86_draft_linear(m: int, n: int, k: int) -> str:
         return "cublas"
     if n >= 6144 and k < 1024:
         return "cublas"
+    if k >= 24576 and m >= 2:
+        return "cublas"
     return "det"
 
 

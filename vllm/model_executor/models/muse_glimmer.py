@@ -1352,6 +1352,9 @@ class MuseGlimmerAttention(nn.Module):
         # Weightless, computed in fp32, applied per head over head_dim.
         self.qk_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, has_weight=False)
 
+        self.use_fused_gate_mul = bool(
+            read_registered("MERLIN_MUSE_FUSED_GATE_MUL")
+        )
         self.use_fused_qkv_gate = (
             bool(read_registered("MERLIN_MUSE_FUSED_QKV_GATE"))
             and self.total_num_kv_heads >= tp_size
@@ -1478,7 +1481,12 @@ class MuseGlimmerAttention(nn.Module):
         # Gate reads the layer input hidden states (not the attn output).
         if gate is None:
             gate, _ = self.output_gate_proj(hidden_states)
-        attn_output = torch.sigmoid(gate) * attn_output
+        if self.use_fused_gate_mul and attn_output.is_cuda:
+            from vllm.merlin.muse_glimmer_kernels import muse_glimmer_sigmoid_mul
+
+            attn_output = muse_glimmer_sigmoid_mul(gate, attn_output)
+        else:
+            attn_output = torch.sigmoid(gate) * attn_output
 
         output, _ = self.o_proj(attn_output)
         return output
@@ -1553,6 +1561,57 @@ class MuseGlimmerDecoderLayer(nn.Module):
         hidden_states = residual + hidden_states
         return hidden_states, residual
 
+    def forward_with_next_norm(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        pre_normed_input: torch.Tensor | None,
+        next_input_layernorm: GemmaRMSNorm,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run layer and fuse ``post_ffn + residual + next.input_layernorm``.
+
+        Returns ``(new_residual, next_normed_input)`` so the caller passes the
+        un-normed ``new_residual`` to ``_maybe_add_hidden_state``.
+        """
+        residual = hidden_states
+        if pre_normed_input is not None:
+            hidden_states = pre_normed_input
+        else:
+            hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        if self.use_fused_sandwich_norm and hidden_states.is_cuda:
+            from vllm.merlin.muse_glimmer_kernels import muse_glimmer_sandwich_norm
+
+            hidden_states, residual = muse_glimmer_sandwich_norm(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                self.pre_feedforward_layernorm.variance_epsilon,
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        if hidden_states.is_cuda:
+            from vllm.merlin.muse_glimmer_kernels import muse_glimmer_sandwich_norm
+
+            next_normed, new_residual = muse_glimmer_sandwich_norm(
+                hidden_states,
+                residual,
+                self.post_feedforward_layernorm.weight,
+                next_input_layernorm.weight,
+                self.post_feedforward_layernorm.variance_epsilon,
+                next_input_layernorm.variance_epsilon,
+            )
+            return new_residual, next_normed
+        hidden_states = self.post_feedforward_layernorm(hidden_states)
+        new_residual = residual + hidden_states
+        return new_residual, next_input_layernorm(new_residual)
+
 
 @support_torch_compile
 class MuseGlimmerModel(nn.Module, EagleModelMixin):
@@ -1589,6 +1648,9 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         self.norm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, dtype=torch.float32
         )
+        self.use_cross_layer_norm = bool(
+            read_registered("MERLIN_MUSE_CROSS_LAYER_NORM")
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], config.hidden_size
         )
@@ -1618,14 +1680,57 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             self._maybe_add_hidden_state(
                 aux_hidden_states, self.start_layer, hidden_states, None
             )
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
-        ):
-            hidden_states, residual = layer(positions, hidden_states, residual)
-            self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, None
-            )
+        if self.use_cross_layer_norm:
+            pre_normed: torch.Tensor | None = None
+            for layer_idx, layer in enumerate(
+                islice(self.layers, self.start_layer, self.end_layer),
+                start=self.start_layer,
+            ):
+                if layer_idx < self.end_layer - 1:
+                    next_layer = self.layers[layer_idx + 1]
+                    hidden_states, pre_normed = layer.forward_with_next_norm(
+                        positions,
+                        hidden_states,
+                        pre_normed,
+                        next_layer.input_layernorm,
+                    )
+                else:
+                    res = hidden_states
+                    inp = pre_normed if pre_normed is not None else layer.input_layernorm(hidden_states)
+                    attn_out = layer.self_attn(positions=positions, hidden_states=inp)
+                    if layer.use_fused_sandwich_norm and attn_out.is_cuda:
+                        from vllm.merlin.muse_glimmer_kernels import (
+                            muse_glimmer_sandwich_norm,
+                        )
+
+                        mlp_in, res = muse_glimmer_sandwich_norm(
+                            attn_out,
+                            res,
+                            layer.post_attention_layernorm.weight,
+                            layer.pre_feedforward_layernorm.weight,
+                            layer.post_attention_layernorm.variance_epsilon,
+                            layer.pre_feedforward_layernorm.variance_epsilon,
+                        )
+                    else:
+                        attn_out = layer.post_attention_layernorm(attn_out)
+                        res = res + attn_out
+                        mlp_in = layer.pre_feedforward_layernorm(res)
+                    mlp_out = layer.mlp(mlp_in)
+                    mlp_out = layer.post_feedforward_layernorm(mlp_out)
+                    hidden_states = res + mlp_out
+                    pre_normed = None
+                self._maybe_add_hidden_state(
+                    aux_hidden_states, layer_idx + 1, hidden_states, None
+                )
+        else:
+            for layer_idx, layer in enumerate(
+                islice(self.layers, self.start_layer, self.end_layer),
+                start=self.start_layer,
+            ):
+                hidden_states, residual = layer(positions, hidden_states, residual)
+                self._maybe_add_hidden_state(
+                    aux_hidden_states, layer_idx + 1, hidden_states, None
+                )
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
                 {
@@ -1730,7 +1835,7 @@ class MuseGlimmerForCausalLM(
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
-        "qkv_gate_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"],
+        "qkv_gate_proj": ["q_proj", "k_proj", "v_proj", "output_gate_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 

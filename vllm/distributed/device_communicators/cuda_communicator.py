@@ -121,6 +121,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        self.muse_i8_ar_comm: Any = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -169,6 +170,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 ),
                 register_graph_buffers=register,
             )
+
+        if use_custom_allreduce and self.world_size == 2:
+            from vllm.merlin.muse_i8_ar import MuseI8AllReduce, muse_i8_ar_requested
+
+            if muse_i8_ar_requested():
+                self.muse_i8_ar_comm = MuseI8AllReduce(
+                    cpu_group=self.cpu_group,
+                    rank=self.rank_in_group,
+                    world_size=self.world_size,
+                    device=self.device,
+                )
 
         # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
         # AITER requires a torch.distributed-registered group and exchanges IPC
@@ -427,6 +439,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = qr_comm.quick_all_reduce(input_)
             assert out is not None
             return out
+        muse_i8_ar_comm = self.muse_i8_ar_comm
+        if muse_i8_ar_comm is not None and muse_i8_ar_comm.should_use(input_):
+            return muse_i8_ar_comm.all_reduce(input_)
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
             return fi_pcie_ipc_ar_comm.all_reduce(input_)
@@ -893,6 +908,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
+        if self.muse_i8_ar_comm is not None:
+            self.muse_i8_ar_comm.close()
+            self.muse_i8_ar_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]

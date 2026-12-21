@@ -24,7 +24,7 @@ ENV DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1 UV_PYTHON_DOWNLOADS=never 
     CUDA_HOME=/opt/venv/lib/python3.13/site-packages/nvidia/cu13
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates tar gzip procps build-essential gcc-14 g++-14 ninja-build \
-      cmake pkg-config libnuma-dev libssl-dev patch util-linux xz-utils \
+      cmake pkg-config libnuma-dev libssl-dev patch util-linux xz-utils ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 # uv comes over HTTPS from Astral's release host; the installer script is not checksum-pinned (setup.sh pins uv 0.11.29).
 RUN curl --proto '=https' --tlsv1.2 -fsSL \
