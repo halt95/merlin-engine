@@ -86,7 +86,14 @@ PRIOR_SURVIVAL = (0.735, 0.525, 0.375, 0.270, 0.201, 0.145, 0.110)
 #: Log the width histogram every this many adaptive picks.
 LOG_EVERY = 500
 
+MUSE_SWITCH = "MERLIN_MUSE_ADAPTIVE_W"
+MUSE_NARROW_WIDTHS = (4, 6, 8, 12)
+# Linear fit from opt3b_2x (2x RTX 3090 TP=2, DFlash2 K=15):
+# c=1 (16 rows) = 19.96 ms, c=8 (128 rows) = 75.5 ms -> 12.0 ms + 0.50 ms/row.
+MUSE_STEP_FIXED_MS = 12.0
+MUSE_ROW_MS = 0.50
 _ATTR = "_merlin_qwen4_adaptive_w"
+_PARAMS_ATTR = "_merlin_qwen4_adaptive_w_params"
 _REQ_ATTR = "_merlin_aw_cond"
 
 
@@ -96,51 +103,62 @@ def switch_on() -> bool:
     return bool(envs.MERLIN_QWEN4_DFLASH_ADAPTIVE_W)
 
 
-def widths_for(k: int) -> tuple[int, ...]:
+def muse_switch_on() -> bool:
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered(MUSE_SWITCH))
+
+
+def widths_for(k: int, narrow: tuple[int, ...] = NARROW_WIDTHS) -> tuple[int, ...]:
     """Sorted verify widths for DFlash2 K: the narrow widths within [2, K]
     plus the full K + 1."""
-    return tuple(sorted({w for w in NARROW_WIDTHS if 2 <= w <= k} | {k + 1}))
+    return tuple(sorted({w for w in narrow if 2 <= w <= k} | {k + 1}))
 
 
-def configure(vllm_config: VllmConfig, k: int) -> None:
+def configure(vllm_config: VllmConfig, k: int, *, is_muse: bool = False) -> None:
     """called by qwen4_suffix_draft's
     apply_engine_width once the hybrid is active in its default width. Records
     the width set on the speculative config (read by the scheduler gate and
     the worker's graph manager)."""
-    if not switch_on():
+    active_switch = MUSE_SWITCH if is_muse else SWITCH
+    if not (muse_switch_on() if is_muse else switch_on()):
         return
     spec = vllm_config.speculative_config
     if getattr(spec, "num_speculative_tokens_per_batch_size", None) is not None:
         raise ValueError(
-            f"{SWITCH}=1 cannot be combined with a per-batch-size K schedule "
+            f"{active_switch}=1 cannot be combined with a per-batch-size K schedule "
             "(num_speculative_tokens_per_batch_size, the dynamic-K schedule)"
         )
     if int(vllm_config.parallel_config.pipeline_parallel_size) != 1:
         logger.info_once(
             "%s=1 is inert here: pipeline parallel rows keep the full verify "
             "width (measured on the PP1 2x3090 row only)",
-            SWITCH,
+            active_switch,
         )
         return
-    widths = widths_for(k)
+    narrow = MUSE_NARROW_WIDTHS if is_muse else NARROW_WIDTHS
+    fixed_ms = MUSE_STEP_FIXED_MS if is_muse else STEP_FIXED_MS
+    row_ms = MUSE_ROW_MS if is_muse else ROW_MS
+    widths = widths_for(k, narrow=narrow)
     if len(widths) < 2:
         logger.info_once(
             "%s=1 is inert here: DFlash2 K=%d leaves no narrower verify width",
-            SWITCH,
+            active_switch,
             k,
         )
         return
     object.__setattr__(spec, _ATTR, widths)
+    object.__setattr__(spec, _PARAMS_ATTR, (fixed_ms, row_ms))
     logger.info(
         "%s active: DFlash2 drafts K=%d; at > %d running requests each step "
         "verifies one width from %s (lagged acceptance x step-cost model "
         "%.1f + %.2f ms/row)",
-        SWITCH,
+        active_switch,
         k,
         FULL_WIDTH_MAX_RUNNING,
         list(widths),
-        STEP_FIXED_MS,
-        ROW_MS,
+        fixed_ms,
+        row_ms,
     )
 
 
@@ -257,7 +275,11 @@ class WidthController:
 
 def make_controller(vllm_config: Any, k: int) -> WidthController | None:
     w = widths(vllm_config)
-    return WidthController(k, w) if w else None
+    if not w:
+        return None
+    spec = getattr(vllm_config, "speculative_config", None)
+    fixed_ms, row_ms = getattr(spec, _PARAMS_ATTR, (STEP_FIXED_MS, ROW_MS))
+    return WidthController(k, w, fixed_ms=fixed_ms, row_ms=row_ms)
 
 
 # ------------------------------------------------------------------ worker

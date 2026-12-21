@@ -251,3 +251,105 @@ def test_default_model_state_forwards_seq_lens_cpu_exact():
         "seq_lens_cpu_exact=None if for_capture else input_batch.seq_lens_cpu_exact,"
         in src
     )
+
+
+def test_wave4_muse_switches_registered_strict_default_off(monkeypatch):
+    flags = [
+        "MERLIN_MUSE_FUSED_SANDWICH_NORM",
+        "MERLIN_MUSE_FUSED_GREEDY_VERIFY",
+        "MERLIN_MUSE_SUFFIX_DRAFT",
+        "MERLIN_MUSE_ADAPTIVE_W",
+        "MERLIN_MUSE_FAST_VIDEO_RESIZE",
+    ]
+    for f in flags:
+        monkeypatch.delenv(f, raising=False)
+        assert merlin_envs.MERLIN_ENV[f]() is False, f
+        assert f in merlin_envs.MERLIN_IGNORED, f
+        monkeypatch.setenv(f, "invalid")
+        with pytest.raises(ValueError):
+            merlin_envs.MERLIN_ENV[f]()
+        monkeypatch.setenv(f, "1")
+        assert merlin_envs.MERLIN_ENV[f]() is True, f
+
+    # Only MERLIN_MUSE_FUSED_SANDWICH_NORM should be an on-only compile factor.
+    for f in flags:
+        monkeypatch.delenv(f, raising=False)
+    off_factors: dict = {}
+    merlin_envs.add_merlin_compile_factors(off_factors)
+    for f in flags:
+        assert f not in off_factors
+
+    for f in flags:
+        monkeypatch.setenv(f, "1")
+    on_factors: dict = {}
+    merlin_envs.add_merlin_compile_factors(on_factors)
+    assert on_factors.get("MERLIN_MUSE_FUSED_SANDWICH_NORM") is True
+    for f in flags:
+        if f != "MERLIN_MUSE_FUSED_SANDWICH_NORM":
+            assert f not in on_factors
+
+
+def test_muse_suffix_and_adaptive_w_gating(monkeypatch):
+    from vllm.merlin import qwen4_adaptive_w, qwen4_suffix_draft
+
+    def _make_cfg(model_type: str = "muse_glimmer", k: int = 15, pp: int = 1):
+        spec = SimpleNamespace(
+            method="dflash",
+            num_speculative_tokens=k,
+            num_speculative_tokens_per_batch_size=None,
+            enable_adaptive_verification=False,
+            rejection_sample_method="standard",
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"])
+            ),
+        )
+        return SimpleNamespace(
+            speculative_config=spec,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type=model_type)
+            ),
+            scheduler_config=SimpleNamespace(async_scheduling=True, max_num_seqs=16),
+            parallel_config=SimpleNamespace(
+                data_parallel_size=1, pipeline_parallel_size=pp
+            ),
+            watermark_config=None,
+        )
+
+    # Default off: Muse is NOT activated even when Qwen4 suffix draft is default on.
+    monkeypatch.delenv("MERLIN_MUSE_SUFFIX_DRAFT", raising=False)
+    monkeypatch.delenv("MERLIN_MUSE_ADAPTIVE_W", raising=False)
+    cfg_off = _make_cfg()
+    qwen4_suffix_draft.apply_engine_width(cfg_off)
+    assert qwen4_suffix_draft.active(cfg_off) is False
+    assert qwen4_adaptive_w.widths(cfg_off) is None
+
+    # Suffix only: active, allow_suffix=True, adaptive=None.
+    monkeypatch.setenv("MERLIN_MUSE_SUFFIX_DRAFT", "1")
+    cfg_suf = _make_cfg()
+    qwen4_suffix_draft.apply_engine_width(cfg_suf)
+    assert qwen4_suffix_draft.active(cfg_suf) is True
+    gate_suf = qwen4_suffix_draft.make_gate(cfg_suf)
+    assert gate_suf is not None and gate_suf.allow_suffix is True
+    assert gate_suf.adaptive is None
+
+    # Adaptive W only: active, allow_suffix=False, Muse widths & cost model.
+    monkeypatch.delenv("MERLIN_MUSE_SUFFIX_DRAFT", raising=False)
+    monkeypatch.setenv("MERLIN_MUSE_ADAPTIVE_W", "1")
+    cfg_aw = _make_cfg()
+    qwen4_suffix_draft.apply_engine_width(cfg_aw)
+    assert qwen4_suffix_draft.active(cfg_aw) is True
+    assert qwen4_adaptive_w.widths(cfg_aw) == (4, 6, 8, 12, 16)
+    gate_aw = qwen4_suffix_draft.make_gate(cfg_aw)
+    assert gate_aw is not None and gate_aw.allow_suffix is False
+    assert gate_aw.adaptive is not None
+    assert gate_aw.adaptive.fixed_ms == qwen4_adaptive_w.MUSE_STEP_FIXED_MS
+    assert gate_aw.adaptive.row_ms == qwen4_adaptive_w.MUSE_ROW_MS
+    # c=2 keeps full width and does not trigger suffix when allow_suffix=False.
+    assert gate_aw.step_kind(15, 2, [SimpleNamespace(all_token_ids=[1] * 32)]) == (
+        15,
+        False,
+    )
+    # PP=2 leaves adaptive widths inert.
+    cfg_pp2 = _make_cfg(pp=2)
+    qwen4_suffix_draft.apply_engine_width(cfg_pp2)
+    assert qwen4_adaptive_w.widths(cfg_pp2) is None

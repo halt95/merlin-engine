@@ -1258,6 +1258,21 @@ if TYPE_CHECKING:
     # Allow chunked CustomAllreduce for TP=2 tensors >= max_size (prefill).
     # Strict 0/1, default off. AOT: no. CAPTURE: no. Runtime-only (MERLIN_IGNORED).
     MERLIN_CUSTOM_AR_PREFILL_CHUNK: bool = False
+    # Fused Gemma sandwich norm (post_norm + residual + pre_norm) for MuseGlimmer.
+    # Strict 0/1, default off. In MERLIN_IGNORED; added to compile factors only while on.
+    MERLIN_MUSE_FUSED_SANDWICH_NORM: bool = False
+    # Fused Triton local_argmax_pair + pair_reduce/greedy_verify for MuseGlimmer.
+    # Strict 0/1, default off. Runtime-only (MERLIN_IGNORED).
+    MERLIN_MUSE_FUSED_GREEDY_VERIFY: bool = False
+    # Opt-in suffix + DFlash-2 hybrid drafter for MuseGlimmer (model_type=muse_glimmer).
+    # Strict 0/1, default off. Runtime-only (MERLIN_IGNORED).
+    MERLIN_MUSE_SUFFIX_DRAFT: bool = False
+    # Opt-in adaptive DFlash-2 verify width for MuseGlimmer (PP=1, c>=3).
+    # Strict 0/1, default off. Runtime-only (MERLIN_IGNORED).
+    MERLIN_MUSE_ADAPTIVE_W: bool = False
+    # Multithreaded CPU PIL resize (bit-exact LANCZOS) for MuseGlimmer video frames.
+    # Strict 0/1, default off. Runtime-only (MERLIN_IGNORED).
+    MERLIN_MUSE_FAST_VIDEO_RESIZE: bool = False
     # Boot-memory helpers, both around post-load weight processing:
     # MERLIN_REPACK_RELEASE (default on, 0 = stock) empty_caches the allocator
     # after a module's repack (vllm/merlin/repack_release.py);
@@ -2358,6 +2373,21 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_CUSTOM_AR_PREFILL_CHUNK": lambda: _e2_strict_switch(
         "MERLIN_CUSTOM_AR_PREFILL_CHUNK", default=False
     ),
+    "MERLIN_MUSE_FUSED_SANDWICH_NORM": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_FUSED_SANDWICH_NORM", default=False
+    ),
+    "MERLIN_MUSE_FUSED_GREEDY_VERIFY": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_FUSED_GREEDY_VERIFY", default=False
+    ),
+    "MERLIN_MUSE_SUFFIX_DRAFT": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_SUFFIX_DRAFT", default=False
+    ),
+    "MERLIN_MUSE_ADAPTIVE_W": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_ADAPTIVE_W", default=False
+    ),
+    "MERLIN_MUSE_FAST_VIDEO_RESIZE": lambda: _e2_strict_switch(
+        "MERLIN_MUSE_FAST_VIDEO_RESIZE", default=False
+    ),
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP": lambda: _e2_strict_switch(
         "MERLIN_HY4_ROUTER_DOWN_OVERLAP"
     ),
@@ -2896,6 +2926,11 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_MUSE_FUSED_QKNORM_ROPE",  # on-only compile factor, below
     "MERLIN_MUSE_FUSED_QKV_GATE",  # on-only compile factor, below
     "MERLIN_CUSTOM_AR_PREFILL_CHUNK",
+    "MERLIN_MUSE_FUSED_SANDWICH_NORM",  # on-only compile factor, below
+    "MERLIN_MUSE_FUSED_GREEDY_VERIFY",
+    "MERLIN_MUSE_SUFFIX_DRAFT",
+    "MERLIN_MUSE_ADAPTIVE_W",
+    "MERLIN_MUSE_FAST_VIDEO_RESIZE",
     "MERLIN_HY4_DFLY_HEAD_BATCH",  # on-only compile factor, below
     "MERLIN_HY4_ROUTER_DOWN_OVERLAP",  # on-only compile factor, below
     "MERLIN_HY4_MLA_OUTPUT_BUFFER",  # on-only compile factor, below
@@ -3437,6 +3472,8 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
         factors["MERLIN_MUSE_FUSED_QKNORM_ROPE"] = True
     if MERLIN_ENV["MERLIN_MUSE_FUSED_QKV_GATE"]():
         factors["MERLIN_MUSE_FUSED_QKV_GATE"] = True
+    if MERLIN_ENV["MERLIN_MUSE_FUSED_SANDWICH_NORM"]():
+        factors["MERLIN_MUSE_FUSED_SANDWICH_NORM"] = True
 
 # Retired MERLIN_* knobs a published release read and this one ignores
 # (name -> reason). ``validate_environ`` names them retired instead of

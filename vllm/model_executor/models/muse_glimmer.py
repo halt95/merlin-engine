@@ -222,6 +222,18 @@ def _resize_video_frames(
     out = np.empty(
         (len(frames_np), target_h, target_w, frames_np.shape[-1]), dtype=np.uint8
     )
+    if len(frames_np) >= 4 and bool(read_registered("MERLIN_MUSE_FAST_VIDEO_RESIZE")):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _resize_one(i: int) -> None:
+            pil = PILImage.fromarray(frames_np[i].astype(np.uint8, copy=False))
+            out[i] = np.asarray(
+                pil.resize((target_w, target_h), PILImage.Resampling.LANCZOS)
+            )
+
+        with ThreadPoolExecutor(max_workers=min(8, len(frames_np))) as ex:
+            list(ex.map(_resize_one, range(len(frames_np))))
+        return out
     for i, f in enumerate(frames_np):
         pil = PILImage.fromarray(f.astype(np.uint8, copy=False))
         out[i] = np.asarray(pil.resize((target_w, target_h), PILImage.Resampling.LANCZOS))
@@ -1506,6 +1518,9 @@ class MuseGlimmerDecoderLayer(nn.Module):
         self.post_feedforward_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.post_norm_eps
         )
+        self.use_fused_sandwich_norm = bool(
+            read_registered("MERLIN_MUSE_FUSED_SANDWICH_NORM")
+        )
 
     def forward(
         self,
@@ -1517,11 +1532,22 @@ class MuseGlimmerDecoderLayer(nn.Module):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
+        if self.use_fused_sandwich_norm and hidden_states.is_cuda:
+            from vllm.merlin.muse_glimmer_kernels import muse_glimmer_sandwich_norm
 
-        residual = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+            hidden_states, residual = muse_glimmer_sandwich_norm(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                self.pre_feedforward_layernorm.variance_epsilon,
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         hidden_states = self.post_feedforward_layernorm(hidden_states)
         hidden_states = residual + hidden_states
@@ -1881,6 +1907,44 @@ class MuseGlimmerForCausalLM(
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+    def compute_greedy_pairs(
+        self, hidden_states: torch.Tensor, use_triton_local: bool = False
+    ) -> torch.Tensor:
+        """Compute & AllGather [rows, tp*2] int32 greedy pairs without full AG."""
+        logits = self.logits_processor(
+            self.lm_head, hidden_states, skip_gather=True
+        )
+        assert logits is not None
+        if self.output_multiplier < 0:
+            logits = logits * self.output_multiplier
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+            tensor_model_parallel_all_gather,
+        )
+        from vllm.merlin.vocab_parallel_argmax import local_argmax_pair
+
+        start = get_tensor_model_parallel_rank() * logits.shape[1]
+        if use_triton_local and logits.is_cuda:
+            from vllm.merlin.muse_glimmer_kernels import local_argmax_pair_triton
+
+            pair = local_argmax_pair_triton(logits, start, self.text_config.vocab_size)
+        else:
+            pair = local_argmax_pair(logits, start, self.text_config.vocab_size)
+        if get_tensor_model_parallel_world_size() <= 1:
+            return pair
+        try:
+            from vllm.merlin.argmax_ipc import maybe_all_gather
+        except ImportError:
+            gathered = None
+        else:
+            gathered = maybe_all_gather(pair)
+        return (
+            gathered
+            if gathered is not None
+            else tensor_model_parallel_all_gather(pair, dim=-1)
+        )
 
     def compute_greedy_tokens(
         self, hidden_states: torch.Tensor, nan_mode: str = "legacy"

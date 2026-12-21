@@ -182,13 +182,21 @@ def try_vocab_parallel_sample(runner, hidden_states, input_batch, grammar_output
 
     global _VOCAB_PARALLEL_SAMPLE_COUNT
     rows = hidden_states[input_batch.logits_indices]
-    if _is_hy4_model(runner) or _is_muse_model(runner):
-        # Order all-NaN blocks like the sampler this path replaces.
-        target = compute(rows, nan_mode=NAN_REJECTION if verify else NAN_SAMPLER)
-    else:
-        target = compute(rows)
-    _VOCAB_PARALLEL_SAMPLE_COUNT += 1
-    if verify:
+    use_fused_gv = False
+    if _is_muse_model(runner):
+        from vllm.merlin.envs import read_registered
+
+        use_fused_gv = bool(read_registered("MERLIN_MUSE_FUSED_GREEDY_VERIFY"))
+    if (
+        use_fused_gv
+        and verify
+        and rows.is_cuda
+        and getattr(runner.model, "compute_greedy_pairs", None) is not None
+    ):
+        from vllm.merlin.muse_glimmer_kernels import fused_pair_reduce_greedy_verify
+
+        pairs = runner.model.compute_greedy_pairs(rows, use_triton_local=False)
+        _VOCAB_PARALLEL_SAMPLE_COUNT += 1
         drafts, _ = gather_draft_sampled(
             input_batch.input_ids,
             input_batch.positions,
@@ -197,15 +205,38 @@ def try_vocab_parallel_sample(runner, hidden_states, input_batch, grammar_output
             input_batch.expanded_local_pos,
             sampler.req_states.prefill_len.gpu,
         )
-        sampled, counts = greedy_verify_tokens(
-            target,
+        sampled, counts = fused_pair_reduce_greedy_verify(
+            pairs,
             drafts,
             input_batch.cu_num_logits,
             rejection.num_speculative_steps,
+            nan_mode=NAN_REJECTION,
         )
     else:
-        sampled = target.view(-1, 1)
-        counts = input_batch.seq_lens.new_ones(input_batch.num_reqs)
+        if _is_hy4_model(runner) or _is_muse_model(runner):
+            # Order all-NaN blocks like the sampler this path replaces.
+            target = compute(rows, nan_mode=NAN_REJECTION if verify else NAN_SAMPLER)
+        else:
+            target = compute(rows)
+        _VOCAB_PARALLEL_SAMPLE_COUNT += 1
+        if verify:
+            drafts, _ = gather_draft_sampled(
+                input_batch.input_ids,
+                input_batch.positions,
+                input_batch.logits_indices,
+                input_batch.expanded_idx_mapping,
+                input_batch.expanded_local_pos,
+                sampler.req_states.prefill_len.gpu,
+            )
+            sampled, counts = greedy_verify_tokens(
+                target,
+                drafts,
+                input_batch.cu_num_logits,
+                rejection.num_speculative_steps,
+            )
+        else:
+            sampled = target.view(-1, 1)
+            counts = input_batch.seq_lens.new_ones(input_batch.num_reqs)
 
     counts, rejected = get_num_sampled_and_rejected(
         counts,
