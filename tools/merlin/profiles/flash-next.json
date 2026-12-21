@@ -595,12 +595,12 @@
     "notes": {
      "value": [
       "{base_id} with the ThinkingCap-Qwen4-35B-A3B checkpoint (bottlecapai/ThinkingCap-Qwen4-35B-A3B, Apache-2.0; Merlin's rotated W4A16 recipe): the same layout, KV pin and settings.",
-      "This profile has not passed its release checks with this checkpoint. Pre-release builds of the pack ran on two and four RTX 3090; see the model page. What was measured on this setup with Qwen4-35B-A3B is in the notes and evidence of {base_id}."
+      "This profile has not been run with this checkpoint. The pack is published (halt95/ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin) and was tested on two and four RTX 3090; see the model page. What was measured on this setup with Qwen4-35B-A3B is in the notes and evidence of {base_id}."
      ]
     },
     "evidence": {
      "value": [
-      "None: no release check of this profile with the ThinkingCap-Qwen4-35B-A3B checkpoint yet (pack not published). Every pin and setting is inherited from {base_id} (same architecture, 40 layers, 256 experts, rotated W4A16 recipe); that row's evidence is on the base checkpoint only."
+      "None: no release check of this profile with the ThinkingCap-Qwen4-35B-A3B checkpoint yet (the pack is published: halt95/ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin, revision b0036abd1448af3e7cbcdcb9dba625d664616e79; the two- and four-card RTX 3090 rows were tested on it, see their own evidence). Every pin and setting is inherited from {base_id} (same architecture, 40 layers, 256 experts, rotated W4A16 recipe); that row's evidence is on the base checkpoint only."
      ]
     },
     "acceptance": {
@@ -623,6 +623,88 @@
     "quad-3090": {
      "recipe_launcher": {
       "value": "models/qwen4-35b-a3b-thinkingcap/serve.sh"
+     },
+     "status": {
+      "value": "tested"
+     },
+     "evidence": {
+      "value": [
+       "Merlin 3.0.3.1 bench card (benchmarks/2026-12-21/ThinkingCap-Qwen4-35B-A3B-BENCH-CARD.md; 2026-12-21, release build, 4 x RTX 3090 at 220 W, P2P; the ThinkingCap-Qwen4 rotated pack with the FP8 PLE table, DFlash2, 24 seats): decode 253.4 / 243.2 / 270.3 / 295.9 / 284.9 tok/s at 4K / 32K / 130K / 262K / 1M, 8 streams 1,012.2 tok/s, 24 concurrent 1,338.9 tok/s; KV pool read at start-up 4,644,803 tokens (DFlash2) and 4,510,855 (MTP); needles 6 of 6 at 131K and 262K and 5 of 6 at 1M (one prompt answered with a tool call; the BF16-PLE build finds 6 of 6 at all three); an 8 MP image served with 1,010 MiB lowest free room against the 524 MiB floor (MTP)."
+      ]
+     },
+     "notes": {
+      "value": [
+       "{base_id} with the ThinkingCap-Qwen4-35B-A3B checkpoint (bottlecapai/ThinkingCap-Qwen4-35B-A3B, Apache-2.0; Merlin's rotated W4A16 recipe): the same layout, KV pin and settings. Tested on this checkpoint with DFlash2 on 2026-12-21; the figures are on the 3.0.3.1 bench card.",
+       "The 32-seat swarm tier and the KV RAM cache have not been tested with this checkpoint. What was measured on this setup with Qwen4-35B-A3B is in the notes and evidence of {base_id}."
+      ]
+     },
+     "acceptance": {
+      "value": "Booted with the ThinkingCap-Qwen4-35B-A3B pack at the row's pins with the pool equal to the engine replay, needles at 131K, 262K and 1M, an 8 MP image above the 524 MiB floor and decode from 4K to 1M; the results are on the 3.0.3.1 bench card (2026-12-21)."
+     },
+     "capacity.basis": {
+      "value": "The pin of {base_id}: 16,151,740,416 B per card (1,141 whole blocks x 14,155,776 B; the DFlash2 pin is 15,061,745,664 B, 1,197 blocks). Booted with the ThinkingCap-Qwen4-35B-A3B pack at the 24-seat defaults on 2026-12-21: the pool read at start-up was 4,510,855 tokens with MTP and 4,644,803 with DFlash2, equal to the engine replay; lowest free room with an 8 MP image 1,010 MiB against the 524 MiB floor (MTP)."
+     },
+     "capacity.estimate": {
+      "value": false
+     },
+     "match.tested_gpu_names": {
+      "value": [
+       "RTX 3090$"
+      ]
+     },
+     "match.status_p2p_modes": {
+      "value": [
+       "on"
+      ]
+     },
+     "serve.qwen4_dflash2.status": {
+      "value": "tested",
+      "why": "the ThinkingCap-Qwen4 bench card ran DFlash2, the row's default, on this layout"
+     },
+     "serve.qwen4_dflash2.basis": {
+      "value": "The DFlash2 pin of {base_id}: 15,061,745,664 B per card (1,197 whole blocks x 12,582,912 B). Booted with the ThinkingCap-Qwen4-35B-A3B pack on 2026-12-21: pool 4,644,803 tokens read at start-up, equal to the engine replay."
+     }
+    },
+    "2x3090": {
+     "status": {
+      "value": "tested"
+     },
+     "evidence": {
+      "value": [
+       "Merlin 3.0.3.1 bench card (benchmarks/2026-12-21/ThinkingCap-Qwen4-35B-A3B-BENCH-CARD.md; 2026-12-21, release build, 2 x RTX 3090 at 220 W, P2P; the ThinkingCap-Qwen4 rotated pack with the FP8 PLE table, DFlash2, 24 seats): decode 241.7 / 201.0 / 283.1 / 249.9 / 273.9 tok/s at 4K / 32K / 130K / 262K / 1M, 8 streams 881.0 tok/s, 24 concurrent 991.8 tok/s; KV pool read at start-up 1,477,361 tokens (DFlash2) and 1,436,351 (MTP); needles 6 of 6 at 131K, 262K and 1M (the BF16-PLE build too); GSM8K-300 294 of 300; KL divergence from the BF16 model 0.2101 at 32K and 0.1891 at 131K; an 8 MP image served with 806 MiB lowest free room against the 524 MiB floor."
+      ]
+     },
+     "notes": {
+      "value": [
+       "{base_id} with the ThinkingCap-Qwen4-35B-A3B checkpoint (bottlecapai/ThinkingCap-Qwen4-35B-A3B, Apache-2.0; Merlin's rotated W4A16 recipe): the same layout, KV pin and settings. Tested on this checkpoint with DFlash2 on 2026-12-21; the figures are on the 3.0.3.1 bench card.",
+       "The 32-seat swarm tier and the KV RAM cache have not been tested with this checkpoint. What was measured on this setup with Qwen4-35B-A3B is in the notes and evidence of {base_id}."
+      ]
+     },
+     "acceptance": {
+      "value": "Booted with the ThinkingCap-Qwen4-35B-A3B pack at the row's pins with the pool equal to the engine replay, needles at 131K, 262K and 1M, an 8 MP image above the 524 MiB floor, GSM8K-300 and decode from 4K to 1M; the results are on the 3.0.3.1 bench card (2026-12-21)."
+     },
+     "capacity.basis": {
+      "value": "The pin of {base_id}: 9,446,621,184 B per card (364 whole blocks x 25,952,256 B; the DFlash2 pin is 8,965,324,800 B, 380 blocks). Booted with the ThinkingCap-Qwen4-35B-A3B pack at the 24-seat defaults on 2026-12-21: the pool read at start-up was 1,436,351 tokens with MTP and 1,477,361 with DFlash2, equal to the engine replay; lowest free room with an 8 MP image 806 MiB against the 524 MiB floor."
+     },
+     "capacity.estimate": {
+      "value": false
+     },
+     "match.tested_gpu_names": {
+      "value": [
+       "RTX 3090$"
+      ]
+     },
+     "match.status_p2p_modes": {
+      "value": [
+       "on"
+      ]
+     },
+     "serve.qwen4_dflash2.status": {
+      "value": "tested",
+      "why": "the ThinkingCap-Qwen4 bench card ran DFlash2, the row's default, on this layout"
+     },
+     "serve.qwen4_dflash2.basis": {
+      "value": "The DFlash2 pin of {base_id}: 8,965,324,800 B per card (380 whole blocks x 23,592,960 B). Booted with the ThinkingCap-Qwen4-35B-A3B pack on 2026-12-21: pool 1,477,361 tokens read at start-up, equal to the engine replay."
      }
     }
    }
@@ -657,6 +739,14 @@
   "qwen4-35b-a3b-abliterated": {
    "list": "models/qwen4-35b-a3b-abliterated/checkpoint.sha256",
    "id": "43bea924fc2ad167"
+  },
+  "qwen4-35b-a3b-thinkingcap": {
+   "list": "models/qwen4-35b-a3b-thinkingcap/checkpoint.sha256",
+   "id": "ab1e007c53df3719",
+   "rows": {
+    "fn-qwen4-35b-thinkingcap-quad-3090": "d62d374017116825",
+    "fn-qwen4-35b-thinkingcap-2x3090": "8f262653cd583658"
+   }
   }
  },
  "profiles": [

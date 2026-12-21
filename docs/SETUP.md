@@ -59,14 +59,14 @@ With more than one NUMA node holding memory, the launcher runs the engine under 
 
 | Question | Default (Enter) | Flag |
 |---|---|---|
-| model | recommended from the hardware: Flash-Next on 4 x 24 GB with at least 96 GiB RAM, otherwise the 27B | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5\|inkling2-mini\|hy4flash\|qwen4-35b-a3b\|qwen4-35b-a3b-abliterated\|qwen4-35b-a3b-thinkingcap` |
+| model | recommended from the hardware: Flash-Next on 4 x 24 GB with at least 96 GiB RAM, otherwise the 27B | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5\|inkling2-mini\|hy4flash\|qwen4-35b-a3b\|qwen4-35b-a3b-abliterated\|qwen4-35b-a3b-thinkingcap\|nemochonk` |
 | layout | what `merlin serve` picks (the largest tested layout that fits); the other sizes and `--instances N` partitions are listed | `--tp N`, `--instances N` |
 | drafter | asked only where DFlash2 is qualified: `mtp` (bigger KV pool) or `dflash2` (Qwen4 rows default to it) | `--spec mtp\|dflash2` |
 | swarm | asked only on rows with a swarm cap: no (default session cap) or yes (more sessions, with a KV RAM cache; experimental) | `--swarm` / `--no-swarm` |
 | Engram pack (Hy4 Flash) | FP8 tables; BF16 tables need about 198 GiB of host RAM | `--engram fp8\|bf16` |
 | models folder | `~/models/<model>`; an existing folder is reused when its checksums pass | `--models-dir DIR` |
 | access | this machine only (127.0.0.1); network (0.0.0.0) generates an API key, shows it once and keeps it in `.merlin/api-key` | `--host 127.0.0.1\|0.0.0.0`, `--api-key KEY` |
-| port | 8000 (the 27B and ThinkingCap: 8100) | `--port P` |
+| port | 8000 (Qwen3.8-27B and its ThinkingCap: 8100) | `--port P` |
 
 After the last question setup lists the answers; a number asks that one again. Nothing is downloaded or saved before the download confirmation. Answers are saved per model in `.merlin/setup.json`. The PLE table and the KV RAM cache are flags, never questions.
 
@@ -145,6 +145,8 @@ The plan is shown with sizes and confirmed once, after the questions (`--yes` sk
 
 Sizes come from the Hugging Face API, or from `release/download-sizes.json` when it is unreachable.
 
+NemoChonk (`--model nemochonk`) is Mistral's own checkpoint. Setup shows its licence and asks before the 63.3 GB download, then checks every file against `models/nemochonk/checkpoint.sha256`. See the [model page](../models/nemochonk/README.md).
+
 ## Verification
 
 After the download every file in `models/<model>/checkpoint.sha256` is hashed. A pass writes `<models folder>/.merlin-verified.json`; later runs skip the full re-hash while the list, file set, sizes and mtimes match, or you pass `--rehash`. A failure names the files: delete them and run again.
@@ -168,7 +170,8 @@ If a verified Qwen4 pack is already installed, `./setup.sh --model <model> --ple
 | Qwen4-35B-A3B | BF16 -> FP8 | 14 files, 19.1 GiB (20.5 GB) | 68 files, 23.2 GiB | 42.3 GiB |
 | Qwen4-35B-A3B-abliterated | FP8 -> BF16 | 13 files, 38.2 GiB (41.0 GB) | 72 files, 23.2 GiB | 61.4 GiB |
 | Qwen4-35B-A3B-abliterated | BF16 -> FP8 | 14 files, 19.1 GiB (20.5 GB) | 72 files, 23.2 GiB | 42.3 GiB |
-| ThinkingCap-Qwen4-35B-A3B | either | about 38 GiB (to BF16) or about 19 GiB (to FP8) | the rest | 61.4 GiB (to BF16) or 42.3 GiB (to FP8) |
+| ThinkingCap-Qwen4-35B-A3B | FP8 -> BF16 | 15 files, 43.5 GiB (46.8 GB) | 66 files, 17.8 GiB | 61.4 GiB |
+| ThinkingCap-Qwen4-35B-A3B | BF16 -> FP8 | 16 files, 24.5 GiB (26.3 GB) | 66 files, 17.8 GiB | 42.3 GiB |
 
 The figures are the differing files of the two shipped checksum lists, sized at the pinned revisions (the files that differ are the first eleven weight shards, `config.json`, `model.safetensors.index.json`, and for FP8 also `ple_scale.safetensors`). The new folder needs about as much free space as it downloads (hard links add none); on a different filesystem the linked files are copied instead (still no download) and the disk check counts them. Flags: `--reuse-from DIR` names the installed pack, `--no-reuse` downloads the whole pack as before. A folder still holds one variant: the other table goes in its own folder.
 

@@ -38,6 +38,6 @@
 <text x="961.0" y="342" font-size="30" font-weight="700" fill="#ffffff">1.5M / 4.6M</text>
 <text x="961.0" y="372" font-size="17" font-weight="600" fill="#c9d1e6">KV pool tokens</text>
 <text x="961.0" y="394" font-size="15" fill="#8a93ad">2× / 4× RTX 3090</text>
-<text x="72" y="436" font-size="12.5" fill="#8a93ad">Qwen4-35B-A3B figures from the 3.0.3.0 release bench (rotated pack, DFlash2), unchanged in 3.0.3.1.</text>
+<text x="72" y="436" font-size="12.5" fill="#8a93ad">Qwen4-35B-A3B figures from the release bench (rotated pack, DFlash2), carried from 3.0.3.0.</text>
 </g>
 </svg>

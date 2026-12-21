@@ -685,7 +685,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ple", choices=list(PLE_TABLES), default=None,
                     help=f"Flash-Next: the PLE table in host RAM, fp8 ({PLE_TABLES['fp8'].gib} GiB, the default) or int6 "
                     f"(INT6 g32, {PLE_TABLES['int6'].gib} GiB): one pack for the family, downloaded once beside the FP8 checkpoint, "
-                    "which stays untouched; the served folder is <checkpoint>-int6 (links + a generated config.json and index)")
+                    "which stays untouched; the served folder is <checkpoint>-int6 (links + a generated config.json and index). "
+                    "Qwen4 packs: fp8 (the default) or bf16, the BF16 PLE pack; with a verified pack installed the other folder is built "
+                    "from it (hard links, only the differing files downloaded; see --reuse-from and --no-reuse)")
     ap.add_argument("--ple-store", choices=PS.STORES, default=None,
                     help="Flash-Next: where the PLE table lives, ram (the default) or disk (experimental: read from the checkpoint's own files, "
                     f"which frees the table's host RAM, but {PS.DISK_COST.replace('%', '%%')}). Asked after the models folder when it is on local NVMe. "
@@ -748,14 +750,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise SetupError(f"--port {args.port}: 1..65535", 2)
     if args.tp is not None and args.tp < 1 or args.instances is not None and args.instances < 1:
         raise SetupError("--tp and --instances take whole numbers >= 1", 2)
-    if args.model == H.MODEL and hy4_flag_problem(args):
-        raise SetupError(hy4_flag_problem(args) or "", 2)
-    if args.model == NCS.MODEL and NCS.flag_problem(args, KD.flags_from_args(args) is not None):
-        raise SetupError(NCS.flag_problem(args, True) or "", 2)
     # The Engram pack is a Hy4 Flash choice only
     if args.engram is not None and args.model != H.MODEL:
         raise SetupError(f"--engram {args.engram}: applies to {H.MODEL} only (--model {H.MODEL}"
                          + (f", not {args.model})" if args.model else "; the model was not named)"), 2)
+    bad_flags = hy4_flag_problem(args) if args.model == H.MODEL else (
+        NCS.flag_problem(args, NCS.kv_disk_flags(args)) if args.model == NCS.MODEL else None)
+    if bad_flags:
+        raise SetupError(bad_flags, 2)
     args.ple_table = args.ple
     if args.reuse_from is not None and args.no_reuse:
         raise SetupError("--reuse-from and --no-reuse exclude each other", 2)
@@ -815,7 +817,7 @@ def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
     if not saved:
         return {"models": {}}
     out: dict[str, Any] = {}
-    if saved.get("model") in MODELS:
+    if saved.get("model") in CHOICES:  # Hy4 Flash and NemoChonk are chosen in setup too: a restart serves the last one
         out["model"] = saved["model"]
     if _valid_host(saved.get("host")):
         out["host"] = saved["host"]
@@ -828,7 +830,7 @@ def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
     out["models"] = {}
     if isinstance(models, dict):
         for m, block in models.items():
-            if m in MODELS and isinstance(block, dict):
+            if m in CHOICES and isinstance(block, dict):
                 b: dict[str, Any] = {}
                 if isinstance(block.get("models_dir"), str) and block["models_dir"]:
                     b["models_dir"] = block["models_dir"]
@@ -2313,14 +2315,16 @@ def _reuse_item(model: str, ckpt_dir: Path, src: Path, repo: Path, table: dict[s
         have = sum((ckpt_dir / n).stat().st_size for n in p.fetch if (ckpt_dir / n).is_file())
         remaining = max(0, p.fetch_bytes - have) if fe else 0
     est = "" if p.sizes_known or info is not None else " (estimated)"
-    verb = "copied from another filesystem" if p.cross_fs else "linked"
+    blocked = PR.link_blocked(p)  # same filesystem but hard links refused (EPERM, FUSE, ...): apply copies those files too
+    copies = p.cross_fs or blocked
+    verb = "copied from another filesystem" if p.cross_fs else "copied (hard links are refused here)" if blocked else "linked"
     note = (f"PLE variant from {src}: {len(p.link)} files {verb} ({gib(p.link_bytes)}, no download), "
             f"{len(p.fetch)} files fetched ({gib(p.fetch_bytes)}{est})")
     if len(fe) < len(p.fetch):
         note += f"; {len(p.fetch) - len(fe)} of them already in {ckpt_dir}"
     note += f"; {src} is not changed; --no-reuse downloads the whole pack"
     rec = PR.src_record(src)
-    disk = remaining + (sum(rec[n][0] for n in lk if n in rec) if p.cross_fs else 0)  # copies still to make
+    disk = remaining + (sum(rec[n][0] for n in lk if n in rec) if copies else 0)  # copies still to make
     if fe and pend:
         return (Download(what, f"local copy only -> {ckpt_dir}", None, "models",
                          f"{note}. {not_published_msg(model, ple)}: the {len(fe)} differing files are needed there"),
@@ -4010,9 +4014,10 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     if a.cc and not os.environ.get("CC"):
         ui.row("  compiler", f"{a.cc} / {a.cxx} (remembered in .merlin/setup.json)", 10)
 
-    if a.model == H.MODEL and args.model == H.MODEL:
+    resume = not args.reconfigure and not bad_host  # a bare ./setup.sh serves the model saved last
+    if a.model == H.MODEL and (args.model == H.MODEL or resume):
         return hy4_main(args, a, inv, ui, repo, table, key_path, run, env)
-    if args.model == NCS.MODEL:
+    if a.model == NCS.MODEL and (args.model == NCS.MODEL or resume):
         return NCS.setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
     a = reconcile_ple_store(a, args, ui)  # a saved NVMe answer is never kept
     # Questions (a complete saved set for this model is reused unless --reconfigure).
@@ -4257,8 +4262,8 @@ def hy4_main(
 ) -> int:
     """./setup.sh for Hy4 Flash: the row for these cards (refused otherwise), host RAM /
     memlock / disk, the engine install, the verified pack download, then launch.py
-    --profile <row>. Answers are not saved (each run names --model hy4flash); the API
-    key is, as for every model."""
+    --profile <row>. The model and its answers are saved, and the API key is, as for every
+    model: a bare ./setup.sh serves Hy4 Flash again."""
     bad = hy4_flag_problem(args)
     if bad:
         raise SetupError(bad, 2)
@@ -4487,8 +4492,10 @@ def hy4_main(
                 raise SetupError(
                     f"{moved}; nothing was installed. Run ./setup.sh again.", 1
                 )
-        if a.api_key and not L.is_loopback(a.host):
+        if a.api_key and (not L.is_loopback(a.host) or args.api_key):  # an explicit key is kept, as for every model
             write_private(key_path, a.api_key + "\n", 0o600)
+        if not bad_saved_host(read_json(merlin_dir / SETUP_JSON), args):  # the model and its answers, as every model saves them
+            save_answers(merlin_dir / SETUP_JSON, read_json(merlin_dir / SETUP_JSON), a)
         env["PATH"] = f"{merlin_dir / 'bin'}:{env.get('PATH', '')}"
         if plan.need_install:
             install_engine(repo, a, env)

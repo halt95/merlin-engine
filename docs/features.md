@@ -15,7 +15,7 @@ Optional features of the Merlin engine, one short section each. Most are off by 
 
 ## NVMe KV cache (experimental)
 
-A third level under the RAM cache: prefixes the RAM cache evicts are kept on a local NVMe drive and restored from there. Off by default; **experimental and not gated on every model**. It needs `--kv-ram-cache`, and is refused on Nemotron Super VL and NemoChonk (no RAM cache layer it can sit under).
+A third level under the RAM cache: prefixes the RAM cache evicts are kept on a local NVMe drive and restored from there. Off by default; **experimental and not gated on every model**. It needs `--kv-ram-cache`, and is refused on Nemotron Super VL (no RAM cache layer it can sit under) and on NemoChonk (its RAM cache has no disk level).
 
 ```bash
 merlin serve flash-next ~/models/flash-next \

@@ -161,8 +161,8 @@ RECOVERSSM_SPEED_ENV = (
 )
 KERNEL_CONFIG = '{"persist_triton_autotune":true}'  # persisted Triton autotune (FN's and Ornith's kernel-config word; their GDN/QSA warm-up keys do not apply)
 DRAFT_SAMPLE = "probabilistic"                      # the draft samples like the target (T=1): the output distribution stays exact
-TESTED_NOTICE = ("Tested on RTX 3090 24 GB: the four-card TP2 x PP2 + EP row with P2P on and off, and the three-card row with P2P on. "
-                 "The TP4 row and the rows for other GPUs are untested; each row's notes say so.")
+TESTED_NOTICE = ("Tested on RTX 3090 24 GB: the four-card TP2 x PP2 + EP row with P2P on and off; every other row is untested "
+                 "(the three-card, TP4 and other-GPU rows); each row's notes say so.")
 # Flags that would lower the trunk's precision; refused whatever their spelling in the extra arguments.
 _LOWER_BIT = re.compile(r"int8|int4|w8a16|w8a8|w4a16|fp8|mxfp8|nvfp4|bnb|awq|gptq", re.I)
 _INT8_KV = re.compile(r"int8", re.I)

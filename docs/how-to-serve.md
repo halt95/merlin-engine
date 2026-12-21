@@ -27,7 +27,7 @@ One server runs one model. Setup keeps its answers per model, so switching back 
 
 | Model | Serve | Model name in requests | Port |
 |---|---|---|---|
-| [Flash-Next](../models/flash-next/README.md) | `./setup.sh --model flash-next` | `flash-next-v2` | 8000 |
+| [Flash-Next](../models/flash-next/README.md) | `./setup.sh --model flash-next` | `flash-next` | 8000 |
 | [Swift1.5](../models/swift1.5/README.md) | `./setup.sh --model swift1.5` | `flash-next-v2` | 8000 |
 | [Swift1.5-Huihui](../models/swift1.5-huihui/README.md) | `./setup.sh --model swift1.5-huihui` | `flash-next-swift-huihui` | 8000 |
 | [Qwen4-35B-A3B](../models/qwen4-35b-a3b/README.md) | `./setup.sh --model qwen4-35b-a3b` | `qwen4-35b-a3b` (alias `qwen4`) | 8000 |
@@ -39,7 +39,7 @@ One server runs one model. Setup keeps its answers per model, so switching back 
 | [Ornith 1.5](../models/ornith1.5/README.md) | `./setup.sh --model ornith1.5` | `ornith` | 8000 |
 | [Hy4 Flash](../models/hy4flash/README.md) | `./setup.sh --model hy4flash` | `hy4flash` | 8000 |
 | [Inkling 2 Mini](../models/inkling2-mini/README.md) (experimental) | `./setup.sh --model inkling2-mini` | `inkling2-mini` | 8000 |
-| [NemoChonk Nano 95B-A7B](../models/nemochonk/README.md) | `merlin serve nemochonk /path/to/weights` (not offered by setup) | `nemochonk-nano` | 8000 |
+| [NemoChonk Nano 95B-A7B](../models/nemochonk/README.md) | `./setup.sh --model nemochonk` | `nemochonk-nano` | 8000 |
 
 `venv/bin/merlin pull <name>` downloads and verifies a model without serving it.
 
@@ -70,11 +70,14 @@ Run from the checkout as `venv/bin/merlin`.
 | `--swarm` | experimental: more concurrent requests ([features](features.md#swarm)) |
 | `--kv-ram-cache SIZE` | experimental: keep evicted prefixes in host RAM ([features](features.md#kv-ram-cache)) |
 | `--kv-disk-cache SIZE --kv-disk-dir PATH` | experimental: a third level on local NVMe ([features](features.md#nvme-kv-cache-experimental)) |
-| `--ple fp8\|int6` | Flash-Next and Swift1.5 embedding table; `int6` saves about 9 GiB of host RAM |
+| `--ple fp8\|int6\|bf16` | Flash-Next and Swift1.5 embedding table (`int6` saves about 9 GiB of host RAM); on a Qwen4 pack `fp8` or `bf16`. With a verified Qwen4 pack installed, the other table's folder is built from it (`--reuse-from DIR`, or `--no-reuse` to download the whole pack; [setup](SETUP.md#switching-the-ple-table-of-a-qwen4-pack)) |
 | `--ple-store ram\|disk` | experimental: keep the embedding table on NVMe; default `ram` (about 2-3 % slower decode on disk) |
+| `--served-suffix` | with `--instances`: append `-<i>` to each served model name |
+| `--dry-run` | print the resolved command and environment; start nothing |
+| `--simulate SPEC` | preflight's hardware spec (for example `4x3090`); with `--dry-run`, shows what would run on that hardware |
 | `-- <vLLM args>` | pass anything after `--` straight to vLLM |
 
-Setup takes the same `--tp`, `--instances`, `--context`, `--spec`, `--swarm`, `--kv-ram-cache`, `--ple` and `--ple-store` (plus `--model`, `--models-dir`, `--host`, `--api-key`, `--port`, `--yes`, `--reconfigure`, `--no-prebuild`). It has no `--profile`, `--wait-ready` or `-- <vLLM args>`. Per-model limits of each flag are on the model pages.
+Setup takes the same `--tp`, `--instances`, `--context`, `--spec`, `--swarm`, `--kv-ram-cache`, `--kv-disk-cache`, `--kv-disk-dir`, `--ple` and `--ple-store`, and `--dry-run` and `--simulate`. It adds `--model`, `--models-dir`, `--host`, `--api-key`, `--port`, `--yes`, `--reconfigure`, `--no-prebuild`, `--rehash`, `--reuse-from DIR`, `--no-reuse` and `--from-source`; [SETUP.md](SETUP.md) lists what each one does. It has no `--profile`, `--wait-ready` or `-- <vLLM args>`. Per-model limits of each flag are on the model pages.
 
 A launcher that refuses a combination on purpose exits with code 78 before anything loads, and says why; fix the command instead of retrying.
 
@@ -142,7 +145,7 @@ The server speaks the OpenAI API at `http://127.0.0.1:8000/v1`, and `/v1/message
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "flash-next-v2", "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 64}'
+  -d '{"model": "flash-next", "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 64}'
 ```
 
 ```python
@@ -150,7 +153,7 @@ from openai import OpenAI
 
 # The client reads OPENAI_API_KEY: any value locally, the generated key on a network.
 client = OpenAI(base_url="http://127.0.0.1:8000/v1")
-reply = client.chat.completions.create(model="flash-next-v2", messages=[{"role": "user", "content": "Say hello."}])
+reply = client.chat.completions.create(model="flash-next", messages=[{"role": "user", "content": "Say hello."}])
 print(reply.choices[0].message.content)
 ```
 

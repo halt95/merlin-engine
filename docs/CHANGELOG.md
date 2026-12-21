@@ -4,7 +4,7 @@ Every Merlin release, newest first. Figures are as published for each release.
 
 | Release | Date | Engine | Models |
 |---|---|---|---|
-| [3.0.3.1](#merlin-3031) | 2026-12-21 (release candidate) | vLLM 0.35.0 | NemoChonk Nano 95B-A7B (new); ThinkingCap-Qwen4-35B-A3B (new); Swift1.5 and Swift1.5-Huihui on the Flash-Next profiles; Qwen4-35B-A3B and Inkling 2 Mini updates |
+| [3.0.3.1](#merlin-3031) | 2026-12-21 | vLLM 0.35.0 | NemoChonk Nano 95B-A7B (new); ThinkingCap-Qwen4-35B-A3B (new); Swift1.5 and Swift1.5-Huihui on the Flash-Next profiles; Qwen4-35B-A3B and Inkling 2 Mini updates |
 | [3.0.3.0](#merlin-3030) | 2026-12-15 | vLLM 0.35.0 | Qwen4-35B-A3B (new MTP head, DFlash2 on every row, 24 / 32 seats, whole-block KV pins; the abliterated lane ships with the Huihui rotated pack); Flash-Next quad swarm option; script guard on by default; Inkling 2 Mini fix |
 | [3.0.2.5](#merlin-3025) | 2026-12-07 | vLLM 0.33.0 | Qwen4-35B-A3B on DFlash2, Hy4 Flash sparse kernels |
 | [3.0.2.4](#merlin-3024) | 2026-12-04 | vLLM 0.33.0 | Qwen4-35B-A3B (new); Hy4 Flash and Inkling 2 Mini updates |
@@ -24,7 +24,7 @@ Every Merlin release, newest first. Figures are as published for each release.
 
 ## Merlin 3.0.3.1
 
-Release candidate, 2026-12-21; not released yet. Engine: vLLM 0.35.0. Tag `merlin-v3.0.3.1`. Wheel and sha256: [`release/merlin-wheel.sha256`](../release/merlin-wheel.sha256).
+Released 2026-12-21. Engine: vLLM 0.35.0. Tag `merlin-v3.0.3.1`. Wheel and sha256: [`release/merlin-wheel.sha256`](../release/merlin-wheel.sha256).
 
 Bench cards: [3.0.3.1](../benchmarks/2026-12-21/README.md).
 Model pages: [NemoChonk Nano 95B-A7B](../models/nemochonk/README.md) · [ThinkingCap-Qwen4-35B-A3B](../models/qwen4-35b-a3b-thinkingcap/README.md).

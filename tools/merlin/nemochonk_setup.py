@@ -8,7 +8,7 @@ folder of ``mistralai/NemoChonk-Nano-95B-A7B-Preview`` at the pinned revision (r
 every file against models/nemochonk/checkpoint.sha256 and writes the standard verified marker
 (setup_cli.verify_checkpoint). The row is the one ``merlin serve nemochonk`` picks (serve_cli.resolve);
 the host-RAM need is the lane's own (nemochonk_lane.host_ram_need_gib). The server is ``merlin serve
-nemochonk <folder>``. Answers are not saved (each run names --model nemochonk), as for Hy4 Flash.
+nemochonk <folder>``. The model and its answers are saved in .merlin/setup.json as for every model, so a bare ./setup.sh serves it again.
 
 setup_cli passes itself in (``sc``) so this module needs no import of it. Standard library only."""
 
@@ -78,12 +78,23 @@ def source(sc: Any, table: dict[str, Any], repo: Path) -> tuple[str, str]:
     return e["repo"], e["revision"]
 
 
-def flag_problem(args: argparse.Namespace, kv_disk: bool = False) -> str | None:
+def kv_disk_flags(args: argparse.Namespace) -> list[str]:
+    """The ``--kv-disk-*`` flags this run gave, spelled as given (each one, not just --kv-disk-cache)."""
+    out = []
+    for attr in ("kv_disk_cache", "kv_disk_dir", "kv_disk_persist", "kv_disk_mode", "kv_disk_write_budget",
+                 "kv_disk_write_rate_max", "kv_disk_cache_prune", "kv_disk_probe", "kv_disk_assume_nvme"):
+        if getattr(args, attr, None) not in (None, False):
+            out.append("--" + attr.replace("_", "-"))
+    return out
+
+
+def flag_problem(args: argparse.Namespace, kv_disk: bool | list[str] = False) -> str | None:
+    """``kv_disk``: the --kv-disk-* flags given (a list, as kv_disk_flags makes it); True names --kv-disk-cache."""
     given = [flag for k, flag in NOT_FLAGS if getattr(args, k, None) not in (None, False)]
     if getattr(args, "no_reuse", False):
         given.append("--no-reuse")
     if kv_disk:
-        given.append("--kv-disk-cache")
+        given += ["--kv-disk-cache"] if kv_disk is True else list(kv_disk)
     if not given:
         return None
     return (f"{', '.join(given)}: not for {MODEL}, whose row is the one `merlin serve {MODEL}` picks for these cards "
@@ -157,8 +168,8 @@ def select_row(sc: Any, inv: pf.Inventory, dest: Path, repo: Path, env: dict[str
         plan = S.resolve(MODEL, str(dest), None, inv, [], repo, plan_env(env))
     except (S.CliError, L.LaunchError) as e:
         why = str(e).strip() or "no row fits"
-        return None, None, (f"{why}\n  NemoChonk's rows need 3, 4 or 8 cards of 24 or 48 GB (tested: 4 x RTX 3090 with "
-                            "P2P on or off, 3 x RTX 3090 with P2P on)")
+        return None, None, (f"{why}\n  NemoChonk's rows need 3, 4 or 8 cards of 24 or 48 GB (tested: the four-card "
+                            "TP2 x PP2 + EP row on RTX 3090 with P2P on or off; every other row is untested)")
     reg = registry()
     prof = next(p for p in reg["profiles"] if p["id"] == plan.profile_id)
     gpus = inv.gpus
@@ -374,8 +385,11 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
             moved = sc.source_moved(repo, run, env, commit)
             if moved:
                 raise sc.SetupError(f"{moved}; nothing was installed. Run ./setup.sh again.", 1)
-        if a.api_key and not L.is_loopback(a.host):
+        if a.api_key and (not L.is_loopback(a.host) or args.api_key):  # an explicit key is kept, as setup_cli keeps it
             sc.write_private(key_path, a.api_key + "\n", 0o600)
+        saved = sc.read_json(merlin_dir / sc.SETUP_JSON)
+        if not sc.bad_saved_host(saved, args):  # the model and its answers, as every model saves them
+            sc.save_answers(merlin_dir / sc.SETUP_JSON, saved, a)
         env["PATH"] = f"{merlin_dir / 'bin'}:{env.get('PATH', '')}"
         if plan.need_install:
             sc.install_engine(repo, a, env)

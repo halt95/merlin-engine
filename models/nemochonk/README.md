@@ -4,7 +4,7 @@ Mistral's NemoChonk Nano 95B-A7B Preview (`mistralai/NemoChonk-Nano-95B-A7B-Prev
 
 It is a hybrid mixture-of-experts model with about 7B active parameters: 32 gated-delta-product linear-attention layers, 8 sparse-attention layers, 28 MoE layers (512 routed experts, top 10) and a Pixtral-style vision encoder. Merlin serves the dense trunk in 8-bit weights (W8A16; `W8A16_TRUNK=0` keeps BF16), the sparse attention and head in BF16, and the routed experts through Marlin W4A16.
 
-- **Hardware:** four RTX 3090 with CUDA peer-to-peer, Linux x86_64. Four 3090s without P2P have their own tested profile (a 3,821,320-token pool; 136.5 tok/s for one request against 166.9 with P2P). The three-card layouts (TP1×PP3, 262,144 context) and profiles for 1 to 8 cards of 20 to 80 GB are untested: [hardware](../../docs/merlin/hardware-matrix.md).
+- **Hardware:** four RTX 3090 with CUDA peer-to-peer, Linux x86_64. Four 3090s without P2P have their own tested profile (a 3,821,320-token pool; 132.6 tok/s for one request against 170.0 with P2P). The three-card layouts (TP1×PP3, 262,144 context) and profiles for 1 to 8 cards of 20 to 80 GB are untested: [hardware](../../docs/merlin/hardware-matrix.md).
 - **Install:** `./setup.sh --model nemochonk` downloads the checkpoint (63.3 GB) at the tested revision and checks every file; `merlin pull nemochonk` and `merlin verify` cover it too (see Install below).
 - **Licence:** Mistral 5 Ecosystem Open-Weight License, a modified MIT licence. A hosted service, or a company with more than 1 billion US dollars of revenue in any 12 months, needs a separate commercial licence from Mistral. Read the [licence](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/LICENSE.md) before serving it to others. The engine is Apache-2.0 ([LICENSE](../../LICENSE)).
 
@@ -20,7 +20,7 @@ cd merlin-engine
 
 Setup picks the profile `merlin serve nemochonk` would pick for your GPUs, refuses hardware without a NemoChonk profile and a host with too little free RAM, and keeps finished files if a download stops (run it again to continue). `--dry-run` prints the plan with sizes; `--models-dir DIR` chooses the folder (default `~/models/nemochonk`). `merlin pull nemochonk` downloads and checks the checkpoint only; `merlin verify DIR --checkpoint nemochonk` checks a folder again against [`checkpoint.sha256`](checkpoint.sha256).
 
-You need [uv](https://docs.astral.sh/uv/) on your PATH, git, curl, `patch`, `flock` (package `util-linux`), GCC/G++ 11 or newer (13 or newer recommended), an NVIDIA driver with CUDA 13 (R580 or newer) and Linux x86_64 with glibc 2.34 or newer. The installer fetches Python 3.13 through uv.
+You need git, curl, `patch`, `flock` (package `util-linux`), GCC/G++ 11 or newer (13 or newer recommended), an NVIDIA driver with CUDA 13 (R580 or newer) and Linux x86_64 with glibc 2.34 or newer. Setup fetches uv itself when it is missing, and uv fetches Python 3.13.
 
 Manual alternative: install the engine as in [release/install-0.35.md](../../release/install-0.35.md), then `venv/bin/hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 734979ee6f2e51b194a223139ce58b00f7a6dde2 --local-dir /path/to/NemoChonk-Nano-95B-A7B-Preview` and check it with `sha256sum -c` against [`checkpoint.sha256`](checkpoint.sha256) inside that folder.
 
@@ -77,21 +77,21 @@ merlin serve nemochonk <folder> --kv-ram-cache 32g
 
 ## Figures
 
-Four RTX 3090 at 220 W, default profile, 2026-12-19 ([bench card](../../benchmarks/2026-12-21/NemoChonk-Nano-95B-A7B-BENCH-CARD.md)):
+Four RTX 3090 at 220 W, default profile, 2026-12-21 ([bench card](../../benchmarks/2026-12-21/NemoChonk-Nano-95B-A7B-BENCH-CARD.md)):
 
 | Measurement | Result |
 |---|---|
-| One request, 4K prompt, decode (median of 8 prompts) | 166 to 175 tok/s (three runs) |
-| Eight requests, total decode | 603 to 635 tok/s |
-| Cold time to first token, 32K / 131K / 262K / 1M prompt | 3.75 s / 14.6 s / 33.3 s / 256 s |
-| GSM8K | 49 of 50 |
-| Needles at 100K, 250K and 1M; images | 3 of 3; 5 of 5 |
+| One request, 4K prompt, decode (median of 16 prompts) | 170.0 tok/s |
+| Eight requests, total decode | 632.4 tok/s |
+| Cold time to first token, 32K / 131K / 262K / 1M prompt | 3.77 s / 14.5 s / 33.1 s / 255.5 s |
+| GSM8K | 294 of 300 |
+| Needles at 131K, 262K and 1M; images | 6 of 6 at each depth; 5 of 5 |
 
 Single-request speed depends on how many drafted tokens are accepted, so it varies by prompt. Startup takes about 4 minutes (about 8 on the first start after a fresh install). One 1M request fits the pool; two 262K requests at once were tested, larger mixes were not.
 
 ## Known limits
 
-- Three profiles are labelled `tested`: four RTX 3090 with P2P (the default) and without it, and three RTX 3090 with P2P at 262,144 context (no speed measured there). The figures come from one machine; every other profile is `untested`.
+- Two profiles are labelled `tested`: four RTX 3090 with P2P (the default) and without it. The three-card layout is untested, and so is every other profile. The figures come from one machine.
 - Chinese, Japanese and Korean characters are masked in replies by default, as on every Merlin model since 3.0.3.0. Start with `MERLIN_SCRIPT_GUARD=off` to allow them.
 - Image-cap overrides sent per request (`mm_processor_kwargs`) can still exceed VRAM.
 - The KV cache cannot spill to disk.

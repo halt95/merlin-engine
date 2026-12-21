@@ -195,6 +195,46 @@ def pending(p: ReusePlan) -> tuple[list[str], list[str]]:
     return ([n for n in p.link if not (dst / n).is_file()], [n for n in p.fetch if not (dst / n).is_file()])
 
 
+def link_blocked(p: ReusePlan) -> bool:
+    """True when a hard link from src into dst's filesystem is refused here (EPERM from fs.protected_hardlinks or WSL2
+    DrvFS, EINVAL / ENOSYS from FUSE or SMB, ...): apply then copies, and the plan must budget those copies. Probes with one
+    transient link beside dst (its nearest existing folder), removed at once; any other error counts as "links work"."""
+    if p.cross_fs:
+        return False
+    todo = pending(p)[0]
+    if not todo:
+        return False
+    probe = SC.nearest_existing(Path(p.dst)) / f".merlin-link-probe-{os.getpid()}"
+    try:
+        os.link(Path(p.src) / todo[0], probe)
+    except OSError as e:
+        return e.errno in NO_LINK
+    try:
+        probe.unlink()
+    except OSError:
+        pass
+    return False
+
+
+def _check_copy_space(p: ReusePlan, names: Iterable[str], why: str) -> None:
+    """Refuse before a copy that will not fit in dst's filesystem (a copy a hard link was meant to save)."""
+    src, dst = Path(p.src), Path(p.dst)
+    need = 0
+    for n in names:
+        try:
+            need += (src / n).stat().st_size
+        except OSError:
+            pass
+    try:
+        free = shutil.disk_usage(SC.nearest_existing(dst)).free
+    except OSError:
+        return
+    if need > free:
+        raise ReuseError(f"{why}: copying the remaining files from {src} needs {SC.gib(need)} but {dst} has {SC.gib(free)} free. "
+                         "Free that space, or choose a folder on the same filesystem as the installed pack (links need none); "
+                         "nothing more was written there, and ./setup.sh again continues")
+
+
 def _copy(s: Path, d: Path) -> None:
     tmp = d.with_name(d.name + LINK_TMP)
     try:
@@ -250,6 +290,10 @@ def apply(p: ReusePlan, *, say: Callable[[str], None] = print) -> None:
     src, dst = Path(p.src), Path(p.dst)
     dst.mkdir(parents=True, exist_ok=True)
     linked = copied = skipped = 0
+    space_checked = False
+    if p.cross_fs:
+        _check_copy_space(p, pending(p)[0], "the pack is on another filesystem")
+        space_checked = True
     for name in p.link:
         s, d = src / name, dst / name
         stale = d.with_name(d.name + LINK_TMP)
@@ -267,9 +311,12 @@ def apply(p: ReusePlan, *, say: Callable[[str], None] = print) -> None:
             except OSError as e:
                 if e.errno not in NO_LINK:
                     raise
+                if not space_checked:  # hard links are refused here: the rest is copied, so it must fit first
+                    _check_copy_space(p, [n for n in pending(p)[0]], f"hard links are refused ({os.strerror(e.errno)})")
+                    space_checked = True
         _copy(s, d)
         copied += 1
     gb = SC.gib(p.link_bytes)
-    parts = [f"{linked} linked"] + ([f"{copied} copied (another filesystem)"] if copied else []) + \
+    parts = [f"{linked} linked"] + ([f"{copied} copied ({'another filesystem' if p.cross_fs else 'hard links refused here'})"] if copied else []) + \
             ([f"{skipped} already there"] if skipped else [])
     say(f"setup: {len(p.link)} files ({gb}) taken from {src}: {', '.join(parts)}; nothing changed there")

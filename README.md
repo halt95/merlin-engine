@@ -20,7 +20,7 @@ Merlin is a [vLLM](https://github.com/vllm-project/vllm) fork tuned for NVIDIA A
 models at long context (262K, up to 1M) on one to four RTX 3090s, behind one OpenAI-compatible API with vision, reasoning
 and tool calling. One install, one command, pre-tuned profiles for the GPUs it finds.
 
-**New in [3.0.3.1](docs/CHANGELOG.md#merlin-3031)** (release candidate, 2026-12-21, vLLM 0.35.0):
+**New in [3.0.3.1](docs/CHANGELOG.md#merlin-3031)** (2026-12-21, vLLM 0.35.0):
 
 - NemoChonk Nano 95B-A7B (Mistral 5): four RTX 3090 with vision, MTP and a 1M context.
 - ThinkingCap-Qwen4-35B-A3B (BottleCap AI's fine-tune) on the Qwen4 profiles.
@@ -34,7 +34,7 @@ git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./s
 ```
 
 Setup checks your GPUs, suggests a model, shows each download and its size, then serves on `127.0.0.1:8000`
-(8100 for the 27B and ThinkingCap). Nothing is installed system-wide; run it again to restart.
+(8100 for Qwen3.8-27B and its ThinkingCap). Nothing is installed system-wide; run it again to restart.
 Pick a model with `./setup.sh --model <name>` (names [below](#models)).
 More in [How to serve](docs/how-to-serve.md).
 
@@ -142,7 +142,7 @@ and [gpu-unlock](docs/merlin/hardware-matrix.md#optional-host-upgrade-gpu-unlock
 
 | Model | Host RAM | Checkpoint |
 |---|---|---|
-| Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated, ThinkingCap-Qwen4-35B-A3B | 69 GiB | 42 GiB |
+| Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated, ThinkingCap-Qwen4-35B-A3B | about 40 GiB to serve; setup asks for 69 GiB | 42 GiB |
 | Flash-Next, Swift1.5, Swift1.5-Huihui | 96 GiB | 115 GiB |
 | Qwen3.8-27B, ThinkingCap | — | 16 GiB |
 | Nemotron 3.5 Super VL | — | 68 GiB |
@@ -159,8 +159,8 @@ The Checkpoint column is the model download alone. A fresh install also needs ab
 
 ## Credits
 
-**Models:** [Qwen](https://huggingface.co/Qwen) · [UkisAI](https://huggingface.co/ukisai/Swift1.5-Qwen3.8-Flash-Next) · [huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated) · [BottleCap AI](https://huggingface.co/bottlecapai/ThinkingCap-Qwen3.8-27B) ·
-[NVIDIA](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16) · [Tencent](https://huggingface.co/tencent/Hy4-flash) · [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [ornith-ai](https://huggingface.co/ornith-ai/Ornith-1.5-122B) · [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [BottleCap AI](https://huggingface.co/bottlecapai/ThinkingCap-Qwen4-35B-A3B)
+**Models:** [Qwen](https://huggingface.co/Qwen) · [UkisAI](https://huggingface.co/ukisai/Swift1.5-Qwen3.8-Flash-Next) · [huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated) · BottleCap AI ([27B](https://huggingface.co/bottlecapai/ThinkingCap-Qwen3.8-27B), [Qwen4](https://huggingface.co/bottlecapai/ThinkingCap-Qwen4-35B-A3B)) ·
+[NVIDIA](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16) · [Tencent](https://huggingface.co/tencent/Hy4-flash) · [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [ornith-ai](https://huggingface.co/ornith-ai/Ornith-1.5-122B) · [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 
 Built on [vLLM](https://github.com/vllm-project/vllm) and the open-source work listed in [CREDITS.md](CREDITS.md).
 

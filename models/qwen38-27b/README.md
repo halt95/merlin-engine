@@ -62,7 +62,7 @@ Per request: `"chat_template_kwargs": {"reasoning_effort": "medium"}` (`xhigh` t
 ## Known limitations
 
 - Tested on one setup: 4× RTX 3090 at 220 W, PCIe Gen4 x16, with P2P. Other cards and no-P2P rows are untested.
-- A 20 GB card has no row; 12 GB and 16 GB cards are refused. Windows is WSL2 only, untested.
+- 20 GB cards (RTX 3080 20GB, RTX A4500, RTX 4000 Ada) have two- and four-card rows, untested ([hardware](../../docs/merlin/hardware-profiles.md)); 12 GB and 16 GB cards are refused. Windows is WSL2 only, untested.
 - The container route is unqualified for this release.
 - On TP4 a long prefill slows other sessions' decode and delays new sessions' first token; the KV RAM cache does not change that.
 - Changing `FLASHINFER_SM8X_FP8_SMALLQ`, `SPEC_K` or prefix-cache reuse can change output at near-tied tokens; changing `--limit-mm-per-prompt` needs a fresh compile cache (`VLLM_CACHE_ROOT`).

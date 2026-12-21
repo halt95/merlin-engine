@@ -8,5 +8,5 @@ Every other model keeps its latest dated card until a new card is measured: [3.0
 
 | card | GPUs | compared with |
 |---|---|---|
-| [ThinkingCap-Qwen4-35B-A3B](ThinkingCap-Qwen4-35B-A3B-BENCH-CARD.md) | 2 and 4 | the default rotated pack in the same session; no earlier card |
-| [NemoChonk Nano 95B-A7B](NemoChonk-Nano-95B-A7B-BENCH-CARD.md) | 3 and 4 | new lane; no earlier card |
+| [ThinkingCap-Qwen4-35B-A3B](ThinkingCap-Qwen4-35B-A3B-BENCH-CARD.md) | 2 and 4 | new lane; the default pack has its own [3.0.3.0 card](../2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md) |
+| [NemoChonk Nano 95B-A7B](NemoChonk-Nano-95B-A7B-BENCH-CARD.md) | 4 | new lane; no earlier card |

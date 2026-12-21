@@ -2055,7 +2055,7 @@ def _guard_mode(env: dict[str, str]) -> None:
             raise ConfigRefusal(f"VLLM_E2_GUARD_INTERVAL must be a finite number > 0, got {interval!r}")
 
 
-FN_FAMILY_NAMES = "flash-next, swift1.5, swift1.5-huihui, qwen4-35b-a3b, qwen4-35b-a3b-abliterated"
+FN_FAMILY_NAMES = "flash-next, swift1.5, swift1.5-huihui, qwen4-35b-a3b, qwen4-35b-a3b-abliterated, qwen4-35b-a3b-thinkingcap"
 # the drafter a model outside that family runs instead (the refusals name it; MTP head unless listed)
 OWN_DRAFTER = {"inkling2-mini": "its DSpark drafter", "hy4flash": "its DFly2 drafter"}
 

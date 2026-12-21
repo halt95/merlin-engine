@@ -118,6 +118,7 @@ The BF16 PLE build is the same rotated pack with the BF16 PLE table (`--ple bf16
 | Needles on 2 ×: 131K, 262K and 1M | 6 of 6 each | 6 of 6 each |
 | Lowest free room on 2 × with MTP: at boot / with an 8 MP image | 1,602 / 666 MiB | 1,594 / 656 MiB |
 | Needles on 4 ×: 131K, 262K and 1M | 6 of 6, 6 of 6 and 5 of 6 | 6 of 6 each |
+| Decode on 2 ×, 4K: one stream / 8 streams at once | 241.7 / 881.0 tok/s | 255.5 / 882.0 tok/s |
 | Download size and host RAM | about 42.3 GiB and 19 GiB | about 61.4 GiB and 38 GiB |
 
 ## 9. MTP (`--spec mtp`)
