@@ -28,7 +28,7 @@ Thinking on, 4K prompt; tokens per decode step (the target token plus the accept
 
 ## 3. Agents at once
 
-4K prompts, thinking on. Streams: total tok/s across streams, mean of 8 rounds, no prefix-cache hits. 16 streams: 16 requests at once on a 16-seat start (sum of the streams' decode rates). Coding agents: SUM (the agents' own decode rates added up).
+4K prompts, thinking on. Streams: total tok/s across streams, mean of 8 rounds, no prefix-cache hits. 16 streams: 16 requests at once on a 16-seat start (sum of the streams' decode rates, median of 3 rounds). Per stream = tok/s divided by the number of streams or agents. Coding agents: SUM (the agents' own decode rates added up).
 
 | layout | load | tok/s | per stream |
 |---|---|---|---|
