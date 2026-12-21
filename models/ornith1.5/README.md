@@ -16,7 +16,7 @@ Headline numbers, 4× RTX 3090 (Merlin 3.0.2.2 bench card, 2026-11-21; thinking 
 - GSM8K-200: 195 thinking on, 192 off
 - KV pool: 894,618 tokens
 
-Links: [Hugging Face](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) · [3.0.2.2 bench card](benchmarks/2026-11-21/BENCH-CARD.md) · [3.0.0 bench card](benchmarks/2026-10-21/BENCH-CARD.md)
+Links: [Hugging Face](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) · [3.0.2.2 bench card](../../benchmarks/2026-11-21/Ornith-1.5-BENCH-CARD.md) · [3.0.0 bench card](../../benchmarks/2026-10-21/Ornith-1.5-BENCH-CARD.md) · [hardware](../../docs/merlin/hardware-matrix.md) · [changes by release](../../docs/CHANGELOG.md)
 
 ## Rows
 
@@ -46,7 +46,7 @@ Extra arguments go to `vllm serve` after the launcher's flags; later flags win.
 | `PP_PARTITION` | `25,23` (two counts summing to 48; empty = even split) |
 | `MAX_PIXELS` | `8388608` (at least 8,388,608) |
 | `UV` | `1` uniform verify on; `0` off |
-| `--kv-ram-cache SIZE` (`merlin serve`) | host-RAM KV cache, GiB per server (`48g` = 12 GiB per rank), minimum `4g`; untested ⚫ on Ornith; see [SETUP](../../docs/SETUP.md) |
+| `--kv-ram-cache SIZE` (`merlin serve`) | host-RAM KV cache, GiB per server (`48g` = 12 GiB per rank), minimum `4g`; untested on Ornith; see [features](../../docs/features.md) |
 
 ## Settings
 

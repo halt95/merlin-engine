@@ -632,6 +632,13 @@ def get_kv_cache_config_from_groups(
 
 
 def _is_local_attention(layer_config: KVCacheLayerConfig) -> bool:
+    if (
+        isinstance(layer_config.manager_config.params, SlidingWindowManager.Params)
+        and not layer_config.manager_config.params.same_step_hits
+    ):
+        # Full-attention managers allow same-step prefix hits; promoting a
+        # layer that forbids them would silently drop its deferral guard.
+        return False
     return issubclass(
         layer_config.manager_cls, (SlidingWindowManager, ChunkedLocalAttentionManager)
     )
@@ -1978,7 +1985,15 @@ def get_global_kv_cache_groups(
     # Get global KV cache groups. This also handles spec unification for
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_layer_configs may be modified in-place.
-    return get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
+    # Mamba groups sized per PP stage.
+    groups = get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
+    from vllm.merlin.nemochonk.scope import is_nemochonk
+
+    if not is_nemochonk(getattr(vllm_config, "model_config", None)):
+        return groups
+    from vllm.merlin.kv_stage_groups import split_mamba_groups_per_stage
+
+    return split_mamba_groups_per_stage(vllm_config, groups, layer_configs)
 
 
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):

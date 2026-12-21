@@ -3,7 +3,7 @@
 > **Provenance.** Maintainer measurements on the reference host: 4 x RTX 3090 at 220 W with P2P enabled (aikitoria's open-gpu-kernel-modules P2P driver) and Zagitta's gpu-unlock, PCIe Gen4, no NVLink, driver 610.43.02. Streams are client-timed; drivers, raw streams and boot logs are not published.
 > Engine: Merlin 3.0.2.1 on vLLM 0.33.0. Every 3.0.2.1 row on this card except the two-card exact-262K rows ran on the previous build (the 3.0.2.1 wheel `0.33.0+merlin.c56eeed392` as built on 2026-11-10, before the prefill runs change); the published wheel differs from it in three engine files that carry the new prefill schedule, which is off on this model. On 2026-11-11 the same prompt at temperature 0, one session, gave the same 256 token ids on the published wheel as on the previous build. The two-card exact-262K rows were re-measured on the published wheel `0.33.0+merlin.c56eeed392`, 12 sends per mode (thinking on 2026-11-12, thinking off 2026-11-11 to 2026-11-12 UTC; section 2). Served by `merlin serve` with the shipped defaults, on separate fresh boots per layout: decode, exact-262K and prefill; thinking-on agents (with GSM8K-200 on four cards); thinking-off agents and GSM8K-200. Measured 2026-11-10 to 2026-11-12 (UTC). Decode comparisons use medians; cold prefill is one request per depth and each 8-agent figure is one overlap run.
 >
-> Checkpoint: [halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin). The 3.0.2 column is the [2026-11-05 card](../../models/thinkingcap/benchmarks/2026-11-05/BENCH-CARD.md).
+> Checkpoint: [halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin). The 3.0.2 column is the [2026-11-05 card](../2026-11-05/ThinkingCap-BENCH-CARD.md).
 > Four cards: TP4, `27b-tp4-3090`; thinking-on effort `medium` (the server default); boot 176 s (first start of this configuration: graphs compiled, none loaded from cache); KV pool 2,012,105 tokens.
 > Two cards: TP2 on GPUs 0 and 2, `27b-tp2-3090` with P2P on (the six launcher defaults of 3.0.2.1); boot 161 s (first start of this configuration); KV pool 826,689 tokens.
 > MTP K=4, FP8 KV, RecoverSSM on.
@@ -41,7 +41,7 @@ to the last event. With MTP, read the median event interval (ITL) together with 
 | 130,445 | off | 122.1 | 115.8 | +5 % | 22.68 | 2.74 | 84.88 | 3/3 |
 | 259,616 | off | 98.8 | 97.9 | +1 % | 28.56 | 2.80 | 232.11 | 3/3 |
 
-![ThinkingCap-Qwen3.8-27B · Merlin 3.0.2.1 over context depth, previous build (two-card 262K decode on the published wheel): cold prefill, single-stream decode and decode step time, two and four cards](../../models/thinkingcap/benchmarks/merlin-3.0.2.1/thinkingcap-merlin-3.0.2.1-ctx-pp-tg-itl.png)
+![ThinkingCap-Qwen3.8-27B · Merlin 3.0.2.1 over context depth, previous build (two-card 262K decode on the published wheel): cold prefill, single-stream decode and decode step time, two and four cards](thinkingcap-merlin-3.0.2.1-ctx-pp-tg-itl.png)
 
 ## 2. Exact 262K
 

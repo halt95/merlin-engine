@@ -261,6 +261,10 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+        # Share canonical empty tuple for O(1) fast checks.
+        self.coordinator._alloc_fast.set_empty_blocks_tuple(
+            self.empty_kv_cache_blocks.blocks
+        )
 
         self._pinned_hits: dict[str, list[KVCacheBlock]] = {}
         # A waiter whose pin lookup found nothing is not looked up again
@@ -469,6 +473,10 @@ class KVCacheManager:
 
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
+
+    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
+        """Whether any group must wait a step to take this hit."""
+        return self.coordinator.defers_hit(new_computed_blocks.blocks)
 
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
@@ -704,22 +712,26 @@ class KVCacheManager:
         )
         watermark_blocks += restore_tails
 
-        # Conv prefix checkpoints must be backed before their producer runs,
-        # including a shared-prefix junction inside the very first chunk.
-        for manager in self.coordinator.single_type_managers:
-            if isinstance(manager, InklingSconvTailManager):
-                manager.set_prefix_boundaries(
-                    request.request_id,
-                    (
-                        *replay_boundaries(
-                            request.num_prompt_tokens,
-                            num_hash_lookahead_tokens=(
-                                self.coordinator.block_pool.num_hash_lookahead_tokens
+        # Shared SConv prefix boundaries (default off).
+        if self.coordinator._alloc_fast.sconv_shared_boundaries:
+            self.coordinator._alloc_fast.set_sconv_boundaries(request)
+        else:
+            # Conv prefix checkpoints must be backed before their producer runs,
+            # including a shared-prefix junction inside the very first chunk.
+            for manager in self.coordinator.single_type_managers:
+                if isinstance(manager, InklingSconvTailManager):
+                    manager.set_prefix_boundaries(
+                        request.request_id,
+                        (
+                            *replay_boundaries(
+                                request.num_prompt_tokens,
+                                num_hash_lookahead_tokens=(
+                                    self.coordinator.block_pool.num_hash_lookahead_tokens
+                                ),
                             ),
+                            request.shared_prefix_boundary,
                         ),
-                        request.shared_prefix_boundary,
-                    ),
-                )
+                    )
 
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
@@ -1651,6 +1663,9 @@ class KVCacheManager:
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]
     ) -> KVCacheBlocks:
+        # O(1) empty-tuple reuse when no group grew.
+        if blocks is self.empty_kv_cache_blocks.blocks:
+            return self.empty_kv_cache_blocks
         # Only create new KVCacheBlocks for non-empty blocks
         return KVCacheBlocks(blocks) if any(blocks) else self.empty_kv_cache_blocks
 

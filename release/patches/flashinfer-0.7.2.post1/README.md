@@ -1,3 +1,5 @@
+> **Kept for history, not used by this release.** This is the 0.7.2.post1 series (vLLM 0.33). The release installer refuses this wheel pin. The current series is under [`../flashinfer-0.7.6.post1/`](../flashinfer-0.7.6.post1/README.md).
+
 # FlashInfer 0.7.2.post1: sm_86 FP8 small-q verify tile
 
 This directory ports the 0.7.0.post1 series in `../flashinfer-0.7.0.post1/` to

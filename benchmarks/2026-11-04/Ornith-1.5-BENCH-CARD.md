@@ -51,4 +51,4 @@ its time to first token can differ slightly from that card's table 2.
 
 ## 4. Not re-run
 
-The 8-agent runs, GSM8K-200, sessions held at once, images and the needle panel were not re-run for 3.0.2; the [3.0.1 card](../2026-11-02/Ornith-1.5-BENCH-CARD.md) and the [3.0.0 card](../../models/ornith1.5/benchmarks/2026-10-21/BENCH-CARD.md) have them.
+The 8-agent runs, GSM8K-200, sessions held at once, images and the needle panel were not re-run for 3.0.2; the [3.0.1 card](../2026-11-02/Ornith-1.5-BENCH-CARD.md) and the [3.0.0 card](../2026-10-21/Ornith-1.5-BENCH-CARD.md) have them.

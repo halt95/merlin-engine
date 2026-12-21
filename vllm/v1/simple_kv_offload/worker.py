@@ -12,6 +12,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.merlin import kv_commit_acks, kv_host_tier
+from vllm.merlin import kv_host_tier_quorum
 from vllm.utils.host_memory import (
     host_registration_ranges,
     pin_tensor,
@@ -441,6 +442,30 @@ class SimpleCPUOffloadWorker:
                 kv_disk_tier_fused.BackendH2D(self._backend, wait_event=_compute_done)
             )
 
+    def _ledger(self):
+        """This rank's transaction ledger (host tier only)."""
+        if not getattr(self, "host_tier", False):
+            return None
+        ledger = getattr(self, "_rank_ledger", None)
+        if ledger is None:
+            cfg = getattr(self, "vllm_config", None)
+            rank = cfg.parallel_config.rank if cfg is not None else 0
+            ledger = self._rank_ledger = kv_host_tier_quorum.RankTxnLedger(rank)
+        return ledger
+
+    def _drain_ledger(self, ledger) -> None:
+        """Shutdown, after ``_flush_and_sync_all``: fold the outcomes of every
+        synchronised copy into the ledger (the same polling the step path
+        does; the report it builds goes nowhere), then log the final line.
+        Never raises: it runs on the worker teardown path."""
+        try:
+            self.get_finished(set())
+            self.build_connector_worker_meta()
+            ledger.drained = True
+        except Exception:  # noqa: BLE001 - teardown goes on
+            logger.exception("host-tier rank ledger: drain at shutdown failed")
+        ledger.maybe_log(None, force=True)
+
     def _init_event_leases(self) -> None:
         """Per-event load ownership, also for workers built without
         ``__init__`` (unit-test doubles). The ``getattr(self, ...)`` guards in
@@ -496,6 +521,11 @@ class SimpleCPUOffloadWorker:
         # Event ownership outlives step metadata.
         self._init_event_leases()
         self._cache_epoch = max(self._cache_epoch, metadata.cache_epoch)
+        # Per-rank SYMMETRY evidence:
+        # the copies submitted before this step (same steps on every rank).
+        ledger = self._ledger()
+        if ledger is not None:
+            ledger.maybe_log(metadata.scheduled_step)
         # One event per request with the tier.
         for event, _, _ in metadata.load_transfer_list():
             self._load_event_epochs[event] = metadata.cache_epoch
@@ -540,7 +570,12 @@ class SimpleCPUOffloadWorker:
             # An empty transfer still records its completion event.
             disk = getattr(self, "disk_tier", None)  # (KVD-6)
             fused_events = disk.fused_event_ids(metadata) if disk is not None else ()
+            ledger = self._ledger()
             for event, gpu_blocks, cpu_blocks in metadata.load_transfer_list():
+                if ledger is not None:
+                    ledger.submitted(
+                        False, event, metadata.cache_epoch, gpu_blocks, cpu_blocks
+                    )
                 if event in fused_events:
                     continue  # the fused op uploads these rows as they verify
                 verification = None
@@ -608,6 +643,15 @@ class SimpleCPUOffloadWorker:
                     else {}
                 ),
             )
+            ledger = self._ledger()
+            if ledger is not None:
+                ledger.submitted(
+                    True,
+                    metadata.store_event,
+                    metadata.cache_epoch,
+                    metadata.store_gpu_blocks,
+                    metadata.store_cpu_blocks,
+                )
 
     def _verify_transfer(self, metadata, event, is_store, labels):
         if not self.host_tier:
@@ -647,6 +691,9 @@ class SimpleCPUOffloadWorker:
                 logger.exception(
                     "SimpleCPUOffload copy backend failed before shutdown"
                 )
+                ledger = self._ledger()
+                if ledger is not None:  # final line, drained=0
+                    ledger.maybe_log(None, force=True)
                 return
         disk = getattr(self, "disk_tier", None)
         if disk is not None:
@@ -654,6 +701,9 @@ class SimpleCPUOffloadWorker:
                 disk.close()
             except Exception:  # noqa: BLE001 - teardown goes on
                 logger.exception("KV disk tier: store close failed")
+        ledger = self._ledger()
+        if ledger is not None:
+            self._drain_ledger(ledger)
         for tensor in reversed(getattr(self, "_pinned_host_ranges", ())):
             try:
                 unpin_tensor(tensor)
@@ -779,6 +829,13 @@ class SimpleCPUOffloadWorker:
                 (epoch, event, 0): {my_rank: (ok, True)}
                 for (epoch, event), ok in self._load_outcomes.items()
             }
+            ledger = self._ledger()
+            if ledger is not None:
+                for (epoch, event), ok in self._store_outcomes.items():
+                    ledger.outcome(True, epoch, event, ok)
+                for (epoch, event), ok in self._load_outcomes.items():
+                    ledger.outcome(False, epoch, event, ok)
+                meta.rank_ledgers = {my_rank: ledger.snapshot()}
             self._store_outcomes = {}
             self._load_outcomes = {}
             disk = getattr(self, "disk_tier", None)

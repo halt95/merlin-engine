@@ -51,6 +51,7 @@ from vllm.merlin.kv_host_tier_iface import (
     CopyOffer,
     GraceRelease,
 )
+from vllm.v1.core import kv_tier_state as _kts
 
 if TYPE_CHECKING:
     from vllm.merlin.kv_host_tier_units import RestoreUnit
@@ -121,6 +122,12 @@ class CopyQueue:
     def _units(self):
         return self.wb.units
 
+    def _lane1_index(self):
+        pool = self.wb.gpu_pool
+        tier = pool.tier if pool is not None else None
+        hub = getattr(tier, "_index_hub", None) if tier is not None else None
+        return hub.lane1 if hub is not None else None
+
     # -- LifecycleHooks -----------------------------------------------------
     def grace_taken(
         self, request: "Request", blocks: Sequence["KVCacheBlock"], step: int
@@ -166,9 +173,15 @@ class CopyQueue:
     def finished(
         self, request: "Request", manifest: BoundaryManifest | None, step: int
     ) -> None:
+        l1 = self._lane1_index()
+        if l1 is not None:
+            l1.on_request_gone(request.request_id)
         if manifest is not None and manifest.uid is not None:
             self._uid_of[request.request_id] = manifest.uid
             self._prune_uid_of(request.request_id)
+            # Members the turn freed before it finished: pinned now, before
+            # the next step's allocation (``WriteBack.hold_recorded``).
+            self.wb.hold_recorded(manifest.uid)
 
     def _prune_uid_of(self, keep: str) -> None:
         """Bound the uid hints: past the threshold keep only
@@ -192,11 +205,16 @@ class CopyQueue:
         preempt graces (no unbudgeted long-lived pins)."""
         wb = self.wb
         rid = request.request_id
+        l1 = self._lane1_index()
+        if l1 is not None:
+            l1.on_request_gone(rid)
         if manifest is not None and manifest.uid is not None:
             self._uid_of[rid] = manifest.uid
             # Bounded as ``finished`` bounds it: a preemption whose grace is
             # refused (or never asked) leaves a hint no grace will release.
             self._prune_uid_of(rid)
+            # Members freed before the preemption (``finished`` does the same).
+            wb.hold_recorded(manifest.uid)
         if self.manager is None or wb.gpu_pool is None or rid in self._preempt:
             return
         seen: set[int] = set()
@@ -545,6 +563,61 @@ class CopyQueue:
 
         return self._units.fa_pages(unit.uid) < TINY_FA_PAGES
 
+    def _lane1_offers_ref(
+        self,
+        step: int,
+        running: Sequence[Any],
+        coord: Any,
+        fa: tuple[int, ...],
+        cap: int,
+        busy: set[int],
+    ) -> list[CopyOffer]:
+        """Reference full-scan lane-1 (RUNNING) offer selection."""
+        units = self._units
+        out: list[CopyOffer] = []
+        n = len(running)
+        start = self._running_cursor % n
+        has_unit = units.has_unit
+        unitless: dict[int, bool] = {}
+        for i in range(n):
+            if cap <= 0:
+                break
+            req = running[(start + i) % n]
+            groups = coord.get_blocks(req.request_id)
+            computed = int(getattr(req, "num_computed_tokens", 0) or 0)
+            members = []
+            for g in fa:
+                if g >= len(groups):
+                    continue
+                full = computed // self._page_size(coord, g)
+                for b in groups[g][:full]:
+                    if b.is_null or b.block_hash is None:
+                        continue
+                    free = unitless.get(b.block_id)
+                    if free is None:
+                        free = unitless[b.block_id] = not has_unit(b)
+                    if free:
+                        members.append(b)
+            offer = self._offer(
+                CopyLane.RUNNING, step, members, busy,
+                request_id=req.request_id, txn_atomic=False,
+            )
+            if offer is None:
+                continue
+            if offer.rows > cap:
+                offer = self._offer(
+                    CopyLane.RUNNING, step, list(offer.blocks[:cap]), busy,
+                    request_id=req.request_id, txn_atomic=False,
+                )
+                if offer is None:
+                    continue
+            # Lane 1 is not charged against the other lanes' rows.
+            cap -= offer.rows
+            out.append(offer)
+            busy.update(b.block_id for b in offer.blocks)
+        self._running_cursor = start + 1
+        return out
+
     def offers(
         self, step: int, *, rows_budget: int, bytes_budget: int,
         busy: set[int] | None = None,
@@ -644,54 +717,69 @@ class CopyQueue:
             # Lane 1's own sub-budget (``WriteBack._lane1_budget``: 0 unless
             # the tier is quiet), never the rows left to the other lanes.
             cap = min(RUNNING_ROWS_PER_STEP, max(0, getattr(wb, "_lane1_allow", 0)))
-            n = len(running)
-            start = self._running_cursor % n
-            for i in range(n):
-                if cap <= 0:
-                    break
-                req = running[(start + i) % n]
-                groups = coord.get_blocks(req.request_id)
-                # Write on demoting: only FA/MLA pages
-                # that are COMPLETE and strictly below the request's write
-                # position, i.e. page i with (i + 1) * page_size <=
-                # num_computed_tokens. Those positions are never written
-                # again (this step's tokens land at num_computed_tokens and
-                # beyond). Never the partial / last page, even when a
-                # partial-block hash makes it look cached and ready, and
-                # never a recurrent or conv state (not in ``fa``).
-                # Unit-less blocks only: a member of a recorded unit is
-                # copied by GRACE / PREEMPT / reactive as a whole unit; a
-                # lane-1 copy of it would stage a partial unit (assembling,
-                # a held host row, an assembly slot).
-                computed = int(getattr(req, "num_computed_tokens", 0) or 0)
-                members = []
-                for g in fa:
-                    if g >= len(groups):
-                        continue
-                    full = computed // self._page_size(coord, g)
-                    members.extend(
-                        b for b in groups[g][:full]
-                        if not b.is_null and b.block_hash is not None
-                        and not units.unit_of_block(b)
+            hub = getattr(tier, "_index_hub", None)
+            if hub is not None and hub.lane1 is not None and hub.active:
+                hub.flush()
+                if _kts._STEPCOST_PARITY:
+                    busy_snap = set(busy)
+                    cursor_snap = self._running_cursor
+                    first_id = next(self._ids)
+                    self._ids = itertools.count(first_id)
+                    ref_ids = itertools.count(first_id)
+                    got = hub.lane1.extract_offers(
+                        self, step, running, coord, fa, cap, busy
                     )
-                offer = self._offer(
-                    CopyLane.RUNNING, step, members, busy,
-                    request_id=req.request_id, txn_atomic=False,
+                    got_cursor = self._running_cursor
+                    got_busy = set(busy)
+                    hub.lane1.verify_tables(running, coord, fa)
+                    after_got_ids = self._ids
+                    self._ids = ref_ids
+                    self._running_cursor = cursor_snap
+                    ref_busy = set(busy_snap)
+                    tc = tier.counters
+                    saved_cnt = (tc.backing_unproven, tc.backing_foreign)
+                    ref = self._lane1_offers_ref(
+                        step, running, coord, fa, cap, ref_busy
+                    )
+                    tc.backing_unproven, tc.backing_foreign = saved_cnt
+                    ref_cursor = self._running_cursor
+                    self._ids = after_got_ids
+                    self._running_cursor = got_cursor
+
+                    def _sig(offers_l):
+                        return [
+                            (
+                                o.offer_id,
+                                o.request_id,
+                                tuple(b.block_id for b in o.blocks),
+                                o.generations,
+                                o.keys,
+                                o.bytes_per_rank,
+                                o.txn_atomic,
+                            )
+                            for o in offers_l
+                        ]
+
+                    if (
+                        _sig(got) != _sig(ref)
+                        or got_busy != ref_busy
+                        or got_cursor != ref_cursor
+                    ):
+                        raise AssertionError(
+                            f"lane1 bitmap parity diverged: got={_sig(got)} "
+                            f"ref={_sig(ref)} cursor={got_cursor}/{ref_cursor}"
+                        )
+                    out.extend(got)
+                else:
+                    out.extend(
+                        hub.lane1.extract_offers(
+                            self, step, running, coord, fa, cap, busy
+                        )
+                    )
+            else:
+                out.extend(
+                    self._lane1_offers_ref(step, running, coord, fa, cap, busy)
                 )
-                if offer is None:
-                    continue
-                if offer.rows > cap:
-                    offer = self._offer(
-                        CopyLane.RUNNING, step, list(offer.blocks[:cap]), busy,
-                        request_id=req.request_id, txn_atomic=False,
-                    )
-                    if offer is None:
-                        continue
-                # Lane 1 is not charged against the other lanes' rows.
-                cap -= offer.rows
-                out.append(offer)
-                busy.update(b.block_id for b in offer.blocks)
-            self._running_cursor = start + 1
         return out
 
     @staticmethod
@@ -782,6 +870,9 @@ class CopyQueue:
     # -- lifecycle --------------------------------------------------------------
     def forget_request(self, rid: str) -> None:
         self._yield_wait.pop(rid, None)
+        l1 = self._lane1_index()
+        if l1 is not None:
+            l1.on_request_gone(rid)
 
     def reset(self) -> None:
         for rid in list(self._preempt):
@@ -794,6 +885,9 @@ class CopyQueue:
         self._pins_cache = None
         self._grace_early_cache = None
         self._released.clear()
+        l1 = self._lane1_index()
+        if l1 is not None:
+            l1.reset()
 
 
 __all__ = [

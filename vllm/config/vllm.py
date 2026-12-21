@@ -27,7 +27,11 @@ from vllm.logger import enable_trace_function_call, init_logger
 from vllm.platforms import current_platform
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.utils import random_uuid
-from vllm.utils.math_utils import cdiv
+# The cudagraph capture-size rules live in vllm.merlin.cudagraph_sizes (the launcher reads them too)
+from vllm.merlin.cudagraph_sizes import (
+    decode_request_sizes_from_token_sizes,
+    lookup_decode_query_lens,
+)
 
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
@@ -113,6 +117,25 @@ _NEMOTRONH_RECOVERSSM_ARCHS = (
     "NemotronH_Nano_Omni_Reasoning_V3",
     "NemotronH_Super_Omni_Reasoning_V3",
     "NemotronH_Omni_Reasoning_V3",
+)
+
+# NemoChonk / Mistral Large 5 GDP layers
+# (gdp_recoverssm), PP included.
+_NEMOCHONK_RECOVERSSM_ARCHS = (
+    "MistralLarge5ForCausalLM",
+    "MistralLarge5ForConditionalGeneration",
+)
+
+# Single RecoverSSM architecture table shared by config validation.
+RECOVERSSM_ARCHITECTURES = (
+    "KimiLinearForCausalLM",
+    "KimiK3ForConditionalGeneration",
+    *_QWEN4EXP_RECOVERSSM_ARCHS,
+    *_DENSE_QWEN35_RECOVERSSM_ARCHS,
+    *_QWEN35_MOE_RECOVERSSM_ARCHS,
+    *_NEMOTRONH_RECOVERSSM_ARCHS,
+    "KimiK31ForConditionalGeneration",
+    *_NEMOCHONK_RECOVERSSM_ARCHS,
 )
 
 _QWEN3_5_ARCHITECTURES = frozenset(
@@ -835,6 +858,20 @@ class VllmConfig:
         max_num_seqs = self.scheduler_config.max_num_seqs
         speculative_config = self.speculative_config
         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
+        # Capture width-1 decode graphs for no-drafter all-miss fallback.
+        if (
+            speculative_config is not None
+            and speculative_config.method == "merlin_lookup"
+            and envs.MERLIN_SPEC_LOOKUP
+            and 0 < num_new_sampled_tokens < decode_query_len
+        ):
+            return lookup_decode_query_lens(
+                # Verify graphs stop at the cutoff
+                decode_query_len,
+                self.num_speculative_tokens,
+                max_num_seqs,
+                envs.MERLIN_SPEC_LOOKUP_MAX_BATCH,
+            )
         if (
             speculative_config is None
             or not speculative_config.uses_dynamic_speculative_decoding()
@@ -1742,6 +1779,13 @@ class VllmConfig:
 
         if self.performance_mode != "balanced":
             logger.info_once("Performance mode set to '%s'.", self.performance_mode)
+
+        # validate/synthesize lookup spec
+        # behind the switch via the lightweight config module.
+        if envs.MERLIN_SPEC_LOOKUP:
+            from vllm.merlin.spec_lookup_config import configure_spec_lookup
+
+            configure_spec_lookup(self)
 
         # Model hooks derive values from max_model_len, so apply the draft's
         # limit first.
@@ -2960,13 +3004,15 @@ class VllmConfig:
         else:
             # The request counts each target query length rounds the shared sizes
             # up to within the shared bound.
-            decode_sizes = sorted(
-                {
-                    min(cdiv(s, q), max_num_seqs)
-                    for s in shared_sizes
-                    for q in target_query_lens
-                    if cdiv(s, q) * q <= shared_max
-                }
+            # The rule is vllm.merlin.cudagraph_sizes, which the launcher also reads
+            decode_sizes = decode_request_sizes_from_token_sizes(
+                # Lookup verify graphs stop at the cutoff
+                shared_sizes,
+                target_query_lens,
+                max_num_seqs,
+                shared_max,
+                cap_per_query_len=getattr(self.speculative_config, "method", None)
+                == "merlin_lookup",
             )
         compilation_config.prefill_cudagraph_capture_token_sizes = prefill_sizes
         compilation_config.max_prefill_cudagraph_capture_tokens = max(
@@ -3941,15 +3987,7 @@ class VllmConfig:
             self.cache_config.use_recoverssm = False
             return self
 
-        recoverssm_architectures = (
-            "KimiLinearForCausalLM",
-            "KimiK3ForConditionalGeneration",
-            *_QWEN4EXP_RECOVERSSM_ARCHS,
-            *_DENSE_QWEN35_RECOVERSSM_ARCHS,
-            *_QWEN35_MOE_RECOVERSSM_ARCHS,
-            *_NEMOTRONH_RECOVERSSM_ARCHS,
-            "KimiK31ForConditionalGeneration",
-        )
+        recoverssm_architectures = RECOVERSSM_ARCHITECTURES
         is_recoverssm_model = (
             self.model_config is not None
             and self.model_config.architecture in recoverssm_architectures
@@ -4015,6 +4053,7 @@ class VllmConfig:
                         *_QWEN4EXP_RECOVERSSM_ARCHS,
                         *_QWEN35_GDN_RECOVERSSM_ARCHS,
                         *_NEMOTRONH_RECOVERSSM_ARCHS,
+                        *_NEMOCHONK_RECOVERSSM_ARCHS,
                     )
                 ):
                     raise ValueError(
@@ -4098,6 +4137,24 @@ class VllmConfig:
                 "--use-replayssm is incompatible with KV connectors "
                 "(P/D disaggregation, KV cache offload)"
             )
+        return self
+
+    # Guarantee RecoverSSM on no-drafter lookup hybrids.
+    @model_validator(mode="after")
+    def validate_merlin_lookup_recoverssm(self) -> "VllmConfig":
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.method == "merlin_lookup"
+        ):
+            if not envs.MERLIN_SPEC_LOOKUP:
+                raise ValueError(
+                    "speculative_config method='merlin_lookup' requires "
+                    "MERLIN_SPEC_LOOKUP=1; enable MERLIN_SPEC_LOOKUP=1 or "
+                    "omit method='merlin_lookup'."
+                )
+            from vllm.merlin.spec_lookup_config import verify_no_drafter_recoverssm
+
+            verify_no_drafter_recoverssm(self)
         return self
 
 

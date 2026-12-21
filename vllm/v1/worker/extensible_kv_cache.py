@@ -609,10 +609,11 @@ def extend_kv_cache(
         shrink=True,
     )
     runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
-    logger.info(
-        "Extended KV cache to %d blocks (%.2f GiB).",
+    logger.info(  # (log-only, exact block bytes)
+        "Extended KV cache to %d blocks (%.2f GiB); per-worker block bytes %d.",
         kv_cache.num_committed_blocks,
         kv_cache.physical_bytes / (1 << 30),
+        kv_cache.bytes_per_block,
     )
     forward_context = runner.compilation_config.static_forward_context
     committed = kv_cache.committed_views(
@@ -652,6 +653,11 @@ def extend_kv_cache(
             runner.vllm_config,
             attn_groups,
         )
+        # Warmup's commit contexts are
+        # bound to the warmup-sized views: rebuild them on the rebound ones.
+        from vllm.v1.attention.backends.gdn_recoverssm import reset_recoverssm_contexts
+
+        reset_recoverssm_contexts(attn_groups)
         runner.kv_caches = [
             cache
             for cache in runner.kv_caches_by_layer.values()

@@ -20,8 +20,12 @@ It never starts a server, never writes outside ``--write-launchers`` and ``--emi
     python tools/merlin/preflight.py --simulate 8x3090     # described hardware, no host access
     python tools/merlin/preflight.py --inventory host.json # a captured inventory
     python tools/merlin/preflight.py --model 27b --simulate 2x3090
+    python tools/merlin/preflight.py --model qwen4-35b-a3b --simulate 2x3090   # any model setup offers
     python tools/merlin/preflight.py --list
     python tools/merlin/preflight.py --emit launcher --profile fn-octo-3090-tp2pp4
+
+Without --model the check is for the model setup saved for this install (.merlin/setup.json); with none saved it checks
+every model setup offers and names the ones that fit (it fails only when none does).
 
 Exit codes: 0 a profile was picked and no check failed; 1 a check failed (or warned under --strict);
 2 usage or input error; 3 no profile fits this hardware.
@@ -30,6 +34,7 @@ Exit codes: 0 a profile was picked and no check failed; 1 a check failed (or war
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import io
 import json
@@ -45,6 +50,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gpu_unlock as U  # noqa: E402
+import nemochonk_gpus as NG  # noqa: E402
 import ple_store as PS  # noqa: E402
 import registry as R  # noqa: E402
 
@@ -54,7 +60,7 @@ CTX_131K = 131_072
 MIB = 2**20
 SCHEMA = 1
 
-# Thresholds follow models/flash-next/docs/reference.md.
+# Thresholds follow models/flash-next/README.md.
 RAM_WARN_GIB = 96.0  # qualified allocation
 RAM_FLOOR_GIB = 69.0  # resident floor at four workers (an earlier release's capped-host check, below)
 # Capped-host bisection (systemd scope memory.max, swap 0, tier off, fn-swift1.5-quad-3090, the reference host):
@@ -188,6 +194,7 @@ class Finding:
 class Report:
     model: str
     inventory: Inventory
+    name: str | None = None  # the model asked for (a checkpoint name such as qwen4-35b-a3b, or the family); model is the family
     profile_id: str | None = None
     profile_title: str | None = None
     status: str | None = None  # "tested" | "testing" | "untested" (| "parked")
@@ -674,11 +681,12 @@ def ple_pin_text(ple_gib: float) -> str:
     return f"pins a ~{ple_gib:.1f} GiB PLE table" if ple_gib else "reads its PLE table from disk"
 
 
-def ram_available_text(cards: int, avail_mib: int, tier_gib: int = 0, ple_gib: float = FN_PLE_TABLE_GIB) -> str:
+def ram_available_text(cards: int, avail_mib: int, tier_gib: int = 0, ple_gib: float = FN_PLE_TABLE_GIB,
+                       label: str = "Flash-Next") -> str:
     """serve's refusal (and doctor's FAIL) when the memory a host has left is under a Flash-Next server's floor (with
     the KV host tier, ``tier_gib`` per rank, when on)."""
     return (f"host memory available now is {_gib(avail_mib):.0f} GiB (MemAvailable, capped by what the cgroup has left); a "
-            f"{cards}-card Flash-Next server {ple_pin_text(ple_gib)} and needs "
+            f"{cards}-card {label} server {ple_pin_text(ple_gib)} and needs "
             f"~{ram_floor_gib(cards, tier_gib, ple_gib):.0f} GiB resident{ram_tier_text(cards, tier_gib)} "
             f"(another Merlin server or a large page cache user?)")
 
@@ -724,6 +732,13 @@ def _ple_rows_x_width(text: dict) -> int:
     base = text.get("ngram_vocab_size_base") if type(text.get("ngram_vocab_size_base")) is int else 20000000
     dim = text.get("ple_embed_dim") if type(text.get("ple_embed_dim")) is int else 2560
     return layers * base * dim
+
+
+def _ram_label(rep: "Report") -> str:
+    """The name the host-RAM messages give the server: Qwen4-35B-A3B's packs have their own floor, not Flash-Next's."""
+    import launch as L
+
+    return "Qwen4-35B-A3B" if rep.name in L.QWEN4_CHECKPOINTS else "Flash-Next"
 
 
 def ram_tier_text(cards: int, tier_gib: int) -> str:
@@ -788,11 +803,24 @@ def dflash2_tier_conflicts(model: str | None, env: dict[str, str], saved: dict |
     return out
 
 
-def saved_ple_table_gib(model: str | None, saved: dict | None) -> float:
+# Qwen4-35B-A3B's own PLE table (160,003,584 x 128 B FP8; launch.ple_table_gib reads it from the checkpoint's config.json)
+QWEN4_PLE_TABLE_GIB = 19.07
+
+
+def saved_ple_table_gib(model: str | None, saved: dict | None, name: str | None = None) -> float:
     """doctor's PLE table: setup's saved answer for the current model (.merlin/setup.json ple_table int6 -> INT6 g32),
-    else the FP8 table; merlin serve reads the served checkpoint's config instead (ple_table_gib_of)."""
+    else the FP8 table; merlin serve reads the served checkpoint's config instead (ple_table_gib_of). A Qwen4 pack
+    (``name``) has its own, smaller table: 19.07 GiB FP8, 38.15 BF16, none in RAM under --ple-store disk."""
     saved = saved if isinstance(saved, dict) else {}
     models = saved.get("models") if isinstance(saved.get("models"), dict) else {}
+    import launch as L
+
+    if name in L.QWEN4_CHECKPOINTS:
+        block = models.get(name)
+        block = block if isinstance(block, dict) else {}
+        if block.get("ple_store") == "disk":
+            return 0.0
+        return L.QWEN4_BF16_PLE_GIB if block.get("ple_table") == "bf16" else QWEN4_PLE_TABLE_GIB
     block = models.get(saved.get("model")) if isinstance(saved.get("model"), str) else None
     if model == "flash-next" and isinstance(block, dict) and block.get("ple_store") == "disk":
         return 0.0
@@ -1292,12 +1320,13 @@ def effective_p2p(
 
 
 # Families whose rows are qualified per interconnect (a P2P-on row and a P2P-off row): preflight matches P2P exactly.
-STRICT_P2P_MODELS = ("flash-next", "ornith", "inkling2-mini")
+STRICT_P2P_MODELS = ("flash-next", "ornith", "inkling2-mini", "nemochonk")
 # merlin serve's checkpoint name and the placeholder directory a start line shows, per non-Flash-Next family
 CHECKPOINT_NAMES = {"flash-next": "flash-next", "27b": "27b", "svl": "nemotron-super-vl", "ornith": "ornith1.5",
-                    "inkling2-mini": "inkling2-mini", "hy4flash": "hy4flash"}
+                    "inkling2-mini": "inkling2-mini", "hy4flash": "hy4flash", "nemochonk": "nemochonk"}
 CKPT_DIRS = {"27b": "Qwen3.8-27B-checkpoint", "svl": "Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin", "ornith": "Ornith-1.5-122B-A10B-W4A16-Merlin",
-             "inkling2-mini": "Inkling-2-Mini", "hy4flash": "Hy4-flash-W4A16-Merlin"}
+             "inkling2-mini": "Inkling-2-Mini", "hy4flash": "Hy4-flash-W4A16-Merlin",
+             "nemochonk": "NemoChonk-Nano-95B-A7B-Preview"}
 
 
 def _gib(mib: float) -> float:
@@ -1305,8 +1334,8 @@ def _gib(mib: float) -> float:
 
 
 def explain_qwen4_no_profile(checkpoint: str, n: int, vclass: int | None, p2p: str) -> str:
-    """Why no Qwen4-35B-A3B row fits: its rule (docs/merlin/qwen4.md), not the Flash-Next host-RAM text."""
-    found = f"Found {n} card(s), VRAM class {vclass}, P2P {p2p}."
+    """Why no Qwen4-35B-A3B row fits: its rule (models/qwen4-35b-a3b/README.md), not the Flash-Next host-RAM text."""
+    found = f"Found {n} card(s), VRAM class {vclass or 'unknown'}, P2P {p2p}."
     if n == 2 and p2p != "on":
         return (f"two cards without P2P have no {checkpoint} profile: the 2-card rows need peer-to-peer; four cards "
                 f"serve without it (the quad no-P2P rows). merlin list {checkpoint} shows every row. {found}")
@@ -1315,14 +1344,43 @@ def explain_qwen4_no_profile(checkpoint: str, n: int, vclass: int | None, p2p: s
     return f"no {checkpoint} row fits this hardware; merlin list {checkpoint} shows every row and what it needs. {found}"
 
 
+MODEL_TITLES = {"flash-next": "Flash-Next", "swift1.5": "Swift 1.5", "swift1.5-huihui": "Swift 1.5 Huihui",
+                "nemochonk": "NemoChonk", "inkling2-mini": "Inkling 2 Mini"}
+
+
+def _row_shapes_text(reg: dict[str, Any] | None) -> str:
+    """The card counts and VRAM classes a lane's rows are written for, for a refusal that has no lane text of its own."""
+    rows = [p["match"] for p in (reg or {}).get("profiles", [])]
+    if not rows:
+        return ""
+    counts = sorted({m["cards"] for m in rows})
+    classes = sorted({m["vram_gib"] for m in rows})
+    return (f" Its rows are written for {', '.join(map(str, counts))} card(s) of {', '.join(map(str, classes))} GB.")
+
+
 def explain_no_profile(
-    model: str, n: int, arch: str | None, vclass: int | None, total_gib: float
+    model: str, n: int, arch: str | None, vclass: int | None, total_gib: float,
+    name: str | None = None, reg: dict[str, Any] | None = None,
 ) -> str:
+    text = _explain_no_profile(model, n, arch, vclass, total_gib, name, reg)
+    if model == "flash-next" and name in ("swift1.5", "swift1.5-huihui"):  # a Flash-Next checkpoint with the lane's sizes
+        return f"{MODEL_TITLES[name]}: {text}"
+    return text
+
+
+def _explain_no_profile(
+    model: str, n: int, arch: str | None, vclass: int | None, total_gib: float,
+    name: str | None = None, reg: dict[str, Any] | None = None,
+) -> str:
+    title = MODEL_TITLES.get(name or model, MODEL_TITLES.get(model, "Flash-Next"))  # the model asked for, in every refusal
+    if model in ("nemochonk", "inkling2-mini"):  # no lane text of its own: never Flash-Next's
+        return (f"{title} has no row for {n} x {vclass or '?'} GB {arch or 'unknown-arch'} card(s)."
+                f"{_row_shapes_text(reg)} merlin list {CHECKPOINT_NAMES[model]} shows every row and what it needs.")
     if model == "hy4flash":
         return (
             "Hy4 Flash takes 4 or 8 cards: four or eight 24 GB sm_86 cards with peer-to-peer (RTX 3090 class: hy4flash-quad-3090, "
             "hy4flash-octo-3090) or four or eight 48 GB sm_89 cards (RTX 6000 Ada, L40S; untested), TP x PP2 + EP with the "
-            f"byte-pinned KV pool (merlin list hy4flash). One or two cards cannot hold it. Found {n} card(s), arch {arch}, VRAM class {vclass}."
+            f"byte-pinned KV pool (merlin list hy4flash). One or two cards cannot hold it. Found {n} card(s), arch {arch or 'unknown'}, VRAM class {vclass or 'unknown'}."
         )
     small = explain_small_card(model, n, arch, total_gib / max(n, 1))
     if small:
@@ -1331,31 +1389,31 @@ def explain_no_profile(
         return (
             "Ornith 1.5 uses four 24 GB sm_86 cards or four 48 GB sm_89 cards, "
             "with TP2 x PP2 + EP and a byte-pinned KV pool (merlin list ornith1.5). "
-            f"Found {n} card(s), arch {arch}, VRAM class {vclass}."
+            f"Found {n} card(s), arch {arch or 'unknown'}, VRAM class {vclass or 'unknown'}."
         )
     if model == "svl":
         return (
             "the Super VL profiles cover 4 cards of 24 GB sm_86 (RTX 3090 class, peer-to-peer) and, untested, 4 cards of "
             "48 GB sm_86, 24 / 32 / 48 GB sm_89 and 24 / 32 / 40 / 64 / 80 GB sm_80 (TP2 x PP2 + EP with the byte-pinned KV pool; "
-            f"merlin list nemotron-super-vl). Found {n} card(s), arch {arch}, VRAM class {vclass}."
+            f"merlin list nemotron-super-vl). Found {n} card(s), arch {arch or 'unknown'}, VRAM class {vclass or 'unknown'}."
         )
     if model == "27b":
         return (
             "the 27B profiles cover 1, 2 or 4 cards of 24 GB sm_86 (RTX 3090 class) and, untested, of 48 GB sm_86, 24 / 32 / 48 GB "
             "sm_89, 24 / 32 / 40 / 64 / 80 GB sm_80 and 2 or 4 cards of 20 GB sm_86 / sm_89 (the series patches are gated to "
-            f"dense Qwen3.5 on sm_86; the other arches take the stock paths; merlin list 27b). Found {n} card(s), arch {arch}, VRAM class {vclass}."
+            f"dense Qwen3.5 on sm_86; the other arches take the stock paths; merlin list 27b). Found {n} card(s), arch {arch or 'unknown'}, VRAM class {vclass or 'unknown'}."
         )
     if n == 2 and vclass == 24:
         return (
-            "2 x 24 GB cannot hold Flash-Next (W4A16 weights ~67.5 GiB across two cards plus the KV pool). A 2-card profile needs "
+            f"2 x 24 GB cannot hold {title} (W4A16 weights ~67.5 GiB across two cards plus the KV pool). A 2-card profile needs "
             "the host-RAM expert tier, which is design-only and not part of this release."
         )
     if n == 1 and (vclass or 0) < 80:
-        return f"one {vclass or '?'} GB card cannot hold the ~67.5 GiB of weights; the smallest single-card row is 1 x 80 GB (sm_80)."
+        return f"one {vclass or '?'} GB card cannot hold {title}'s ~67.5 GiB of weights; the smallest single-card row is 1 x 80 GB (sm_80)."
     if n == 2 and vclass == 40:
         return (
             "2 x 40 GB is too small: the weights leave ~3 GiB per card, which cannot hold one 262K session at bf16 "
-            "(see the capacity table in docs/merlin/hardware-matrix.md)."
+            "(see the capacity table in docs/merlin/hardware-profiles.md)."
         )
     if n == 8 and vclass == 24 and arch == "sm_89":
         return (
@@ -1366,7 +1424,7 @@ def explain_no_profile(
         return "3 x 24 GB has no layout: 48 layers do not split into three stages of ~16 that each fit beside a KV pool."
     if total_gib < 96 and n <= 4:
         return (
-            f"{total_gib:.0f} GiB of VRAM in {n} card(s) is below the ~96 GiB total that Flash-Next needs at 262K "
+            f"{total_gib:.0f} GiB of VRAM in {n} card(s) is below the ~96 GiB total that {title} needs at 262K "
             "(weights ~67.5 GiB + KV + per-card overhead)."
         )
     return (
@@ -1456,12 +1514,12 @@ def _mode_for(p: dict[str, Any], p2p: str) -> str | None:
     return p["interconnect"]["default"]
 
 
-def kv_bytes_for_vram(
+def kv_unrounded_pin_for_vram(
     profile: dict[str, Any], actual_gib: float, nominal: int
 ) -> int | None:
-    """Per-card KV pin lowered by the VRAM a card lacks against what the pin was sized for: the row's class, or
-    ``serve.pin_vram_gib`` where the row keeps a smaller class's pin (the sm_89 32 / 48 GB 27B and Super VL rows keep
-    the 24 GB pin and treat the rest as headroom, so an L40S at 45 GiB loses nothing)."""
+    """The row's pin less the VRAM the card lacks against what the pin was sized for, before the rounding to whole blocks:
+    the row's class, or ``serve.pin_vram_gib`` where the row keeps a smaller class's pin (the sm_89 32 / 48 GB 27B and Super
+    VL rows keep the 24 GB pin and treat the rest as headroom, so an L40S at 45 GiB loses nothing). None where nothing is lost."""
     if profile["capacity"].get("engine_truth_pending"):
         return None  # no measured pool to scale; proposed bytes remain unqualified
     nominal = min(nominal, int(profile["serve"].get("pin_vram_gib") or nominal))
@@ -1469,6 +1527,72 @@ def kv_bytes_for_vram(
     if delta < 0.05:
         return None
     return max(0, int(profile["serve"]["kv_cache_memory"] - delta * GIB))
+
+
+def kv_bytes_for_vram(
+    profile: dict[str, Any], actual_gib: float, nominal: int
+) -> int | None:
+    """Per-card KV pin lowered by the VRAM a card lacks against what the pin was sized for (``kv_unrounded_pin_for_vram``),
+    rounded down to whole KV blocks of the row (``whole_block_pin``)."""
+    raw = kv_unrounded_pin_for_vram(profile, actual_gib, nominal)
+    return None if raw is None else whole_block_pin(profile, raw)
+
+
+def kv_block_bytes(profile: dict[str, Any]) -> int | None:
+    """The bytes of one KV pool block of a row whose shipped pin is whole blocks: the pin over the row's recorded block
+    count (``capacity.kv_blocks``), or the Inkling one-card row's recorded pool block (``serve.dspark_guard.pool_block_bytes``).
+    None where the row records neither (the rows registry.py and test_kv_pins_whole_blocks.py list as without a block size)."""
+    srv = profile["serve"]
+    pin, blocks = srv["kv_cache_memory"], profile["capacity"].get("kv_blocks")
+    if blocks and pin % blocks == 0:
+        return pin // blocks
+    block = (srv.get("dspark_guard") or {}).get("pool_block_bytes")
+    return block if block and pin % block == 0 else None
+
+
+def whole_block_pin(profile: dict[str, Any], pin: int) -> int:
+    """A derived pin (``kv_bytes_for_vram``) rounded down to whole KV blocks of the row: pin // block x block, the block count
+    that fits under the pin and never more. A two-pool Hy4 row (main + index pool) takes the (main, index) blocks the engine
+    gives at the pin, in bytes. A row that records no block size keeps its derived pin."""
+    srv = profile["serve"]
+    if R.row_env(profile).get(R.HY4_TWO_POOL_WORD) == "1":
+        try:
+            main, index = R.hy4_two_pool_blocks(pin, srv["max_model_len"], srv["max_num_batched_tokens"])
+        except (KeyError, TypeError, ValueError):
+            return pin
+        return main * R.HY4_KV_BLOCK_BYTES + index * R.HY4_INDEX_BLOCK_BYTES
+    block = kv_block_bytes(profile)
+    return pin // block * block if block else pin
+
+
+def _nemochonk_card_pin(rep: Report, prof: dict[str, Any], low: dict[str, Any]) -> None:
+    """A NemoChonk card smaller than the row's pin was sized for (A10 / A10G 23,028 MiB, L4 23,034, 3090 Ti / A5000 / 4090 24,564
+    against 24,576): the pin drops by the shortfall in whole blocks (``rep.adjusted``, which merlin serve passes on as KV_BYTES),
+    or the row is refused with the numbers when one request at its served context no longer fits."""
+    head = (f"the smallest card reports {low['card_mib']:,} MiB, {low['short_mib']:,} MiB under the {low['sized_mib']:,} MiB "
+            f"{prof['id']}'s pin was sized for")
+    if not low["ok"]:
+        rep.profile_id = rep.profile_title = rep.label = rep.status = None
+        rep.no_profile_reason = (
+            f"{prof['id']} does not fit: {head}, which leaves {low['blocks']:,} blocks ({low['pool_tokens']:,} tokens), less than "
+            f"one {low['ctx']:,}-token request. Use cards of at least {low['min_card_mib']:,} MiB, or start launch.py with "
+            "KV_BYTES=<bytes> measured on this card."
+        )
+        rep.add("FAIL", "profile", "no profile fits this hardware: " + rep.no_profile_reason)
+        rep.exit_code = 3
+        return
+    pool = low["pool_tokens"]
+    rep.adjusted = {
+        "estimate": True, "pin_bytes": low["pin_bytes"], "pool_tokens": pool, "holds_one_262k": pool >= CTX_262K,
+        "fit_262k": pool // CTX_262K, "fit_131k": pool // CTX_131K, "kv_blocks": low["blocks"],
+        "short_mib": low["short_mib"],
+    }
+    rep.add(
+        "WARN",
+        "kv-vram",
+        f"reduced pin: {head}, so KV_BYTES={low['pin_bytes']} ({low['blocks']:,} whole blocks, ~{pool:,} tokens, ESTIMATE scaled "
+        "from the row's replay). Quality is unchanged, only capacity.",
+    )
 
 
 def adjusted_capacity(profile: dict[str, Any], pin_bytes: int) -> dict[str, Any]:
@@ -1565,17 +1689,19 @@ def evaluate(
     # checkpoint: a derived Flash-Next checkpoint (swift1.5, swift1.5-huihui) limits the automatic pick to its own rows;
     # unset, the pick is over the model's own rows (the vanilla rows on the Flash-Next registry). A named
     # want_profile is taken as given.
-    rep = Report(model=model, inventory=inv)
+    rep = Report(model=model, inventory=inv, name=checkpoint or model)
     try:
-        reg = R.with_kv_dtype(reg, kv_dtype)
+        reg = R.with_kv_dtype(R.for_checkpoint(reg, checkpoint), kv_dtype)
     except R.ProfileError as e:
         rep.add("FAIL", "kv-dtype", str(e))
+        rep.no_profile_reason = str(e)
         rep.exit_code = 2
         return rep
     subset = gpus is not None and len(gpus) < len(inv.gpus)
     if gpus is not None:
         if len(set(gpus)) != len(gpus):
             rep.add("FAIL", "inventory", f"--gpus {','.join(map(str, gpus))}: a GPU index is given twice")
+            rep.no_profile_reason = rep.findings[-1].text
             rep.exit_code = 2
             return rep
         by_index = {g.index: g for g in inv.gpus}
@@ -1587,6 +1713,7 @@ def evaluate(
                 f"--gpus {','.join(map(str, gpus))}: GPU index not present "
                 f"(found {','.join(str(g.index) for g in inv.gpus) or 'none'})",
             )
+            rep.no_profile_reason = rep.findings[-1].text
             rep.exit_code = 2
             return rep
         inv = Inventory(
@@ -1620,9 +1747,9 @@ def evaluate(
     if len(archs) > 1 or len(classes) > 1:
         rep.no_profile_reason = (
             "mixed GPUs: arch "
-            + "/".join(sorted(map(str, archs)))
+            + "/".join(sorted(str(x or "unknown") for x in archs))
             + ", VRAM class "
-            + "/".join(sorted(map(str, classes)))
+            + "/".join(sorted(str(x or "unknown") for x in classes))
             + ". Select a homogeneous set with --gpus (GPUS= for merlin serve, which picks the largest homogeneous subset itself)."
         )
         rep.add("FAIL", "mixed", rep.no_profile_reason)
@@ -1641,7 +1768,8 @@ def evaluate(
         rep.add("FAIL", "arch", rep.no_profile_reason)
         rep.exit_code = 3
         return rep
-    rep.add("PASS", "arch", f"{n} x {inv.gpus[0].name}, {arch}, VRAM class {vclass} GB")
+    rep.add("PASS", "arch", f"{n} x {inv.gpus[0].name}, {arch}, VRAM class "
+            + (f"{vclass} GB" if vclass else "unknown (no Merlin class matches this card's memory)"))
 
     rep.effective_p2p = effective_p2p(inv, p2p, rep, control)
 
@@ -1650,6 +1778,7 @@ def evaluate(
             prof = R.get_profile(reg, want_profile)
         except R.ProfileError as e:
             rep.add("FAIL", "profile", str(e))
+            rep.no_profile_reason = str(e)
             rep.exit_code = 2
             return rep
         cands = [prof]
@@ -1660,7 +1789,7 @@ def evaluate(
         if m["cards"] != n:
             mism.append(f"{n} cards, profile is for {m['cards']}")
         if m["vram_gib"] != vclass:
-            mism.append(f"VRAM class {vclass}, profile is for {m['vram_gib']}")
+            mism.append(f"VRAM class {vclass or 'unknown'}, profile is for {m['vram_gib']}")
         if (
             model in STRICT_P2P_MODELS
             and n >= 2
@@ -1705,7 +1834,7 @@ def evaluate(
 
             cands.sort(key=keyf)
     if not cands:
-        rep.no_profile_reason = explain_no_profile(model, n, arch, vclass, total_gib)
+        rep.no_profile_reason = explain_no_profile(model, n, arch, vclass, total_gib, checkpoint, reg)
         import launch as L
 
         if checkpoint in L.QWEN4_CHECKPOINTS:  # the Qwen 4 lanes ride the Flash-Next family's rows, not its host-RAM text
@@ -1748,7 +1877,7 @@ def evaluate(
         listed = {prof["id"], *[c["id"] for c in cands]}
         rep.alternatives += [
             f"{p['id']} ({R.label_text(reg, p)}): {p['title']}"
-            for p in reg["profiles"]
+            for p in R.profiles_for(reg, checkpoint or model)  # this model's own rows, never another checkpoint's
             if p["id"] not in listed
             and compatible(p)
             and p["match"]["cards"] == n
@@ -1908,14 +2037,16 @@ def evaluate(
     else:
         have = _gib(min(g.vram_mib for g in inv.gpus))
         nominal = prof["match"]["vram_gib"]
-        adj = kv_bytes_for_vram(prof, have, nominal)
+        nck = NG.card_pin(prof, min(g.vram_mib for g in inv.gpus)) if NG.is_row(prof) else None
+        if nck is not None:  # a NemoChonk row: the real card memory against the size its pin was sized for (whole blocks)
+            _nemochonk_card_pin(rep, prof, nck)
+            if rep.exit_code == 3:
+                return rep
+        adj = None if NG.is_row(prof) else kv_bytes_for_vram(prof, have, nominal)
         if adj is not None:
             # a card under its class (A10 / A10G / L4 report 22.5 GiB): the pin shrinks by the shortfall, rounded down to whole
-            # blocks where the row records them; quality is unchanged, only capacity. Refused only below one 262K session.
-            blocks = prof["capacity"].get("kv_blocks")
-            if blocks:
-                per_block = prof["serve"]["kv_cache_memory"] // blocks
-                adj = max(0, adj // per_block * per_block)
+            # blocks where the row records them (kv_bytes_for_vram); quality is unchanged, only capacity. Refused only below
+            # one 262K session.
             rep.adjusted = adjusted_capacity(prof, adj)
             if adj < KV_MIN_BYTES or not rep.adjusted["holds_one_262k"]:
                 rep.profile_id = rep.profile_title = rep.label = rep.status = None
@@ -2023,7 +2154,7 @@ def _label_finding(rep: Report, prof: dict[str, Any]) -> None:
         rep.add(
             "WARN",
             "label",
-            f"{prof['id']}: {rep.label.upper()}. Evidence so far: {what} (full list in docs/merlin/hardware-matrix.md)",
+            f"{prof['id']}: {rep.label.upper()}. Evidence so far: {what} (full list in docs/merlin/hardware-profiles.md)",
         )
 
 
@@ -2067,7 +2198,7 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
             rep.add(
                 "WARN",
                 "ram",
-                f"host RAM unknown; Flash-Next needs {'~' if inv.ple_table_gib else 'a computed ~'}{floor:.0f} GiB resident ("
+                f"host RAM unknown; {_ram_label(rep)} needs {'~' if inv.ple_table_gib else 'a computed ~'}{floor:.0f} GiB resident ("
                 + (f"~{inv.ple_table_gib:.1f} GiB pinned PLE table" if inv.ple_table_gib else "PLE table on disk") + f"{t}) "
                 + (f"and {warn:.0f} GiB is qualified" if inv.ple_table_gib else f"and {warn:.0f} GiB is the computed floor plus page cache"),
             )
@@ -2113,6 +2244,19 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
             rep.add("FAIL", "ram", f"host RAM {_gib(h.ram_mib):.0f} GiB is too small: {what}")
         else:
             rep.add("INFO", "ram", f"host RAM {_gib(h.ram_mib):.0f} GiB; {what}")
+    elif rep.model == "nemochonk" and inv.kv_tier_gib > 0 and prof is not None:
+        import nemochonk_lane as NC
+
+        need, what = NC.host_ram_need_gib(prof, inv.kv_tier_gib), NC.host_ram_text(prof, inv.kv_tier_gib)
+        if h.ram_mib is None:
+            rep.add("WARN", "ram", f"host RAM unknown; NemoChonk with the KV RAM cache needs ~{need:.1f} GiB resident ({what})")
+        elif _gib(h.ram_mib) < need:
+            rep.add("FAIL", "ram", f"host RAM {_gib(h.ram_mib):.0f} GiB is too small: NemoChonk with the KV RAM cache needs "
+                    f"~{need:.1f} GiB resident ({what})")
+        else:  # a floor until ENGINE_PROCS_GIB is measured, so a pass is a WARN, not a fit
+            rep.add("WARN" if NC.ram_gate_is_partial() else "INFO", "ram",
+                    f"host RAM {_gib(h.ram_mib):.0f} GiB; NemoChonk with the KV RAM cache needs "
+                    f"{'at least ' if NC.ram_gate_is_partial() else ''}~{need:.1f} GiB resident ({what})")
     if h.shm_mib is not None:
         if h.shm_mib < SHM_MIN_MIB:
             rep.add(
@@ -2204,7 +2348,7 @@ def _fmt_tokens(n: int) -> str:
 
 def render_text(rep: Report, reg: dict[str, Any]) -> str:
     inv, out = rep.inventory, []
-    out.append(f"Merlin preflight ({rep.model})    [source: {inv.source}]")
+    out.append(f"Merlin preflight ({rep.name or rep.model})    [source: {inv.source}]")
     out.append("")
     out.append("Hardware")
     if inv.gpus:
@@ -2275,7 +2419,11 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
             if rep.status == R.LABEL_TESTING
             else "measured on the reference host with RTX 3090s; this card is untested"
         )
-        if cap.get("engine_truth_pending"):
+        if cap.get("engine_truth_pending") and "target_fit_262k" not in cap:
+            # rows sized by the engine replay alone (NemoChonk's) carry the calculated pool and no target
+            out.append(f"  capacity  ~{_fmt_tokens(cap['pool_tokens'])}-token pool = ~{cap['fit_262k']} x 262K or "
+                       f"~{cap['fit_131k']} x 131K (calculated, not measured on a GPU)")
+        elif cap.get("engine_truth_pending"):
             out.append("  capacity  unknown; engine-truth pin and residency measurements pending")
             out.append(f"  target    {cap['target_fit_262k']} x 262K or {cap['target_fit_131k']} x 131K; unqualified")
         else:
@@ -2298,7 +2446,8 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
             out.append("  alternatives (same hardware):")
             out.extend(f"    - {a}" for a in rep.alternatives)
     else:
-        out.append(f"  NO PROFILE: {rep.no_profile_reason}")
+        why = rep.no_profile_reason or next((f.text for f in rep.findings if f.level == "FAIL"), None)
+        out.append(f"  NO PROFILE: {why or 'no profile was chosen for ' + (rep.name or rep.model)}")
     out.append("")
     out.append("Checks")
     for f in rep.findings:
@@ -2309,7 +2458,7 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
             "This hardware row is UNTESTED / COMMUNITY-VALIDATED: it ships so that it can be tried, and results (pool, decode at"
         )
         out.append(
-            "4K/131K/262K, needles) are the validation. See docs/merlin/hardware-matrix.md."
+            "4K/131K/262K, needles) are the validation. See docs/merlin/hardware-profiles.md."
         )
     if rep.profile_id and rep.status == R.LABEL_TESTING:
         out.append(
@@ -2319,7 +2468,7 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
             "hardware; kernel parity qualification is still to run, and merlin serve"
         )
         out.append(
-            "picks it like an untested row. See docs/merlin/hardware-matrix.md."
+            "picks it like an untested row. See docs/merlin/hardware-profiles.md."
         )
     out.append(f"exit {rep.exit_code}")
     return "\n".join(out) + "\n"
@@ -2330,6 +2479,7 @@ def report_dict(rep: Report) -> dict[str, Any]:
     return {
         "schema": SCHEMA,
         "model": rep.model,
+        "name": rep.name or rep.model,
         "source": inv.source,
         "exit_code": rep.exit_code,
         "hardware": {
@@ -2378,7 +2528,7 @@ def render_list(reg: dict[str, Any]) -> str:
 
 
 def render_matrix(reg: dict[str, Any]) -> str:
-    """The Markdown capacity table that docs/merlin/hardware-matrix.md embeds."""
+    """The Markdown capacity table that docs/merlin/hardware-profiles.md embeds."""
     lines = [
         "| Profile | Cards | Arch | P2P | Layout | seqs | KV | Pool (tokens) | 262K / 131K | Status |",
         "|---|---|---|---|---|---|---|---|---|---|",
@@ -2430,6 +2580,74 @@ def write_launchers(reg: dict[str, Any], directory: Path) -> list[Path]:
 # --------------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------------
+FAMILIES = ("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash", "nemochonk")  # the lanes (registries)
+
+
+def known_models() -> tuple[str, ...]:
+    """Every name --model takes: the lanes, then each checkpoint name merlin serve / setup use (swift1.5, the Qwen4 packs,
+    27b-thinkingcap, nemotron-super-vl, ornith1.5, ...)."""
+    import launch as L
+
+    return (*FAMILIES, *(n for n in L.CHECKPOINTS if n not in FAMILIES))
+
+
+def setup_models() -> list[str]:
+    """The models setup offers, in its menu order (setup_cli.CHOICES: the Qwen4 packs after Hy4 Flash, NemoChonk last)."""
+    import launch as L
+
+    last = [n for n in L.CHECKPOINTS if n in L.QWEN4_CHECKPOINTS]
+    return [n for n in L.CHECKPOINTS if n not in last] + ["hy4flash"] + last + ["nemochonk"]
+
+
+def split_model(name: str) -> tuple[str, str | None]:
+    """(lane, checkpoint) for a --model name: a lane name is its own lane; a checkpoint name belongs to its lane's registry
+    (qwen4-35b-a3b: flash-next) and picks that checkpoint's rows."""
+    import launch as L
+
+    if name in FAMILIES:
+        return name, None
+    return L.CHECKPOINTS[name][0], name
+
+
+def apply_model(args: argparse.Namespace, name: str) -> None:
+    """Settle ``--model`` on the parsed arguments: ``model`` is the lane (registry), ``name`` what was asked for and
+    ``served`` the checkpoint whose rows are picked (None = the lane's own)."""
+    lane, ck = split_model(name)
+    args.model, args.name, args.served = lane, name, ck
+    if ck and lane != "flash-next" and not args.checkpoint:  # the 27B's checkpoints share row ids: --checkpoint gives their view
+        shared = [n for n, spec in (R.load_registry(lane).get("variants") or {}).items() if not spec["ids"]]
+        if ck in shared:
+            args.checkpoint = ck
+
+
+def saved_model(saved: dict | None) -> str | None:
+    """The model setup saved for this install (.merlin/setup.json), when it is one doctor knows."""
+    name = saved.get("model") if isinstance(saved, dict) else None
+    return name if isinstance(name, str) and name in setup_models() else None
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command line and settle the model. Without --model a host check takes the model this install was set up
+    for (.merlin/setup.json); with none saved it checks every model setup offers (``scan``) and names the ones that fit.
+    The listings, emits, --profile and --checkpoint keep the Flash-Next default."""
+    args = build_parser().parse_args(argv)
+    args.scan, args.setup_note, name = False, None, args.model
+    if name is None:
+        name = "flash-next"
+        host_check = not (args.list or args.emit or args.write_launchers is not None or args.parser_selftest is not None
+                          or args.profile or args.checkpoint)
+        if host_check:
+            saved = saved_model(_saved_setup(Path(__file__).resolve().parents[2]))
+            if saved:
+                name = saved
+                args.setup_note = (f"no --model given: checking {saved}, the model this install was set up for "
+                                   f"(.merlin/setup.json); merlin doctor --model NAME checks another")
+            else:
+                args.scan = True
+    apply_model(args, name)
+    return args
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="preflight.py",
@@ -2438,7 +2656,10 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Exit codes: 0 ok; 1 a check failed (or warned with --strict); 2 usage/input error; "
         "3 no profile fits this hardware.",
     )
-    ap.add_argument("--model", choices=("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash"), default="flash-next")
+    ap.add_argument("--model", choices=known_models(), default=None,
+                    help="the model to check: a lane or any model setup offers (default: the model this install was set up for; "
+                    "else every model setup offers is checked and the ones that fit are named)")
+    ap.add_argument("--checkpoint", help="with --model 27b: report for this checkpoint (27b-thinkingcap), with any settings of its own")
     src = ap.add_mutually_exclusive_group()
     src.add_argument(
         "--dry-run",
@@ -2507,8 +2728,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--chat-template", help="with --parser-selftest: template file (default: the checkpoint's own)")
     ap.add_argument(
         "--chat-template-kwargs",
-        default='{"enable_thinking": true, "reasoning_effort": "medium"}',
-        help="with --parser-selftest: JSON (default: the Qwen3.8 lanes' served defaults; pass the lane's own for others)",
+        default=None,
+        help="with --parser-selftest: JSON (default: the lane's served defaults: reasoning effort medium on the Qwen3.8 lanes, "
+        "high on Qwen4; pass the lane's own for others)",
     )
     return ap
 
@@ -2523,12 +2745,17 @@ LANE_PARSERS = {
 
 
 def parser_selftest_args(args: argparse.Namespace) -> list[str]:
-    reasoning, tool = LANE_PARSERS[args.model]
+    import launch as L
+
+    qwen4 = args.served in L.QWEN4_CHECKPOINTS  # its own parsers and effort (launch.py _build_flash_next)
+    reasoning, tool = ("qwen4", "qwen4") if qwen4 else LANE_PARSERS[args.model]
+    kwargs = args.chat_template_kwargs or json.dumps(
+        {"enable_thinking": True, "reasoning_effort": L.QWEN4_REASONING_EFFORT if qwen4 else "medium"})
     argv = [
         "--model", args.parser_selftest,
         "--reasoning-parser", args.reasoning_parser or reasoning,
         "--tool-call-parser", args.tool_call_parser or tool,
-        "--chat-template-kwargs", args.chat_template_kwargs,
+        "--chat-template-kwargs", kwargs,
     ]
     if args.chat_template:
         argv += ["--chat-template", args.chat_template]
@@ -2539,19 +2766,29 @@ def parser_selftest_args(args: argparse.Namespace) -> list[str]:
     return argv
 
 
-def serve_choice(reg: dict[str, Any], model: str, inv: Inventory, profile: str | None) -> list[int] | None:
+def selection_env(live: bool) -> dict[str, str]:
+    """The environment's card selectors for this run. CUDA_VISIBLE_DEVICES names the cards of this machine, so a described
+    machine (--simulate, --inventory, --dry-run) ignores it; GPUS=, merlin's own selector, still applies."""
+    env = dict(os.environ)
+    if not live:
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+    return env
+
+
+def serve_choice(reg: dict[str, Any], model: str, inv: Inventory, profile: str | None,
+                 served: str | None = None) -> list[int] | None:
     """The cards ``merlin serve`` would pick on this inventory, so doctor reports the same layout; None when serve
     finds nothing (the full-inventory report then explains why)."""
     import serve_cli as S  # imported here: serve_cli imports this module
 
-    name = CHECKPOINT_NAMES.get(model, "flash-next")
+    name = served or CHECKPOINT_NAMES.get(model, "flash-next")
     if profile and model == "flash-next":  # a Swift / Huihui row belongs to its checkpoint's name
         try:
             name = R.get_profile(reg, profile).get("checkpoint") or name
         except R.ProfileError:
             return None
     try:
-        if S._gpu_selection(dict(os.environ)) is not None:  # serve takes exactly the GPUS / CUDA_VISIBLE_DEVICES set
+        if S._gpu_selection(selection_env(inv.source == "probe")) is not None:  # serve takes exactly the GPUS / CUDA_VISIBLE_DEVICES set
             return None
         return S.choose(reg, name, inv, profile, None).cards
     except (S.CliError, R.ProfileError):
@@ -2568,7 +2805,7 @@ def selected_gpus(args: argparse.Namespace) -> list[int] | None:
     import serve_cli as S
 
     try:
-        return S._gpu_selection(dict(os.environ))
+        return S._gpu_selection(selection_env(not (args.simulate or args.inventory or args.dry_run)))
     except S.CliError as e:
         raise ValueError(str(e)) from None
 
@@ -2586,13 +2823,29 @@ def inventory_from_args(
         inv = reference_host()
     else:
         inv = probe(run, read)
+    return finish_inventory(inv, args)
+
+
+def finish_inventory(inv: Inventory, args: argparse.Namespace) -> Inventory:
+    """The serve settings the model's RAM gates count, on an acquired inventory."""
     inv.kv_tier_gib = kv_host_tier_gib()
     inv.spec = (os.environ.get("SPEC") or "").strip() or None
-    inv.ple_table_gib = saved_ple_table_gib(args.model, _saved_setup(Path(__file__).resolve().parents[2]))
+    inv.ple_table_gib = saved_ple_table_gib(args.model, _saved_setup(Path(__file__).resolve().parents[2]), args.served)
     if args.model == "hy4flash":
         inv.hy4_engram, inv.hy4_store = hy4_env()
         inv.hy4_dfly_k = hy4_dfly_env()
     return inv
+
+
+def load_for(args: argparse.Namespace) -> dict[str, Any]:
+    """The registry the parsed arguments ask about, as ``--checkpoint`` serves it."""
+    reg = R.load_registry(args.model)
+    shared = [n for n, spec in (reg.get("variants") or {}).items() if not spec["ids"]]
+    if args.checkpoint and args.checkpoint not in (args.model, *shared):
+        raise R.ProfileError(f"--checkpoint {args.checkpoint}: "
+                             + (f"--model {args.model} has {', '.join([args.model, *shared])}" if shared else
+                                "only the 27B checkpoints share profile ids; name a row with --profile instead"))
+    return R.for_checkpoint(reg, args.checkpoint)
 
 
 def evaluate_args(
@@ -2602,7 +2855,7 @@ def evaluate_args(
     """Evaluate the parsed planning inputs, including diagnostic checks."""
     picked = None
     if gpus is None and not args.latency and args.p2p == "auto":
-        picked = serve_choice(reg, args.model, inv, args.profile)
+        picked = serve_choice(reg, args.model, inv, args.profile, args.served)
     rep = evaluate(
         inv,
         reg,
@@ -2611,7 +2864,10 @@ def evaluate_args(
         p2p=args.p2p,
         gpus=gpus if picked is None else picked,
         prefer_latency=args.latency,
+        checkpoint=args.served,
     )
+    if args.setup_note:
+        rep.findings.insert(0, Finding("INFO", "model", args.setup_note))
     if picked is not None and len(picked) < len(inv.gpus):
         rep.add("INFO", "selection", f"merlin serve would use GPUs {','.join(map(str, picked))} of "
                 f"{len(inv.gpus)}; the report covers that set (--gpus checks another)")
@@ -2633,7 +2889,7 @@ def evaluate_args(
         # the same live gate merlin serve applies (serve_cli.resolve): what the host has left now, against this layout
         avail, tier, ple = mem_available_mib(read), rep.inventory.kv_tier_gib, rep.inventory.ple_table_gib
         if avail is not None and _gib(avail) < ram_floor_gib(len(rep.inventory.gpus), tier, ple):
-            rep.add("FAIL", "ram-available", ram_available_text(len(rep.inventory.gpus), avail, tier, ple)
+            rep.add("FAIL", "ram-available", ram_available_text(len(rep.inventory.gpus), avail, tier, ple, _ram_label(rep))
                     + "; merlin serve refuses to start")
             rep.exit_code = rep.exit_code or 1
     if inv.source == "probe" and rep.profile_id and args.model == "hy4flash" and not any(
@@ -2647,6 +2903,18 @@ def evaluate_args(
                 if level == "FAIL" and code == "ram":
                     rep.add("FAIL", "ram-available", text + "; merlin serve refuses to start")
                     rep.exit_code = rep.exit_code or 1
+    if (inv.source == "probe" and rep.profile_id and args.model == "nemochonk" and rep.inventory.kv_tier_gib > 0
+            and not any(f.level == "FAIL" and f.code == "ram" for f in rep.findings)):
+        # the same live gate merlin serve applies (serve_cli._plan_from_report): what the host has left now, against this row
+        import nemochonk_lane as NC
+
+        avail, prof = mem_available_mib(read), R.get_profile(reg, rep.profile_id)
+        need = NC.host_ram_need_gib(prof, rep.inventory.kv_tier_gib)
+        if avail is not None and _gib(avail) < need:
+            rep.add("FAIL", "ram-available", f"host memory available now is {_gib(avail):.0f} GiB (MemAvailable, capped by the "
+                    f"cgroup); NemoChonk with the KV RAM cache needs ~{need:.1f} GiB resident "
+                    f"({NC.host_ram_text(prof, rep.inventory.kv_tier_gib)}); merlin serve refuses to start")
+            rep.exit_code = rep.exit_code or 1
     for text in dflash2_tier_conflicts(args.model, dict(os.environ), _saved_setup(Path(__file__).resolve().parents[2])):
         rep.add("FAIL", "kv-tier", text)
         rep.exit_code = rep.exit_code or 1
@@ -2659,12 +2927,52 @@ def evaluate_args(
     return rep
 
 
+def check_host(
+    args: argparse.Namespace, reg: dict[str, Any], inv: Inventory, gpus: list[int] | None,
+    read: Callable[[str], str | None] = _read,
+) -> tuple[argparse.Namespace, dict[str, Any], Inventory, Report]:
+    """The report doctor prints: (arguments, registry, inventory, report) of the model checked. With no model named and
+    none saved by setup (``args.scan``), every model setup offers is checked on these cards: the report is the first one
+    that fits and the models that fit are named; it fails only when none fits."""
+    if not args.scan:
+        return args, reg, inv, evaluate_args(args, reg, inv, gpus, read)
+    results = []
+    for name in setup_models():
+        a = copy.copy(args)
+        a.scan = False
+        apply_model(a, name)
+        try:
+            reg_a = R.with_kv_dtype(load_for(a), os.environ.get("KV_DTYPE"))
+        except R.ProfileError:
+            continue  # a registry this KV_DTYPE does not apply to: not a candidate
+        inv_a = finish_inventory(copy.copy(inv), a)
+        results.append((name, a, reg_a, inv_a, evaluate_args(a, reg_a, inv_a, gpus, read)))
+    if not results:
+        return args, reg, inv, evaluate_args(args, reg, inv, gpus, read)
+    fits = [r for r in results if r[4].profile_id and r[4].exit_code == 0]
+    names = ", ".join(r[0] for r in fits)
+    if fits:
+        pick = fits[0]
+        note = (f"no --model given and setup has not saved one here, so every model setup offers was checked: {names} fit these "
+                f"cards. This report is for {pick[0]}; merlin doctor --model NAME checks another")
+        level = "INFO"
+    else:
+        # none fits: report the closest one (a card fit with a host check failing, else Flash-Next's own report)
+        near = [r for r in results if r[4].profile_id]
+        pick = min(near, key=lambda r: r[4].exit_code) if near else results[0]
+        note = ("no --model given and setup has not saved one here; none of the models setup offers fits these cards ("
+                + ", ".join(r[0] for r in results) + f"). This report is for {pick[0]}; merlin doctor --model NAME shows why another does not")
+        level = "FAIL"
+    pick[4].findings.insert(0, Finding(level, "model", note))
+    return pick[1], pick[2], pick[3], pick[4]
+
+
 def main(
     argv: list[str] | None = None, run: Runner = default_runner, stdout: Any = None,
     read: Callable[[str], str | None] = _read,
 ) -> int:
     out = stdout or sys.stdout
-    args = build_parser().parse_args(argv)
+    args = parse_args(argv)
     if args.parser_selftest is not None:
         try:
             from vllm.merlin.parser_selftest import main as parser_selftest_main
@@ -2673,7 +2981,7 @@ def main(
             return 2
         return parser_selftest_main(parser_selftest_args(args))
     try:
-        reg = R.load_registry(args.model)
+        reg = load_for(args)
     except (R.ProfileError, OSError, json.JSONDecodeError) as e:
         print(f"preflight: cannot load the profile registry: {e}", file=sys.stderr)
         return 2
@@ -2686,7 +2994,7 @@ def main(
         out.write(render_list(reg))
         return 0
     if args.write_launchers is not None:
-        if args.model != "flash-next":
+        if args.name != "flash-next":
             print(
                 "preflight: launchers are generated for flash-next only",
                 file=sys.stderr,
@@ -2700,7 +3008,7 @@ def main(
         out.write(render_matrix(reg))
         return 0
     if args.emit == "launcher":
-        if not args.profile or args.model != "flash-next":
+        if not args.profile or args.name != "flash-next":
             print(
                 "preflight: --emit launcher needs --profile ID (flash-next)",
                 file=sys.stderr,
@@ -2739,7 +3047,7 @@ def main(
             + "\n"
         )
         return 0
-    rep = evaluate_args(args, reg, inv, gpus, read)
+    args, reg, inv, rep = check_host(args, reg, inv, gpus, read)
     out.write(
         json.dumps(report_dict(rep), indent=1) + "\n"
         if args.json

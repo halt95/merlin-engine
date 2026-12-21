@@ -82,9 +82,9 @@ The 3.0.1 card's set and method (200 problems, 5-shot, temperature 0), with thin
 | Decode ladder, exact 262K, cold prefill | Measured 2026-11-10, previous build (not re-measured on the published wheel) |
 | 8 agents, thinking on and off | Measured 2026-11-11, previous build (not re-measured on the published wheel) |
 | GSM8K-200, thinking on and off | Measured 2026-11-11, previous build (not re-measured on the published wheel) |
-| Three ~262K prompts submitted together (not a residency test) | Not re-run; [3.0.0 card](../../models/ornith1.5/benchmarks/2026-10-21/BENCH-CARD.md) section 4, 2026-10-21 |
-| Images | Not re-run; [3.0.0 card](../../models/ornith1.5/benchmarks/2026-10-21/BENCH-CARD.md) section 5, 2026-10-21 |
-| Needle panel | Not re-run; [3.0.0 card](../../models/ornith1.5/benchmarks/2026-10-21/BENCH-CARD.md) section 6, 2026-10-21 |
+| Three ~262K prompts submitted together (not a residency test) | Not re-run; [3.0.0 card](../2026-10-21/Ornith-1.5-BENCH-CARD.md) section 4, 2026-10-21 |
+| Images | Not re-run; [3.0.0 card](../2026-10-21/Ornith-1.5-BENCH-CARD.md) section 5, 2026-10-21 |
+| Needle panel | Not re-run; [3.0.0 card](../2026-10-21/Ornith-1.5-BENCH-CARD.md) section 6, 2026-10-21 |
 
 Repeatability at temperature 0: on this layout Ornith's output repeats within one install, but not across installs or rebuilds of the engine's tuning cache. Five cache states gave five different outputs on 2026-11-11, on the previous and the published code alike; for the first generated token the two leading candidates are close, so small numeric differences between tuning states can pick either. Every figure on this card was measured on one such state (tuned 2026-11-10).
 

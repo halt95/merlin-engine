@@ -67,6 +67,11 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.utils.system_utils import decorate_logs
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.ple_offload.cuda_guard import (
+    install_cuda_guard as _install_ple_cuda_guard,
+    log_guard_suppression_summary,
+    query_parent_device_capability_and_reason,
+)
 from vllm.v1.ple_offload.protocol import (
     _PLE_OFFLOAD_REQUEST_DECODER,
     PleOffloadRegistration,
@@ -264,44 +269,7 @@ def _install_cuda_guard() -> None:
     ``torch.cuda.is_initialized()`` only reflects the Python-level path, so
     the per-PID GPU sampler, not that flag, is the authority on contexts.
     """
-    import traceback
-
-    if torch.cuda.is_initialized():
-        # Fail closed: a context that already exists would stay on a
-        # stage-0 card for the whole run.
-        raise RuntimeError(
-            "CUDA is already initialized in the PLE offload process before its "
-            "guard; the host-mapped pull offload must stay CUDA-free"
-        )
-
-    def _refuse(what: str) -> None:
-        stack = "".join(traceback.format_stack(limit=12)[:-2])
-        logger.info(
-            "PLE offload CUDA guard: blocked a CUDA initialization attempt "
-            "(%s; the caller must fall back to CPU or fail); call site:\n%s",
-            what,
-            stack,
-        )
-        raise RuntimeError(
-            f"CUDA is disabled in the PLE offload process (host-mapped pull): {what}"
-        )
-
-    def _blocked_lazy_init() -> None:
-        _refuse("torch.cuda lazy init")
-
-    def _blocked_stream(cls, *args, **kwargs):
-        _refuse("torch.cuda.Stream construction")
-
-    def _blocked_pin_memory(self, *args, **kwargs):
-        _refuse("Tensor.pin_memory")
-
-    torch.cuda._lazy_init = _blocked_lazy_init  # type: ignore[assignment]
-    torch.cuda.Stream.__new__ = staticmethod(_blocked_stream)  # type: ignore[assignment]
-    torch.Tensor.pin_memory = _blocked_pin_memory  # type: ignore[assignment]
-    logger.info(
-        "PLE offload CUDA guard installed (torch CUDA lazy init, stream "
-        "construction and pin_memory raise)"
-    )
+    _install_ple_cuda_guard()
 
 
 @contextlib.contextmanager
@@ -362,6 +330,43 @@ class _ReceivedPleOffloadRequest:
     serving: bool
     transaction_id: str | None
     correlation_id: str | None
+
+
+# Drains that needed more than one round (the
+# F2 case the fix absorbs), reported at most once per 10 s.
+_SPLIT_DRAINS = {"n": 0, "max_rounds": 0, "last_log": 0.0}
+
+
+def _note_split_drain(rounds: int, requests: int) -> None:
+    _SPLIT_DRAINS["n"] += 1
+    _SPLIT_DRAINS["max_rounds"] = max(_SPLIT_DRAINS["max_rounds"], rounds)
+    now = time.monotonic()
+    if now - _SPLIT_DRAINS["last_log"] >= 10.0:
+        logger.info(
+            "PLE offload: %d drains held more than one request per DP rank "
+            "since the last report (max %d rounds; latest %d requests in %d rounds)",
+            _SPLIT_DRAINS["n"], _SPLIT_DRAINS["max_rounds"], requests, rounds,
+        )
+        _SPLIT_DRAINS.update(n=0, max_rounds=0, last_log=now)
+
+
+def _single_slot_rounds(
+    requests: list[_ReceivedPleOffloadRequest | PleOffloadRequest],
+) -> list[list[_ReceivedPleOffloadRequest | PleOffloadRequest]]:
+    """Round r holds the r-th pending request of each DP rank, in arrival
+    order."""
+    rounds: list[list[_ReceivedPleOffloadRequest | PleOffloadRequest]] = []
+    depth: dict[int, int] = {}
+    for item in requests:
+        request = (
+            item.request if isinstance(item, _ReceivedPleOffloadRequest) else item
+        )
+        index = depth.get(request.dp_rank, 0)
+        depth[request.dp_rank] = index + 1
+        if index == len(rounds):
+            rounds.append([])
+        rounds[index].append(item)
+    return rounds
 
 
 def _decode_offload_request(
@@ -695,6 +700,17 @@ class PleOffloadWorker:
         config_payload = pickle.dumps(
             vllm_config, protocol=pickle.HIGHEST_PROTOCOL
         )
+        device_capability, capability_missing = (
+            query_parent_device_capability_and_reason()
+        )
+        if device_capability is None:
+            logger.warning(
+                "PLE offload: parent GPU compute capability unavailable (%s); "
+                "the offload process will refuse torch.cuda.get_device_capability "
+                "probes (one stack trace per call site) instead of answering "
+                "them from a cache",
+                capability_missing,
+            )
         child_env = _offload_child_environment()
 
         # READY and parent-death supervision must never compete for reads.
@@ -746,6 +762,7 @@ class PleOffloadWorker:
                 "vllm_config_payload": config_for_launch,
                 "num_workers": num_workers,
                 "ipc_addr": ipc_addr,
+                "device_capability": device_capability,
             }
             if (
                 _FAULT is not None
@@ -897,6 +914,7 @@ class PleOffloadWorker:
                 runner.start_ple_store_warm(shutdown_event, wait=True)
                 if shutdown_event.is_set():
                     raise _PleShutdownRequested
+            log_guard_suppression_summary()
             ready_writer.send(
                 {
                     "status": PleOffloadWorker.READY_STR,
@@ -1301,9 +1319,18 @@ class PleOffloadRunner:
     def _handle_requests(
         self, requests: list[_ReceivedPleOffloadRequest]
     ) -> None:
-        """Run requests layer-first so each DP rank can resume promptly."""
+        """Run requests layer-first so each DP rank can resume promptly.
+
+        A drain can hold two requests for one DP rank when GPU-ready sends
+        run ahead of the D2H. The later one's stamp follows the
+        forward that waits on the earlier one's result, so serve the drain in
+        rounds of at most one request per DP rank, in arrival order."""
         with record_function_or_nullcontext("ple_offload: handle_requests"):
-            self._handle_requests_impl(requests)
+            rounds = _single_slot_rounds(requests)
+            if len(rounds) > 1:
+                _note_split_drain(len(rounds), len(requests))
+            for round_ in rounds:
+                self._handle_requests_impl(round_)
 
     def _validate_requests_before_publication(
         self, requests: list[PleOffloadRequest]

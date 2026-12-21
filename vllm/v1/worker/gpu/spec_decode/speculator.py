@@ -443,6 +443,15 @@ class DraftModelSpeculator(BaseSpeculator):
         """
         parallel_config = self.vllm_config.parallel_config
         dtype, fill = self.draft_logits_spec(self.vllm_config)
+        # request_rows below reads the same flag.
+        sharded = (
+            batch_sharded_sampling_enabled(self.vllm_config, target_model)
+            # PCPManager.sync_drafts indexes the draft logits by request
+            # state, so it must see every request's logits.
+            and parallel_config.prefill_context_parallel_size == 1
+            and self.draft_watermarker is None
+            and self.supports_batch_sharded_draft_logits()
+        )
         self.draft_logits = DraftLogitsCache(
             self.max_num_reqs,
             self.num_speculative_steps,
@@ -450,14 +459,16 @@ class DraftModelSpeculator(BaseSpeculator):
             dtype=dtype,
             fill=fill,
             device=self.device,
-            sharded=(
-                batch_sharded_sampling_enabled(self.vllm_config, target_model)
-                # PCPManager.sync_drafts indexes the draft logits by request
-                # state, so it must see every request's logits.
-                and parallel_config.prefill_context_parallel_size == 1
-                and self.draft_watermarker is None
-                and self.supports_batch_sharded_draft_logits()
+            # Two or more batches in flight.
+            # Only a sharded cache re-deals rows by batch position, so only it
+            # needs request rows: this stays off unless the default-off
+            # --enable-batch-sharded-sampling flag built a sharded cache.
+            request_rows=(
+                sharded
+                and getattr(parallel_config, "pipeline_parallel_size", 1) > 1
+                and type(getattr(self, "model", None)).__name__ == "MistralLarge5MTP"
             ),
+            sharded=sharded,
         )
 
     def set_eplb_state(self, eplb_state: EplbState) -> None:

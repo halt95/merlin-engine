@@ -1,3 +1,4 @@
+# Kept for history, not used by this release: this is the 0.33 stack. The current release uses requirements-0.35.in and requirements-0.35.lock.
 # Merlin / vLLM 0.33.0. Target: CPython 3.13, Linux x86_64 (glibc 2.31 or newer; see release/README.md).
 # Resolved and hashed from the repository root with `uv pip compile release/requirements-0.33.in
 # --generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28 --no-header --no-annotate

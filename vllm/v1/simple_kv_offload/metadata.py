@@ -125,6 +125,9 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
     # (KVD-2) - per-rank NVMe tier reports
     # (``kv_disk_tier.DiskTierWorker.report``), keyed by rank; empty off.
     disk_reports: dict[int, dict] = field(default_factory=dict)
+    # Each rank's RankTxnLedger
+    # snapshot, for the scheduler's reconciliation line; keyed by rank.
+    rank_ledgers: dict[int, dict[str, int]] = field(default_factory=dict)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -154,6 +157,7 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
             store_ack_ranks=ranks,
             store_reports=store_reports,
             load_reports=load_reports,
+            rank_ledgers={**self.rank_ledgers, **other.rank_ledgers},
         )
         # Only with the NVMe tier's reports.
         if self.disk_reports or other.disk_reports:

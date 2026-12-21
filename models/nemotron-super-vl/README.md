@@ -3,8 +3,6 @@
 NVIDIA's Nemotron 3.5 Super VL (our W4A16 build with an INT4 MTP head) at its native 1M context on four RTX 3090 with P2P: TP2×PP2 with expert parallelism, Mamba-2 RecoverSSM, MTP speculative decoding and prefix caching, behind one OpenAI-compatible endpoint.
 **Status: tested on the reference host** (profile `svl-quad-3090`); the KV pin has had no sustained-load test.
 
-![Nemotron 3.5 Super VL on 4× RTX 3090, Merlin 3.0.2.1 at a glance](docs/images/svl-merlin-3.0.2.1-summary.png)
-
 ```bash
 merlin serve nemotron-super-vl ~/models/nemotron-super-vl
 # or: MODEL=~/models/nemotron-super-vl PORT=8100 bash models/nemotron-super-vl/serve.sh
@@ -18,7 +16,7 @@ Headline numbers, 4× RTX 3090 (Merlin 3.0.2.1 bench card, 2026-11-12; not re-me
 - GSM8K-200: 196 thinking on, 194 off
 - KV pool: 1,856,367 tokens (one 1M session or 5 × 262K)
 
-Links: [Hugging Face](https://huggingface.co/halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin) · [3.0.2.1 bench card](benchmarks/2026-11-12/BENCH-CARD.md) · [3.0.2 card](benchmarks/2026-11-04/BENCH-CARD.md) · [3.0.1 card](benchmarks/2026-11-02/BENCH-CARD.md) · [3.0.0 card](benchmarks/2026-10-20/BENCH-CARD.md)
+Links: [Hugging Face](https://huggingface.co/halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin) · [3.0.2.1 bench card](../../benchmarks/2026-11-12/Super-VL-BENCH-CARD.md) · [hardware](../../docs/merlin/hardware-matrix.md) · [changes by release](../../docs/CHANGELOG.md)
 
 ## Settings
 

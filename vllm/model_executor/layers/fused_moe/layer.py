@@ -149,6 +149,8 @@ def FusedMoEFactory(
     routed_experts_args: dict[str, Any] | None = None,
     skip_padding: bool = False,
     intermediate_size_unpadded: int | None = None,
+    # (last: positional calls keep their meaning)
+    activation_clamped_relu2_limit: float | None = None,
 ) -> MoERunner:
     """Factory function for creating MoE execution pipeline.
 
@@ -406,6 +408,7 @@ def FusedMoEFactory(
         swiglu_beta=swiglu_beta,
         activation_situ_beta=activation_situ_beta,
         activation_situ_linear_beta=activation_situ_linear_beta,
+        activation_clamped_relu2_limit=activation_clamped_relu2_limit,
         qat_activation_key=qat_activation_key,
         max_capture_size=vllm_config.compilation_config.max_cudagraph_capture_size,
         skip_final_all_reduce=skip_final_all_reduce,

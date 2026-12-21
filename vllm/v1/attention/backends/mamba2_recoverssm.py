@@ -183,6 +183,15 @@ class Mamba2RecoverSSMMetadataBuilder(Mamba2AttentionMetadataBuilder):
         self._capturing = False
         self._logged = False
 
+    def reset_recoverssm_context(self) -> bool:
+        """Drop the commit context once the KV cache views were rebound (the
+        extensible KV cache extended after warmup): the next build
+        re-creates it from the live views. True if a context was dropped."""
+        dropped = self._context is not None
+        self._context = None
+        self._context_binding = None
+        return dropped
+
     def _get_context(self):
         fc = self.vllm_config.compilation_config.static_forward_context
         if self._context is not None:

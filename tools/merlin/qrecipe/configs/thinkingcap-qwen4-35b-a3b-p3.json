@@ -1,0 +1,160 @@
+{
+  "_comment": "Merlin P3 (R3) quantisation recipe build config for ThinkingCap-Qwen4-35B-A3B. It follows the recipe the shipped Qwen4 P3 pack was built with: a YAQA-Lite Fisher curvature pass (96 rows, run first, no P2a GPTQ pack) and then the P3 rotated-GPTQ stage reading that curvature (curvature p2a). Curvature none is only the A/B reference build and is not this recipe. Build tooling: tools/merlin/qrecipe/ (head pinned below). A value written PENDING_BOX_BUILD is not known yet; a test refuses to publish the lane while one remains.",
+  "schema": "merlin-qrecipe-build-v1",
+  "lane": "qwen4-35b-a3b-thinkingcap",
+  "recipe": "P3",
+  "recipe_public_name": "Merlin rotated-GPTQ W4A16 (R3/P3)",
+  "source": {
+    "hf_repo": "bottlecapai/ThinkingCap-Qwen4-35B-A3B",
+    "revision": "debbacbf319359d7ba2ec924da7dce4d4ffe44cf",
+    "licence": "Apache-2.0",
+    "base_hf_repo": "Qwen/Qwen4-35B-A3B",
+    "base_revision": "c93e56b88723",
+    "num_shards": 33,
+    "changed_shards_vs_base": [19, 20, 27, 28, 31, 32, 33],
+    "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "mamba_ssm_dtype": "float32",
+    "mtp_head": "mtp1207",
+    "mtp_tensor_count": 31,
+    "mtp_fc_embedding_sha256_prefix": "568a6547"
+  },
+  "qrecipe_tooling": {
+    "build_head": "129be08c4e",
+    "build_tree_pin_sha256": "64aa69d9dc027cc3846b468d092c6189a46bd130199b6362409be88ffd7c7c49",
+    "build_tree_pin_file": "thinkingcap-qwen4-35b-a3b-p3.tree.sha256",
+    "audit_renote_head": "0e375e0fe0",
+    "note": "tools/merlin/qrecipe/ is staged from the qrecipe branch (0e375e0fe0 adds the rotation-aware audit --src and qrecipe renote). The build head is the engine commit of the code that built the shipped Qwen4 P3 pack (plus a few patches made during that build). build_tree_pin_file, next to this config, lists the SHA-256 of the 20 recipe files this pack was built with (tools/merlin/qrecipe/*.py and tools/merlin/yaqa_lite.py); build_tree_pin_sha256 is the SHA-256 of that list. The build refused to start on any other version of these files. The recipe code itself is not part of this repository."
+  },
+  "calibration": {
+    "rows_file": "{ROWS}",
+    "rows_file_sha256": "da1bb5595c01986a54b2f6bf23802a3eb721d8f4c8b85572b39dee75287e9d89",
+    "rows_sha256": "b8264e0c7e095735e3884527aa6d53e5210744f824fc63f6fb633d372722c0ba",
+    "rows_label": "tc own rows b8264e0c7e095735e3884527aa6d53e5210744f824fc63f6fb633d372722c0ba",
+    "dead_slots": ["9:131", "10:8", "11:193"],
+    "allow_dead": true
+  },
+  "quantization": {
+    "stage": "p3",
+    "experts": {
+      "bits": 4,
+      "format": "pack-quantized",
+      "grid": "fullsym",
+      "code_type": "uint4b8",
+      "group_size": 128,
+      "symmetric": true,
+      "static_groups": true,
+      "scale_dtype": "bfloat16",
+      "solver": "sequential_gptq",
+      "ls_refit": false,
+      "blend_alpha": 0
+    },
+    "curvature": "p2a",
+    "fisher": {
+      "stage": "fisher",
+      "rows": 96,
+      "first": true,
+      "seed": 7,
+      "out": "{P2A_CURVATURE}"
+    },
+    "rotation": {
+      "pre_block": 2048,
+      "post_block": 128,
+      "tp_max": 4,
+      "rot_seed": 1,
+      "config_key": "quantization_config.merlin_moe_rotation",
+      "version": 1
+    },
+    "dense_bf16_untouched": [
+      "self_attn",
+      "indexer",
+      "linear_attn (GDN)",
+      "shared_expert",
+      "hyper_connection",
+      "norms",
+      "embeddings",
+      "lm_head",
+      "mtp (BF16 mtp1207)",
+      "visual"
+    ],
+    "ple": {
+      "default": "fp8",
+      "sibling": "bf16"
+    },
+    "kv_cache": {
+      "dtype": "fp8_e4m3",
+      "qsa_scales_source": "per-pack TC-own calibration (own QSA scales, passed its provenance check)",
+      "qsa_scales_sha256_prefix": "7abedad8f81d",
+      "refuse_base_qsa_sha256_prefix": "73fa53f8"
+    },
+    "mamba_ssm_dtype": "float32",
+    "require_fp32_ssm": true,
+    "seed": 7
+  },
+  "runtime": {
+    "two_card": true,
+    "cuda_visible_devices": "0,1",
+    "devices": "cuda:0,cuda:1",
+    "gpu_gib": 18,
+    "cpu_gib": 110,
+    "env": {
+      "PYTHONHASHSEED": "0",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "TOKENIZERS_PARALLELISM": "false",
+      "USE_HUB_KERNELS": "NO",
+      "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+      "CUDA_VISIBLE_DEVICES": "0,1"
+    },
+    "fisher_cli_args": [
+      "-m", "qrecipe.cli", "fisher",
+      "--src", "{SRC}",
+      "--rows", "{ROWS}",
+      "--out", "{P2A_CURVATURE}",
+      "--work", "{WORK_FISHER}",
+      "--devices", "cuda:0,cuda:1",
+      "--seed", "7",
+      "--ple", "fp8",
+      "--fisher-rows", "96",
+      "--gpu-gib", "18",
+      "--cpu-gib", "110",
+      "--allow-dead"
+    ],
+    "cli_args": [
+      "-m", "qrecipe.cli", "p3",
+      "--src", "{SRC}",
+      "--rows", "{ROWS}",
+      "--out", "{OUT}",
+      "--work", "{WORK}",
+      "--two-card",
+      "--devices", "cuda:0,cuda:1",
+      "--gpu-gib", "18",
+      "--cpu-gib", "110",
+      "--seed", "7",
+      "--ple", "fp8",
+      "--curvature", "dir:{P2A_CURVATURE}",
+      "--pre-block", "2048",
+      "--post-block", "128",
+      "--tp-max", "4",
+      "--rot-seed", "1",
+      "--expert-group-size", "128",
+      "--allow-dead",
+      "--rows-label", "tc own rows b8264e0c7e095735e3884527aa6d53e5210744f824fc63f6fb633d372722c0ba"
+    ]
+  },
+  "post_build": {
+    "mtp_donor": "{MTP_DONOR}",
+    "mtp_ref": "{MTP_REF}",
+    "mtp_count": 31,
+    "expected_expert_stems": 30720,
+    "audit_expect_grid": "fullsym",
+    "audit_max_rel_err": 0.35,
+    "move_root_py_out": true,
+    "assert_mamba_ssm_dtype": "float32",
+    "assert_no_merlin_grid": true,
+    "assert_no_merlin_dense_a8": true,
+    "expected_fp8_pack_bytes": 45403025715,
+    "expected_fp8_pack_files": 82,
+    "expected_bf16_sibling_bytes": 65883483886,
+    "expected_bf16_sibling_files": 81
+  }
+}

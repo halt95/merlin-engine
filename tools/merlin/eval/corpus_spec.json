@@ -1,0 +1,60 @@
+{
+  "schema": "merlin-lctx-corpus-spec/1",
+  "card": 1459,
+  "design": "pre-registered two-look non-inferiority gate",
+  "source_prompts": "heldout/prompts.jsonl",
+  "source_prompts_sha256": "a012d83b4d781e785ea62bd903d31d1c3df2c03d100f8d22c11ee397d4585eb0",
+  "source_prompts_rows": 288,
+  "source_prompts_note": "Replacement held-out pool, disjoint from the calibration rows by construction: sources absent from the calibration pool. Disjointness check: 288 prompts, 0 overlaps, max final-user-turn 8-token shingle overlap 0.0093 (bar 0.05).",
+  "superseded_prompts": {
+    "sha256": "ffbac25e88cef6563776a1eed7d4b88854be2b3de153241103703d1d977987b2",
+    "path": "fitq/prompts.jsonl",
+    "why": "64 of 192 prompts duplicate or overlap the calibration rows' final user turns (vanilla a3f71e5a + Huihui 88c77651); mklctx_corpus.py and lctx_verdict.py refuse it (REFUSED_PROMPT_SETS)"
+  },
+  "heldout_sha_list": "heldout/heldout-prompt-sha256.txt",
+  "heldout_sha_list_role": "list of the 288 held-out prompts.jsonl sha256 hashes with their pids (informational; not an --exclude-sha256 input to mklctx_corpus.py)",
+  "calibration_inputs": {
+    "vanilla": {
+      "path": "calib/vanilla/rows.json",
+      "sha256": "a3f71e5a87edc3d3d1d3039e79e90fd8ddf7a7c1c8180a7a98b218be08f4e279",
+      "replaces": "4017dd8f (rows file regenerated)"
+    },
+    "huihui": {
+      "path": "calib/huihui/rows.json",
+      "sha256_prefix": "88c77651",
+      "note": "Huihui own-lane calibration rows"
+    }
+  },
+  "disjoint_check": {
+    "shingle_k": 8,
+    "calib_stride": 1,
+    "eval_scope": "final_user_turn",
+    "max_shingle_overlap": 0.05
+  },
+  "seed": 20261215,
+  "window": 1024,
+  "max_lcp": 2048,
+  "sentinel_rows": 2,
+  "sentinel_pids": ["32k-t000", "131k-t000"],
+  "screen_rows_per_class": 72,
+  "expand_rows_per_class": 81,
+  "confirm_rows_per_class": 153,
+  "classes": {
+    "ctrl": {"length": null, "gating": false},
+    "32k": {"length": 32768, "gating": true},
+    "131k": {"length": 131072, "gating": true}
+  },
+  "ship_gate": {
+    "top1_strict_one_sided_95_lb_pt": -0.20,
+    "kld_ratio_one_sided_95_ub": 1.05,
+    "boot_n": 5000,
+    "boot_seed": 27,
+    "expansion_target_rows": 153,
+    "expansion_mode": "merge_screen72_and_expand81",
+    "sentinel_required": true,
+    "sentinel_binding": "must match B pack checkpoint and bundle sentinel_2 corpus_sha256",
+    "two_look_false_pass_rate_note": "Two-look sequential gate (72 rows screen, then 153 rows confirm on INCONCLUSIVE), each at one-sided 5%, has a ~8% false-PASS rate at the -0.20 pt / 1.05x boundary (pre-registered design).",
+    "confirm_153_rule_note": "At 153 rows, every gating class is evaluated on all 153 rows; any class not meeting PASS becomes FAIL (including a class that passed at 72)."
+  },
+  "build_command": "python3 tools/merlin/eval/mklctx_corpus.py --prompts heldout/prompts.jsonl --r4-bundle-dir data/r4 --seed 20261215 --window 1024 --max-lcp 2048 --expect-prompts-sha a012d83b4d781e785ea62bd903d31d1c3df2c03d100f8d22c11ee397d4585eb0 --calib-rows calib/vanilla/rows.json --calib-rows calib/huihui/rows.json"
+}

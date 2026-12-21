@@ -389,6 +389,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.prefill_cudagraph_manager.run_fullgraph(
                 prefill_batch_desc, identity=smallq_identity
             )
+
+            head = getattr(self, "four_card_head", None)
+            if getattr(head, "body_graph", False) and num_speculative_tokens:
+                head.finish_replay(num_reqs)
         else:
             # The target model's attention metadata and slot mappings
             # can directly be used for draft prefill, because of the
@@ -537,15 +541,20 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             return
 
         sample_hidden_states = last_hidden_states[last_token_indices]
-        self.draft_tokens[:num_reqs, 0] = self.sample_draft(
-            sample_hidden_states,
-            sample_src_positions,
-            idx_mapping,
-            self.temperature,
-            self.seeds,
-            self.current_draft_step,
-            self.draft_logits,
-        )
+
+        head = getattr(self, "four_card_head", None)
+        if not (getattr(head, "body_graph", False) and head.capture_body(
+            sample_hidden_states
+        )):
+            self.draft_tokens[:num_reqs, 0] = self.sample_draft(
+                sample_hidden_states,
+                sample_src_positions,
+                idx_mapping,
+                self.temperature,
+                self.seeds,
+                self.current_draft_step,
+                self.draft_logits,
+            )
         if last_hidden_states is hidden_states:
             self.hidden_states[:num_reqs] = sample_hidden_states
         else:
@@ -577,6 +586,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
         # Sample the draft tokens.
         sample_hidden_states = last_hidden_states[:num_reqs]
+
+        head = getattr(self, "four_card_head", None)
+        if getattr(head, "body_graph", False) and head.capture_body(
+            sample_hidden_states, hidden_states
+        ):
+            return
         sample_src_positions = self.sample_src_positions[:num_reqs]
         draft_tokens = self.sample_draft(
             sample_hidden_states,

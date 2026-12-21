@@ -182,11 +182,14 @@ def hc_prefill_stages_for(
     num_tokens: int, w_up: torch.Tensor, hc_count: int
 ) -> int:
     """Pipeline depth for the fused kernel at ``num_tokens`` rows, or 0."""
-    if not HC_PREFILL_MIN_M <= num_tokens <= HC_PREFILL_MAX_M:
+    if num_tokens < HC_PREFILL_MIN_M:
         return 0
     if not hc_prefill_device_ok(w_up) or hc_count != 4:
         return 0
-    return hc_prefill_verified_stages(w_up, hc_count)
+    # The start-up profile step can be wider than the cap (a 4,096 chunk has a step budget of 4,176). Probe there too: otherwise
+    # the probe and its compile wait for the first real prompt, with the KV pool already allocated.
+    stages = hc_prefill_verified_stages(w_up, hc_count)
+    return stages if num_tokens <= HC_PREFILL_MAX_M else 0
 
 
 def _hc_prefill_up_gate_mix(

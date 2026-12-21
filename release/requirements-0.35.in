@@ -1,4 +1,4 @@
-# Merlin 3.0.3.0 / vLLM 0.35 (upstream v0.35.0 4cc0dd4cb9) release lock input. Engine requirements:
+# Merlin 3.0.3.1 / vLLM 0.35 (upstream v0.35.0 4cc0dd4cb9) release lock input. Engine requirements:
 -r ../requirements/cuda.txt
 #
 # Target (explicit; 3.0.2.2 used the same): torch 2.14.0 from PyPI, whose Linux x86_64 wheel is the cu130 build

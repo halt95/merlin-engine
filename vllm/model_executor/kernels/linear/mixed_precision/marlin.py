@@ -178,4 +178,5 @@ class MarlinLinearKernel(MPLinearKernel):
             input_size_per_partition=c.partition_weight_shape[0],
             output_size_per_partition=c.partition_weight_shape[1],
             bias=bias,
+            allow_w8_small_m=getattr(self, "_allow_w8_small_m", False),
         )

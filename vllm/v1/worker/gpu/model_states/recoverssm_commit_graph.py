@@ -32,10 +32,18 @@ skipped, before any capture API is called.
 A step is graph-eligible only when it is a uniform all-decode RecoverSSM step:
 every recorded metadata is GDN RecoverSSM with a commit, all groups have the same
 ``n`` spec rows, ``n`` equals the batch's request count, and the spec rows are
-0..n-1 (no request mapping). Everything else (prefill/mixed batches, PP-deferred
-commits, other RecoverSSM backends, an uncaptured key) runs an eager chain. Fail
-closed: never replay a graph whose recorded addresses are not exactly the current
-step's tensors.
+0..n-1 (no request mapping). Everything else (prefill/mixed batches, other
+RecoverSSM backends, an uncaptured key) runs an eager chain. Fail closed: never
+replay a graph whose recorded addresses are not exactly the current step's
+tensors.
+
+Deferred PP commits (``deferred=True``, gated by
+``MERLIN_NEMOCHONK_POST_VERIFY_TAIL_GRAPH=1``): when enabled, warmup also
+captures a deferred variant whose snapshot-ring inputs (`state_indices`,
+`query_start_loc`, `block_table`) are staged into persistent buffers alongside
+`num_sampled`, `idx_mapping`, and `num_computed_tokens`, with `num_sampled`
+masked in place for `idx_mapping < 0` before replay (bitwise identical to the
+eager deferred commit).
 
 Staged inputs (fresh tensors every step): the sampler's ``num_sampled``, the
 batch's ``idx_mapping`` and each group's align ``num_computed_tokens``. Every
@@ -51,7 +59,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -120,6 +128,8 @@ class CommitGraphStats:
     staged_steps: int = 0  # staged-eager runs (staged mode, or uncaptured key)
     replays: int = 0
     captures: int = 0
+    deferred_replays: int = 0
+    deferred_captures: int = 0
     fallbacks: dict[str, int] = field(default_factory=dict)
 
     def fallback(self, reason: str) -> None:
@@ -138,6 +148,8 @@ def commit_stats() -> dict[str, Any]:
         "staged_steps": _stats.staged_steps,
         "replays": _stats.replays,
         "captures": _stats.captures,
+        "deferred_replays": _stats.deferred_replays,
+        "deferred_captures": _stats.deferred_captures,
         "fallbacks": dict(_stats.fallbacks),
     }
 
@@ -193,6 +205,8 @@ class _Plan:
     nc_slots: tuple[int | None, ...]
     nc_sources: list[torch.Tensor]  # one per slot
     contexts: tuple[Any, ...]
+    # Deferred PP snapshot commit flag
+    deferred: bool = False
 
 
 @dataclass
@@ -250,6 +264,8 @@ class RecoverSSMCommitGraphs:
         idx_mapping: torch.Tensor,
         state_indices: torch.Tensor | None,
         num_accepted_tokens: torch.Tensor,
+        *,
+        deferred: bool = False,
     ) -> _Plan | str:
         """The step's key and staging plan, or the reason it is not eligible."""
         from vllm.v1.attention.backends.gdn_recoverssm import GDNRecoverSSMMetadata
@@ -292,6 +308,19 @@ class RecoverSSMCommitGraphs:
                 return "commit_shape"
             if n > ctx.commit_lens.shape[0]:
                 return "capacity"
+            if deferred and (
+                c.state_indices.device != dev
+                or c.query_start_loc.device != dev
+                or (
+                    c.block_table is not None
+                    and (
+                        c.block_table.ndim != 2
+                        or c.block_table.shape[0] < n
+                        or c.block_table.device != dev
+                    )
+                )
+            ):
+                return "deferred_commit_shape"
             nc = c.num_computed_tokens
             slot = None
             if nc is not None:
@@ -304,22 +333,43 @@ class RecoverSSMCommitGraphs:
                 slot = nc_ptrs[k]
             nc_slots.append(slot)
             contexts.append(ctx)
-            group_sigs.append(
-                (
-                    id(ctx),
-                    n,
-                    _tsig(c.state_indices),
-                    _tsig(c.query_start_loc),
-                    _tsig(c.block_table, shape_dims=(1,)),
-                    c.block_size,
-                    None if nc is None else (slot, nc.dtype),
+            if deferred:
+                # Deferred commits come from
+                # snapshot-ring slots with per-slot addresses; key on dtype and
+                # trailing dimensions, and stage into persistent buffers.
+                group_sigs.append(
+                    (
+                        "deferred",
+                        id(ctx),
+                        n,
+                        c.state_indices.dtype,
+                        int(c.state_indices.shape[1]),
+                        c.query_start_loc.dtype,
+                        None
+                        if c.block_table is None
+                        else (c.block_table.dtype, int(c.block_table.shape[1])),
+                        c.block_size,
+                        None if nc is None else (slot, nc.dtype),
+                    )
                 )
-            )
+            else:
+                group_sigs.append(
+                    (
+                        id(ctx),
+                        n,
+                        _tsig(c.state_indices),
+                        _tsig(c.query_start_loc),
+                        _tsig(c.block_table, shape_dims=(1,)),
+                        c.block_size,
+                        None if nc is None else (slot, nc.dtype),
+                    )
+                )
         if any(s is not None for s in nc_slots) and state_indices is None:
             return "state_indices"
         if dev.type != "cuda" and self._require_cuda:
             return "device"
         key = (
+            deferred,
             num_reqs,
             num_sampled.dtype,
             idx_mapping.dtype,
@@ -328,17 +378,35 @@ class RecoverSSMCommitGraphs:
             _tsig(num_accepted_tokens),
             tuple(group_sigs),
         )
-        return _Plan(num_reqs, key, tuple(nc_slots), nc_sources, tuple(contexts))
+        return _Plan(
+            num_reqs,
+            key,
+            tuple(nc_slots),
+            nc_sources,
+            tuple(contexts),
+            deferred=deferred,
+        )
 
     # -- staging ---------------------------------------------------------------
 
-    def _buffer(self, name: str, dtype: torch.dtype, dev: torch.device, cap: int):
-        k = (name, dtype, dev)
+    def _buffer(
+        self,
+        name: str,
+        dtype: torch.dtype,
+        dev: torch.device,
+        cap: int,
+        cols: int | None = None,
+    ):
+        k = (name, dtype, dev, cols)
         buf = self._staging.get(k)
         if buf is None or buf.shape[0] < cap:
-            # A captured graph reads the old buffer's address: drop them all.
-            self._graphs.clear()
-            buf = torch.zeros(cap, dtype=dtype, device=dev)
+            # A captured graph reads the old buffer's address: drop them all
+            # when one is replaced. A new name (e.g. the deferred staging
+            # buffers, nemochonk-c1-l5) is read by no graph yet: keep them.
+            if buf is not None:
+                self._graphs.clear()
+            shape = (cap,) if cols is None else (cap, cols)
+            buf = torch.zeros(shape, dtype=dtype, device=dev)
             self._staging[k] = buf
         return buf
 
@@ -347,7 +415,14 @@ class RecoverSSMCommitGraphs:
         plan: _Plan,
         num_sampled: torch.Tensor,
         idx_mapping: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        step: Sequence[Any] | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        list[torch.Tensor],
+        tuple[Any, ...] | None,
+        tuple[torch.Tensor, ...],
+    ]:
         """Copy the step's pointer-unstable inputs into the staging buffers (same
         stream as the commit, so the next step's copies are ordered after it)."""
         n = plan.n
@@ -361,6 +436,48 @@ class RecoverSSMCommitGraphs:
         ]
         dst = [ns, im, *ncs]
         src = [num_sampled[:n], idx_mapping[:n], *(s[:n] for s in plan.nc_sources)]
+
+        # For deferred PP commits, also stage
+        # snapshot-ring state_indices, query_start_loc, and block_table into
+        # persistent buffers so one captured graph serves every ring slot.
+        staged_step: list[Any] | None = None
+        extra_staging: list[torch.Tensor] = []
+        if plan.deferred:
+            assert step is not None
+            staged_step = []
+            for i, m in enumerate(step):
+                c = m.recoverssm_commit
+                si_cols = int(c.state_indices.shape[1])
+                si_buf = self._buffer(
+                    f"def_si_{i}", c.state_indices.dtype, dev, cap, si_cols
+                )[:n]
+                qsl_buf = self._buffer(
+                    f"def_qsl_{i}", c.query_start_loc.dtype, dev, cap + 1
+                )[: n + 1]
+                dst.extend((si_buf, qsl_buf))
+                src.extend((c.state_indices[:n], c.query_start_loc[: n + 1]))
+                extra_staging.extend((si_buf, qsl_buf))
+                bt_buf: torch.Tensor | None = None
+                if c.block_table is not None:
+                    bt_cols = int(c.block_table.shape[1])
+                    bt_buf = self._buffer(
+                        f"def_bt_{i}", c.block_table.dtype, dev, cap, bt_cols
+                    )[:n]
+                    dst.append(bt_buf)
+                    src.append(c.block_table[:n])
+                    extra_staging.append(bt_buf)
+                staged_step.append(
+                    replace(
+                        m,
+                        recoverssm_commit=replace(
+                            c,
+                            state_indices=si_buf,
+                            query_start_loc=qsl_buf,
+                            block_table=bt_buf,
+                        ),
+                    )
+                )
+
         # One fused launch per dtype group where the foreach kernel applies.
         by_dtype: dict[torch.dtype, tuple[list, list]] = {}
         for d, s in zip(dst, src):
@@ -374,7 +491,20 @@ class RecoverSSMCommitGraphs:
                 ds[0].copy_(ss[0], non_blocking=True)
             else:
                 torch._foreach_copy_(ds, ss, non_blocking=True)
-        return ns, im, ncs
+
+        if plan.deferred:
+            # Zero num_sampled for filtered rows (idx_mapping < 0) in place
+            # without dynamic allocation (bitwise identical to recoverssm.py).
+            zero = self._buffer("def_zero_ns", ns.dtype, dev, 1)[0]
+            torch.where(im >= 0, ns, zero, out=ns)
+
+        return (
+            ns,
+            im,
+            ncs,
+            None if staged_step is None else tuple(staged_step),
+            tuple(extra_staging),
+        )
 
     def _staged_args(self, plan: _Plan, ncs: list[torch.Tensor]):
         return [None if s is None else ncs[s] for s in plan.nc_slots]
@@ -392,6 +522,76 @@ class RecoverSSMCommitGraphs:
             self._contexts = plan.contexts
 
     # -- warmup capture --------------------------------------------------------
+
+    def _capture_one(
+        self,
+        step: Sequence[Any],
+        ns_src: torch.Tensor,
+        im_src: torch.Tensor,
+        *,
+        state_indices: torch.Tensor | None,
+        num_accepted_tokens: torch.Tensor,
+        deferred: bool,
+    ) -> bool:
+        plan = self._plan(
+            step,
+            ns_src,
+            im_src,
+            state_indices,
+            num_accepted_tokens,
+            deferred=deferred,
+        )
+        if isinstance(plan, str):
+            _stats.fallback(("warmup_deferred_" if deferred else "warmup_") + plan)
+            return False
+        self._check_contexts(plan)
+        if plan.key in self._graphs:
+            return False
+        dev = ns_src.device
+        ns, im, ncs, staged_step, extra_staging = self._stage(
+            plan, ns_src, im_src, step
+        )
+        launch_step = step if staged_step is None else staged_step
+        args = dict(
+            state_indices=state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            num_computed_tokens=self._staged_args(plan, ncs),
+        )
+        # JIT warm-up with the exact arguments the capture records.
+        self._launch(launch_step, ns, im, **args)
+        graph = self._capture_graph(dev, launch_step, ns, im, args)
+        bindings = tuple(
+            t
+            for m in launch_step
+            for t in (
+                m.recoverssm_commit.state_indices,
+                m.recoverssm_commit.query_start_loc,
+                m.recoverssm_commit.block_table,
+            )
+            if t is not None
+        ) + tuple(t for t in (state_indices, num_accepted_tokens) if t is not None)
+        bindings += tuple(
+            t for ctx in plan.contexts for t in context_bound_tensors(ctx)
+        )
+        context_ptrs = tuple(_context_ptrs(ctx) for ctx in plan.contexts)
+        self._graphs[plan.key] = _Entry(
+            graph,
+            plan.contexts,
+            (ns, im, *ncs, *extra_staging),
+            bindings,
+            context_ptrs,
+        )
+        if deferred:
+            _stats.deferred_captures += 1
+        else:
+            _stats.captures += 1
+        logger.info(
+            "[recoverssm-commit] captured %scommit graph n=%d at warmup (%d total)",
+            "deferred " if deferred else "",
+            plan.n,
+            len(self._graphs),
+        )
+        return True
 
     def capture_warmup(
         self,
@@ -418,46 +618,33 @@ class RecoverSSMCommitGraphs:
         # 0 (no fold, no conv write), idx -1 makes the align postprocess skip.
         ns_src = torch.zeros(n, dtype=NUM_SAMPLED_DTYPE, device=dev)
         im_src = torch.full((n,), -1, dtype=IDX_MAPPING_DTYPE, device=dev)
-        plan = self._plan(step, ns_src, im_src, state_indices, num_accepted_tokens)
-        if isinstance(plan, str):
-            _stats.fallback("warmup_" + plan)
-            return False
-        self._check_contexts(plan)
-        if plan.key in self._graphs:
-            return False
-        ns, im, ncs = self._stage(plan, ns_src, im_src)
-        args = dict(
+        captured = self._capture_one(
+            step,
+            ns_src,
+            im_src,
             state_indices=state_indices,
             num_accepted_tokens=num_accepted_tokens,
-            num_computed_tokens=self._staged_args(plan, ncs),
+            deferred=False,
         )
-        # JIT warm-up with the exact arguments the capture records.
-        self._launch(step, ns, im, **args)
-        graph = self._capture_graph(dev, step, ns, im, args)
-        bindings = tuple(
-            t
-            for m in step
-            for t in (
-                m.recoverssm_commit.state_indices,
-                m.recoverssm_commit.query_start_loc,
-                m.recoverssm_commit.block_table,
+        # When post-verify tail graphs are opted
+        # in, also capture the deferred PP commit variant at warmup.
+        from vllm.merlin.nemochonk.post_verify_tail_graph import (
+            post_verify_tail_graph_enabled,
+        )
+
+        if post_verify_tail_graph_enabled():
+            captured = (
+                self._capture_one(
+                    step,
+                    ns_src,
+                    im_src,
+                    state_indices=state_indices,
+                    num_accepted_tokens=num_accepted_tokens,
+                    deferred=True,
+                )
+                or captured
             )
-            if t is not None
-        ) + tuple(t for t in (state_indices, num_accepted_tokens) if t is not None)
-        bindings += tuple(
-            t for ctx in plan.contexts for t in context_bound_tensors(ctx)
-        )
-        context_ptrs = tuple(_context_ptrs(ctx) for ctx in plan.contexts)
-        self._graphs[plan.key] = _Entry(
-            graph, plan.contexts, (ns, im, *ncs), bindings, context_ptrs
-        )
-        _stats.captures += 1
-        logger.info(
-            "[recoverssm-commit] captured commit graph n=%d at warmup (%d total)",
-            plan.n,
-            len(self._graphs),
-        )
-        return True
+        return captured
 
     def _capture_graph(self, dev, step, ns, im, args):
         """Record the chain (no execution). Errors propagate: torch's
@@ -489,6 +676,7 @@ class RecoverSSMCommitGraphs:
         *,
         state_indices: torch.Tensor | None,
         num_accepted_tokens: torch.Tensor,
+        deferred: bool = False,
     ) -> bool:
         """Commit the step in staged or graph mode. False: the caller runs the
         eager chain (eager mode, or the step is not eligible). Never captures."""
@@ -497,20 +685,29 @@ class RecoverSSMCommitGraphs:
             _stats.eager_steps += 1
             return False
         plan = self._plan(
-            step, num_sampled, idx_mapping, state_indices, num_accepted_tokens
+            step,
+            num_sampled,
+            idx_mapping,
+            state_indices,
+            num_accepted_tokens,
+            deferred=deferred,
         )
         if isinstance(plan, str):
             _stats.eager_steps += 1
-            _stats.fallback(plan)
+            _stats.fallback(("deferred_" if deferred else "") + plan)
             return False
         self._check_contexts(plan)
-        ns, im, ncs = self._stage(plan, num_sampled, idx_mapping)
+        ns, im, ncs, staged_step, extra_staging = self._stage(
+            plan, num_sampled, idx_mapping, step
+        )
+        all_staging = (ns, im, *ncs, *extra_staging)
         if mode == "graph":
             entry = self._graphs.get(plan.key)
             if entry is not None and (
-                any(
+                len(entry.staging) != len(all_staging)
+                or any(
                     a.data_ptr() != b.data_ptr()
-                    for a, b in zip(entry.staging, (ns, im, *ncs), strict=True)
+                    for a, b in zip(entry.staging, all_staging, strict=True)
                 )
                 or any(
                     _context_ptrs(ctx) != ptrs
@@ -527,29 +724,34 @@ class RecoverSSMCommitGraphs:
                 # site.
                 guard_telemetry.check_replay_stream()
                 entry.graph.replay()
-                _stats.replays += 1
+                if deferred:
+                    _stats.deferred_replays += 1
+                else:
+                    _stats.replays += 1
                 if not self._logged_replay:
                     self._logged_replay = True
                     logger.info(
                         "[recoverssm-commit] mode=graph captured=%d (device %s, "
-                        "first replay n=%d)",
+                        "first %sreplay n=%d)",
                         len(self._graphs),
                         ns.device,
+                        "deferred " if deferred else "",
                         plan.n,
                     )
                 return True
-            _stats.fallback("not_captured")
+            _stats.fallback("deferred_not_captured" if deferred else "not_captured")
             if not self._logged_uncaptured:
                 self._logged_uncaptured = True
                 logger.info(
-                    "[recoverssm-commit] mode=graph: no graph for this step "
+                    "[recoverssm-commit] mode=graph: no %sgraph for this step "
                     "(n=%d, %d captured); running staged-eager",
+                    "deferred " if deferred else "",
                     plan.n,
                     len(self._graphs),
                 )
         # Staged-eager: the real commit of this step on the staged buffers.
         self._launch(
-            step,
+            step if staged_step is None else staged_step,
             ns,
             im,
             state_indices=state_indices,

@@ -48,7 +48,7 @@ to the last event. With MTP, read the median event interval (ITL) together with 
 | 130,445 | off | 67.5 | 66.7 | +1 % | 42.76 | 2.89 | 159.77 | 3/3 |
 | 259,616 | off | 49.7 | - | - | 55.04 | 2.69 | 438.54 | 3/3 |
 
-![Qwen3.8-27B · Merlin 3.0.2.1 over context depth, previous build: cold prefill, single-stream decode and decode step time, one, two and four cards](../../models/qwen38-27b/benchmarks/merlin-3.0.2.1/qwen38-27b-merlin-3.0.2.1-ctx-pp-tg-itl.png)
+![Qwen3.8-27B · Merlin 3.0.2.1 over context depth, previous build: cold prefill, single-stream decode and decode step time, one, two and four cards](qwen38-27b-merlin-3.0.2.1-ctx-pp-tg-itl.png)
 
 ## 2. Exact 262K
 

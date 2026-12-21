@@ -73,6 +73,7 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
         group_size: int | None = None,
         symmetric: bool | None = True,
         layer_name: str | None = None,
+        actorder: object = None,
     ):
         self.num_bits = num_bits
         self.pack_factor = Fraction(32, num_bits)
@@ -80,6 +81,7 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
         self.symmetric = symmetric
         self.group_size = -1 if group_size is None else group_size
         self.layer_name = layer_name
+        self.actorder = actorder
         # Marlin picks its tiling and K-split from the number of tokens, so its
         # results depend on the batch size. In batch-invariant mode keep the
         # checkpoint layout, unpack the weight and use the batch-invariant matmul.
@@ -263,6 +265,18 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
                     "w_zp", marlin_make_empty(layer.weight_packed.device)
                 )
 
+
+    def _maybe_register_w8_small_m_warmup(self, layer: torch.nn.Module) -> None:
+        if isinstance(self.kernel, MarlinLinearKernel):
+            self.kernel._allow_w8_small_m = False
+        from vllm.merlin.envs import read_registered
+
+        if not read_registered("MERLIN_QWEN4_GDN_W8_SMALLM"):
+            return
+        from vllm.merlin.lebeche_w8_gemm import configure_w8_small_m_layer
+
+        configure_w8_small_m_layer(self, layer)
+
     # Checkpoints are serialized in compressed-tensors format, which is
     # different from the format the kernel may want. Handle repacking here.
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -276,6 +290,7 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
             if self.symmetric:
                 assert self.kernel is not None
                 self.kernel.w_zp_name = "w_zp"
+            self._maybe_register_w8_small_m_warmup(layer)
             return
         if self.use_batch_invariant:
             # Keep the checkpoint layout: Marlin's reduction depends on M.
@@ -285,6 +300,7 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
             return
         assert self.kernel is not None
         self.kernel.process_weights_after_loading(layer)
+        self._maybe_register_w8_small_m_warmup(layer)
 
     def apply_weights(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None

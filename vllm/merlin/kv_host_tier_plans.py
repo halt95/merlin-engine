@@ -43,8 +43,12 @@ from vllm.merlin.kv_tier_lookup import (
     PrefixLease,
     PrefixSlot,
     Tier,
+    _present,
+    _sources,
     tier_version,
 )
+from vllm.v1.core import kv_tier_state as _kts
+from vllm.v1.core.kv_cache_utils import owner_pool
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -693,6 +697,22 @@ class TierPlans:
         if units is None:
             return
         step = self.sched._sched_step
+        if getattr(units, "_touch_index_on", False):
+            to_touch = self._touch_units_indexed(plan, request, units, restore)
+            if _kts._STEPCOST_PARITY:
+                ref_touch = self._touch_units_ref_list(plan, request, units, restore)
+                if to_touch != ref_touch:
+                    raise AssertionError(
+                        f"touch index parity mismatch at boundary={plan.boundary}: "
+                        f"got={to_touch} vs ref={ref_touch}"
+                    )
+            note_reuse = getattr(units, "note_reuse", None)
+            for uid, host_use in to_touch:
+                units.touch(uid, step, host_use=host_use)
+                if note_reuse is not None:
+                    note_reuse(uid)
+                self.counters.touch_scoped += 1
+            return
         # Host use is per unit: only a unit owning a row this
         # admission restores from the host; a GPU-served unit on the same
         # chain (the shared-prefix unit at the junction) is not promoted.
@@ -708,9 +728,7 @@ class TierPlans:
         full = [g for g in units.groups if g.kind is GroupKind.FULL]
         seen: set[int] = set()
         for group in plan.groups:
-            for source in group:
-                if source is None:
-                    continue
+            for source in _sources(group):  # the non-None sources
                 for unit in units.unit_of_block(source.block):
                     if unit.uid in seen:
                         continue
@@ -745,6 +763,129 @@ class TierPlans:
                     if note_reuse is not None:
                         note_reuse(unit.uid)
                     self.counters.touch_scoped += 1
+
+    @staticmethod
+    def _touch_units_indexed(
+        plan, request: Request, units, restore
+    ) -> list[tuple[int, bool]]:
+        """Boundary-key indexed ``_touch_units`` (``MERLIN_KV_TIER_TOUCH_INDEX``).
+
+        Queries ``units.boundary_candidates`` for the requester's hashes at or
+        below ``plan.boundary``, filters by ``on_chain`` and ``is_superseded``,
+        and establishes exact reference first-encounter order (and plan
+        membership) without calling ``unit_of_block`` on shared-prompt rows.
+        """
+        hbs = max(1, units.hash_block_size)
+        hashes = request.block_hashes
+        chain = len(hashes) * hbs
+        full = [g for g in units.groups if g.kind is GroupKind.FULL]
+        if not full or plan.boundary <= 0 or chain <= 0:
+            return []
+        limit = min(plan.boundary, chain)
+        cand = []
+        for unit in units.boundary_candidates(hashes, limit):
+            b = unit.boundary
+            if units.is_superseded(unit.uid) and b < plan.boundary:
+                continue
+            on_chain = (
+                0 < b <= plan.boundary
+                and b <= chain
+                and b % hbs == 0
+                and any(
+                    unit_key(hashes, hbs, b, g.group_id) in unit.required
+                    for g in full
+                )
+            )
+            if on_chain:
+                cand.append(unit)
+        if not cand:
+            return []
+        ordered = []
+        remaining = cand  # ascending uid order
+        host_pool = units.host_pool
+        gpu_pool = units.gpu_pool
+        for group in plan.groups:
+            for source in _sources(group):
+                blk = source.block
+                pool = host_pool if owner_pool(blk) is host_pool else gpu_pool
+                keys = units._keys_of(pool, blk)
+                if len(keys) == 1:
+                    k0 = keys[0]
+                    hit = [u for u in remaining if k0 in u.keys]
+                    if hit:
+                        ordered.extend(hit)
+                        if len(hit) == len(remaining):
+                            remaining = []
+                            break
+                        hit_ids = {u.uid for u in hit}
+                        remaining = [u for u in remaining if u.uid not in hit_ids]
+                else:
+                    for k in keys:
+                        hit = [u for u in remaining if k in u.keys]
+                        if hit:
+                            ordered.extend(hit)
+                            if len(hit) == len(remaining):
+                                remaining = []
+                                break
+                            hit_ids = {u.uid for u in hit}
+                            remaining = [u for u in remaining if u.uid not in hit_ids]
+                    if not remaining:
+                        break
+            if not remaining:
+                break
+        if not ordered:
+            return []
+        restore_host_keys: set = set()
+        if restore:
+            for slot in restore:
+                if slot.source.tier is not Tier.GPU:
+                    blk = slot.source.block
+                    pool = host_pool if owner_pool(blk) is host_pool else gpu_pool
+                    restore_host_keys.update(units._keys_of(pool, blk))
+        if restore_host_keys:
+            return [
+                (u.uid, not u.keys.isdisjoint(restore_host_keys))
+                for u in ordered
+            ]
+        return [(u.uid, False) for u in ordered]
+
+    @staticmethod
+    def _touch_units_ref_list(
+        plan, request: Request, units, restore
+    ) -> list[tuple[int, bool]]:
+        """Reference ``_touch_units`` traversal without side effects (parity)."""
+        host_uids = {
+            u.uid
+            for slot in restore
+            if slot.source.tier is not Tier.GPU
+            for u in units.unit_of_block(slot.source.block)
+        }
+        hbs = max(1, units.hash_block_size)
+        hashes = request.block_hashes
+        chain = len(hashes) * hbs
+        full = [g for g in units.groups if g.kind is GroupKind.FULL]
+        seen: set[int] = set()
+        out: list[tuple[int, bool]] = []
+        for group in plan.groups:
+            for source in _sources(group):
+                for unit in units.unit_of_block(source.block):
+                    if unit.uid in seen:
+                        continue
+                    seen.add(unit.uid)
+                    b = unit.boundary
+                    if units.is_superseded(unit.uid) and b < plan.boundary:
+                        continue
+                    if (
+                        0 < b <= plan.boundary
+                        and b <= chain
+                        and b % hbs == 0
+                        and any(
+                            unit_key(hashes, hbs, b, g.group_id) in unit.required
+                            for g in full
+                        )
+                    ):
+                        out.append((unit.uid, unit.uid in host_uids))
+        return out
 
     # -- restore-cap wait -----------------------------------------------------
     def restore_stall_steps(self) -> int:
@@ -1042,16 +1183,17 @@ class TierPlans:
         pool = s._gpu_block_pool
         assert pool is not None
         restore_positions = {(slot.group_id, slot.block_index) for slot in restore}
-        blocks = tuple(
-            [
-                pool.null_block
-                if source is None or (gid, idx) in restore_positions
-                or source.tier is not Tier.GPU
-                else source.block
-                for idx, source in enumerate(group)
-            ]
-            for gid, group in enumerate(plan.groups)
-        )
+        # 24-agent swarm test: a null row per position, then the GPU sources
+        # written over it (one Python step per source, not per position).
+        null = pool.null_block
+        blocks_l = []
+        for gid, group in enumerate(plan.groups):
+            row = [null] * len(group)
+            for idx, source in _present(group):
+                if (gid, idx) not in restore_positions and source.tier is Tier.GPU:
+                    row[idx] = source.block
+            blocks_l.append(row)
+        blocks = tuple(blocks_l)
         # The host-LRU touch moved to ``on_admitted`` (once
         # per admission, scoped to the requester's chain); a lookup attempt
         # that does not admit touches nothing.
@@ -1082,7 +1224,7 @@ class TierPlans:
     def _pin_proofs(self, plan: PrefixHitPlan) -> list:
         data = {
             id(source.block)
-            for group in plan.groups for source in group if source is not None
+            for group in plan.groups for source in _sources(group)
         }
         pins, seen = [], set()
         for source in plan.proof_sources:
@@ -1124,6 +1266,10 @@ class TierPlans:
         """End of a scheduling pass: no lease outlives it."""
         for request_id in list(self._pending):
             self.release(request_id)
+        runtime = getattr(self.sched, "tier_runtime", None)
+        units = getattr(runtime, "units", None)
+        if units is not None and getattr(units, "_deferred_claims", None):
+            units.materialize_waiting_claims()
 
     def note_unfit(
         self, request: Request, *, shortfall: int, num_running: int
@@ -1255,9 +1401,9 @@ class TierPlans:
         ids = blocks.get_block_ids()
         destinations = [ids[slot.group_id][slot.block_index] for slot in restore]
         self.counters.mixed_layouts += any(
-            source is not None and source.tier is Tier.GPU
+            source.tier is Tier.GPU
             for group in plan.groups
-            for source in group
+            for source in _sources(group)
         )
         # The hand-off pins the host sources itself; drop the
         # admission lease first so each row carries one ref, not two.
@@ -1642,8 +1788,12 @@ class TierPlans:
         managers = kvm.coordinator.single_type_managers
         spare = list(tails)
         privatized: set[int] = set()
+        tier = getattr(pool, "tier", None)
+        hub = getattr(tier, "_index_hub", None) if tier is not None else None
+        lane1 = hub.lane1 if hub is not None else None
         for member in need:
-            manager = managers[get_group_id(member.key)]
+            gid = get_group_id(member.key)
+            manager = managers[gid]
             table = manager.req_to_blocks.get(request_id, [])
             staged = pool.blocks[member.gpu_id]
             index = next((i for i, b in enumerate(table) if b is staged), None)
@@ -1654,6 +1804,8 @@ class TierPlans:
             # ref (released by the scheduler once the copy ran); the reserved
             # block's ref becomes the table's, plus one retention ref.
             table[index] = private
+            if lane1 is not None:
+                lane1.on_table_replaced(gid, request_id, index, staged, private)
             manager._pending_cow_copies.append((staged, private))
             private.ref_cnt += 1
             if isinstance(manager, MambaManager):
@@ -1778,6 +1930,11 @@ class TierPlans:
             "load_stale_epoch_completions",
         ):
             out[name] = getattr(s, name, 0)
+        # The receive quorum's
+        # holds / releases / untracked receives (box bar: untracked == 0).
+        quorum = getattr(s, "recv_quorum", None)
+        if quorum is not None:
+            out.update(quorum.counters())
         return out
 
     def forget(self, request_id: str) -> None:
@@ -1799,6 +1956,11 @@ class TierPlans:
             inflight.waiters.discard(request_id)
         if self.life is not None:
             self.life.forget(request_id)
+        pool = self.sched._gpu_block_pool
+        tier = pool.tier if pool is not None else None
+        hub = getattr(tier, "_index_hub", None) if tier is not None else None
+        if hub is not None and hub.admission is not None:
+            hub.admission.on_forget(request_id)
 
     def reset(self) -> None:
         self.release_pending()
@@ -1818,6 +1980,11 @@ class TierPlans:
         self._inflight.clear()
         self._seat_hold = None
         self._seat_hold_spent.clear()
+        pool = self.sched._gpu_block_pool
+        tier = pool.tier if pool is not None else None
+        hub = getattr(tier, "_index_hub", None) if tier is not None else None
+        if hub is not None and hub.admission is not None:
+            hub.admission.clear()
 
 
 def _tier_diag_on() -> bool:

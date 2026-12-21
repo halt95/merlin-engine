@@ -41,9 +41,11 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING
+from itertools import compress
+from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
+from vllm.merlin.kv_host_tier_lossdiag import LossDiag
 from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     KVCacheBlock,
@@ -52,6 +54,8 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
     owner_pool,
 )
+from vllm.utils.gc_utils import gc_untrack
+from vllm.v1.core import kv_tier_state as _kts
 from vllm.v1.core.kv_tier_state import BlockState
 
 if TYPE_CHECKING:
@@ -61,6 +65,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 UnitId = int
+
+# 24-agent swarm test: an idle-row walk that meets this many queued rows that
+# are not idle ownerless stops and caches the unit-less rows of the structure
+# (``_cache_unowned``); later counts and lists read the cache.
+IDLE_WALK_CACHE = 512
 
 
 class GroupKind(Enum):
@@ -88,6 +97,13 @@ class GroupInfo:
     # older page, so a unit's pages start at the request's length, not at the
     # boundary.
     request_bound: bool = False
+    # Tokens one rank's page of this
+    # group holds, set only on the qualified NemoChonk geometry
+    # (``kv_host_tier.tiny_counts_rank_pages``): its DCP-sharded FA row of
+    # 1,792 tokens holds 896 on each rank, and the tiny predicate
+    # (``UnitTable.fa_pages``) counts those. 0 = ``block_size`` (every other
+    # lane, DCP2 Hy4 Flash included, keeps its row-based threshold).
+    rank_block_size: int = 0
 
 
 # Group kinds whose non-endpoint keys make an older unit a chain prefix of a
@@ -129,9 +145,34 @@ class RestoreUnit:
     # falls back to ``key_order``. Decisions iterate this, never ``keys``.
     order: tuple[BlockHashWithGroupId, ...] = ()
 
+    # 24-agent swarm test: ``keys`` and ``rest`` are read in per-key loops
+    # (``_prefix_on_chain`` evaluated ``unit.keys`` once per key of an older
+    # unit) and rebuilt a ~1.5k-key frozenset each time (~23 us): a finish
+    # paid ~300 ms on the box. Each is built once and reused while the
+    # fields it derives from are the same objects (never mutated in place:
+    # frozensets), so a reassigned field still gets a fresh answer.
     @property
     def keys(self) -> frozenset[BlockHashWithGroupId]:
-        return self.required | self.optional
+        got = self.__dict__.get("_keys_memo")
+        req, opt = self.required, self.optional
+        if type(req) is not frozenset or type(opt) is not frozenset:
+            return req | opt  # a hand-built unit with mutable sets
+        if got is None or got[0] is not req or got[1] is not opt:
+            got = (req, opt, req | opt if opt else req)
+            self.__dict__["_keys_memo"] = got
+        return got[2]
+
+    @property
+    def rest(self) -> frozenset[BlockHashWithGroupId]:
+        """``keys - endpoints``: the keys a containment test compares."""
+        keys, eps = self.keys, self.endpoints
+        if type(keys) is not frozenset or type(eps) is not frozenset:
+            return keys - eps
+        got = self.__dict__.get("_rest_memo")
+        if got is None or got[0] is not keys or got[1] is not eps:
+            got = (keys, eps, keys - eps)
+            self.__dict__["_rest_memo"] = got
+        return got[2]
 
 
 @dataclass
@@ -145,6 +186,19 @@ class UnitCounters:
     # kept predecessors (``covered_early``): the session restores from its
     # published successor, only the predecessor's own boundary is gone.
     units_lost_covered_early: int = 0
+    # Of ``units_lost``, by cause (they sum to it), so a serving log tells
+    # capacity from a miss: ``host_evicted`` (the host LRU evicted its only
+    # rows), ``missed_copy`` (a running allocation reclaimed a GPU-only
+    # member before its copy), ``escape`` (an escaping admission's
+    # reclaim), ``stall`` (the walker gave up the unit's start for no copy
+    # progress, then a member was reclaimed), ``race`` (a GPU cache reset),
+    # ``skipped`` (the walker judged it ``skipped_tiny`` / ``never_fit``).
+    units_lost_host_evicted: int = 0
+    units_lost_missed_copy: int = 0
+    units_lost_escape: int = 0
+    units_lost_stall: int = 0
+    units_lost_race: int = 0
+    units_lost_skipped: int = 0
     unit_lost_host_blocks: int = 0
     dup_reclaimed: int = 0  # host twins reused while the GPU held the key
     # Eviction (the iface COUNTERS_V3 names).
@@ -311,6 +365,7 @@ class PlanCostCounters:
     leased_rereads: int = 0  # units re-read (their rows moved or were protected)
     struct_updates: int = 0  # structure versions met by an incremental update
     struct_units: int = 0  # ... units re-derived by them
+    idle_walk_caches: int = 0  # idle walks stopped by owned rows (IDLE_WALK_CACHE)
     # ``_bump`` by call site (``struct_bumps`` is their sum):
     bump_record: int = 0
     bump_hold: int = 0
@@ -351,6 +406,61 @@ _EARLY_RANK = 0.5
 # Overflowed 1-hit cohorts remembered for MRU order (oldest
 # epochs past this fall back to LRU; they drain first anyway).
 _SCAN_OVERFLOWED_MAX = 1024
+
+# Stage 5 (MERLIN_KV_TIER_INCR_CANDIDATES, default off): bump sites across
+# which ``UnitTable._candidates`` may update its cached sorted list
+# incrementally within the same step (eviction apply, row unkeying, resume,
+# abandon) instead of re-running a full O(units) class pass and re-sort.
+_INCR_CAND_SITES = frozenset({
+    "apply", "drop_unit", "host_remains", "host_unkeyed", "resume", "abandon",
+})
+
+
+def _incr_candidates_on() -> bool:
+    """``MERLIN_KV_TIER_INCR_CANDIDATES`` (default off): incremental
+    ``UnitTable._candidates`` maintenance across ``apply()`` within a step."""
+    try:
+        from vllm.merlin.envs import read_registered
+
+        return bool(read_registered("MERLIN_KV_TIER_INCR_CANDIDATES"))
+    except Exception:
+        return False
+
+
+def _merge_sorted_candidates(
+    kept: list[_Candidate],
+    reinsert: list[_Candidate],
+    key_fn: Callable[[_Candidate], tuple],
+) -> list[_Candidate]:
+    """Merge ``reinsert`` into already-sorted ``kept`` under strict total order
+    ``key_fn``. Uses binary search for small updates (O(k log N) key calls)."""
+    if not reinsert:
+        return kept
+    if not kept:
+        return sorted(reinsert, key=key_fn)
+    if len(reinsert) > 16 or len(kept) < 32:
+        return sorted(kept + reinsert, key=key_fn)
+    reinsert_sorted = sorted(reinsert, key=key_fn)
+    out: list[_Candidate] = []
+    lo = 0
+    n = len(kept)
+    for item in reinsert_sorted:
+        k_item = key_fn(item)
+        pos = lo
+        hi = n
+        while pos < hi:
+            mid = (pos + hi) >> 1
+            if key_fn(kept[mid]) < k_item:
+                pos = mid + 1
+            else:
+                hi = mid
+        if pos > lo:
+            out.extend(kept[lo:pos])
+        out.append(item)
+        lo = pos
+    if lo < n:
+        out.extend(kept[lo:])
+    return out
 
 
 def _class_rank(c: _Candidate) -> float:
@@ -453,7 +563,9 @@ class _Candidate:
 
     uid: int
     rows: tuple[KVCacheBlock, ...]  # unique host rows of the unit
-    owners: tuple[frozenset[int], ...]  # owners of each row (aliases included)
+    # Owners of each row (aliases included): ``owners``. None: re-read from
+    # the table's row owners on first use (``UnitTable._fill_owners``).
+    _owners: tuple[frozenset[int], ...] | None
     cls: str
     last_use: int
     published: bool
@@ -463,8 +575,8 @@ class _Candidate:
     # and each one's host keys (``_keys_of``): structure, cached with it.
     exclusive: tuple[KVCacheBlock, ...] = ()
     excl_keys: tuple[tuple[BlockHashWithGroupId, ...], ...] = ()
-    # Every other unit owning one of ``rows``.
-    others: frozenset[int] = frozenset()
+    # Every other unit owning one of ``rows``: ``others`` (lazy as ``owners``).
+    _others: frozenset[int] | None = frozenset()
     # An exclusive row is no duplicate whatever its twins: it has
     # no host key, or a key the GPU directory lacks. Set by the class pass,
     # valid for its directory version (a GPU key appears only through
@@ -494,6 +606,51 @@ class _Candidate:
     reused: bool = False
     epoch: int = 0
     scan_mru: bool = False
+    # The ids of ``rows``, in order (the structure's row-user index diffs).
+    row_ids: tuple[int, ...] = ()
+    # The distinct owner sets of the shared rows (owners beyond this unit):
+    # a plan's take after other victims went (``UnitTable._gained_sets``)
+    # and the units a victim's release reaches (``_gainers``) read these,
+    # never every row (24-agent swarm test: a swarm unit lists ~1.5k rows,
+    # most of them shared by every unit).
+    _shared: tuple[frozenset[int], ...] | None = ()
+    # The table that fills the owner fields after an owner-only change
+    # (``UnitTable._sync_structure``): None for a candidate built whole.
+    _tbl: object = None
+
+    # A row's owner set
+    # changing (a unit recorded or dropped on a shared prompt row) changes
+    # only these three fields of every unit listing the row; they are
+    # re-read when a plan needs them, not for every such unit at each sync.
+    @property
+    def owners(self) -> tuple[frozenset[int], ...]:
+        if self._owners is None:
+            self._tbl._fill_owners(self)
+        return self._owners
+
+    @owners.setter
+    def owners(self, value) -> None:
+        self._owners = value
+
+    @property
+    def others(self) -> frozenset[int]:
+        if self._others is None:
+            self._tbl._fill_owners(self)
+        return self._others
+
+    @others.setter
+    def others(self, value) -> None:
+        self._others = value
+
+    @property
+    def shared_sets(self) -> tuple[frozenset[int], ...]:
+        if self._shared is None:
+            self._tbl._fill_owners(self)
+        return self._shared
+
+    @shared_sets.setter
+    def shared_sets(self, value) -> None:
+        self._shared = value
 
 
 # Queue moves logged between two
@@ -771,6 +928,36 @@ class UnitTable:
         self._claim_front = 0  # preempted re-claims count down (the front)
         self._claim_version = 0
         self._claim_marked: set[int] = set()  # units whose claim may differ
+        # Step-cost switches, each default off:
+        # - MERLIN_KV_TIER_TOUCH_INDEX: boundary-key index for _touch_units
+        # - MERLIN_KV_TIER_ANCHOR_INDEX: single-anchor index for record_finished
+        # - MERLIN_KV_TIER_DEFER_CLAIM: defer claim_waiting until request waits
+        try:
+            self._touch_index_on = bool(
+                read_registered("MERLIN_KV_TIER_TOUCH_INDEX")
+            )
+        except Exception:
+            self._touch_index_on = False
+        try:
+            self._anchor_index_on = bool(
+                read_registered("MERLIN_KV_TIER_ANCHOR_INDEX")
+            )
+        except Exception:
+            self._anchor_index_on = False
+        try:
+            self._defer_claim_on = bool(
+                read_registered("MERLIN_KV_TIER_DEFER_CLAIM")
+            )
+        except Exception:
+            self._defer_claim_on = False
+        self._deferred_claims: dict[str, tuple[int, Any, bool]] = {}
+        self._parity_claims: dict[str, tuple[int, tuple, Any]] = {}
+        self._boundary_units: dict[object, set[int]] = {}
+        self._unit_boundary_hashes: dict[int, tuple] = {}
+        self._boundary_fallback: set[int] = gc_untrack(set())
+        self._anchor_units: dict[object, set[int]] = {}
+        self._unit_anchor: dict[int, object] = {}
+        self._anchorless_units: set[int] = gc_untrack(set())
         # Classifies a GPU twin: "running" (a running request's table holds
         # it), "imminent" (grace-held / in the free queue: it leaves the GPU
         # next). Installed by the copy scheduler (SessionYield knows graces);
@@ -828,16 +1015,49 @@ class UnitTable:
         self._cand_of: dict[int, _Candidate] = {}
         self._row_users: dict[int, set[int]] = {}
         self._row_keys: dict[int, tuple] = {}
+        # 24-agent swarm test: key -> the rows whose ``_row_keys`` list it
+        # (kept with ``_row_keys``), so a sync that moved keys reads their
+        # old rows without inverting every row's keys (~100k host rows).
+        self._key_rows: dict = {}
+        # 24-agent swarm test: each listed row's owners (the units owning one
+        # of its keys), derived once per structure version for every unit
+        # that lists the row, and one frozenset object per distinct owner set
+        # of a sync (``_owner_set``). A row every seat of a swarm shares is
+        # listed by every unit: a per-unit copy of its owner set held N sets
+        # of N uids for each such row (EngineCore RSS growing to 46 GB) and
+        # rebuilt them for every unit on every sync (56 s walks).
+        self._row_owner: dict[int, frozenset[int]] = {}
+        self._owner_intern: dict[frozenset[int], frozenset[int]] = {}
         self._unowned_rows: set[int] | None = None
         self._synced_sv = -1
         # Tests: check every incremental structure against a full one.
-        self.verify_structure = False
+        # The step-cost parity switch verifies the structure too.
+        self.verify_structure = _kts._STEPCOST_PARITY
         self._cand_cache: (
             tuple[tuple[int, int], list[_Candidate], list[_Candidate]] | None
         ) = None
+        # Stage 5 (MERLIN_KV_TIER_INCR_CANDIDATES, default off): incremental
+        # ``_candidates`` maintenance across ``apply()`` within a step.
+        self._incr_candidates = _incr_candidates_on()
+        self._gpu_version = 0
+        self._incr_ok = False
+        self._incr_meta: tuple | None = None
+        self._incr_removed: set[int] = set()
+        self._incr_rederived: set[int] = set()
+        self._incr_meta_changed: set[int] = set()
+        # The write-back walk the incremental state belongs to (None outside
+        # a walk): reuse is scoped to one ``WriteBack._select``. Between walks
+        # (and in admission, between allocations) a twin's running/imminent
+        # kind and frontier move with request refs that bump no version here,
+        # while the reference re-reads every class on the next directory move.
+        self._incr_scope: int | None = None
+        self._incr_scope_seq = 0
         # Host row id -> owned by a unit through any key; entries dropped for
         # the rows a structural change can touch (``_sync_structure``).
         self._owned_memo: tuple[int, dict[int, bool]] = (-1, {})
+        # 24-agent swarm test: host row id -> "a key of it is absent from the
+        # GPU directory", per directory version (``_live_class``).
+        self._absent_memo: tuple[int, dict[int, bool]] = (-1, {})
         self._unowned_cache: tuple[int, list[KVCacheBlock]] | None = None
         # ``_queue_epoch`` moves before every mutation of the host free queue
         # and of the host eviction groups (``_watch_host_queue``): with the
@@ -862,7 +1082,6 @@ class UnitTable:
         # The lone-mode view of the current candidate list (``_lone_view``).
         self._lone_cache: tuple | None = None
         self._skip_cache: tuple | None = None  # the first-pass index (``_skip_index``)
-        self._co_owner_cache: tuple | None = None
         self._watch_host_queue()
         # Supersede-at-publish: a published predecessor stays restorable until
         # its successor publishes (pred uid -> successor uid, and back).
@@ -892,6 +1111,10 @@ class UnitTable:
         # that recomputes the session can name the cause. Bounded.
         self.lost: OrderedDict[object, tuple[str, int]] = OrderedDict()
         self._loss_cause: str | None = None
+        # Set by the write-back walker (``WriteBack.bind``): True while the
+        # GPU reclaim being booked is charged to an escaping admission (the
+        # ``account_reclaims`` rule), for ``units_lost_escape``.
+        self.reclaim_escaping: Callable[[], bool] | None = None
         # Walker decisions on units it did not copy: uid -> cause.
         self._skip_cause: dict[int, str] = {}
         # The met GPU block a skip was
@@ -903,6 +1126,11 @@ class UnitTable:
         self._key_order: dict[int, list[BlockHashWithGroupId]] = {}
         self._ordered_cache: dict[int, tuple[RestoreUnit, list]] = {}
         self._key_units: dict[BlockHashWithGroupId, set[int]] = {}
+        # Plain hash -> {unit: keys of it (one per group) in ``_key_units``}:
+        # ``_units_of_hashes`` reads one entry per hash instead of one key
+        # per hash per group (99 groups on Inkling: 0.18 s a waiting
+        # admission's claim release at swarm sizes, CPU).
+        self._plain_units: dict[object, dict[int, int]] = {}
         # Loss diag (``on_gpu_dirty_reclaim``): cumulative, never reset.
         self.missed_by_kind: dict[str, int] = {}
         self.missed_units = 0
@@ -939,6 +1167,15 @@ class UnitTable:
         # Units whose start the walker gave up (no copy
         # progress): landed rows are not held for them until they restart.
         self._abandoned: set[int] = set()
+        # Read-only loss evidence (short plans,
+        # member states at a non-capacity loss); the write-back walker sets
+        # ``wb_diag`` to itself (``WriteBack.bind``).
+        self.wb_diag: Any = None
+        self.diag = LossDiag(self)
+        self.short_diag = self.diag.short
+        self.loss_diag = self.diag.loss
+        # Shared incremental index hub (``kv_host_tier_index.TierIndexHub``).
+        self._index_hub: Any = None
 
     # -- directory ------------------------------------------------------------
 
@@ -1039,6 +1276,22 @@ class UnitTable:
                 seen[unit.uid] = unit
         return list(seen.values())
 
+    def has_unit(self, block: KVCacheBlock) -> bool:
+        """``bool(unit_of_block(block))`` without listing the units.
+        24-agent swarm test: a shared-prompt key belongs to every unit of a
+        swarm, so ``unit_of_block`` sorts and lists N units per page; the
+        unit-less tests (the RUNNING lane walks every full page of every
+        running request each step) need only whether one owner exists."""
+        pool = (
+            self.host_pool if owner_pool(block) is self.host_pool else self.gpu_pool
+        )
+        key_units = self._key_units
+        key = block.block_hash
+        if key is not None and key_units.get(key):
+            return True
+        aliases = pool.cached_block_hashes_by_block.get(block.block_id)
+        return bool(aliases) and any(map(key_units.get, aliases))
+
     def is_superseded(self, unit_id: UnitId) -> bool:
         """A published predecessor kept until its successor publishes."""
         return unit_id in self._superseded_by
@@ -1069,14 +1322,17 @@ class UnitTable:
         return bool(self._recurrent)
 
     def host_members(self, unit: RestoreUnit) -> list[KVCacheBlock]:
-        out: list[KVCacheBlock] = []
-        seen: set[int] = set()
-        for key in self.ordered(unit):
-            block = self._host_block(key)
-            if block is not None and block.block_id not in seen:
-                seen.add(block.block_id)
-                out.append(block)
-        return out
+        return list(map(self.host_pool.blocks.__getitem__, self._host_row_ids(unit)))
+
+    def _host_row_ids(self, unit: RestoreUnit) -> tuple[int, ...]:
+        """The ids of ``host_members``: each key's host row
+        (``_host_block``: the directory's one block per key), first
+        occurrence first, without a Python step per key (a swarm unit lists
+        every row of the shared prompt)."""
+        get = self.host_pool.cached_block_hash_to_block._cache.get
+        ids = dict.fromkeys(map(get, self.ordered(unit)))
+        ids.pop(None, None)
+        return tuple(ids)
 
     def is_host_complete(self, unit: RestoreUnit) -> bool:
         return all(self._host_block(k) is not None for k in unit.required)
@@ -1308,7 +1564,10 @@ class UnitTable:
             required,
             frozenset(endpoints),
             frozenset(present_optional),
-            self._recorded_uid(required),
+            self._recorded_uid(
+                required,
+                order[-1] if self._anchor_index_on and order else None,
+            ),
             order,
         )
 
@@ -1331,12 +1590,15 @@ class UnitTable:
         more = len(parts) - 8
         return ",".join(parts[:8]) + (f",+{more} groups" if more > 0 else "")
 
-    def _recorded_uid(self, required: frozenset) -> int | None:
+    def _recorded_uid(
+        self, required: frozenset, probe: BlockHashWithGroupId | None = None
+    ) -> int | None:
         """The recorded unit whose required keys are exactly ``required``
         (the owners of one key, checked for equality)."""
         if not required:
             return None
-        probe = next(iter(required))
+        if probe is None or probe not in required:
+            probe = next(iter(required))
         for uid in sorted(self._key_units.get(probe, ())):
             unit = self.units.get(uid)
             if unit is not None and unit.required == required:
@@ -1411,9 +1673,6 @@ class UnitTable:
         keys = self.ordered(unit)  # A total order, never set order
         self._bump("record", uids=(unit.uid,), keys=keys)
         # Supersede older units this one contains (the session's next turn).
-        older: set[int] = set()
-        for key in keys:
-            older.update(self._key_units.get(key, ()))
         # A turn's unit keys the full-attention page holding its boundary by
         # a covering key inside that page; the next turn keys the same page
         # whole, under another key. So an older unit is also a prefix of this
@@ -1426,9 +1685,6 @@ class UnitTable:
         # The deepest such prefix (the immediate predecessor) is kept, so a
         # retry, regenerate or sibling of the last turn still restores at its
         # boundary; it is superseded by the turn after.
-        chain: set | None = None  # built on the first chain candidate
-        superseded: list[RestoreUnit] = []
-        on_chain: list[RestoreUnit] = []
         inherited_use: int | None = None
         inherited_publication = False
         inherited_reused = False
@@ -1442,21 +1698,28 @@ class UnitTable:
         # from it; its landed rows pass to the successor).
         keep_preds: set[int] = set()
         kept: RestoreUnit | None = None
-        for uid in sorted(older):
-            if uid == keep:
-                continue
-            old = self.units[uid]
-            rest = old.keys - old.endpoints
-            if rest <= unit.keys:
-                superseded.append(old)
-                continue
-            if old.boundary >= unit.boundary:
-                continue
-            if chain is None:
-                chain = set(request.block_hashes[
-                    : found.boundary // max(1, self.hash_block_size)])
-            if self._prefix_on_chain(old, unit, chain):
-                on_chain.append(old)
+        if self._anchor_index_on:
+            superseded, on_chain = self._find_supersede_candidates_indexed(
+                unit, request, found, keep
+            )
+            if _kts._STEPCOST_PARITY:
+                ref_sup, ref_on = self._find_supersede_candidates_ref(
+                    unit, keys, request, found, keep
+                )
+                if (
+                    [u.uid for u in superseded] != [u.uid for u in ref_sup]
+                    or [u.uid for u in on_chain] != [u.uid for u in ref_on]
+                ):
+                    raise AssertionError(
+                        f"anchor index parity mismatch at uid={unit.uid} "
+                        f"boundary={unit.boundary}: "
+                        f"got=({[u.uid for u in superseded]}, {[u.uid for u in on_chain]}) "
+                        f"vs ref=({[u.uid for u in ref_sup]}, {[u.uid for u in ref_on]})"
+                    )
+        else:
+            superseded, on_chain = self._find_supersede_candidates_ref(
+                unit, keys, request, found, keep
+            )
         if on_chain:
             # Kept unless an exactly contained unit lies between it and this
             # boundary. One at this boundary (a retry or identical regenerate
@@ -1493,8 +1756,10 @@ class UnitTable:
             host = self._host_block(key)
             if host is not None and self._block_owners(host):
                 groups.leave(host)
-            self._key_units.setdefault(key, set()).add(unit.uid)
+            self._key_link(key, unit.uid)
         self.units[unit.uid] = unit
+        self._boundary_add(unit, request.block_hashes)
+        self._anchor_add(unit)
         self.counters.units_recorded += 1
         # The kept predecessor is on this
         # request's chain below its boundary (``_prefix_on_chain``).
@@ -1547,6 +1812,207 @@ class UnitTable:
         self._maybe_register_host(unit)
         return unit
 
+    def _boundary_add(
+        self, unit: RestoreUnit, block_hashes: Sequence | None = None
+    ) -> None:
+        """Index ``unit`` by its FULL-attention boundary plain hash(es) for
+        ``TierPlans._touch_units`` (``MERLIN_KV_TIER_TOUCH_INDEX``)."""
+        if not self._touch_index_on:
+            return
+        b = unit.boundary
+        hbs = max(1, self.hash_block_size)
+        if b <= 0 or b % hbs != 0 or not self._full:
+            return
+        req = unit.required
+        hashes: list[object] = []
+        if block_hashes is not None:
+            idx = b // hbs - 1
+            if 0 <= idx < len(block_hashes):
+                h = block_hashes[idx]
+                if any(
+                    make_block_hash_with_group_id(h, g.group_id) in req
+                    for g in self._full
+                ):
+                    hashes.append(h)
+        else:
+            # adopt_unit (NVMe promotion) has no request chain to read the
+            # boundary hash from: the unit's last FULL key need not be its
+            # boundary key (a covering key), so it is always a candidate
+            # (exact; ``_touch_units_indexed`` re-checks ``on_chain``).
+            self._boundary_fallback.add(unit.uid)
+            return
+        if not hashes:
+            self._boundary_fallback.add(unit.uid)
+            return
+        htup = tuple(hashes)
+        self._unit_boundary_hashes[unit.uid] = htup
+        bu = self._boundary_units
+        for h in htup:
+            s = bu.get(h)
+            if s is None:
+                s = bu[h] = gc_untrack(set())
+            s.add(unit.uid)
+
+    def _boundary_remove(self, uid: int) -> None:
+        if not self._touch_index_on:
+            return
+        self._boundary_fallback.discard(uid)
+        htup = self._unit_boundary_hashes.pop(uid, None)
+        if htup is None:
+            return
+        bu = self._boundary_units
+        for h in htup:
+            s = bu.get(h)
+            if s is not None:
+                s.discard(uid)
+                if not s:
+                    del bu[h]
+
+    def boundary_candidates(
+        self, block_hashes: Sequence, max_boundary: int
+    ) -> list[RestoreUnit]:
+        """Units whose FULL boundary key lies on ``block_hashes`` at or below
+        ``max_boundary``, sorted by ascending ``uid``."""
+        hbs = max(1, self.hash_block_size)
+        n = min(max_boundary // hbs, len(block_hashes))
+        if n <= 0:
+            return []
+        bu = self._boundary_units
+        uids: set[int] = set()
+        for got in map(bu.get, block_hashes[:n]):
+            if got:
+                uids.update(got)
+        if self._boundary_fallback:
+            uids.update(self._boundary_fallback)
+        units = self.units
+        return [units[uid] for uid in sorted(uids) if uid in units]
+
+    def _anchor_add(self, unit: RestoreUnit) -> None:
+        """Index ``unit`` under one anchor key (its deepest non-endpoint FULL
+        key, else deepest non-endpoint key) for ``record_finished``
+        (``MERLIN_KV_TIER_ANCHOR_INDEX``)."""
+        if not self._anchor_index_on:
+            return
+        rest = unit.rest
+        if not rest:
+            self._anchorless_units.add(unit.uid)
+            return
+        kind = self._kind
+        full_anchor = None
+        any_anchor = None
+        for k in reversed(self.ordered(unit)):
+            if k not in rest:
+                continue
+            if any_anchor is None:
+                any_anchor = k
+            if kind.get(get_group_id(k)) is GroupKind.FULL:
+                full_anchor = k
+                break
+        chosen = full_anchor if full_anchor is not None else any_anchor
+        if chosen is None:
+            self._anchorless_units.add(unit.uid)
+            return
+        h = get_block_hash(chosen)
+        self._unit_anchor[unit.uid] = h
+        au = self._anchor_units
+        s = au.get(h)
+        if s is None:
+            s = au[h] = gc_untrack(set())
+        s.add(unit.uid)
+
+    def _anchor_remove(self, uid: int) -> None:
+        if not self._anchor_index_on:
+            return
+        self._anchorless_units.discard(uid)
+        h = self._unit_anchor.pop(uid, None)
+        if h is None:
+            return
+        au = self._anchor_units
+        s = au.get(h)
+        if s is not None:
+            s.discard(uid)
+            if not s:
+                del au[h]
+
+    def _find_supersede_candidates_ref(
+        self,
+        unit: RestoreUnit,
+        keys: Sequence[BlockHashWithGroupId],
+        request: Request,
+        found: UnitManifest,
+        keep: UnitId | None,
+    ) -> tuple[list[RestoreUnit], list[RestoreUnit]]:
+        older: set[int] = set()
+        for key in keys:
+            older.update(self._key_units.get(key, ()))
+        chain: set | None = None
+        superseded: list[RestoreUnit] = []
+        on_chain: list[RestoreUnit] = []
+        unit_keys = unit.keys
+        for uid in sorted(older):
+            if uid == keep:
+                continue
+            old = self.units[uid]
+            rest = old.rest
+            if rest <= unit_keys:
+                superseded.append(old)
+                continue
+            if old.boundary >= unit.boundary:
+                continue
+            if chain is None:
+                chain = set(request.block_hashes[
+                    : found.boundary // max(1, self.hash_block_size)])
+            if self._prefix_on_chain(old, unit, chain):
+                on_chain.append(old)
+        return superseded, on_chain
+
+    def _find_supersede_candidates_indexed(
+        self,
+        unit: RestoreUnit,
+        request: Request,
+        found: UnitManifest,
+        keep: UnitId | None,
+    ) -> tuple[list[RestoreUnit], list[RestoreUnit]]:
+        hbs = max(1, self.hash_block_size)
+        block_hashes = request.block_hashes
+        boundary_idx = found.boundary // hbs
+        max_bs = max((g.block_size for g in self.groups), default=hbs)
+        reach = found.boundary + max(
+            (self.group_margin(g) for g in self.groups), default=0
+        )
+        cover_tokens = ((reach - 1) // max_bs + 1) * max_bs if reach > 0 else 0
+        cover_idx = min(
+            len(block_hashes), max(boundary_idx, (cover_tokens + hbs - 1) // hbs)
+        )
+        au = self._anchor_units
+        cands: set[int] = set()
+        for got in map(au.get, block_hashes[:cover_idx]):
+            if got:
+                cands.update(got)
+        if self._anchorless_units:
+            cands.update(self._anchorless_units)
+        chain: set | None = None
+        superseded: list[RestoreUnit] = []
+        on_chain: list[RestoreUnit] = []
+        unit_keys = unit.keys
+        for uid in sorted(cands):
+            if uid == keep:
+                continue
+            old = self.units[uid]
+            if old.keys.isdisjoint(unit_keys):
+                continue
+            rest = old.rest
+            if rest <= unit_keys:
+                superseded.append(old)
+                continue
+            if old.boundary >= unit.boundary:
+                continue
+            if chain is None:
+                chain = set(block_hashes[:boundary_idx])
+            if self._prefix_on_chain(old, unit, chain):
+                on_chain.append(old)
+        return superseded, on_chain
+
     def _prefix_on_chain(
         self, old: RestoreUnit, unit: RestoreUnit, chain: set
     ) -> bool:
@@ -1558,11 +2024,15 @@ class UnitTable:
         too: it is ``old``'s boundary window, the same tokens on the chain,
         and the successor's own window sits at its own boundary, so
         containment would never hold for it."""
-        return old.boundary < unit.boundary and all(
-            k in unit.keys
-            or (self._kind.get(get_group_id(k)) in self._chain_kinds
+        if old.boundary >= unit.boundary:
+            return False
+        unit_keys = unit.keys  # once: not once per key (INKSWARM24 r5)
+        kind, chain_kinds = self._kind, self._chain_kinds
+        return all(
+            k in unit_keys
+            or (kind.get(get_group_id(k)) in chain_kinds
                 and get_block_hash(k) in chain)
-            for k in old.keys - old.endpoints
+            for k in old.rest
         )
 
     def _complete_supersede(self, pred_uid: UnitId) -> None:
@@ -1582,9 +2052,21 @@ class UnitTable:
         key = block.block_hash
         if key is None or self._kind.get(get_group_id(key)) is not GroupKind.SLIDING:
             return True
-        return any(
-            self._key_units.get(k) for k in self._keys_of(self.gpu_pool, block)
-        )
+        # 24-agent swarm test: whether ANY key has a unit does not depend on
+        # the key order, so the aliases are not listed in ``key_order`` (a
+        # sort per call; ~8k tier-state reads a step reach here).
+        key_units = self._key_units
+        if key_units.get(key):
+            return True
+        aliases = self.gpu_pool.cached_block_hashes_by_block.get(block.block_id)
+        out = bool(aliases) and any(key_units.get(k) for k in aliases)
+        if _kts._STEPCOST_PARITY:
+            ref = any(
+                self._key_units.get(k) for k in self._keys_of(self.gpu_pool, block)
+            )
+            if ref != out:
+                raise AssertionError(f"retains parity: block {block.block_id}")
+        return out
 
     def hold_unpublished(self, cpu_blocks: Iterable[KVCacheBlock]) -> None:
         """Store completion, before the transfer refs drop: keep one ref on
@@ -1592,6 +2074,11 @@ class UnitTable:
         cpu_blocks = list(cpu_blocks)
         self._bump("hold", rows=[b.block_id for b in cpu_blocks if not b.is_null])
         hold: list[KVCacheBlock] = []
+        # Per unit, the ids of its held rows, read once per call: a membership
+        # test per landed row instead of a scan of the unit's held list
+        # (24-agent swarm test: one 4,096-row completion of a swarm's large
+        # units scanned 6.7M entries, 1.2 s of update_from_output, CPU).
+        held_ids: dict[int, set[int]] = {}
         for block in cpu_blocks:
             if block.is_null:
                 continue
@@ -1603,7 +2090,11 @@ class UnitTable:
                 if unit.uid in self._published or unit.uid in self._abandoned:
                     continue
                 rows = self._held.setdefault(unit.uid, [])
-                if all(b.block_id != block.block_id for b in rows):
+                ids = held_ids.get(unit.uid)
+                if ids is None:
+                    ids = held_ids[unit.uid] = {b.block_id for b in rows}
+                if block.block_id not in ids:
+                    ids.add(block.block_id)
                     rows.append(block)
                     hold.append(block)
         if hold:
@@ -1673,18 +2164,27 @@ class UnitTable:
         rows keep their holds."""
         ids = {b.block_id for b in rows}
         free: list[KVCacheBlock] = []
+        changed: list[int] = []
         for uid in sorted(self._held):
             held = self._held[uid]
             keep = [b for b in held if b.block_id not in ids]
             if len(keep) == len(held):
                 continue
+            changed.append(uid)
             free.extend(b for b in held if b.block_id in ids)
             if keep:
                 self._held[uid] = keep
             else:
                 del self._held[uid]
         if free:
-            self._bump("release_visible", rows=ids)
+            # The units
+            # whose holds changed and the rows they held, not every published
+            # row (a swarm turn publishes the shared prompt's rows too: each
+            # record re-derived every unit listing them).
+            self._bump(
+                "release_visible", uids=changed,
+                rows=[b.block_id for b in free],
+            )
             self.host_pool.free_blocks(free)
 
     def release_all_held(self) -> None:
@@ -1731,6 +2231,8 @@ class UnitTable:
         if unit.host_group:
             self._ungroup_host(unit)
         self.units.pop(unit.uid, None)
+        self._boundary_remove(unit.uid)
+        self._anchor_remove(unit.uid)
         self._key_order.pop(unit.uid, None)
         self._published.discard(unit.uid)
         self._last_use.pop(unit.uid, None)
@@ -1744,10 +2246,45 @@ class UnitTable:
         self._ordered_cache.pop(unit.uid, None)
         for key in keys:
             owners = self._key_units.get(key)
-            if owners is not None:
+            if owners is not None and unit.uid in owners:
                 owners.discard(unit.uid)
+                self._plain_unlink(key, unit.uid)
                 if not owners:
                     del self._key_units[key]
+                    if self._index_hub is not None:
+                        self._index_hub.on_key_unit_presence(key, False)
+        if self._index_hub is not None:
+            self._index_hub.on_unit_dropped(unit.uid)
+
+    def _key_link(self, key: BlockHashWithGroupId, uid: int) -> None:
+        """``uid`` keys ``key`` (``_key_units`` and its plain-hash index)."""
+        owners = self._key_units.get(key)
+        if owners is None:
+            # uid sets hold ints only: hidden from the cyclic GC.
+            owners = self._key_units[key] = gc_untrack(set())
+        if uid in owners:
+            return
+        owners.add(uid)
+        if len(owners) == 1 and self._index_hub is not None:
+            self._index_hub.on_key_unit_presence(key, True)
+        if get_group_id(key) in self._kind:
+            per = self._plain_units.setdefault(get_block_hash(key), {})
+            per[uid] = per.get(uid, 0) + 1
+
+    def _plain_unlink(self, key: BlockHashWithGroupId, uid: int) -> None:
+        if get_group_id(key) not in self._kind:
+            return
+        plain = get_block_hash(key)
+        per = self._plain_units.get(plain)
+        if per is None:
+            return
+        n = per.get(uid, 0) - 1
+        if n > 0:
+            per[uid] = n
+        else:
+            per.pop(uid, None)
+            if not per:
+                del self._plain_units[plain]
 
     def _unlink_fallback(self, uid: UnitId) -> None:
         """``uid`` leaves the table. A successor's kept fallback becomes
@@ -1810,8 +2347,10 @@ class UnitTable:
             host = self._host_block(key)
             if host is not None and self._block_owners(host):
                 groups.leave(host)
-            self._key_units.setdefault(key, set()).add(unit.uid)
+            self._key_link(key, unit.uid)
         self.units[unit.uid] = unit
+        self._boundary_add(unit, None)
+        self._anchor_add(unit)
         self.counters.units_recorded += 1
         self._unit_epoch[unit.uid] = self._scan_epoch
         self._epoch_has_recorded = True
@@ -1842,6 +2381,8 @@ class UnitTable:
             self._dup_first_settle(unit_id, "recopied")
         members = self.host_members(unit)
         self._visible.update(b.block_id for b in members)
+        if self._index_hub is not None:
+            self._index_hub.on_host_visible_changed(members)
         # Visible first, so neither its own release nor a co-owner's
         # hold keeps a now-published row as an assembly hold.
         self._release_held(unit_id)
@@ -1968,9 +2509,12 @@ class UnitTable:
 
     def fa_pages(self, unit_id: UnitId) -> int:
         """FA-page depth of the boundary, using the finest FA-class group.
-        Admission (including the tiny predicate) belongs to the walker."""
+        On NemoChonk pages are one rank's pages
+        (``GroupInfo.rank_block_size``): its one-row DCP2 unit (1,792 tokens)
+        is two pages, as at DCP1. Admission (including the tiny predicate)
+        belongs to the walker."""
         unit = self.units[unit_id]
-        size = min(g.block_size for g in self._full)
+        size = min(g.rank_block_size or g.block_size for g in self._full)
         return (unit.boundary + size - 1) // size
 
     def _idle_ownerless(self, block: KVCacheBlock) -> bool:
@@ -1982,6 +2526,25 @@ class UnitTable:
             and block.prev_free_block is not None
             and block.block_id not in self.host_pool.evict_groups._block_group
             and not self._owned(block)
+        )
+
+    def idle_ownerless_now(self, block: KVCacheBlock) -> bool:
+        """``_idle_ownerless`` read straight from the key index, without
+        bringing the plan structure up to date (telemetry: the host-row
+        gauges, ``TierRuntime.refresh_gauges``). The structure memo is the
+        eviction planner's: a gauge drain that synced it re-derived every unit
+        a bumped key reaches on every engine step, and a key every seat's
+        prompt shares reaches every unit (24-agent swarm test:
+        ``update_from_output`` 50 s a step)."""
+        if (
+            block.is_null or block.ref_cnt != 0
+            or block.prev_free_block is None
+            or block.block_id in self.host_pool.evict_groups._block_group
+        ):
+            return False
+        key_units = self._key_units
+        return not any(
+            key_units.get(k) for k in self._keys_of(self.host_pool, block)
         )
 
     def _owned(self, block: KVCacheBlock) -> bool:
@@ -2109,11 +2672,26 @@ class UnitTable:
         if rows is not None:
             return min(limit, len(rows))
         n = 0
+        walked = 0
         for block in self.host_pool.free_block_queue.iter_blocks_after(None):
+            walked += 1
             if self._idle_ownerless(block):
                 n += 1
                 if n >= limit:
                     return n
+            elif walked > IDLE_WALK_CACHE:
+                # 24-agent swarm test: a full tier's queue head is owned rows
+                # (LRU units), so every early-stopping walk re-read thousands
+                # of them before its first idle row; 148 counts in one walk
+                # step read 2.4M rows (2.8 s, CPU soak at a full tier). Cache
+                # the unit-less rows instead (``_sync_structure`` keeps them
+                # current) and count from them.
+                self.plan_cost.idle_walk_caches += 1
+                self._cache_unowned()
+                rows = self._idle_list(False)
+                if rows is not None:
+                    return min(limit, len(rows))
+                break
         self._cache_unowned()
         return n
 
@@ -2137,11 +2715,25 @@ class UnitTable:
                     if len(out) >= limit:
                         break
             return out
+        walked = met = 0
         for block in self.host_pool.free_block_queue.iter_blocks_after(None):
-            if self._idle_ownerless(block) and not (skip and skip(block)):
-                out.append(block)
-                if len(out) >= limit:
-                    return out
+            walked += 1
+            if self._idle_ownerless(block):
+                met += 1
+                if not (skip and skip(block)):
+                    out.append(block)
+                    if len(out) >= limit:
+                        return out
+            elif walked > IDLE_WALK_CACHE and not met:
+                # As ``idle_count``: a long run of owned rows at the queue
+                # head and no idle row met yet (``skip`` not called); answer
+                # from the cached unit-less rows (the same rows in the same
+                # order, ``skip`` called on the same ones).
+                self.plan_cost.idle_walk_caches += 1
+                self._cache_unowned()
+                if self._idle_list(True) is not None:
+                    return self.idle_rows(limit, skip)
+                break
         self._cache_unowned()
         return out
 
@@ -2261,7 +2853,10 @@ class UnitTable:
             cost.__dict__[name] += 1
         if full:
             self._dirty_full = True
+            self._incr_ok = False
             return
+        if site not in _INCR_CAND_SITES:
+            self._incr_ok = False
         if uids:
             self._dirty_uids.update(uids)
         if keys:
@@ -2276,6 +2871,8 @@ class UnitTable:
         change loses is dropped through ``_drop_unit``, which bumps both."""
         self._dir_version += 1
         self.plan_cost.gpu_bumps += 1
+        self._gpu_version += 1
+        self._incr_ok = False
 
     def _plain_keys(self, unit: RestoreUnit) -> frozenset:
         return frozenset(get_block_hash(k) for k in unit.required)
@@ -2693,18 +3290,167 @@ class UnitTable:
         # Claims move the order only with
         # the switch on (the census alone keeps the key and the order).
         waiting = self.waiting_last
+        if self._deferred_claims:
+            self.materialize_waiting_claims()
         if self._claimant and self.waiting_counters is not None:
             self._expire_claims()
         if waiting:
             key = (*key, self._claim_version)
         cached = self._cand_cache
         if cached is not None and cached[0] == key:
+            if self._defer_claim_on and _kts._STEPCOST_PARITY:
+                self._verify_deferred_claims_parity(cached[2])
             return cached[1]
+        base: list[_Candidate] | None = None
+        tier_obj = self.gpu_pool.tier if self.gpu_pool is not None else None
+        tier_acked = tier_obj.acked_step if tier_obj is not None else 0
+        if (
+            self._incr_candidates
+            and self._incr_ok
+            and cached is not None
+            and self._incr_meta is not None
+            and self._incr_scope is not None
+            and self._incr_meta[:6] == (
+                step,
+                self._gpu_version,
+                self._reach if self.dup_first else None,
+                pin_ver,
+                self._claim_version if waiting else None,
+                tier_acked,
+            )
+            and self._incr_meta[9:] == (self._incr_scope, self._twin_pin_ver())
+        ):
+            base = self._structure()
+            if self._incr_ok:
+                removed = self._incr_removed
+                rederived = self._incr_rederived
+                meta_changed = self._incr_meta_changed
+                self._incr_removed = set()
+                self._incr_rederived = set()
+                self._incr_meta_changed = set()
+                cand_of = self._cand_of
+                prev_out = cached[1]
+                dup_first = self.dup_first
+                rederived_cands = [
+                    cand_of[uid] for uid in rederived if uid in cand_of
+                ]
+                if waiting:
+                    if self._claim_marked:
+                        extra_claim = [
+                            cand_of[uid]
+                            for uid in self._claim_marked
+                            if uid in cand_of and uid not in rederived
+                        ]
+                        old_claims = {c.uid: c.claim for c in extra_claim}
+                        self._claim_rank(rederived_cands + extra_claim)
+                        for c in extra_claim:
+                            if c.claim != old_claims[c.uid]:
+                                meta_changed.add(c.uid)
+                    elif rederived_cands:
+                        self._claim_rank(rederived_cands)
+                near: frozenset[int] | None | bool = False
+                for c in rederived_cands:
+                    c.cls = self._live_class(c)
+                    if dup_first:
+                        early = False
+                        early_grace = False
+                        if c.cls == CLASS_IMMINENT_DUP:
+                            if near is False:
+                                near = self._near_reclaim(step)
+                            early = near is not None and self._is_early(c, near)
+                            if early:
+                                early_grace = self._keys_early_grace(c.excl_keys)
+                        c.early = early
+                        c.early_grace = early_grace
+                active_epoch = -1
+                if dup_first:
+                    overflowed = self._scan_overflowed
+                    old_overflowed = self._incr_meta[6]
+                    old_active_epoch = self._incr_meta[7]
+                    active_epoch = max(
+                        (c.epoch for c in base if c.cls == CLASS_LRU and not c.reused),
+                        default=-1,
+                    )
+                    if active_epoch != old_active_epoch or overflowed != old_overflowed:
+                        for c in base:
+                            mru = (
+                                c.cls == CLASS_LRU
+                                and not c.reused
+                                and c.epoch >= 1
+                                and (c.epoch in overflowed or c.epoch == active_epoch)
+                            )
+                            if mru != c.scan_mru:
+                                c.scan_mru = mru
+                                meta_changed.add(c.uid)
+                    else:
+                        for uid in rederived | meta_changed:
+                            c = cand_of.get(uid)
+                            if c is not None:
+                                c.scan_mru = (
+                                    c.cls == CLASS_LRU
+                                    and not c.reused
+                                    and c.epoch >= 1
+                                    and (c.epoch in overflowed or c.epoch == active_epoch)
+                                )
+                had_fallback = self._incr_meta[8]
+                has_fallback = bool(self._fallback_of)
+                if has_fallback:
+                    touched = removed | rederived | meta_changed
+                    for fb, succ in self._fallback_of.items():
+                        if succ in touched and fb in cand_of:
+                            meta_changed.add(fb)
+                dirty_uids = removed | rederived | meta_changed
+                if has_fallback != had_fallback:
+                    order = (
+                        self._fallback_order
+                        if has_fallback
+                        else (_victim_key_dup_first if dup_first else _victim_key)
+                    )
+                    out = sorted(base, key=_waiting_last(order) if waiting else order)
+                elif not dirty_uids:
+                    out = prev_out
+                else:
+                    reinsert = [
+                        cand_of[uid]
+                        for uid in (rederived | meta_changed)
+                        if uid in cand_of
+                    ]
+                    if has_fallback and reinsert:
+                        order = self._fallback_order
+                        out = sorted(base, key=_waiting_last(order) if waiting else order)
+                    else:
+                        kept = [c for c in prev_out if c.uid not in dirty_uids]
+                        if not reinsert:
+                            out = kept
+                        else:
+                            order = _victim_key_dup_first if dup_first else _victim_key
+                            key_fn = _waiting_last(order) if waiting else order
+                            out = _merge_sorted_candidates(kept, reinsert, key_fn)
+                self._cand_cache = (key, out, base)
+                self._incr_meta = (
+                    step,
+                    self._gpu_version,
+                    self._reach if dup_first else None,
+                    pin_ver,
+                    self._claim_version if waiting else None,
+                    tier_acked,
+                    frozenset(self._scan_overflowed) if dup_first else None,
+                    active_epoch,
+                    has_fallback,
+                    self._incr_scope,
+                    self._twin_pin_ver(),
+                )
+                if _kts._STEPCOST_PARITY:
+                    self._verify_incr_candidates(step, base, out, waiting)
+                return out
         self.plan_cost.class_passes += 1
-        base = self._structure()
+        if base is None:
+            base = self._structure()
         changed = cached is None or cached[2] is not base
         if waiting and self._claim_rank(base):
             changed = True
+        if self._defer_claim_on and _kts._STEPCOST_PARITY:
+            self._verify_deferred_claims_parity(base)
         # Off (or no reach given) keeps every
         # ``early`` False, so the pass and the order are the ones without it.
         dup_first = self.dup_first
@@ -2727,6 +3473,7 @@ class UnitTable:
                     c.early = early
                     c.early_grace = early_grace
                     changed = True
+        active_epoch = -1
         if dup_first:
             # Epoch 0 is the table before any reuse (``note_reuse`` opens
             # epoch 1): with no reused session there is no 1-hit cohort to
@@ -2763,7 +3510,125 @@ class UnitTable:
             order = _victim_key_dup_first if dup_first else _victim_key
             out = sorted(base, key=_waiting_last(order) if waiting else order)
         self._cand_cache = (key, out, base)
+        if self._incr_candidates:
+            self._incr_ok = True
+            self._incr_removed.clear()
+            self._incr_rederived.clear()
+            self._incr_meta_changed.clear()
+            self._incr_meta = (
+                step,
+                self._gpu_version,
+                self._reach if dup_first else None,
+                pin_ver,
+                self._claim_version if waiting else None,
+                tier_acked,
+                frozenset(self._scan_overflowed) if dup_first else None,
+                active_epoch,
+                bool(self._fallback_of),
+                self._incr_scope,
+                self._twin_pin_ver(),
+            )
         return out
+
+    def _twin_pin_ver(self) -> int:
+        """The copy queue's pin version behind ``twin_kind`` (0 without
+        one): every grace / waiter / preempt pin change moves it."""
+        owner = getattr(self.twin_kind, "__self__", None)
+        return getattr(owner, "_pin_version", 0) if owner is not None else 0
+
+    def begin_incr_scope(self) -> None:
+        """A write-back walk starts: incremental ``_candidates`` state from
+        before it is not reused."""
+        self._incr_scope_seq += 1
+        self._incr_scope = self._incr_scope_seq
+        self._incr_ok = False
+
+    def end_incr_scope(self) -> None:
+        self._incr_scope = None
+        self._incr_ok = False
+
+    def _verify_incr_candidates(
+        self,
+        step: int,
+        base: list[_Candidate],
+        out: list[_Candidate],
+        waiting: bool,
+    ) -> None:
+        """Parity check for incremental ``_candidates`` (stage 5): re-derives
+        every candidate's class, early flags, scan_mru, claim, witnesses and
+        full sort order without mutating ``base`` or ``plan_cost``, raising
+        ``AssertionError`` on any divergence."""
+        get = self.gpu_pool.cached_block_hash_to_block.get_one_block
+        host = self.host_pool
+        dup_first = self.dup_first
+        near = self._near_reclaim(step) if dup_first else None
+        ref_fields: dict[int, tuple] = {}
+        ref_cls_map: dict[int, str] = {}
+        for c in base:
+            w = any(
+                not keys or any(get(k) is None for k in keys)
+                for keys in c.excl_keys
+            )
+            rw = False
+            if not c.exclusive:
+                for b in c.rows:
+                    ks = self._keys_of(host, b)
+                    if not ks or any(get(k) is None for k in ks):
+                        rw = True
+                        break
+            cls = CLASS_LRU if w else self._class_of(c.exclusive, c.excl_keys)
+            ref_cls_map[c.uid] = cls
+            early = False
+            early_grace = False
+            if dup_first and cls == CLASS_IMMINENT_DUP:
+                early = near is not None and self._is_early(c, near)
+                if early:
+                    early_grace = self._keys_early_grace(c.excl_keys)
+            claim = self._claim_of_keys(c.excl_keys) if waiting else c.claim
+            ref_fields[c.uid] = (cls, early, early_grace, claim, w, rw)
+        if dup_first:
+            overflowed = self._scan_overflowed
+            active_epoch = max(
+                (
+                    c.epoch
+                    for c in base
+                    if ref_cls_map[c.uid] == CLASS_LRU and not c.reused
+                ),
+                default=-1,
+            )
+        else:
+            overflowed = ()
+            active_epoch = -1
+        for c in base:
+            cls, early, early_grace, claim, w, rw = ref_fields[c.uid]
+            mru = (
+                dup_first
+                and cls == CLASS_LRU
+                and not c.reused
+                and c.epoch >= 1
+                and (c.epoch in overflowed or c.epoch == active_epoch)
+            )
+            got = (
+                c.cls, c.early, c.early_grace, c.scan_mru,
+                c.claim, c.witness, c.rows_witness,
+            )
+            want = (cls, early, early_grace, mru, claim, w, rw)
+            if got != want:
+                raise AssertionError(
+                    f"incr _candidates field parity diverged uid={c.uid}: "
+                    f"got={got} ref={want}"
+                )
+        if self._fallback_of:
+            order = self._fallback_order
+        else:
+            order = _victim_key_dup_first if dup_first else _victim_key
+        key_fn = _waiting_last(order) if waiting else order
+        ref_out = sorted(base, key=key_fn)
+        if [c.uid for c in out] != [c.uid for c in ref_out]:
+            raise AssertionError(
+                f"incr _candidates order parity diverged: "
+                f"got={[c.uid for c in out]} ref={[c.uid for c in ref_out]}"
+            )
 
 
     # Cost: an arrival or a release walks the request's hashes once (one
@@ -2783,14 +3648,28 @@ class UnitTable:
         rid = request.request_id
         if rid in self._claimant:
             self._drop_claim(rid)
-        hashes = tuple(dict.fromkeys(request.block_hashes))
         if front:
             self._claim_front -= 1
             seq = self._claim_front
-            wc.waiting_reclaims += 1
         else:
             self._claim_next += 1
             seq = self._claim_next
+        if self._defer_claim_on:
+            self._deferred_claims[rid] = (seq, request, front)
+            if _kts._STEPCOST_PARITY:
+                self._parity_claims[rid] = (
+                    seq, tuple(dict.fromkeys(request.block_hashes)), request
+                )
+            return
+        self._apply_claim(seq, request, front)
+
+    def _apply_claim(self, seq: int, request: Request, front: bool) -> None:
+        wc = self.waiting_counters
+        rid = request.request_id
+        hashes = tuple(dict.fromkeys(request.block_hashes))
+        if front:
+            wc.waiting_reclaims += 1
+        else:
             wc.waiting_claims += 1
         claims = self._claims
         for h in hashes:
@@ -2807,13 +3686,80 @@ class UnitTable:
         """``request_id`` left the waiting queue: admitted (its restore,
         if any, now holds the rows it needs) or gone (finished, aborted)."""
         wc = self.waiting_counters
-        if wc is None or request_id not in self._claimant:
+        if wc is None:
+            return
+        if self._defer_claim_on:
+            if _kts._STEPCOST_PARITY:
+                self._parity_claims.pop(request_id, None)
+            if request_id in self._deferred_claims:
+                del self._deferred_claims[request_id]
+                return
+        if request_id not in self._claimant:
             return
         if admitted:
             wc.waiting_released_admitted += 1
         else:
             wc.waiting_released_gone += 1
         self._drop_claim(request_id)
+
+    def materialize_waiting_claims(self) -> None:
+        """Materialize deferred ``claim_waiting`` entries for requests that
+        actually stayed waiting (called at ``TierPlans.release_pending`` and
+        before any claim reader)."""
+        if not self._deferred_claims:
+            return
+        pending = sorted(self._deferred_claims.values(), key=lambda x: x[0])
+        self._deferred_claims.clear()
+        for seq, request, front in pending:
+            self._apply_claim(seq, request, front)
+
+    def _verify_deferred_claims_parity(
+        self, base: list[_Candidate] | None = None
+    ) -> None:
+        """Cross-check deferred waiting claims against the eager shadow map
+        under ``MERLIN_KV_TIER_STEPCOST_PARITY=1``."""
+        from vllm.v1.request import RequestStatus
+
+        if self._deferred_claims:
+            raise AssertionError(
+                f"defer-claim parity: {len(self._deferred_claims)} unmaterialized claims"
+            )
+        live = (
+            RequestStatus.WAITING,
+            RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
+            RequestStatus.WAITING_FOR_REMOTE_KVS,
+            RequestStatus.PREEMPTED,
+        )
+        for rid in [
+            r for r, (_, _, req) in self._parity_claims.items()
+            if (st := getattr(req, "status", None)) is not None and st not in live
+        ]:
+            self._parity_claims.pop(rid, None)
+        got_seqs = {rid: entry[0] for rid, entry in self._claimant.items()}
+        ref_seqs = {rid: entry[0] for rid, entry in self._parity_claims.items()}
+        if got_seqs != ref_seqs:
+            raise AssertionError(
+                f"defer-claim parity claimant mismatch: got={got_seqs} vs ref={ref_seqs}"
+            )
+        if base is not None and self.waiting_last:
+            ref_map: dict[object, set[int]] = {}
+            for seq, hashes, _ in self._parity_claims.values():
+                for h in hashes:
+                    ref_map.setdefault(h, set()).add(seq)
+            for c in base:
+                best: int | None = None
+                for keys in c.excl_keys:
+                    for k in keys:
+                        seqs = ref_map.get(get_block_hash(k))
+                        if seqs:
+                            m = min(seqs)
+                            if best is None or m < best:
+                                best = m
+                if c.claim != best:
+                    raise AssertionError(
+                        f"defer-claim parity rank mismatch on uid={c.uid}: "
+                        f"got={c.claim} vs ref={best}"
+                    )
 
     def _drop_claim(self, request_id: str) -> None:
         seq, hashes, _ = self._claimant.pop(request_id)
@@ -2856,17 +3802,16 @@ class UnitTable:
         for rid in gone:
             self.waiting_counters.waiting_released_parked += 1
             self._drop_claim(rid)
+            self._parity_claims.pop(rid, None)
 
     def _units_of_hashes(self, hashes: Iterable) -> set[int]:
         """Every unit keying one of ``hashes`` in any group."""
-        key_units = self._key_units
-        gids = tuple(self._kind)
+        plain = self._plain_units
         out: set[int] = set()
         for h in hashes:
-            for g in gids:
-                got = key_units.get(make_block_hash_with_group_id(h, g))
-                if got:
-                    out |= got
+            got = plain.get(h)
+            if got:
+                out.update(got)
         return out
 
     def _mark_claims(self, uids: set[int]) -> None:
@@ -2917,6 +3862,8 @@ class UnitTable:
 
     def waiting_rank(self, seq: int) -> int:
         """Queue rank of a live claim sequence: the claims ahead of it."""
+        if self._deferred_claims:
+            self.materialize_waiting_claims()
         return bisect.bisect_left(self._claim_seqs, seq)
 
     def _count_arrival(self, hashes: tuple, uids: set[int]) -> None:
@@ -2952,6 +3899,8 @@ class UnitTable:
     ) -> None:
         """``apply`` took ``take`` (a unit's exclusive rows) of class
         ``cls``: count it as claimed (with its queue rank) or not."""
+        if self._deferred_claims:
+            self.materialize_waiting_claims()
         wc = self.waiting_counters
         host = self.host_pool
         claim = self._claim_of_keys(self._keys_of(host, b) for b in take)
@@ -2971,6 +3920,8 @@ class UnitTable:
         the units a live claim holds (every row of such a unit, shared rows
         once) with their tokens (full-attention rows at the group's block
         size). Walks the cached candidates once."""
+        if self._deferred_claims:
+            self.materialize_waiting_claims()
         cache = self._struct_cache
         rows: set[int] = set()
         size = {g.group_id: g.block_size for g in self._full}
@@ -3025,30 +3976,94 @@ class UnitTable:
         (None: assembling, or no host row). Records the rows it lists."""
         if uid in self._held:
             return None  # assembling: its landed rows are held (ref > 0)
-        rows = tuple(self.host_members(unit))
-        if not rows:
+        ids = self._host_row_ids(unit)
+        if not ids:
             return None
-        host = self.host_pool
-        owners = []
-        row_keys = self._row_keys
-        row_users = self._row_users
-        key_units = self._key_units
-        for b in rows:
-            ks = tuple(self._keys_of(host, b))
-            row_keys[b.block_id] = ks
-            row_users.setdefault(b.block_id, set()).add(uid)
-            o: set[int] = set()
-            for k in ks:
-                o |= key_units.get(k, set())
-            owners.append(frozenset(o))
+        return self._build(uid, ids, tuple(map(self.host_pool.blocks.__getitem__, ids)))
+
+    def _build(
+        self, uid: int, ids: tuple[int, ...], rows: tuple[KVCacheBlock, ...]
+    ) -> _Candidate:
+        """A candidate listing host rows ``ids`` (``rows``), with each row's
+        owners now. ``_sync_structure`` calls it alone for a unit whose keys
+        sit on the same host rows as at its last derivation."""
+        # Each row's owners and keys are the row's, not the unit's: read
+        # once per structure version (``_sync_structure`` drops a marked
+        # row's), shared by every unit listing the row (24-agent swarm test).
+        row_owner = self._row_owner
+        owners = list(map(row_owner.get, ids))
+        if None in owners:
+            for i, o in enumerate(owners):
+                if o is None:
+                    owners[i] = self._owner_set(rows[i])
         owners = tuple(owners)
-        exclusive = tuple(b for b, o in zip(rows, owners) if o <= {uid})
+        me = frozenset((uid,))
+        distinct = set(owners)
+        excl = {o for o in distinct if o <= me}
+        if excl:
+            exclusive = tuple(compress(rows, map(excl.__contains__, owners)))
+        else:
+            exclusive = ()
+        row_keys = self._row_keys
         return _Candidate(
             uid, rows, owners, "", 0, False, False, 0,
             exclusive=exclusive,
             excl_keys=tuple(row_keys[b.block_id] for b in exclusive),
-            others=frozenset().union(*owners) - {uid},
+            _others=frozenset().union(*distinct) - me,
+            row_ids=ids,
+            _shared=tuple(o for o in distinct if o not in excl),
+            _tbl=self,
         )
+
+    def _fill_owners(self, c: _Candidate) -> None:
+        """Re-read ``c``'s owner fields from the row owners now (an
+        owner-only change since its derivation: its rows, keys and exclusive
+        rows are unchanged, ``_sync_structure``)."""
+        rows = c.rows
+        owners = list(map(self._row_owner.get, c.row_ids))
+        if None in owners:
+            for i, o in enumerate(owners):
+                if o is None:
+                    owners[i] = self._owner_set(rows[i])
+        owners = tuple(owners)
+        me = frozenset((c.uid,))
+        distinct = set(owners)
+        c._owners = owners
+        c._others = frozenset().union(*distinct) - me
+        c._shared = tuple(o for o in distinct if not o <= me)
+
+    def _forget_row_keys(self, r: int) -> None:
+        """Drop row ``r``'s ``_row_keys`` entry and its ``_key_rows`` marks."""
+        ks = self._row_keys.pop(r, None)
+        if ks:
+            key_rows = self._key_rows
+            for k in ks:
+                got = key_rows.get(k)
+                if got is not None:
+                    got.discard(r)
+                    if not got:
+                        del key_rows[k]
+
+    def _owner_set(self, block: KVCacheBlock) -> frozenset[int]:
+        """``block``'s keys (``_row_keys``) and owners (``_row_owner``) now,
+        recorded for the structure; equal owner sets of one sync are one
+        object (``_owner_intern``)."""
+        r = block.block_id
+        ks = self._row_keys.get(r)
+        if ks is None:
+            ks = self._row_keys[r] = tuple(self._keys_of(self.host_pool, block))
+            key_rows = self._key_rows
+            for k in ks:
+                got = key_rows.get(k)
+                if got is None:
+                    key_rows[k] = {r}
+                else:
+                    got.add(r)
+        key_units = self._key_units
+        o = frozenset().union(*[key_units.get(k, ()) for k in ks])
+        o = self._owner_intern.setdefault(o, o)
+        self._row_owner[r] = o
+        return o
 
     def _sync_structure(self) -> None:
         """Bring the structure to the current version. A full derivation
@@ -3056,10 +4071,17 @@ class UnitTable:
         the bumps since can reach:
 
         * a marked unit (recorded, dropped, held or released);
-        * every unit owning a marked key (its unit set changed);
-        * every unit listing, or owning a key of, a marked host row or the
-          row a marked key sat on or sits on now (its keys, aliases or
-          owners changed).
+        * every unit owning a marked key that moved rows, and every unit
+          listing, or owning a key of, a marked host row or the row a moved
+          key sat on or sits on now (its keys, aliases or owners changed);
+        * for a marked key that stays on its one unmarked row (its unit set
+          changed), the units of that row only when the row is or becomes
+          owned by fewer than two units (an exclusive row may appear or
+          go); a row shared before and after keeps every unit's rows and
+          exclusive rows, gets its new owner set from the old one and the
+          marked units, and its units re-read their owner fields on use
+          (``_fill_owners``; 24-agent swarm test: a record on a swarm's
+          shared prompt re-derived every unit, ~1.5k rows each).
 
         A unit's rows, owners and exclusive rows read only those (and the
         held set, whose changes mark the unit and its rows), so every other
@@ -3071,70 +4093,170 @@ class UnitTable:
         cost = self.plan_cost
         units = self.units
         cand_of = self._cand_of
+        self._owner_intern = {}
         if self._dirty_full or self._struct_cache is None:
             cost.struct_rebuilds += 1
-            self._row_users = {}
+            self._incr_ok = False
+            track_incr = False
+            row_users = self._row_users = {}
             self._row_keys = {}
+            self._key_rows = {}
+            self._row_owner = {}
             cand_of = self._cand_of = {}
             for uid, unit in units.items():
                 c = self._derive(uid, unit)
                 if c is not None:
                     cand_of[uid] = c
+                    for r in c.row_ids:
+                        ru = row_users.get(r)
+                        if ru is None:
+                            ru = row_users[r] = gc_untrack(set())
+                        ru.add(uid)
             self._owned_memo = (sv, {})
+            self._absent_memo = (-1, {})
             self._unowned_rows = None
             self._unowned_cache = None
         else:
             cost.struct_updates += 1
+            track_incr = self._incr_candidates and self._incr_ok
             host = self.host_pool
             key_units = self._key_units
             row_users, row_keys = self._row_users, self._row_keys
             rows = set(self._dirty_rows)
             affected = set(self._dirty_uids)
-            key_row = None
-            if self._dirty_keys:
-                key_row = {}
-                for r, ks in row_keys.items():
-                    for k in ks:
-                        key_row[k] = r
-                # Every physical
-                # copy of a marked key, not one: duplicate host copies are
-                # legal, and each one's ownership memo and unit-less
-                # membership follow the key's unit set.
-                copies = host.cached_block_hash_to_block.get_blocks
-                for k in self._dirty_keys:
-                    affected |= key_units.get(k, set())
-                    r = key_row.get(k)
-                    if r is not None:
-                        rows.add(r)
-                    for b in copies(k):
-                        rows.add(b.block_id)
+            # Units whose
+            # rows, keys and exclusive rows stay as they were and only an
+            # owner set of a shared row changed (a unit recorded or dropped
+            # on a swarm's shared prompt reaches every unit listing it: ~260
+            # whole re-derivations of ~1.5k rows each per sync on the box).
+            # Their owner fields are re-read on use (``_fill_owners``).
+            owner_only: set[int] = set()
+            dirty_uids = self._dirty_uids
+            marked = self._dirty_rows
             blocks = host.blocks
+            row_owner = self._row_owner
+            # Rows reached only through a marked key that stays on its one
+            # row (the key's unit set changed); a row marked itself (hold,
+            # hand over, registration, re-keying...) is derived whole.
+            key_rows: set[int] = set()
+            if self._dirty_keys:
+                copies = host.cached_block_hash_to_block.get_blocks
+                moved = []
+                for k in self._dirty_keys:
+                    now = copies(k)
+                    if len(now) == 1:
+                        r = now[0].block_id
+                        ks = row_keys.get(r)
+                        if ks is not None and r not in marked and k in ks:
+                            key_rows.add(r)
+                            continue
+                    moved.append(k)
+                if moved:
+                    # Every row ``_row_keys`` lists the key on (the
+                    # inversion below kept only the last), from the index.
+                    # A superset of rows re-derives more units, each to the
+                    # same candidate (``_verify_structure``).
+                    kr_index = self._key_rows
+                    # Every physical
+                    # copy of a marked key, not one: duplicate host copies
+                    # are legal, and each one's ownership memo and unit-less
+                    # membership follow the key's unit set.
+                    for k in moved:
+                        affected |= key_units.get(k, set())
+                        rows.update(kr_index.get(k, ()))
+                        for b in copies(k):
+                            rows.add(b.block_id)
             for r in rows:
                 affected |= row_users.get(r, set())
                 for k in row_keys.get(r, ()):
                     affected |= key_units.get(k, set())
                 for k in self._keys_of(host, blocks[r]):
                     affected |= key_units.get(k, set())
+            # A key row shared by two or more units before and after (its
+            # owners less the marked units, which are derived whole, are two
+            # or more): no unit's rows or exclusive rows change, only the
+            # owner set, computed from the old one and the marked units that
+            # own a key on the row; the units owning it re-read their owner
+            # fields on use. One computation per (old set, marked owners).
+            new_sets: dict = {}
+            intern = self._owner_intern
+            empty: frozenset = frozenset()
+            for r in key_rows - rows:
+                old_o = row_owner.get(r)
+                if old_o is not None:
+                    ks = row_keys[r]
+                    mine = frozenset().union(
+                        *[key_units.get(k, empty) & dirty_uids for k in ks]
+                    )
+                    memo_key = (id(old_o), mine)
+                    got = new_sets.get(memo_key)
+                    if got is None:
+                        rest = old_o - dirty_uids
+                        new_o = intern.setdefault(rest.union(mine), rest.union(mine))
+                        got = new_sets[memo_key] = (
+                            new_o if len(rest) >= 2 else None, old_o
+                        )
+                        if got[0] is not None:
+                            owner_only |= old_o
+                    if got[0] is not None:
+                        row_owner[r] = got[0]
+                        continue
+                rows.add(r)
+                affected |= row_users.get(r, set())
+                for k in row_keys.get(r, ()):
+                    affected |= key_units.get(k, set())
+            # A marked row's keys and owners are read again (``_owner_set``)
+            # by the first unit that lists it; every other row's are the
+            # same as at its last derivation.
+            for r in rows:
+                self._forget_row_keys(r)
+                row_owner.pop(r, None)
+            owner_only -= affected
+            for uid in owner_only:
+                c = cand_of.get(uid)
+                if c is not None:
+                    c._owners = c._others = c._shared = None
             for uid in affected:
                 old = cand_of.pop(uid, None)
-                if old is not None:
-                    for b in old.rows:
-                        users = row_users.get(b.block_id)
-                        if users is not None:
-                            users.discard(uid)
-                            if not users:
-                                del row_users[b.block_id]
-                                row_keys.pop(b.block_id, None)
                 unit = units.get(uid)
-                if unit is not None:
-                    c = self._derive(uid, unit)
-                    if c is not None:
-                        cand_of[uid] = c
+                c = self._derive(uid, unit) if unit is not None else None
+                if c is not None:
+                    cand_of[uid] = c
+                    if track_incr:
+                        self._incr_rederived.add(uid)
+                        self._incr_removed.discard(uid)
+                elif track_incr:
+                    self._incr_removed.add(uid)
+                    self._incr_rederived.discard(uid)
+                old_ids = old.row_ids if old is not None else ()
+                new_ids = c.row_ids if c is not None else ()
+                if old_ids == new_ids:
+                    continue
+                keep = set(new_ids)
+                for r in old_ids:
+                    if r in keep:
+                        continue
+                    users = row_users.get(r)
+                    if users is not None:
+                        users.discard(uid)
+                        if not users:
+                            del row_users[r]
+                            self._forget_row_keys(r)
+                            row_owner.pop(r, None)
+                had = set(old_ids)
+                for r in new_ids:
+                    if r not in had:
+                        ru = row_users.get(r)
+                        if ru is None:
+                            ru = row_users[r] = gc_untrack(set())
+                        ru.add(uid)
             cost.struct_units += len(affected)
             memo = self._owned_memo[1]
             unowned = self._unowned_rows
+            absent = self._absent_memo[1]
             for r in rows:
                 memo.pop(r, None)
+                absent.pop(r, None)  # its keys may have changed
             self._owned_memo = (sv, memo)
             if unowned is not None and self._unowned_cache is not None:
                 for r in rows:
@@ -3158,13 +4280,36 @@ class UnitTable:
             c = cand_of.get(uid)
             if c is None:
                 continue
-            c.last_use = last_use.get(uid, 0)
-            c.published = uid in published
-            c.abandoned = uid in abandoned
-            c.rank = rank(uid)
-            c.covered = covered(uid)
-            c.reused = uid in reused
-            c.epoch = unit_epoch.get(uid, 0)
+            if track_incr:
+                lu = last_use.get(uid, 0)
+                pub = uid in published
+                ab = uid in abandoned
+                rk = rank(uid)
+                cov = covered(uid)
+                reu = uid in reused
+                ep = unit_epoch.get(uid, 0)
+                if (
+                    c.last_use != lu or c.published != pub or c.abandoned != ab
+                    or c.rank != rk or c.covered != cov or c.reused != reu
+                    or c.epoch != ep
+                ):
+                    c.last_use = lu
+                    c.published = pub
+                    c.abandoned = ab
+                    c.rank = rk
+                    c.covered = cov
+                    c.reused = reu
+                    c.epoch = ep
+                    if uid not in self._incr_rederived:
+                        self._incr_meta_changed.add(uid)
+            else:
+                c.last_use = last_use.get(uid, 0)
+                c.published = uid in published
+                c.abandoned = uid in abandoned
+                c.rank = rank(uid)
+                c.covered = covered(uid)
+                c.reused = uid in reused
+                c.epoch = unit_epoch.get(uid, 0)
             out.append(c)
         self._struct_cache = (sv, out)
         self._synced_sv = sv
@@ -3173,8 +4318,11 @@ class UnitTable:
 
     def _verify_structure(self, out: list[_Candidate]) -> None:
         """Debug (tests): the incremental structure equals a full one."""
-        saved = (self._row_users, self._row_keys)
-        self._row_users, self._row_keys = {}, {}
+        saved = (self._row_users, self._row_keys, self._row_owner, self._owner_intern)
+        saved_kr = self._key_rows
+        self._key_rows = {}
+        self._row_users, self._row_keys, self._row_owner = {}, {}, {}
+        self._owner_intern = {}
         try:
             full = []
             for uid, unit in self.units.items():
@@ -3189,7 +4337,9 @@ class UnitTable:
                     c.epoch = self._unit_epoch.get(uid, 0)
                     full.append(c)
         finally:
-            self._row_users, self._row_keys = saved
+            (self._row_users, self._row_keys, self._row_owner,
+             self._owner_intern) = saved
+            self._key_rows = saved_kr
 
         def view(cs):
             return [(c.uid, tuple(b.block_id for b in c.rows), c.owners,
@@ -3198,7 +4348,27 @@ class UnitTable:
                      c.covered, c.reused)
                     for c in cs]
 
-        assert view(out) == view(full), "incremental structure diverged"
+        got, want = view(out), view(full)
+        if got != want:
+            names = ("uid", "rows", "owners", "exclusive", "excl_keys",
+                     "others", "last_use", "published", "abandoned", "rank",
+                     "covered", "reused")
+            first = next(
+                ((a[0], n, a[i], b[i]) for a, b in zip(got, want)
+                 for i, n in enumerate(names) if a[i] != b[i]),
+                (len(got), len(want)),
+            )
+            raise AssertionError(f"incremental structure diverged: {first}"[:600])
+        # 24-agent swarm test: the row indexes the incremental sync keeps.
+        users: dict[int, set[int]] = {}
+        for c in out:
+            for r in c.row_ids:
+                users.setdefault(r, set()).add(c.uid)
+        assert users == self._row_users, "row-user index diverged"
+        fresh = {r: o for c in full for r, o in zip(c.row_ids, c.owners)}
+        assert all(
+            o == fresh[r] for r, o in self._row_owner.items() if r in fresh
+        ), "row owner sets diverged"
         memo = self._owned_memo[1]
         for r, owned in memo.items():
             b = self.host_pool.blocks[r]
@@ -3252,27 +4422,115 @@ class UnitTable:
                 not keys or any(get(k) is None for k in keys)
                 for keys in c.excl_keys
             )
-            c.rows_witness = not c.exclusive and any(
-                not keys or any(get(k) is None for k in keys)
-                for keys in (self._keys_of(self.host_pool, b) for b in c.rows)
-            )
+            # A row's absence is the row's, not the candidate's: read once
+            # per directory version for every candidate listing the row (a
+            # swarm's units all list the shared prompt's rows: 173k row reads
+            # in one 1.4 s walk step, CPU soak at a full tier).
+            c.rows_witness = not c.exclusive and self._rows_absent(c, get, dv)
         if c.witness:
             self.plan_cost.witness_classes += 1
             return CLASS_LRU
         return self._class_of(c.exclusive, c.excl_keys)
 
-    def _co_owners(self) -> dict[int, list[int]]:
-        """Map uid -> the candidates (uids) sharing a row with it: the units
-        whose take changes when ``uid`` is taken. Per structure version."""
-        sv = self._struct_version
-        got = self._co_owner_cache
-        if got is not None and got[0] == sv:
-            return got[1]
-        out: dict[int, list[int]] = {}
-        for c in self._structure():
-            for o in c.others:
-                out.setdefault(o, []).append(c.uid)
-        self._co_owner_cache = (sv, out)
+    def _rows_absent(self, c: _Candidate, get, dv: int) -> bool:
+        """Whether a row of ``c`` has no host key or a key the GPU directory
+        lacks (``get``: its ``get_one_block``), memoised per row and
+        directory version ``dv``."""
+        memo = self._absent_memo
+        if memo[0] != dv:
+            memo = self._absent_memo = (dv, {})
+        absent = memo[1]
+        host = self.host_pool
+        for b in c.rows:
+            r = b.block_id
+            if r not in absent:
+                keys = self._keys_of(host, b)
+                absent[r] = not keys or any(get(k) is None for k in keys)
+        return any(map(absent.__getitem__, c.row_ids))
+
+    @staticmethod
+    def _fold_class(classes) -> str:
+        """``_victim_class`` of a union of row sets from the classes of its
+        parts: LRU if any part is (a row that is no duplicate), the running
+        class only if every part is, else imminent. ``_victim_class`` reads
+        each row on its own (a duplicate, then its twin's kind; twin kinds
+        are pure reads of the live pins), so the class of a union is this
+        fold of its parts' classes, in any order."""
+        running = True
+        for cls in classes:
+            if cls == CLASS_LRU:
+                return CLASS_LRU
+            if cls != CLASS_RUNNING_DUP:
+                running = False
+        return CLASS_RUNNING_DUP if running else CLASS_IMMINENT_DUP
+
+    @staticmethod
+    def _group_rows(cand: _Candidate, o: frozenset) -> list:
+        """``cand``'s rows whose owner set is ``o``, in row order (one C-level
+        pass; unequal sets differ by size or cached hash). Every unit
+        listing a row is in its owner set, so a set's rows are the same for
+        each candidate holding it."""
+        return list(compress(cand.rows, map(o.__eq__, cand.owners)))
+
+    def _group_class(self, cand, o, gcls) -> str:
+        cls = gcls.get(o)
+        if cls is None:
+            cls = gcls[o] = self._victim_class(self._group_rows(cand, o))
+        return cls
+
+    def _rows_class(self, cand: _Candidate, gcls) -> str:
+        """``_victim_class(cand.rows)``: the exclusive rows' class folded
+        with each shared group's (``gcls``, per plan)."""
+        parts = [self._group_class(cand, o, gcls) for o in cand.shared_sets]
+        if cand.exclusive:
+            parts.append(self._victim_class(cand.exclusive))
+        return self._fold_class(parts) if parts else CLASS_LRU
+
+    def _take_class(self, cand, take, gained, gcls) -> str:
+        """``_victim_class(take)`` for a take of the exclusive rows and the
+        groups of ``gained`` (``plan``'s visit off the ``same`` path)."""
+        if not take:
+            return CLASS_LRU
+        if not gained:
+            return self._victim_class(take)
+        if len(take) != len(cand.exclusive) + sum(
+            len(self._group_rows(cand, o)) for o in gained
+        ):
+            return self._victim_class(take)  # a freed row left out
+        parts = [self._group_class(cand, o, gcls) for o in gained]
+        if cand.exclusive:
+            parts.append(self._victim_class(cand.exclusive))
+        return self._fold_class(parts)
+
+    @staticmethod
+    def _gained_sets(cand: _Candidate, gone) -> set:
+        """The owner sets of ``cand``'s shared rows that the released
+        victims ``gone`` reduced to ``cand`` alone: those rows join its take
+        (``plan``'s ``(owners - gone) <= {uid}``)."""
+        me = cand.uid
+        out = set()
+        for o in cand.shared_sets:
+            if not o.isdisjoint(gone):
+                rest = o - gone
+                if not rest or rest == {me}:
+                    out.add(o)
+        return out
+
+    def _gainers(self, uid: int, gone) -> list[int]:
+        """The units whose take grew when victim ``uid`` (in ``gone``)
+        was released: the one owner left of a row ``uid`` shared. A row
+        still owned by two or more live units (a swarm's shared prompt: every
+        unit) changes no take, so its owners are not revisited (each visit of
+        a later co-owner read every one of its rows: the box's full tier
+        visited ~450 candidates a plan)."""
+        c = self._cand_of.get(uid)
+        if c is None:
+            return []
+        out = []
+        for o in c.shared_sets:
+            rest = o - gone
+            if len(rest) == 1:
+                out.extend(rest)
         return out
 
     def _leased_flags(self) -> dict[int, bool]:
@@ -3532,6 +4790,23 @@ class UnitTable:
         bypassed = False
         progress = False
         retry: list[_Candidate] = []
+        # Per reason: [units, rows] (leased:
+        # + rows referenced, out of the queue, protected); read only.
+        why: dict[str, list[int]] = {}
+        leased0 = c.evict_skipped_leased
+
+        def note(reason: str, rows_n: int) -> None:
+            got = why.get(reason)
+            if got is None:
+                why[reason] = [1, rows_n]
+            else:
+                got[0] += 1
+                got[1] += rows_n
+
+        # The class of each shared row group
+        # (owner set -> ``_victim_class`` of its rows), read once per plan:
+        # a swarm's shared prompt is one group every candidate lists.
+        gcls: dict = {}
 
         # The loop body, unchanged,
         # as a function the indexed first pass calls too.
@@ -3543,6 +4818,7 @@ class UnitTable:
             # e.g. a deep-GRACE offer) gets no bypass.
             own = displace_published and cand.uid in preferred
             if self._lone_mode and cand.published and not own:
+                note("rule_a", len(cand.exclusive))
                 return  # Rule A: complete units outrank fragments
             # No released victim co-owns a row of this unit (``gone``
             # disjoint from ``others``; ``cand.uid`` is never in ``gone``):
@@ -3550,13 +4826,25 @@ class UnitTable:
             # cached exclusive rows, none of which another victim can
             # have freed (each is owned by this unit alone).
             same = gone.isdisjoint(cand.others)
+            gained = ()
             if same:
                 take = cand.exclusive
             else:
-                take = [
-                    b for b, o in zip(cand.rows, cand.owners)
-                    if b.block_id not in freed and (o - gone) <= {cand.uid}
-                ]
+                # The rows whose owners
+                # minus ``gone`` are this unit at most: the exclusive ones
+                # and those of the owner sets a released victim completed
+                # (``_gained_sets``), read per owner set, not per row.
+                gained = self._gained_sets(cand, gone)
+                if gained:
+                    take = [
+                        b for b, o in zip(cand.rows, cand.owners)
+                        if b.block_id not in freed
+                        and (o in gained or o <= {cand.uid})
+                    ]
+                else:
+                    take = [
+                        b for b in cand.exclusive if b.block_id not in freed
+                    ]
             if not take:
                 # A possible zero-gain co-owner: the same permissions,
                 # judged on all its rows (it gives every one of them up).
@@ -3564,9 +4852,10 @@ class UnitTable:
                 # the rows witness of this directory version's class pass.
                 rows_cls = (
                     CLASS_LRU if cand.rows_witness
-                    else self._victim_class(cand.rows)
+                    else self._rows_class(cand, gcls)
                 )
                 if not displace_published and rows_cls != CLASS_RUNNING_DUP:
+                    note("lane", 0)
                     return
                 if self._cf_only and self._cf_excluded(cand, rows_cls, preferred):
                     return
@@ -3577,11 +4866,23 @@ class UnitTable:
                     and cand.rank > 0 and not own and not may_protected
                 ):
                     bypassed = True
+                    note("protected", 0)
                     return
                 retry.append(cand)
                 return
             if not all(self._row_free_now(b) for b in take):
                 c.evict_skipped_leased += 1
+                # The rows that are not free.
+                got = why.setdefault("leased", [0, 0, 0, 0, 0])
+                got[0] += 1
+                got[1] += len(take)
+                for b in take:
+                    if b.ref_cnt > 0:
+                        got[2] += 1
+                    elif b.prev_free_block is None:
+                        got[3] += 1
+                    elif b.block_id in self._protected_rows:
+                        got[4] += 1
                 return
             # Classify what is actually taken, live (rows a released
             # co-owner left; a GPU ref or grace change since the index was
@@ -3591,9 +4892,10 @@ class UnitTable:
             # calls, same order) on the cached keys of the exclusive rows.
             cls = (
                 self._cand_class(cand) if same
-                else self._victim_class(take)
+                else self._take_class(cand, take, gained, gcls)
             )
             if not displace_published and cls != CLASS_RUNNING_DUP:
+                note("lane", len(take))
                 return
             if (
                 cls == CLASS_LRU and cand.rank > 0
@@ -3602,6 +4904,7 @@ class UnitTable:
                 # Admission flag: a probation copy never displaces
                 # protected content.
                 bypassed = True
+                note("protected", len(take))
                 return
             if self._cf_only and self._cf_excluded(cand, cls, preferred):
                 return
@@ -3633,7 +4936,7 @@ class UnitTable:
                 self._first_pass(
                     cands, preferred, displace_published, may_protected,
                     visit, lambda: idle + len(freed) >= need_rows,
-                    victims, c,
+                    victims, c, gone,
                 )
                 bypassed = bypassed or self._first_pass_bypassed
             else:
@@ -3663,26 +4966,20 @@ class UnitTable:
                 # row. A row with an owner outside ``retry`` (assembling,
                 # filtered, pinned elsewhere) is never freed (alias-safe).
                 ready = {x.uid for x in retry}
-                blockers: set[int] | None = None
-                for x in retry:
-                    best: set[int] | None = None
-                    for b, o in zip(x.rows, x.owners):
-                        if b.block_id in freed or not self._row_free_now(b):
-                            continue
-                        others = set(o - gone) - {x.uid}
-                        if others and others <= ready and (
-                            best is None or len(others) < len(best)
-                        ):
-                            best = others
-                    if best is not None:
-                        blockers = best
-                        break
+                blockers = self._zero_gain_blockers(retry, ready, freed, gone)
+                if _kts._STEPCOST_PARITY:
+                    ref = self._zero_gain_blockers_ref(retry, ready, freed, gone)
+                    if ref != blockers:
+                        raise AssertionError(
+                            f"zero-gain blocker parity: got={blockers} ref={ref}"
+                        )
                 if not blockers:
                     break
-                for x in [x for x in retry if x.uid in blockers]:
-                    victims.append(x.uid)
-                    gone.add(x.uid)
-                    retry.remove(x)
+                if not self._take_blockers(
+                    [x for x in retry if x.uid in blockers],
+                    victims, rows, freed, gone, classes, retry,
+                ):
+                    break
             remaining = retry
         # The counterfactual (diag only).
         if self._diag and not self._cf_only and self._takes_live(
@@ -3705,7 +5002,119 @@ class UnitTable:
             c.evict_plans_short += 1
             if bypassed and count:
                 self.policy.counters.probation_bypassed += 1
+            if count and not self._cf_only:
+                if retry:
+                    why["zero_gain"] = [len(retry), 0]
+                self.diag.on_short_plan(
+                    plan, why, c.evict_skipped_leased - leased0, cands,
+                    self._lone_mode,
+                )
         return plan
+
+    def _zero_gain_blockers(self, retry, ready, freed, gone) -> set[int] | None:
+        """``plan``'s zero-gain blocker choice (``_zero_gain_blockers_ref``),
+        with each distinct owner set read once per scan (24-agent swarm test:
+        a swarm's shared prompt lists the same ~1.3k-owner frozenset on every
+        row of every retry unit; the reference rebuilt ``o - gone`` per row
+        and unit, ~10^9 set operations, the 5-11 s plans of the box bursts).
+
+        Per owner set ``o``: ``live = o - gone`` and ``out = live - ready``.
+        For unit ``x``, the reference's ``others = live - {x}`` is non-empty
+        and within ``ready`` exactly when ``out <= {x}`` and
+        ``len(live) - (x in live) > 0``, of size ``len(live) - (x in live)``.
+        Same rows skipped, same order, same strict ``<`` tie-break; the
+        chosen set is built once at the end. Memo keyed by owner-set content
+        (both reads depend on content only; ``gone`` and ``ready`` are fixed
+        for one scan)."""
+        memo: dict[frozenset, tuple[frozenset, frozenset]] = {}
+
+        def read(o: frozenset) -> tuple[frozenset, frozenset]:
+            got = memo.get(o)
+            if got is None:
+                live = o - gone
+                got = memo[o] = (live, live - ready)
+            return got
+
+        free_now = self._row_free_now
+        for x in retry:
+            xu = x.uid
+            owners = x.owners
+            # A unit none of whose distinct owner sets could qualify is
+            # skipped without its row loop (box scale: ~400 retry units x
+            # ~1.2k rows of the same shared-prompt owner set).
+            for o in set(owners):
+                live, out = read(o)
+                if out and (len(out) > 1 or xu not in out):
+                    continue
+                if len(live) - (1 if xu in live else 0) > 0:
+                    break
+            else:
+                continue
+            best_n = -1
+            best_live: frozenset | None = None
+            for b, o in zip(x.rows, owners):
+                if b.block_id in freed or not free_now(b):
+                    continue
+                live, out = read(o)
+                if out and (len(out) > 1 or xu not in out):
+                    continue
+                n = len(live) - (1 if xu in live else 0)
+                if n > 0 and (best_n < 0 or n < best_n):
+                    best_n, best_live = n, live
+            if best_live is not None:
+                return set(best_live) - {xu}
+        return None
+
+    def _zero_gain_blockers_ref(self, retry, ready, freed, gone) -> set[int] | None:
+        """The reference scan (parity, ``MERLIN_KV_TIER_STEPCOST_PARITY``)."""
+        for x in retry:
+            best: set[int] | None = None
+            for b, o in zip(x.rows, x.owners):
+                if b.block_id in freed or not self._row_free_now(b):
+                    continue
+                others = set(o - gone) - {x.uid}
+                if others and others <= ready and (
+                    best is None or len(others) < len(best)
+                ):
+                    best = others
+            if best is not None:
+                return best
+        return None
+
+    def _take_blockers(
+        self, blockers, victims, rows, freed, gone, classes, retry,
+    ) -> bool:
+        """``plan``'s zero-gain co-owners (``blockers``), released in order
+        exactly as ``apply`` releases them: each one takes the rows no
+        live owner but itself holds once the victims before it have gone
+        (``apply``'s ``take``). Two blockers sharing a row of their own, or a
+        blocker co-owning a row with an earlier victim only, free that row
+        at their turn; listed here, ``apply`` frees what was planned (the
+        box's full tier: 865 of 919 plans refused at such a row, after
+        dropping the zero-gain victims before it, every room call
+        re-planning: 1 s a call, a 324 s step). Their lane and admission
+        permissions were judged on all their rows (``visit``); a taken row
+        pinned since ends the release (False: nothing listed for it)."""
+        for x in blockers:
+            xu = x.uid
+            # ``(o - gone) <= {x}``: short-circuits at the first live
+            # owner other than ``x`` (a shared prompt row: at once).
+            take = [
+                b for b, o in zip(x.rows, x.owners)
+                if b.block_id not in freed
+                and not any(u != xu and u not in gone for u in o)
+            ]
+            if take and not all(self._row_free_now(b) for b in take):
+                return False
+            victims.append(x.uid)
+            gone.add(x.uid)
+            retry.remove(x)
+            if take:
+                ids = [b.block_id for b in take]
+                rows.extend(ids)
+                freed.update(ids)
+                classes[self._victim_class(take)] += len(ids)
+        return True
 
     @staticmethod
     def _cf_excluded(cand: _Candidate, cls: str, preferred) -> bool:
@@ -3729,7 +5138,7 @@ class UnitTable:
 
     def _first_pass(
         self, cands, preferred, displace, may_protected, visit, satisfied,
-        victims, counters,
+        victims, counters, gone=frozenset(),
     ) -> None:
         """``plan``'s first pass over ``cands`` outside lone mode (the
         preferred units first, then the rest, each in victim order), visiting
@@ -3753,10 +5162,9 @@ class UnitTable:
         stops = idx.must(displace, may_protected)
         if preferred:
             stops = sorted(set(stops).union(pos[u] for u in preferred if u in pos))
-        co = self._co_owners() if victims else None
-        extra: list[int] = []  # co-owners of a unit taken: a heap
+        extra: list[int] = []  # co-owners whose take a victim grew: a heap
         for v in victims:  # taken by the preferred visits
-            extra.extend(pos[u] for u in co.get(v, ()) if u in pos)
+            extra.extend(pos[u] for u in self._gainers(v, gone) if u in pos)
         heapq.heapify(extra)
         leased, bypass, n = idx.leased_pos, idx.bypass_pos, idx.n
         bulk_bypass = displace and not may_protected and bool(bypass)
@@ -3788,10 +5196,8 @@ class UnitTable:
             cost.cands_visited += 1
             visit(cand)
             if len(victims) > before:
-                if co is None:
-                    co = self._co_owners()
                 for v in victims[before:]:
-                    for u in co.get(v, ()):
+                    for u in self._gainers(v, gone):
                         j = pos.get(u)
                         if j is not None and j > nxt:
                             heapq.heappush(extra, j)
@@ -3822,10 +5228,9 @@ class UnitTable:
                     c.evict_apply_mismatch += 1
                     continue
                 members = self.host_members(unit)
-                take = [
-                    b for b in members
-                    if self._block_owners(b) - applied <= {uid}
-                ]
+                within = self._owned_within
+                allowed = applied | {uid}
+                take = [b for b in members if within(b, allowed)]
                 if any(
                     b.block_id not in planned or not self._row_free_now(b)
                     for b in take
@@ -3932,7 +5337,7 @@ class UnitTable:
                         # A unit with an NVMe
                         # copy is evicted to disk, not lost (KVD-3).
                         if not self._saved_on_disk(unit):
-                            c.units_lost += 1
+                            self._count_lost(unit)
                         self._record_loss(unit)
                         self._drop_unit(unit)
                     else:
@@ -3988,13 +5393,29 @@ class UnitTable:
             owners |= self._key_units.get(key, set())
         return owners
 
+    def _owned_within(self, block: KVCacheBlock, allowed: set) -> bool:
+        """``self._block_owners(block) <= allowed``, without building the
+        union: each key's unit set is tested on its own, and a set larger
+        than ``allowed`` fails at once (24-agent swarm test: a swarm's prompt
+        rows are owned by every unit, and ``apply`` / ``_exclusive`` read
+        every member row of each victim: ~0.6 s of a 1.4 s room call)."""
+        pool = (
+            self.host_pool if owner_pool(block) is self.host_pool else self.gpu_pool
+        )
+        key_units = self._key_units
+        for key in self._keys_of(pool, block):
+            got = key_units.get(key)
+            if got and not got <= allowed:
+                return False
+        return True
+
     def _exclusive(self, unit: RestoreUnit) -> list[KVCacheBlock]:
         """The unit's host blocks no other unit depends on through any of
         their keys: exclusivity is physical, since eviction un-keys a block
         with every alias it carries."""
         return [
             b for b in self.host_members(unit)
-            if self._block_owners(b) <= {unit.uid}
+            if self._owned_within(b, {unit.uid})
         ]
 
     def _ungroup_host(self, unit: RestoreUnit) -> None:
@@ -4134,7 +5555,7 @@ class UnitTable:
             unit = self.units.get(uid)
             if unit is None:
                 continue
-            take = [b for b in self.host_members(unit) if self._block_owners(b) <= {uid}]
+            take = [b for b in self.host_members(unit) if self._owned_within(b, {uid})]
             cls = self._victim_class(take) if take else CLASS_LRU
             lossy |= cls == CLASS_LRU and bool(take)
             last = self._last_use.get(uid)
@@ -4226,9 +5647,31 @@ class UnitTable:
         # An NVMe copy saves it (KVD-3).
         if self._saved_on_disk(unit):
             return
-        self.counters.units_lost += 1
+        self._count_lost(unit)
         if self._is_covered(unit.uid):
             self.counters.units_lost_covered_early += 1
+
+    def _count_lost(self, unit: RestoreUnit) -> None:
+        """``units_lost`` and its per-cause split (``UnitCounters``)."""
+        c = self.counters
+        c.units_lost += 1
+        cause = self._cause_of(unit)[0]
+        if cause in ("host_evicted", "race"):
+            pass
+        elif cause in ("skipped_tiny", "never_fit"):
+            cause = "skipped"
+        elif unit.uid in self._abandoned:
+            cause = "stall"
+        elif self.reclaim_escaping is not None and self.reclaim_escaping():
+            cause = "escape"
+        else:
+            cause = "missed_copy"
+        name = "units_lost_" + cause
+        if not hasattr(c, name):  # a cause added later: still counted
+            name = "units_lost_missed_copy"
+        setattr(c, name, getattr(c, name) + 1)
+        if cause in ("missed_copy", "stall", "escape"):
+            self.diag.on_loss(unit, cause)
 
     def _record_loss(
         self, unit: RestoreUnit, *, key: BlockHashWithGroupId | None = None
@@ -4260,6 +5703,7 @@ class UnitTable:
             unit = self.units.get(uid)
             if unit is None or key not in unit.required:
                 continue
+            self.diag.lost_key = key
             self._count_evicted(unit)
             self._record_loss(unit, key=key)
             remains = self._exclusive(unit)
@@ -4294,6 +5738,8 @@ class UnitTable:
             if queued:
                 pool.free_block_queue.remove(block)
             self._visible.discard(bid)
+            if self._index_hub is not None:
+                self._index_hub.on_host_visible_changed((block,))
             keys = self._keys_of(pool, block)
             pool._maybe_evict_cached_block(block)
             # Also work with a bare pool (without TierRuntime's host hook).
@@ -4322,6 +5768,8 @@ class UnitTable:
         self, block: KVCacheBlock, keys: Sequence[BlockHashWithGroupId]
     ) -> None:
         reclaimed = self._reclaiming == block.block_id
+        if reclaimed:
+            self.diag.last_reclaim = (block.block_id, self.step)
         if self._diag and self._dup_first_pending:  # duplicates-first diag
             self._df_note_reclaimer(keys, "reclaim" if reclaimed else "unhash")
         self._bump_gpu()
@@ -4395,6 +5843,8 @@ class UnitTable:
         ):
             self.counters.abandoned_fragment_evicted += 1
         self._visible.discard(bid)
+        if self._index_hub is not None:
+            self._index_hub.on_host_visible_changed((block,))
         self._unkeying.add(bid)
         outer, self._loss_cause = self._loss_cause, "host_evicted"
         try:
@@ -4427,6 +5877,8 @@ class UnitTable:
             unit.host_group = False
             if any(self._gpu_block(k) is None for k in unit.required):
                 self._drop_unit(unit)
+        if self._index_hub is not None:
+            self._index_hub.on_units_reset()
 
     def clear(self) -> None:
         self._reclaiming = None
@@ -4436,6 +5888,15 @@ class UnitTable:
         self._key_order.clear()
         self._ordered_cache.clear()
         self._key_units.clear()
+        self._plain_units.clear()
+        self._boundary_units.clear()
+        self._unit_boundary_hashes.clear()
+        self._boundary_fallback.clear()
+        self._anchor_units.clear()
+        self._unit_anchor.clear()
+        self._anchorless_units.clear()
+        self._deferred_claims.clear()
+        self._parity_claims.clear()
         self._published.clear()
         self._visible.clear()
         self._last_use.clear()
@@ -4458,7 +5919,15 @@ class UnitTable:
         self._df_reclaimer.clear()
         self.policy.clear()
         self._cand_cache = None
+        self._gpu_version += 1
+        self._incr_ok = False
+        self._incr_meta = None
+        self._incr_removed.clear()
+        self._incr_rederived.clear()
+        self._incr_meta_changed.clear()
         self._bump("clear", full=True)
+        if self._index_hub is not None:
+            self._index_hub.on_units_reset()
 
 
 def group_infos(
@@ -4466,6 +5935,7 @@ def group_infos(
     group_ids: Iterable[int],
     group_block_sizes: Sequence[int],
     fine_group_ids: Iterable[int] | None = None,
+    rank_pages: bool = False,
 ) -> list[GroupInfo]:
     """The unit-relevant groups among ``group_ids`` (the tier's prefix-cacheable
     groups). Groups of other kinds carry no restore-unit member. No group drops
@@ -4498,8 +5968,13 @@ def group_infos(
                 ),
             ))
         elif issubclass(group.manager_cls, FullAttentionManager):
+            # ``rank_pages`` (the
+            # qualified NemoChonk geometry only): under DCP ``size`` is the
+            # sharded row (block x DCP); one rank's page is the group's block.
+            rank = group.block_size if rank_pages and group.dcp_sharded else 0
             out.append(GroupInfo(
-                gid, GroupKind.FULL, size, fine=is_fine(gid)
+                gid, GroupKind.FULL, size, fine=is_fine(gid),
+                rank_block_size=rank if 0 < rank < size else 0,
             ))
     return out
 
@@ -4514,6 +5989,7 @@ def mount(
     fine_group_ids: Iterable[int] | None = None,
     prompt_resend_boundary: bool = False,
     chain_sliding: bool = False,
+    rank_pages: bool = False,
 ) -> UnitTable:
     """Mount the unified tier on ``gpu_pool``: its ``BlockTierState``
     (``gpu_pool.tier``) with the unit table as listener.
@@ -4551,6 +6027,7 @@ def mount(
         host_pool,
         group_infos(
             kv_cache_config, group_ids, group_block_sizes, fine_group_ids,
+            rank_pages,
         ),
         hash_block_size,
         sliding_boundary_alignment=alignment,
@@ -4566,6 +6043,9 @@ def mount(
         # Only a window's sliding-window pages are restore dependencies.
         tier.retains_fn = units.retains
     gpu_pool.tier = tier
+    from vllm.merlin.kv_host_tier_index import attach_index_hub
+
+    attach_index_hub(gpu_pool, host_pool, tier, units)
     return units
 
 

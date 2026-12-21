@@ -89,8 +89,8 @@ at the 8,192-token cap (3.0.2.1: 195/200). **192/200** thinking off, 2 cut at th
 | Decode ladder, exact 262K, cold prefill | Measured 2026-11-21 |
 | 8 agents and GSM8K-200, thinking on and off | Measured 2026-11-21 |
 | KV pool | Measured 2026-11-21: 894,618 tokens, as on 3.0.2.1 |
-| Three ~262K prompts submitted together (not a residency test) | Not re-run; [3.0.0 card](../../models/ornith1.5/benchmarks/2026-10-21/BENCH-CARD.md) section 4, 2026-10-21 |
-| Images | Not re-run; [3.0.0 card](../../models/ornith1.5/benchmarks/2026-10-21/BENCH-CARD.md) section 5, 2026-10-21 |
+| Three ~262K prompts submitted together (not a residency test) | Not re-run; [3.0.0 card](../2026-10-21/Ornith-1.5-BENCH-CARD.md) section 4, 2026-10-21 |
+| Images | Not re-run; [3.0.0 card](../2026-10-21/Ornith-1.5-BENCH-CARD.md) section 5, 2026-10-21 |
 | Needle panel | Spot-checked 2026-11-21 on 3.0.2.2, before the MTP layer-index guard: 6/6 |
 
 Repeatability at temperature 0: on this layout Ornith's output repeats within one install, but not across installs or

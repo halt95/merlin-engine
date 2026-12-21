@@ -3,7 +3,7 @@
 > **Provenance.** Maintainer measurements on the reference host: 4 x RTX 3090 at 220 W with P2P enabled (aikitoria's open-gpu-kernel-modules P2P driver) and Zagitta's gpu-unlock, PCIe Gen4, no NVLink, driver 610.43.02. Streams are client-timed; drivers, raw streams and boot logs are not published.
 > Engine: Merlin 3.0.2.1 on vLLM 0.33.0. Every 3.0.2.1 row on this card (sections 1–5) was measured on the published 3.0.2.1 wheel `0.33.0+merlin.c56eeed392` on 2026-11-11. Served by `merlin serve` with the shipped defaults, on three separate fresh boots: decode, exact-262K and prefill; thinking-on agents and GSM8K-200; thinking-off agents and GSM8K-200. Measured 2026-11-11 (UTC). Decode comparisons use medians; cold prefill is one request per depth and each 8-agent figure is one overlap run.
 >
-> Checkpoint: [halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin). The 3.0.2 column is the [2026-11-05 card](../../models/swift1.5/benchmarks/2026-11-05/BENCH-CARD.md).
+> Checkpoint: [halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin). The 3.0.2 column is the [2026-11-05 card](../2026-11-05/Swift1.5-BENCH-CARD.md).
 > Layout: TP2 × PP2 + EP on four cards (`fn-swift1.5-quad-3090`), MTP K=3 probabilistic, FP8 KV; thinking-on effort `medium` (the server default); boot 432 s (first start of this configuration: graphs compiled, none loaded from cache); KV pool 924,993 tokens.
 
 ## 1. Single-stream decode ladder

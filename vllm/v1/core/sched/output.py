@@ -56,6 +56,9 @@ class NewRequestData:
     prompt_is_token_ids: list[bool] | None = None
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    # Sparse-retention shared-prefix
+    # junction so a sliding-window drafter preserves cached junction tails.
+    shared_prefix_boundary: int = 0
 
     @classmethod
     def from_request(
@@ -82,6 +85,10 @@ class NewRequestData:
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+
+            shared_prefix_boundary=int(
+                getattr(request, "shared_prefix_boundary", 0) or 0
+            ),
         )
 
     def __setstate__(self, state: dict) -> None:

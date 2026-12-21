@@ -301,6 +301,9 @@ class FreeKVCacheBlockQueue:
         # First block inserted via append/append_n (the cached/evict-last tail).
         # Maintained so middle-tier blocks can be spliced before it in O(1).
         self._cached_head: KVCacheBlock | None = None
+        # Optional order-statistics B-tree
+        # (vllm/merlin/kv_host_tier_index.FreeQueueDirtyTree); None without tier.
+        self._index: Any = None
         if self.num_free_blocks > 0:
             # Connect fake_head and fake_tail to the first and last block
             # respectively.
@@ -352,6 +355,9 @@ class FreeKVCacheBlockQueue:
         first_block.prev_free_block = first_block.next_free_block = None
 
         self.num_free_blocks -= 1
+
+        if self._index is not None:
+            self._index.on_popleft(first_block)
         return first_block
 
     def popleft_n(self, n: int) -> list[KVCacheBlock]:
@@ -382,6 +388,9 @@ class FreeKVCacheBlockQueue:
                 self._cached_head = (
                     next_block if next_block is not self.fake_free_list_tail else None
                 )
+
+            if self._index is not None:
+                self._index.on_popleft(curr_block)
             return [curr_block]
 
         # Pop n blocks from the head of the list
@@ -404,6 +413,9 @@ class FreeKVCacheBlockQueue:
             self._cached_head = (
                 curr_block if curr_block is not self.fake_free_list_tail else None
             )
+
+        if self._index is not None:
+            self._index.on_popleft_n(ret)
         return ret
 
     def remove(self, block: KVCacheBlock) -> None:
@@ -434,6 +446,9 @@ class FreeKVCacheBlockQueue:
         block.prev_free_block = block.next_free_block = None
         self.num_free_blocks -= 1
 
+        if self._index is not None:
+            self._index.on_remove(block)
+
     def append(self, block: KVCacheBlock) -> None:
         """Put a block back into the free list and increase
         num_free_blocks by 1.
@@ -461,6 +476,9 @@ class FreeKVCacheBlockQueue:
 
         self.num_free_blocks += 1
 
+        if self._index is not None:
+            self._index.on_append(block)
+
     def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
         """Put a list of blocks at the front of the free list."""
         if len(blocks) == 0:
@@ -481,6 +499,9 @@ class FreeKVCacheBlockQueue:
         first_block.prev_free_block = prev_block
 
         self.num_free_blocks += len(blocks)
+
+        if self._index is not None:
+            self._index.on_prepend_n(blocks)
 
     def append_n(self, blocks: list[KVCacheBlock]) -> None:
         """Put a list of blocks back into the free list
@@ -512,6 +533,9 @@ class FreeKVCacheBlockQueue:
 
         self.num_free_blocks += len(blocks)
 
+        if self._index is not None:
+            self._index.on_append_n(blocks)
+
     def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
         """Insert blocks right before the first appended block (or at the tail
         if none exist), preserving FIFO order among inserted blocks."""
@@ -531,6 +555,9 @@ class FreeKVCacheBlockQueue:
         prev_block.next_free_block = target
         target.prev_free_block = prev_block
         self.num_free_blocks += len(blocks)
+
+        if self._index is not None:
+            self._index.on_insert_before(self._cached_head, blocks)
 
     def reset_cached_head(self) -> None:
         self._cached_head = None

@@ -181,6 +181,11 @@ _TEXT_GENERATION_MODELS = {
         "vllm.models.mistral.mistral_large4",
         "MistralLarge4ForCausalLM",
     ),
+    # Mistral Large 5 family (NemoChonk), text path
+    "MistralLarge5ForCausalLM": (
+        "vllm.models.mistral.mistral_large5",
+        "MistralLarge5ForCausalLM",
+    ),
     "MixtralForCausalLM": ("mixtral", "MixtralForCausalLM"),
     "MiMoForCausalLM": ("mimo", "MiMoForCausalLM"),
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
@@ -566,6 +571,11 @@ _MULTIMODAL_MODELS = {
         "mistral3",
         "Mistral3ForConditionalGeneration",
     ),
+    # NemoChonk text + Pixtral-style vision tower
+    "MistralLarge5ForConditionalGeneration": (
+        "vllm.models.mistral.mistral_large5",
+        "MistralLarge5ForConditionalGeneration",
+    ),
     "MolmoForCausalLM": ("molmo", "MolmoForCausalLM"),
     "Molmo2ForConditionalGeneration": ("molmo2", "Molmo2ForConditionalGeneration"),
     "Moondream3ForCausalLM": ("moondream3", "Moondream3ForCausalLM"),
@@ -740,6 +750,8 @@ _SPECULATIVE_DECODING_MODELS = {
         "vllm.models.mistral.mistral_large4",
         "MistralLarge4DSparkForCausalLM",
     ),
+    # NemoChonk sequential MTP draft
+    "MistralLarge5MTP": ("vllm.models.mistral.mistral_large5", "MistralLarge5MTP"),
     "DFlashLagunaForCausalLM": ("laguna_dflash", "DFlashLagunaForCausalLM"),
     "Gemma4DSparkModel": ("gemma4_dspark", "Gemma4DSparkForCausalLM"),
     "Eagle3LlamaForCausalLM": ("llama_eagle3", "Eagle3LlamaForCausalLM"),

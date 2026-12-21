@@ -258,6 +258,9 @@ QWEN4EXP_TARGET_ARCHITECTURES = frozenset(flashnext_family.target_archs())
 
 EXPECTED_RESOLVED_MODES = {
     "target": REQUIRED_CUDAGRAPH_MODE_NAME,
+    # LookupOnlySpeculator (merlin_lookup): CPU suffix lookup runs no draft
+    # model and captures no draft CUDA graphs, so its draft mode is <none>.
+    "draft": "<none>",
     "draft.prefill_cudagraph_manager": REQUIRED_CUDAGRAPH_MODE_NAME,
     "draft.decode_cudagraph_manager": "FULL_DECODE_ONLY",
     "draft.cudagraph_manager": "FULL_DECODE_ONLY",
@@ -271,6 +274,45 @@ _DRAFT_MANAGER_ATTRS = (
     "cudagraph_manager",
     "query_cudagraph_manager",
 )
+_LOOKUP_ONLY_SPECULATOR_MODULE = "vllm.merlin.spec_lookup"
+_LOOKUP_ONLY_SPECULATOR_QUALNAME = "LookupOnlySpeculator"
+_LOOKUP_ONLY_METHOD = "merlin_lookup"
+
+
+def _is_lookup_only_no_drafter(vllm_config, speculator) -> bool:
+    """True only for ``LookupOnlySpeculator`` on a no-drafter profile.
+
+    Lookup-only drafting runs no draft model and captures no draft CUDA graphs.
+    Rejects any other speculator, any subclass, any speculator holding a draft
+    model, or a config whose ``speculative_config`` names a draft model (a
+    ``draft_model_config`` other than the target's own) or a non-lookup method.
+    """
+    cls = type(speculator)
+    if (
+        cls.__module__ != _LOOKUP_ONLY_SPECULATOR_MODULE
+        or cls.__qualname__ != _LOOKUP_ONLY_SPECULATOR_QUALNAME
+    ):
+        return False
+    from vllm.merlin.spec_lookup import LookupOnlySpeculator
+
+    if type(speculator) is not LookupOnlySpeculator:
+        return False
+    if getattr(speculator, "model", None) is not None:
+        return False
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is not None:
+        # A no-draft SpeculatorConfig.configure() (the lookup-only one included)
+        # sets draft_model_config to the TARGET's own config; that is not a
+        # draft model. Any other non-None config is one.
+        draft_cfg = getattr(spec, "draft_model_config", None)
+        if draft_cfg is not None and draft_cfg is not getattr(
+            spec, "target_model_config", None
+        ):
+            return False
+        method = getattr(spec, "method", None)
+        if method is not None and method != _LOOKUP_ONLY_METHOD:
+            return False
+    return True
 
 
 def assert_resolved_cudagraph_modes(
@@ -306,7 +348,12 @@ def assert_resolved_cudagraph_modes(
                 else _name(getattr(manager, "cudagraph_mode", None))
             )
         if not found:
-            observed["draft"] = f"<unrecognised speculator {type(speculator).__name__}>"
+            if _is_lookup_only_no_drafter(vllm_config, speculator):
+                observed["draft"] = "<none>"
+            else:
+                observed["draft"] = (
+                    f"<unrecognised speculator {type(speculator).__name__}>"
+                )
 
     detail = " ".join(f"{key}={value}" for key, value in observed.items())
     wrong = {

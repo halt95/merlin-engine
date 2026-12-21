@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
+import logging
+
 import numpy as np
 import torch
 
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -13,6 +17,8 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
     shard_row,
     shard_rows,
 )
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -39,6 +45,7 @@ def _assign_rows_kernel(
     num_reqs,
     NUM_SHARDS: tl.constexpr,
     SHARD_IDX: tl.constexpr,
+    REQUEST_ROWS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     req_block_idx = tl.program_id(0)
@@ -47,6 +54,8 @@ def _assign_rows_kernel(
     req_state_block = tl.load(idx_mapping_ptr + req_block, mask=mask, other=0)
     owners = shard_owner(req_block, NUM_SHARDS)
     rows = shard_row(req_block, NUM_SHARDS)
+    if REQUEST_ROWS:
+        rows = req_state_block
     is_local = owners == SHARD_IDX
     tl.store(shard_mapping_ptr + req_state_block, owners, mask=mask)
     tl.store(row_mapping_ptr + req_state_block, tl.where(is_local, rows, -1), mask=mask)
@@ -89,7 +98,10 @@ class DraftLogitsCache:
     position i to rank i % tp, at row i // tp of its cache, so no rank caches
     more than cdiv(num_reqs, tp) requests however the request slots are spread.
 
-    Rows are reused every step. A request that the scheduler skips for a step
+    In PP request mode, ownership still
+    rotates by batch position, but the row on that owner is req_state_idx.
+    Distinct live requests cannot alias across PP microbatches.
+    Only compact rows are reused every step. A skipped compact request
     keeps its drafts, but its row may since have been given to another
     request. `inverse_row_mapping` detects this, and `stale_drafts` marks those
     drafts invalid, so verification rejects them and samples from the target.
@@ -105,7 +117,9 @@ class DraftLogitsCache:
         fill: float,
         device: torch.device | str,
         sharded: bool = False,
+        request_rows: bool = False,
     ):
+        self.request_rows = request_rows
         num_rows = max_num_reqs
         # [max_num_reqs] Each request's row in values, -1 if another rank
         # caches it. None for a replicated cache.
@@ -114,7 +128,8 @@ class DraftLogitsCache:
             tp_group = get_tp_group()
             self._num_shards = tp_group.world_size
             self._shard_idx = tp_group.rank_in_group
-            num_rows = cdiv(max_num_reqs, self._num_shards)
+            if not request_rows:
+                num_rows = cdiv(max_num_reqs, self._num_shards)
             # Requests never drafted keep a slot-based owner. They have no
             # drafts, so any owner works as long as every rank agrees.
             slots = np.arange(max_num_reqs, dtype=np.int32)
@@ -123,7 +138,8 @@ class DraftLogitsCache:
             self.shard_mapping = torch.from_numpy(self.shard_mapping_np).to(device)
             rows_np = np.where(
                 self.shard_mapping_np == self._shard_idx,
-                shard_rows(max_num_reqs, self._num_shards),
+
+                slots if request_rows else shard_rows(max_num_reqs, self._num_shards),
                 -1,
             )
             self.row_mapping = torch.from_numpy(rows_np.astype(np.int32)).to(device)
@@ -152,6 +168,7 @@ class DraftLogitsCache:
             num_reqs,
             NUM_SHARDS=self._num_shards,
             SHARD_IDX=self._shard_idx,
+            REQUEST_ROWS=self.request_rows,
             BLOCK_SIZE=block_size,
         )
 
@@ -199,3 +216,17 @@ class DraftLogitsCache:
             BLOCK_SIZE=block_size,
         )
         return stale
+
+    def assert_fresh(self, input_batch: InputBatch) -> None:
+        """DEBUG ONLY. Raise if a draft about to
+        be verified lost its row. Request rows make that impossible, since a
+        request's row is its own slot, so this guards the argument. It syncs
+        the device, so it runs only when the logger is at DEBUG level."""
+        if not (self.request_rows and logger.isEnabledFor(logging.DEBUG)):
+            return
+        stale = self.stale_drafts(input_batch)
+        if stale is not None and bool(stale.any()):
+            raise RuntimeError(
+                "pp-request-rows: a draft's logits row was overwritten before "
+                "verification"
+            )

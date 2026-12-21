@@ -43,8 +43,9 @@ def sliding_window_dependency_pages(
     drafter window the finder reads only the pages from ``L - reach`` for a
     request of ``L >= request_tokens`` tokens (it asks for ``[L - reach,
     hit)``: ``DFlashSlidingWindowManager.find_longest_cache_hit``), so a unit
-    meant for such requests needs no page below that; 0 keeps the
-    boundary-based start.
+    meant for such requests needs no page below that, and none at all when
+    the window starts at or past the boundary; 0 keeps the boundary-based
+    start.
 
     Mirrors SlidingWindowManager._find_fine_grained_hit: the retained start
     uses the post-drop boundary, whereas the probed tail uses B + margin.
@@ -59,10 +60,11 @@ def sliding_window_dependency_pages(
         return range(0), range(0)
     end = -(-boundary // block_size)
     retained = sliding_window - 1 + extra_retained_tokens
-    first = min(
-        (boundary - 1) // block_size,
-        max(0, max(boundary, request_tokens) - retained) // block_size,
-    )
+    start = max(0, max(boundary, request_tokens) - retained) // block_size
+    if request_tokens and start >= end and not eagle_margin_tokens:
+        # The whole hit lies below the drafter window: the finder reads no page (``_find_fine_grained_tail_hit``).
+        return range(end, end), range(end, end)
+    first = min((boundary - 1) // block_size, start)
     proof_end = -(-(boundary + eagle_margin_tokens) // block_size)
     return range(first, end), range(end, proof_end)
 

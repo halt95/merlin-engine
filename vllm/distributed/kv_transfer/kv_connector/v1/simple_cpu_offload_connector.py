@@ -227,6 +227,11 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     def shutdown(self) -> None:
         if self.worker_handler is not None:
             self.worker_handler.shutdown()
+        # The scheduler's final
+        # per-rank participation and receive-quorum lines.
+        from vllm.merlin.kv_host_tier_quorum import final_evidence
+
+        final_evidence(getattr(self, "scheduler_manager", None))
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.worker_handler is not None:

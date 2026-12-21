@@ -433,10 +433,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         input_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
+        # None = the static flag
+        sp: bool | None = None,
     ) -> torch.Tensor:
+        # Per-entry SP layout
+        use_sp = self.use_sequence_parallel if sp is None else sp
         input_ids = input_ids.reshape(-1)
         if (
-            not self.use_sequence_parallel
+            not use_sp
             and input_ids.shape[0] != hidden_states.shape[0]
         ):
             raise ValueError(
@@ -450,6 +454,12 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             query_start_loc,
             ngram_context,
         )
+        # A replicated build returns
+        # complete rows; an SP step takes this rank's shard of them.
+        if use_sp and not self.use_sequence_parallel:
+            from vllm.merlin.qwen4_hcsp_prefill import shard_complete_rows
+
+            embeddings = shard_complete_rows(embeddings)
         assert embeddings.shape[0] == hidden_states.shape[0]
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
         kv, _ = self.kv_proj(embeddings)
@@ -463,7 +473,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.norm_conv.weight,
             self.norm_key.eps,
         )
-        if self.use_sequence_parallel:
+        if use_sp:
             # Upstream's SP branch (vllm#56322).
             # Only convolution needs full tokens. Add residuals on local shards.
             conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]

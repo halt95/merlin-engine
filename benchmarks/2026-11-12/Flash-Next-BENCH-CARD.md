@@ -22,7 +22,7 @@ to the last event. With MTP, read the median event interval (ITL) together with 
 | 4,105 | off | 127.5 | 128.8 | −1 % | 17.71 | 2.25 | 0.68 | 3/3 |
 | 130,445 | off | 132.9 | 134.5 | −1 % | 18.12 | 2.39 | 18.55 | 3/3 |
 
-![Qwen3.8-Flash-Next · Merlin 3.0.2.1 over context depth, published wheel, 4 × 24 GB: cold prefill, single-stream decode and decode step time](../../models/flash-next/benchmarks/merlin-3.0.2.1/flashnext-merlin-3.0.2.1-ctx-pp-tg-itl.png)
+![Qwen3.8-Flash-Next · Merlin 3.0.2.1 over context depth, published wheel, 4 × 24 GB: cold prefill, single-stream decode and decode step time](flashnext-merlin-3.0.2.1-ctx-pp-tg-itl.png)
 
 ### 4 x 20 GB (emulated)
 

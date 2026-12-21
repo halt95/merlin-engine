@@ -192,6 +192,29 @@ def install_worker_hook():
 
 
 # ---------------------------------------------------------------------- serve
+def serve_cmd(a, extra, text_config):
+    """The calibration ``vllm serve`` command line.
+
+    The extensible KV cache is off: a calibration boot is eager and pins no KV bytes, so the resolver would turn it on
+    by default, and at PP>=2 the ranks own different layer mixes, so their block strides differ and the boot dies with
+    "KV cache tensors with different block strides need a block-compact layer-outermost layout". The fixed
+    allocation is what the original TP2xPP2 calibration ran on. ``extra`` comes last, so an operator can still pass
+    ``--enable-extensible-kv-cache`` (or a KV pin) on purpose.
+    """
+    return [
+        a.vllm, "serve", a.model,
+        "--served-model-name", a.name,
+        "--host", "127.0.0.1", "--port", str(a.port),
+        "--tensor-parallel-size", str(a.tp), "--pipeline-parallel-size", str(a.pp),
+        "--max-model-len", str(a.max_model_len), "--max-num-seqs", "8",
+        "--max-num-batched-tokens", "1024", "--kv-cache-dtype", "fp8_e4m3",
+        "--enforce-eager", "--no-enable-prefix-caching", "--no-enable-extensible-kv-cache",
+        "--no-enable-flashinfer-autotune", "--shutdown-timeout", "60",
+        *(["--enable-expert-parallel"] if a.tp * a.pp > 1 and text_config.get("num_experts") != 0 else []),
+        *extra,
+    ]
+
+
 def cmd_serve(a, extra):
     dump = Path(a.dump_dir)
     if not dump.is_dir() or any(dump.iterdir()):
@@ -213,18 +236,7 @@ def cmd_serve(a, extra):
     # a calibration boot never carries prod sidecars/counters
     for n in ("VLLM_QSA_KV_SCALES", "VLLM_QSA_KV_CLIP_COUNT"):
         env.pop(n, None)
-    cmd = [
-        a.vllm, "serve", a.model,
-        "--served-model-name", a.name,
-        "--host", "127.0.0.1", "--port", str(a.port),
-        "--tensor-parallel-size", str(a.tp), "--pipeline-parallel-size", str(a.pp),
-        "--max-model-len", str(a.max_model_len), "--max-num-seqs", "8",
-        "--max-num-batched-tokens", "1024", "--kv-cache-dtype", "fp8_e4m3",
-        "--enforce-eager", "--no-enable-prefix-caching",
-        "--no-enable-flashinfer-autotune", "--shutdown-timeout", "60",
-        *(["--enable-expert-parallel"] if a.tp * a.pp > 1 and text_config.get("num_experts") != 0 else []),
-        *extra,
-    ]
+    cmd = serve_cmd(a, extra, text_config)
     print("QSA-CALIBRATE serve:", " ".join(cmd), flush=True)
     os.execvpe(cmd[0], cmd, env)
 
@@ -317,6 +329,7 @@ def cmd_traffic(a, _extra):
     import io
     import random
     import time
+    import urllib.error
     import urllib.request
 
     if not a.text_only:
@@ -382,8 +395,10 @@ def cmd_traffic(a, _extra):
         })
         print(f"  image: {d['usage']['prompt_tokens']} prompt tok, {dt:.1f}s", flush=True)
 
+    rate = [a.ratio]  # tokens per word: the --ratio guess, replaced by the measured rate once a completion reports usage
+
     def w(tokens):  # first guess only: the word list tokenises at ~1.26 tokens/word on the Qwen4 tokenizer
-        return int(tokens / a.ratio)
+        return int(tokens / rate[0])
 
     ceiling = a.max_model_len - REPLY_SLACK
 
@@ -423,9 +438,27 @@ def cmd_traffic(a, _extra):
         print(f"  sized to {n} words = {t} tokens (window {lo}..{hi})", flush=True)
         return render(n)
 
+    def measured(prompt, used):
+        # No /tokenize endpoint: the server's own usage count is the only token count there is. Learn the real
+        # tokens-per-word rate from it so the deeper arms are not sized by a wrong guess.
+        if not have_tokenizer and used > 0 and prompt.count(" ") + 1 > 100:
+            rate[0] = used / (prompt.count(" ") + 1)
+
+    def try_completion(prompt):
+        # None when the server refuses the prompt as longer than its context (HTTP 400): without /tokenize an
+        # oversized guess is only learned this way, and the arm is then shrunk and retried instead of crashing the run.
+        try:
+            return completion(prompt)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 400 or have_tokenizer:
+                raise
+            print(f"  server refused the prompt (HTTP 400, {prompt.count(' ') + 1} words): too long", flush=True)
+            return None
+
     for label, t in (("2k", 2000), ("8k", 8000), ("32k", 32000)):
         print(f"[{label}]", flush=True)
-        completion(sized(t, int(t * 0.97)))
+        prompt = sized(t, int(t * 0.97))
+        measured(prompt, completion(prompt))
     if not a.text_only:
         print("[image x2]", flush=True)
         image_chat(w(2000))
@@ -433,10 +466,28 @@ def cmd_traffic(a, _extra):
     deepest = 0
     for label, t, lo in (("128k", 128000, 124000), ("200k", 200000, 194000), ("255k", 255000, DEEPEST_FLOOR)):
         print(f"[{label}]", flush=True)
-        deepest = max(deepest, completion(sized(t, lo)))
+        n_words = None  # set after a refusal: the next try shrinks the last prompt instead of re-sizing by the rate
+        for attempt in range(4):
+            prompt = sized(t, lo) if n_words is None else render(n_words)
+            used = try_completion(prompt)
+            if used is None:
+                n_words = max(1, int((prompt.count(" ") + 1) * 0.85))  # clearly under: an accepted prompt gives the exact rate
+                continue
+            n_words = None
+            if have_tokenizer or lo <= used <= ceiling:
+                break
+            # No /tokenize endpoint and the arm missed its window: re-measure the rate and rebuild it once or twice
+            # more instead of failing the whole calibration on the first miss.
+            measured(prompt, used)
+            print(f"  {used} prompt tok is outside {lo}..{ceiling}: resizing at {rate[0]:.4f} tok/word", flush=True)
+        if used is None or used > ceiling or (not have_tokenizer and used < lo):
+            sys.exit(f"the {label} arm never landed inside {lo}..{ceiling} prompt tokens after 4 tries "
+                     f"(last: {'refused as too long' if used is None else used}); pass --ratio near the checkpoint's "
+                     "real tokens per word or fix /tokenize")
+        deepest = max(deepest, used)
     if deepest < DEEPEST_FLOOR:
         sys.exit(f"deepest arm reached only {deepest} prompt tokens (< {DEEPEST_FLOOR}): "
-                 "the server's tokenizer count and its usage disagree, or /tokenize was unavailable (fix --ratio)")
+                 "the server's tokenizer count and its usage disagree (pass --ratio near the checkpoint's real tokens per word)")
     # Flush: dumps persist every DUMP_EVERY layer calls, not on a timer. 12 forced
     # 64-token completions cross at least four boundaries. The mark is written BEFORE
     # them (= the deepest request is done), so `merge --after` proves a dump landed

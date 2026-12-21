@@ -13,6 +13,7 @@ from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.logger import init_logger
 from vllm.merlin import spec_residual_diag
 from vllm.merlin.spec_verify_fast_paths import spec_verify_batch_flags
+from vllm.merlin.qwen4_tail_graph import maybe_verify_tail_graph
 from vllm.merlin.spec_jit_nospec import nospec as _spec_nospec  # (gh26)
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
@@ -553,7 +554,12 @@ class RejectionSampler:
         # Per-batch-row bool: requests whose
         # drafts this verify drops (a batch that mixed suffix and DFlash2 drafts).
         drop_draft_reqs: np.ndarray | None = None,
+        # Flat bool mask for padded lookup slots.
+        invalid_draft_mask: torch.Tensor | None = None,
     ) -> SamplerOutput:
+        # MERLIN_QWEN4_TAIL_GRAPH=1: replay this call's chain
+        if (tail := maybe_verify_tail_graph(self, logits, input_batch, draft_logits, drop_draft_reqs)) is not None:
+            return tail
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
@@ -582,6 +588,10 @@ class RejectionSampler:
             verify_draft_sampled = draft_sampled.masked_fill(
                 torch.from_numpy(drop).to(draft_sampled.device), -1
             )
+        # Mask padded lookup draft positions to -1.
+        if invalid_draft_mask is not None:
+            base = draft_sampled if verify_draft_sampled is None else verify_draft_sampled
+            verify_draft_sampled = base.masked_fill(invalid_draft_mask, -1)
 
         logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])

@@ -1,0 +1,58 @@
+# Features
+
+Optional features of the Merlin engine, one short section each. Most are off by default or experimental; with none of their flags set, serving does not change. Per-model limits are on the [model pages](../models/README.md); every flag is also in [serving.md](how-to-serve.md).
+
+## KV RAM cache
+
+`--kv-ram-cache SIZE` (for example `64g`) keeps prefixes the GPU pool evicts in host RAM. A returning session restores from RAM instead of recomputing its prompt: on four RTX 3090, a 262K restore took 1.2-1.4 s against about 45 s to recompute. It adds no GPU context and no simultaneous sessions.
+
+- **Models:** Flash-Next and its Swift variants, Qwen3.8-27B, Ornith 1.5, Hy4 Flash, Inkling 2 Mini, the Qwen4-35B-A3B lanes and NemoChonk (default four-card profile only). Not Nemotron Super VL.
+- **Size:** whole GiB per server, split over the GPU ranks (`64g` on four ranks is 16 GiB each); rounded down per rank. A size too small to hold one 262K restore per rank is refused (`8g` is the smallest on four RTX 3090). With `--instances N` each server gets SIZE. `--kv-ram-cache 0` turns it off.
+- **Memory:** the cache locks its RAM and refuses to start if it cannot. Use `LimitMEMLOCK=infinity` under systemd or `--ulimit memlock=-1` in Docker. Add the size to the host-RAM need in [SETUP.md](SETUP.md).
+- **Status:** experimental on Flash-Next (a warning is logged); a session evicted while others prefill heavily may recompute instead of restoring, with identical output. Flash-Next runs it with the MTP drafter only.
+- The cache never changes output: a unit that cannot be restored is recomputed.
+- **Sizing:** the smallest size only lets the cache start. It helps once it holds more tokens than the GPU pool, because until then most of what it keeps is still on the GPUs. Qwen4-35B-A3B with `--swarm` and DFlash2: 48g on two RTX 3090 holds about 1.73M tokens against a 1.48M pool (a little gain); 64g on four holds about 2.11M against a 4.39M pool (little or no gain). Matching the pool on four cards takes about 132g (a linear estimate, not measured). Measured on four RTX 3090 with a deliberately small pool: 131,072-token documents came back from RAM in 1.5-1.8 s (DFlash2) instead of 11 s computed fresh, with identical replies. A short prompt whose restore point lies past its end is not saved and is computed again; the reply is not affected.
+
+## NVMe KV cache (experimental)
+
+A third level under the RAM cache: prefixes the RAM cache evicts are kept on a local NVMe drive and restored from there. Off by default; **experimental and not gated on every model**. It needs `--kv-ram-cache`, and is refused on Nemotron Super VL and NemoChonk (no RAM cache layer it can sit under).
+
+```bash
+merlin serve flash-next ~/models/flash-next \
+  --kv-ram-cache 64g --kv-disk-cache 400g --kv-disk-dir /mnt/nvme/kv
+merlin kv-disk check /mnt/nvme/kv --size 400g --ranks 4 --probe   # check a folder first; starts nothing
+```
+
+Reads are fast on every NVMe drive (a 262K Qwen4 restore unit of about 3.3 GB reads in under a second). Writes differ: a TLC drive with its own DRAM sustains several GB/s; DRAM-less and QLC drives write fast only until their small cache fills (the one we measured fell from about 3.4 to 0.35 GB/s after 20-30 GiB), then spills fall behind and are kept in RAM only. SATA and rotating disks warn. Network, tmpfs, ramfs and overlay folders are refused.
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--kv-disk-cache SIZE` | off | disk per server (binary sizes, `400g`); split over ranks, at least 1 GiB per rank |
+| `--kv-disk-dir PATH` | required | an existing folder on a local drive |
+| `--kv-disk-persist on\|off` | `on` | keep the cache across restarts; `off` wipes it at boot and clean shutdown (the files hold your prompts' KV) |
+| `--kv-disk-mode rw\|ro` | `rw` | `ro` serves what is on disk and never writes |
+| `--kv-disk-write-budget SIZE` | `200g` per day | most the cache writes per UTC day, in total over all ranks; the count survives restarts. Set it from your drive's rated TBW (a 150 TBW drive over 5 years allows about 75 GiB a day) |
+| `--kv-disk-write-rate-max SIZE/s` | auto | cap the spill rate, for example `350m/s` |
+| `--kv-disk-cache-prune` | off | delete other models' or builds' caches in the folder at boot |
+| `--kv-disk-probe` | off | log a short burst write/read probe at boot |
+| `--kv-disk-assume-nvme` | off | say the folder is NVMe when a container or VM hides the device type |
+
+The engine variables behind these are `MERLIN_KV_DISK_TIER_GIB` (GiB per rank), `MERLIN_KV_DISK_TIER_DIR`, `MERLIN_KV_DISK_TIER__PERSIST`, `__MODE`, `__WRITE_GIB_PER_DAY`, `__WRITE_RATE_MAX_GBPS`, `__PRUNE` and `__BOOT_PROBE`. A flag wins over an exported variable. `./setup.sh` takes the same flags for that run only and checks the folder before it downloads anything.
+
+Safety: a cache belongs to one model, quantisation, engine build and layout; change any and a new one starts in the folder. A row that fails its checksum is dropped and recomputed. Files are mode 0600. If the tier fails inside the engine the server keeps running on the RAM cache alone and logs an ERROR (`the NVMe tier is OFF for this boot`): look for it after any start with `--kv-disk-cache`. Fused restore and compaction (`MERLIN_KV_DISK_TIER__FUSED*`, `__COMPACT*`) are planned for 3.0.3.2 and refused now. A census line is logged every 60 s, and `/metrics` carries `vllm:merlin_kv_disk_*` counters (used bytes, spills, fills, budget left).
+
+## Swarm
+
+`--swarm` raises the number of concurrent sessions where the model page lists a swarm cap, with the KV RAM cache switched on at its tested size (48g unless you give a larger `--kv-ram-cache`; a smaller one is refused). Flash-Next on four cards goes from 8 to 24 sessions and the Qwen3.8-27B quad rows from 24 to 32; Qwen4-35B-A3B goes from 24 to 32 on its two- and four-card rows with DFlash2. Rows without a cap refuse `--swarm`. Experimental: on Flash-Next with DFlash2 it costs about 5 % at one stream, so use it for eight streams or more; on Inkling 2 Mini it was tested on four cards and stalled on two.
+
+## Lookup drafting
+
+`MERLIN_SPEC_LOOKUP` proposes draft tokens by looking up text already in the prompt and the output, per step. It is on by default for the Qwen4-35B-A3B lanes with DFlash2 or MTP and off elsewhere; `MERLIN_SPEC_LOOKUP=0` turns it off. Without a drafter it proposes for at most `MERLIN_SPEC_LOOKUP_MAX_BATCH` (default 2) requests per step. Generated tokens are exact: it needs exact rejection sampling and is refused with the older suffix-draft switches.
+
+## Prefill split
+
+On two RTX 3090 with Qwen4-35B-A3B and DFlash2, long prompt steps are split over both cards, so long prompts start about 8 % sooner (8.1 % at 32K, 8.5 % at 131K uncached). Only steps of at least `MERLIN_QWEN4_HCSP_PREFILL_MIN_TOKENS` (default 2048) are split. It is not used on four cards, with MTP or with `--swarm`. `MERLIN_QWEN4_HCSP_PREFILL=0` turns it off.
+
+## FlashInfer prebuild
+
+`./setup.sh` builds FlashInfer's GPU modules in the background while the model downloads, so the first start does not wait for them. `--no-prebuild` skips it; the first start then builds them itself.

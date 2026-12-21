@@ -61,7 +61,7 @@
     "cp_kv_cache_interleave_size": 64,
     "block_size": 64,
     "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 1600000000,
+    "kv_cache_memory": 1599842304,
     "dfly_spec": {
      "use_local_argmax_reduction": true
     },
@@ -85,7 +85,7 @@
     "pool_tokens": 609398,
     "fit_131k": 4,
     "fit_262k": 2,
-    "basis": "Measured: the boot log reads 609,398 tokens (2.32x 262K) at KV_BYTES 1,600,000,000 (round), fp8_ds_mla, prefix caching on, chunk 1024, DFly2 K=3 and K=7. Engine block arithmetic: 1,600,000,000 // 251,904 B per block (6 sparse layers x 656 B x 64 tokens per card) = 6,351 blocks; a 262,144-token request holds 2,732 blocks per rank (2,516 MLA + indexer, 9 sliding-window groups x 24), so the fit is (6,351 - 1) // 2,733 = 2 x 262K (4 x 128K). The pin leaves at least 578 MiB total minus used on PP0 at idle after capture and at the warm-up peak (660 MiB at K=3); 1,700,000,000 left 478 MiB on PP0 at K=7, under the 524 MiB floor."
+    "basis": "Measured: the boot log reads 609,398 tokens (2.32x 262K) at KV_BYTES 1,600,000,000 (round), fp8_ds_mla, prefix caching on, chunk 1024, DFly2 K=3 and K=7. Engine block arithmetic: 1,600,000,000 // 251,904 B per block (6 sparse layers x 656 B x 64 tokens per card) = 6,351 blocks; a 262,144-token request holds 2,732 blocks per rank (2,516 MLA + indexer, 9 sliding-window groups x 24), so the fit is (6,351 - 1) // 2,733 = 2 x 262K (4 x 128K). The pin leaves at least 578 MiB total minus used on PP0 at idle after capture and at the warm-up peak (660 MiB at K=3); 1,700,000,000 left 478 MiB on PP0 at K=7, under the 524 MiB floor. Since 3.0.3.1 the pin is the whole-block 1,599,842,304 B (6,351 x 251,904 B); the 1,600,000,000 B pin of these boots held the same 6,351 blocks and the same pool."
    },
    "evidence": [
     "4 x RTX 3090 24 GB, P2P on, measured 2026-11-20/21 at the 1,600,000,000 B pin (chunk 1024) on the 2026-11-20 release candidate: with the release defaults the server returns the same tokens as the stock kernels on serial prompts; decode 75.3 / 67.1 / 89.3 tok/s at 4K / 128K / 262K context on a K=5 boot (the release default is K=3: 13.19 ms per output token); decode tok/s depends on how well the draft predicts the text, which is why the 262K row is faster than 4K; cold prefill 1,672 / 1,608 / 1,384 tok/s at 10K / 100K / 262K; 262K prefill and decode with no out-of-memory; the boot log reads a 609,398-token pool.",
@@ -172,7 +172,7 @@
    "cp_kv_cache_interleave_size": 64,
    "block_size": 64,
    "kv_cache_dtype": "fp8_ds_mla",
-   "kv_cache_memory": 1600000000,
+   "kv_cache_memory": 1599842304,
    "dfly_spec": {
     "use_local_argmax_reduction": true
    },
@@ -195,7 +195,7 @@
    "pool_tokens": 609398,
    "fit_131k": 4,
    "fit_262k": 2,
-   "basis": "Estimate, not a boot of this row: the pin, blocks, pool and fit are hy4flash-quad-3090's (measured with P2P on: the boot log reads 609,398 tokens (2.32x 262K) at KV_BYTES 1,600,000,000 (round), fp8_ds_mla, prefix caching on, chunk 1024, DFly2 K=3 and K=7. Engine block arithmetic: 1,600,000,000 // 251,904 B per block (6 sparse layers x 656 B x 64 tokens per card) = 6,351 blocks; a 262,144-token request holds 2,732 blocks per rank (2,516 MLA + indexer, 9 sliding-window groups x 24), so the fit is (6,351 - 1) // 2,733 = 2 x 262K (4 x 128K). The pin leaves at least 578 MiB total minus used on PP0 at idle after capture and at the warm-up peak (660 MiB at K=3); 1,700,000,000 left 478 MiB on PP0 at K=7, under the 524 MiB floor.)"
+   "basis": "Estimate, not a boot of this row: the pin, blocks, pool and fit are hy4flash-quad-3090's (measured with P2P on: the boot log reads 609,398 tokens (2.32x 262K) at KV_BYTES 1,600,000,000 (round), fp8_ds_mla, prefix caching on, chunk 1024, DFly2 K=3 and K=7. Engine block arithmetic: 1,600,000,000 // 251,904 B per block (6 sparse layers x 656 B x 64 tokens per card) = 6,351 blocks; a 262,144-token request holds 2,732 blocks per rank (2,516 MLA + indexer, 9 sliding-window groups x 24), so the fit is (6,351 - 1) // 2,733 = 2 x 262K (4 x 128K). The pin leaves at least 578 MiB total minus used on PP0 at idle after capture and at the warm-up peak (660 MiB at K=3); 1,700,000,000 left 478 MiB on PP0 at K=7, under the 524 MiB floor.) Since 3.0.3.1 the pin is the whole-block 1,599,842,304 B (6,351 x 251,904 B); the 1,600,000,000 B pin held the same 6,351 blocks and the same pool."
   },
   "evidence": [
    "None for this row: no boot with P2P off. The pin, pool and fit are hy4flash-quad-3090's (measured 2026-11-20/21 with P2P on, pool 609,398 tokens at 1,600,000,000 B, floor 578 MiB on PP0 at idle and at the warm-up peak): the engine's KV pool is a function of the pin and the layout, not of the interconnect. The floor and the decode have no P2P-off reading."
@@ -288,7 +288,7 @@
   ],
   "notes": [
    "Opt-in only: reached with launch.py --profile hy4flash-quad-3090-seats16 (./setup.sh --model hy4flash picks hy4flash-quad-3090, the 8-seat row, which stays the default and the tested-class row).",
-   "Differs from hy4flash-quad-3090 in --max-num-seqs 16, the CUDA-graph ladder the launcher derives from the seats (1,2,3,4,6,8,12,16,24,32,40,48,64: 64 = 16 x (K+1) at DFly2 K=3, against 32 at 8 seats), the KV pin (below) and no KV RAM cache cap of its own (serve.kv_tier_seqs is left off, as on fn-quad-3090-seats16). Layout, partition, chunk, cold experts, FP8 ds_mla KV and every speed word are the 8-seat row's: the output of a request does not change with the seat cap.",
+   "Differs from hy4flash-quad-3090 in --max-num-seqs 16, the CUDA-graph ladder the launcher derives from the seats (1,2,3,4,6,8,12,16,24,32,40,48,64: 64 = 16 x (K+1) at DFly2 K=3, against 32 at 8 seats) and no KV RAM cache cap of its own (serve.kv_tier_seqs is left off, as on fn-quad-3090-seats16). Layout, partition, chunk, cold experts, FP8 ds_mla KV and every speed word are the 8-seat row's: the output of a request does not change with the seat cap. Since 3.0.3.1 the KV pin is the 8-seat row's too (both are 6,351 whole blocks; the 8-seat row carried the earlier value 1,600,000,000 B before, which held the same 6,351 blocks).",
    "Box pin-up 2026-12-13 (whole blocks): the pin is 1,599,842,304 B = 6,351 whole blocks x 251,904 B, pool 609,398 tokens (the 8-seat row's pool); decision floor 610 MiB including warm4k, a 262K probe served at 604 MiB, c16 aggregate 129.98 tok/s, bar 524 MiB. It replaces 1,400,000,000 B (5,557 blocks, pool 533,211).",
    "Admission: 16 sequences run at once on the one pool (capacity); a 16-agent workload of long contexts is bounded by the pool, and the scheduler preempts and recomputes when it fills."
   ],
@@ -351,7 +351,7 @@
     "cp_kv_cache_interleave_size": 64,
     "block_size": 64,
     "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 1900000000,
+    "kv_cache_memory": 1899859968,
     "max_num_seqs": 8,
     "max_num_batched_tokens": 2048,
     "long_prefill_token_threshold": 0,
@@ -367,7 +367,7 @@
    },
    "capacity": {
     "estimate": true,
-    "basis": "The 3.0.2.2 FP8 Engram run on four RTX 3090s ran out of GPU memory during CUDA graph capture at 1,900,000,000 bytes per card. Serving capacity is unverified."
+    "basis": "The 3.0.2.2 FP8 Engram run on four RTX 3090s ran out of GPU memory during CUDA graph capture at 1,900,000,000 bytes per card. Serving capacity is unverified. Since 3.0.3.1 the pin is the whole-block 1,899,859,968 B (3,771 x 503,808 B, the engine replay's block at TP4 x PP1), 1,900,000,000 B before; the replay gives 3,771 blocks at both."
    },
    "evidence": [],
    "notes": [
@@ -418,7 +418,7 @@
    "cp_kv_cache_interleave_size": 64,
    "block_size": 64,
    "kv_cache_dtype": "fp8_ds_mla",
-   "kv_cache_memory": 2230000000,
+   "kv_cache_memory": 2229834240,
    "dfly_spec": {
     "use_local_argmax_reduction": true
    },
@@ -435,7 +435,7 @@
    "fit_131k": 7,
    "fit_262k": 3,
    "fit_1m": 1,
-   "basis": "Estimate until the first boot: the quad row's measured block arithmetic with the two-pool IndexPool backing (MERLIN_HY4_INDEXPAGE=1). One 1,048,576-token request holds 8,364 main rows of 251,904 B per rank (8,192 sparse latent + 3 sliding-window groups x 57 at chunk 1024 + 1 ring; the sliding-window bound counts 3 in-flight batches, PP2 + async) and 2,048 IndexPool rows of 50,688 B (the engine's pool_demand_blocks). The 2,230,000,000 B pin splits in that ratio into 8,436 + 2,067 rows (2,229,834,240 B): 8,435 usable main rows, 71 over one request, and 2,066 usable index rows. It is the smallest pin on the 10 MB grid with 64 rows of headroom (2,220,000,000 B leaves 33); the first box run refused 2,200,000,000 B at init (8,322 usable main rows against 8,364 needed), the registry having counted 8,232. The engine would report 1,057,477 tokens (1.01x 1M); whole sessions: 1 x 1M, 3 x 262K, 7 x 128K. The one-pool layout needs 10,414 rows, 2,623,328,256 B, for the same 1M request. Per card against the quad row (1,600,000,000 B): KV +630,000,000 B (+601 MiB) on every rank; cold layers 12/16 (PP0) and 22/29 (PP1) at hot 0.375 free about 1,012 MiB per PP0 rank (net of the 48 MiB row buffer) and 1,060 MiB per PP1 rank; the RoPE cache grows from 64 to 256 MiB at 1,048,576 positions unless it is computed on the fly (MERLIN_HY4_ROPE_ON_THE_FLY=1); unmeasured."
+   "basis": "Estimate until the first boot: the quad row's measured block arithmetic with the two-pool IndexPool backing (MERLIN_HY4_INDEXPAGE=1). One 1,048,576-token request holds 8,364 main rows of 251,904 B per rank (8,192 sparse latent + 3 sliding-window groups x 57 at chunk 1024 + 1 ring; the sliding-window bound counts 3 in-flight batches, PP2 + async) and 2,048 IndexPool rows of 50,688 B (the engine's pool_demand_blocks). The 2,229,834,240 B pin (8,436 x 251,904 B + 2,067 x 50,688 B, whole blocks of both pools; since 3.0.3.1, the 2,230,000,000 B grid pin before it gave the same rows) splits in that ratio into 8,436 + 2,067 rows: 8,435 usable main rows, 71 over one request, and 2,066 usable index rows. The 2,230,000,000 B grid pin was the smallest on the 10 MB grid with 64 rows of headroom (2,220,000,000 B leaves 33); the first box run refused 2,200,000,000 B at init (8,322 usable main rows against 8,364 needed), the registry having counted 8,232. The engine would report 1,057,477 tokens (1.01x 1M); whole sessions: 1 x 1M, 3 x 262K, 7 x 128K. The one-pool layout needs 10,414 rows, 2,623,328,256 B, for the same 1M request. Per card against the quad row (1,599,842,304 B): KV +629,991,936 B (+601 MiB) on every rank; cold layers 12/16 (PP0) and 22/29 (PP1) at hot 0.375 free about 1,012 MiB per PP0 rank (net of the 48 MiB row buffer) and 1,060 MiB per PP1 rank; the RoPE cache grows from 64 to 256 MiB at 1,048,576 positions unless it is computed on the fly (MERLIN_HY4_ROPE_ON_THE_FLY=1); unmeasured."
   },
   "evidence": [],
   "notes": [
@@ -444,7 +444,7 @@
    "Cold experts on both stages (layout.cold_stages): layers 12 and 16 (PP0) and 22, 28, 29, 30 and 33 (PP1) at hot 0.375 with the calibrated profile and the adaptive hot set; the four added layers are the lowest distinct-expert layers of their stage in the measured distinct-expert counters. Estimated decode cost against the quad row: about 6-12 % at one stream, more at 8 streams (cold reads grow with the distinct experts a batch touches); unmeasured.",
    "Long-prefill workspace on (MERLIN_HY4_PREFILL_WORKSPACE=1): the IndexPool prefill scoring writes into the boot-reserved sparse MLA workspace instead of a fresh logits tensor per slice.",
    "Needs the RoPE cache computed on the fly (MERLIN_HY4_ROPE_ON_THE_FLY=1) for the full floor margin: without it the cache is about 256 MiB per card at 1,048,576 positions (64 MiB at 262K).",
-   "CHUNK default 1024 (the quad row's measured chunk); at CHUNK 2048 the 2,230,000,000 B pin holds no 1M request (8,508 main rows needed), raise KV_BYTES to 2,270,000,000.",
+   "CHUNK default 1024 (the quad row's measured chunk); at CHUNK 2048 the 2,229,834,240 B pin holds no 1M request (8,508 main rows needed), raise KV_BYTES to 2,269,787,136 (8,594 + 2,070 rows).",
    "DFly2 source layers 25/29/33/37/41 sit on stage 1 of the 21/21 split; PP_PARTITION must keep them on the last stage.",
    "FUSED_ROUTER is opt-in (not bit-identical; the release's serial token compare matched without it).",
    "SPARSE_DECODE (MERLIN_HY4_SPARSE_DECODE) is default-on on hy4flash-quad-3090 with its decode graphs, sparse prefill and E4M3 fold (GitHub #21); on the other Hy4 rows it is opt-in (=1)."
@@ -511,7 +511,7 @@
     "cp_kv_cache_interleave_size": 64,
     "block_size": 64,
     "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 10800000000,
+    "kv_cache_memory": 10799880192,
     "dfly_spec": {
      "use_local_argmax_reduction": true
     },
@@ -535,7 +535,7 @@
     "fit_131k": 22,
     "fit_262k": 13,
     "fit_1m": 3,
-    "basis": "Estimate until the first 8-card boot: the block arithmetic of the 4-card row (measured), per rank, since DCP2 inside TP4 shards tokens over 2 ranks with the same 6 sparse layers per stage. KV_BYTES 10,800,000,000 (round) // 251,904 B = 42,873 blocks; a 1,048,576-token request holds 10,844 blocks per rank at chunk 4096 (8,192 main + 2,048 indexer + 1 ring + 3 sliding-window groups x 201: the window plus the three chunks in flight under async PP2), so the fit is (42,873 - 1) // 10,844 = 3 x 1M (13 x 262K, 22 x 128K) and the engine reports 4,145,665 tokens (3.95x 1M), prefix caching on (replayed through the engine's own KV planning, tests/merlin_cpu/test_registry_fit_engine_replay.py; the earlier desk figure of 4 x 1M / 4,196,751 tokens undercounted a 1M request by 132 blocks). 4 x 1M needs 43,377 blocks, a pin of at least 10,926,839,808 B (11,000,000,000 round); the pin is unchanged here. Desk fit per card: experts at EP4 about 8.4-8.9 GiB, other weights about 2.0-2.2 GiB, activations and graphs about 1-1.5 GiB, KV 10.06 GiB: about 0.5-1 GiB free on each stage, near the 524 MiB floor; unmeasured."
+    "basis": "Estimate until the first 8-card boot: the block arithmetic of the 4-card row (measured), per rank, since DCP2 inside TP4 shards tokens over 2 ranks with the same 6 sparse layers per stage. KV_BYTES 10,799,880,192 B = 42,873 whole blocks of 251,904 B (10,800,000,000 B before 3.0.3.1 held the same count); a 1,048,576-token request holds 10,844 blocks per rank at chunk 4096 (8,192 main + 2,048 indexer + 1 ring + 3 sliding-window groups x 201: the window plus the three chunks in flight under async PP2), so the fit is (42,873 - 1) // 10,844 = 3 x 1M (13 x 262K, 22 x 128K) and the engine reports 4,145,665 tokens (3.95x 1M), prefix caching on (replayed through the engine's own KV planning, tests/merlin_cpu/test_registry_fit_engine_replay.py; the earlier desk figure of 4 x 1M / 4,196,751 tokens undercounted a 1M request by 132 blocks). 4 x 1M needs 43,377 blocks, a pin of at least 10,926,839,808 B (11,000,000,000 round); the pin is unchanged here. Desk fit per card: experts at EP4 about 8.4-8.9 GiB, other weights about 2.0-2.2 GiB, activations and graphs about 1-1.5 GiB, KV 10.06 GiB: about 0.5-1 GiB free on each stage, near the 524 MiB floor; unmeasured."
    },
    "evidence": [],
    "notes": [
@@ -580,14 +580,14 @@
    "serve": {
     "tensor_parallel": 2, "pipeline_parallel": 2, "decode_context_parallel_size": 2,
     "cp_kv_cache_interleave_size": 64, "block_size": 64, "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 20300000000, "pin_vram_gib": 44,
+    "kv_cache_memory": 20299935744, "pin_vram_gib": 44,
     "dfly_spec": {"use_local_argmax_reduction": true},
     "max_num_seqs": 8,
     "max_num_batched_tokens": 4096, "long_prefill_token_threshold": 0, "max_model_len": 1048576
    },
    "capacity": {
     "estimate": true, "kv_blocks": 80586, "pool_tokens": 7792377, "fit_131k": 42, "fit_262k": 25, "fit_1m": 7,
-    "basis": "Four-card layout: PP0 19.98 GiB. PP1 19.82 + 1698693120 B of restored experts = 21.402 GiB. Overhead 3.65 GiB: the 2.75 GiB of the chunk-1024, 262K estimate (a 524 MiB free floor within it) plus about 0.9 GiB for chunk 4096 at 1M (estimates: Marlin MoE top-k caches 144 -> 576 MiB, DCP query gather 38 -> 151 MB, RoPE cache 64 -> 256 MiB at 1,048,576 positions, chunk-sized activations and top-k about 150 MiB, block tables about 30 MiB). 44 - 21.402 - 3.65 = 18.948 GiB, rounded down to 20.3 GB. With the two-card split PP0 binds: 44 - 19.98 - 3.65 = 20.37 GiB, or 21.8 GB. 20,300,000,000 // 251,904 B = 80,586 blocks; the engine holds 10,844 blocks per 1,048,576-token request per rank at chunk 4096 (8,192 MLA + 2,048 indexer + 1 ring + 3 sliding-window groups x 201), so the fit is (80,586 - 1) // 10,844 = 7 x 1M (25 x 262K, 42 x 128K), pool 7,792,377 tokens, prefix caching on. A community report of 32K without a drafter: W4A16 pools 2219960 at TP2 x PP2 and 1369636 at TP4. Our estimate uses 251904 B/block and the 4x3090 row's block arithmetic."
+    "basis": "Four-card layout: PP0 19.98 GiB. PP1 19.82 + 1698693120 B of restored experts = 21.402 GiB. Overhead 3.65 GiB: the 2.75 GiB of the chunk-1024, 262K estimate (a 524 MiB free floor within it) plus about 0.9 GiB for chunk 4096 at 1M (estimates: Marlin MoE top-k caches 144 -> 576 MiB, DCP query gather 38 -> 151 MB, RoPE cache 64 -> 256 MiB at 1,048,576 positions, chunk-sized activations and top-k about 150 MiB, block tables about 30 MiB). 44 - 21.402 - 3.65 = 18.948 GiB, rounded down to 20.3 GB, then to whole blocks. With the two-card split PP0 binds: 44 - 19.98 - 3.65 = 20.37 GiB, or 21.8 GB. 20,299,935,744 B = 80,586 whole blocks of 251,904 B (20,300,000,000 // 251,904 gives the same count); the engine holds 10,844 blocks per 1,048,576-token request per rank at chunk 4096 (8,192 MLA + 2,048 indexer + 1 ring + 3 sliding-window groups x 201), so the fit is (80,586 - 1) // 10,844 = 7 x 1M (25 x 262K, 42 x 128K), pool 7,792,377 tokens, prefix caching on. A community report of 32K without a drafter: W4A16 pools 2219960 at TP2 x PP2 and 1369636 at TP4. Our estimate uses 251904 B/block and the 4x3090 row's block arithmetic."
    },
    "env": {
     "MERLIN_HY4_INDEXER_FAST": "1",
@@ -622,14 +622,14 @@
    "serve": {
     "tensor_parallel": 4, "pipeline_parallel": 2, "decode_context_parallel_size": 2,
     "cp_kv_cache_interleave_size": 64, "block_size": 64, "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 31400000000, "pin_vram_gib": 44,
+    "kv_cache_memory": 31399833600, "pin_vram_gib": 44,
     "dfly_spec": {"use_local_argmax_reduction": true},
     "max_num_seqs": 8,
     "max_num_batched_tokens": 4096, "long_prefill_token_threshold": 0, "max_model_len": 1048576
    },
    "capacity": {
     "estimate": true, "kv_blocks": 124650, "pool_tokens": 12053209, "fit_131k": 66, "fit_262k": 39, "fit_1m": 11,
-    "basis": "EP4 estimate from hy4flash-octo-3090: 8.9 GiB experts + 2.2 GiB other weights at the upper end. Overhead 3.65 GiB, as the four-card 48 GB row (2.75 GiB at chunk 1024 and 262K, a 524 MiB free floor within it, plus about 0.9 GiB for chunk 4096 at 1M; the TP4 query gather is half the TP2 one, 75.5 MB). 44 - 11.1 - 3.65 = 29.25 GiB, rounded down to 31.4 GB. 31,400,000,000 // 251,904 B = 124,650 blocks; the engine holds 10,844 blocks per 1,048,576-token request per rank at chunk 4096 (8,192 MLA + 2,048 indexer + 1 ring + 3 sliding-window groups x 201), so the fit is (124,650 - 1) // 10,844 = 11 x 1M (39 x 262K, 66 x 128K), pool 12,053,209 tokens. TP4 shared expert width 1536 / 4 = 384 is aligned to 128. A community report of 32K without a drafter: FP8-pack TP4 x PP2 pool 2429960. Our estimate uses 251904 B/block and the 4x3090 row's block arithmetic."
+    "basis": "EP4 estimate from hy4flash-octo-3090: 8.9 GiB experts + 2.2 GiB other weights at the upper end. Overhead 3.65 GiB, as the four-card 48 GB row (2.75 GiB at chunk 1024 and 262K, a 524 MiB free floor within it, plus about 0.9 GiB for chunk 4096 at 1M; the TP4 query gather is half the TP2 one, 75.5 MB). 44 - 11.1 - 3.65 = 29.25 GiB, rounded down to 31.4 GB, then to whole blocks. 31,399,833,600 B = 124,650 whole blocks of 251,904 B (31,400,000,000 // 251,904 gives the same count); the engine holds 10,844 blocks per 1,048,576-token request per rank at chunk 4096 (8,192 MLA + 2,048 indexer + 1 ring + 3 sliding-window groups x 201), so the fit is (124,650 - 1) // 10,844 = 11 x 1M (39 x 262K, 66 x 128K), pool 12,053,209 tokens. TP4 shared expert width 1536 / 4 = 384 is aligned to 128. A community report of 32K without a drafter: FP8-pack TP4 x PP2 pool 2429960. Our estimate uses 251904 B/block and the 4x3090 row's block arithmetic."
    },
    "env": {
     "MERLIN_HY4_INDEXER_FAST": "1",

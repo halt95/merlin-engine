@@ -1688,6 +1688,31 @@ def _gpu_sync_allowed() -> Any:
     return gpu_sync_allowed()
 
 
+# A kernel binary takes a few MiB of driver memory; below this much free, PyTorch's
+# unused cached blocks go back to the driver first.
+_LOAD_MIN_FREE_BYTES = 64 << 20
+
+
+def _free_memory_for_load(cuda: Any, name: str) -> None:
+    """PyTorch keeps the memory a large step took, so a kernel first loaded after it can
+    find none ("Triton Error [CUDA]: out of memory") with plenty cached and unused."""
+    try:
+        free, _total = cuda.mem_get_info()
+        if free >= _LOAD_MIN_FREE_BYTES:
+            return
+        cuda.empty_cache()
+        after, _total = cuda.mem_get_info()
+    except Exception as e:
+        logger.warning(
+            "Could not free cached memory before loading a Triton kernel: %s", e
+        )
+        return
+    logger.info(
+        "Freed cached memory before loading Triton kernel %s: %d MiB free, %d before",
+        name, after >> 20, free >> 20,
+    )
+
+
 def _quiesce_before_load(*args: Any, **kwargs: Any) -> None:
     """``kernel_load_start_hook``: runs on the loading thread just before
     ``load_binary`` (3.8.0 compiler.py:476-479). Once serving has started,
@@ -1712,6 +1737,7 @@ def _quiesce_before_load(*args: Any, **kwargs: Any) -> None:
         # the worker turns on after warm-up.
         with _gpu_sync_allowed():
             cuda.current_stream().synchronize()
+            _free_memory_for_load(cuda, name)
     except Exception as e:
         cls = type(e).__name__
         if cls not in _quiesce_failures_seen:

@@ -513,6 +513,10 @@ class DmaCopyBackend:
                     copy_blocks(
                         src_blocks[i : i + step], dst_blocks[i : i + step], params
                     )
+                    # Debug restore delay: after
+                    # the first chunk is submitted; delay_s is 0.0 unless set.
+                    if i == 0 and injector is not None and injector.delay_s:
+                        injector.after_first_chunk(event_idx)
                 if verification is not None and not abandoned:
                     # Debug mode deliberately synchronizes. Hash the destination
                     # before publishing completion; the model cannot use it yet.

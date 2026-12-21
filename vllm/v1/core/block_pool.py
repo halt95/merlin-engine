@@ -196,6 +196,9 @@ class BlockPool:
         # GPU-side state of the host tier
         # (vllm/v1/core/kv_tier_state.py); None without the tier.
         self.tier: BlockTierState | None = None
+        # Shared incremental index observer
+        # (GPU and host pools); None without the host tier.
+        self._tier_observer: Any = None
         # Fixed cold-prefill grid, configured for the Hy4 layout by Scheduler.
         self.prefill_chunk_size = 0
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
@@ -687,6 +690,9 @@ class BlockPool:
         if self.tier is not None:
             self.tier.on_unhashed(block, removed_hashes)
         block.reset_hash()
+
+        if self._tier_observer is not None:
+            self._tier_observer.on_pool_keys_removed(self, block, removed_hashes)
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -728,6 +734,9 @@ class BlockPool:
 
         if self.key_log is not None:
             self.key_log.append(block_hash_with_group_id)
+
+        if self._tier_observer is not None:
+            self._tier_observer.on_pool_key_added(self, block, block_hash_with_group_id)
 
 
     def publish_restored(
@@ -796,6 +805,13 @@ class BlockPool:
                     self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
+
+                    if (
+                        self._tier_observer is not None
+                        and self.tier is not None
+                        and block.block_id in self.tier._live_ids
+                    ):
+                        self._tier_observer.on_gpu_frontier_ref_changed(block)
                     self.metrics_collector.on_block_allocated(block)
             else:
                 for block in ret:
@@ -807,10 +823,24 @@ class BlockPool:
                         self._maybe_evict_cached_block(block)
                     assert block.ref_cnt == 0
                     block.ref_cnt = 1
+
+                    if (
+                        self._tier_observer is not None
+                        and self.tier is not None
+                        and block.block_id in self.tier._live_ids
+                    ):
+                        self._tier_observer.on_gpu_frontier_ref_changed(block)
         else:
             for block in ret:
                 assert block.ref_cnt == 0
                 block.ref_cnt = 1
+
+                if (
+                    self._tier_observer is not None
+                    and self.tier is not None
+                    and block.block_id in self.tier._live_ids
+                ):
+                    self._tier_observer.on_gpu_frontier_ref_changed(block)
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         return ret
@@ -834,12 +864,18 @@ class BlockPool:
         cache is reset), so the caller can stop reading it.
         """
         released: list[KVCacheBlock] = []
+
+        obs = self._tier_observer if self.tier is not None else None
+        live = self.tier._live_ids if obs is not None and self.tier is not None else ()
         for block in blocks:
             assert block.ref_cnt > 0 and not block.is_null
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
                 released.append(block)
+
+                if obs is not None and block.block_id in live:
+                    obs.on_gpu_frontier_ref_changed(block)
         self.free_block_queue.append_n(released)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
@@ -889,15 +925,22 @@ class BlockPool:
 
         """
         leaving: list[KVCacheBlock] = []
+
+        obs = self._tier_observer if self.tier is not None else None
+        live = self.tier._live_ids if obs is not None and self.tier is not None else ()
         for block in blocks:
             if block.is_null:
                 continue
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
-            if block.ref_cnt == 0:
+            was_zero = block.ref_cnt == 0
+            if was_zero:
                 self.free_block_queue.remove(block)
                 leaving.append(block)
             block.ref_cnt += 1
+
+            if was_zero and obs is not None and block.block_id in live:
+                obs.on_gpu_frontier_ref_changed(block)
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
         if leaving and self.evict_groups:
@@ -925,6 +968,9 @@ class BlockPool:
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+
+        obs = self._tier_observer if self.tier is not None else None
+        live = self.tier._live_ids if obs is not None and self.tier is not None else ()
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
@@ -935,6 +981,9 @@ class BlockPool:
                 continue
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
+
+                if obs is not None and block.block_id in live:
+                    obs.on_gpu_frontier_ref_changed(block)
                 if block.block_hash is None or not self.enable_caching or evict_first:
                     # LIFO reuse of non-cached blocks for better GPU locality,
                     # and of cached ones when asked to evict them first.
@@ -957,11 +1006,17 @@ class BlockPool:
         kept, in the given order (the first is reused first). A demotion
         source whose host copy just landed is the cheapest reuse there is."""
         released: list[KVCacheBlock] = []
+
+        obs = self._tier_observer if self.tier is not None else None
+        live = self.tier._live_ids if obs is not None and self.tier is not None else ()
         for block in ordered_blocks:
             assert block.pool is None or block.pool is self._weak_self
             block.ref_cnt -= 1
             if block.ref_cnt == 0 and not block.is_null:
                 released.append(block)
+
+                if obs is not None and block.block_id in live:
+                    obs.on_gpu_frontier_ref_changed(block)
         self.free_block_queue.prepend_n(released)
         if self.tier is not None:
             self.tier.on_front_requeued(len(released))
@@ -1027,6 +1082,9 @@ class BlockPool:
         if self.tier is not None:
             self.tier.on_reset()
         self.free_block_queue.reset_cached_head()
+
+        if self._tier_observer is not None:
+            self._tier_observer.on_pool_reset(self)
 
         if self.metrics_collector:
             self.metrics_collector.reset()

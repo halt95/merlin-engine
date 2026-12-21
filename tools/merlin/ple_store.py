@@ -18,6 +18,11 @@ STORES = ("ram", "disk")
 CACHE_WARN_GIB = 16  # warn below the floor plus this much page cache
 EXPERIMENTAL_NOTE = ("note: --ple-store disk is experimental: the PLE table is read from the checkpoint's files, so a cold table makes prefill "
                      "and decode slower until the page cache holds it (docs/how-to-serve.md)")
+# What the disk store costs, said as measured: our own out-of-the-box 2x3090 box test on public merlin-v3.0.3.0,
+# decode -1.5 to -2.7 %, prefill -1.9 to -4.8 %, time-to-first-token +1.9 to +7.3 %, 4k to 1M context.
+DISK_COST = ("PLE on disk measured ~2-3 % slower decode and up to ~5 % slower prefill than RAM on 2x3090 (3.0.3.0, 4k-1M context); "
+             "results depend on disk and page-cache state")
+DISK_WARNING = f"WARNING: the PLE table is on disk (--ple-store disk): {DISK_COST}; --ple-store ram (the default) keeps it in RAM"
 INDEX = "model.safetensors.index.json"
 NETWORK_FS = ("nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "lustre", "gpfs", "glusterfs", "afs", "beegfs", "virtiofs")
 SYS_DEV_BLOCK = "/sys/dev/block"

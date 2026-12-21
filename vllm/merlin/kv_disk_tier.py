@@ -1398,6 +1398,10 @@ class DiskTierScheduler:
         if cfg is None:
             return False
         units = self._units()
+        if units is not None and getattr(units, "_deferred_claims", None):
+            # MERLIN_KV_TIER_DEFER_CLAIM: a claim deferred this pass is live
+            # in the reference; materialize before reading it (exact rank).
+            units.materialize_waiting_claims()
         claim = units._claimant.get(request.request_id) if units is not None else None
         if claim is not None:
             pos = units.waiting_rank(claim[0])
@@ -1467,6 +1471,11 @@ class DiskTierScheduler:
                 sec.discard(key)
                 if not sec:
                     pool.cached_block_hashes_by_block.pop(blk.block_id, None)
+            # A direct host un-key: the
+            # incremental indexes re-derive this key (dirty, admission, rows).
+            obs = getattr(pool, "_tier_observer", None)
+            if obs is not None:
+                obs.on_pool_keys_removed(pool, blk, (key,))
         f.aliased = []
         for blk in f.got:
             if blk.block_hash is not None:

@@ -18,6 +18,12 @@ def adapt_config_dict(
     config_dict = _remap_general_mistral_args(config_dict)
     config_dict = _remap_mistral_sliding_window(config_dict)
 
+    # Mistral Large 5 / NemoChonk params.json
+    from vllm.models.mistral.mistral_large5 import config_remap as ml5_remap
+
+    if ml5_remap.is_ml5_params(config_dict):
+        return ml5_remap.adapt_ml5_config_dict(config_dict, defaults)
+
     if bool(config_dict.get("quantization")):
         config_dict = _remap_mistral_quantization_args(config_dict)
 

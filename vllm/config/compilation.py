@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Modified by the Merlin project; see NOTICE.
 
-import bisect
+# Bisect left with decode_cudagraph_capture_shapes (vllm.merlin.cudagraph_sizes)
 import enum
 import math
 from collections import Counter
@@ -21,6 +21,8 @@ from vllm.config.utils import (
     get_compile_factors,
 )
 from vllm.logger import init_logger
+# The uniform-decode capture rule lives in a standard-library module the launcher also reads
+from vllm.merlin.cudagraph_sizes import decode_cudagraph_capture_shapes  # noqa: F401
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
@@ -50,23 +52,7 @@ class CompilationMode(enum.IntEnum):
     shape specialization, and custom passes."""
 
 
-def decode_cudagraph_capture_shapes(
-    sizes: Iterable[int], query_lens: Mapping[int, int], max_tokens: int
-) -> list[tuple[int, int]]:
-    """The `(num_reqs, query_len)` uniform decode graphs for the request counts
-    `sizes`, for each query length up to the most requests it maps to and
-    `max_tokens` tokens. A batch pads to the smallest graph that holds it, so
-    the first size above a limit is captured at the limit and larger ones are
-    unreachable."""
-    sizes = sorted(set(sizes))
-    shapes: set[tuple[int, int]] = set()
-    for q, max_reqs in query_lens.items():
-        limit = min(max_reqs, max_tokens // q)
-        reachable = sizes[: bisect.bisect_left(sizes, limit) + 1]
-        shapes.update((min(n, limit), q) for n in reachable if limit >= 1)
-    return sorted(shapes, key=lambda shape: (shape[1], shape[0]))
-
-
+# decode_cudagraph_capture_shapes moved to vllm.merlin.cudagraph_sizes (imported above)
 def decode_cudagraph_capture_max_tokens(config: "CompilationConfig") -> int:
     """The most tokens a uniform decode graph holds: the recorded max, which
     attention backends size their buffers by, within the decode token budget."""
@@ -992,6 +978,10 @@ class CompilationConfig:
         "vllm::qwen_gdn_attention_core_fused_norm_rocm",
         "vllm::gdn_attention_core_xpu",
         "vllm::olmo_hybrid_gdn_full_forward",
+        # The ML5 GDP mixer op (vLLM PR #75326)
+        "vllm::mistral_large5_gdp_attention",
+        # The sm_8x DSA indexer op
+        "vllm::merlin_nemochonk_indexer_sm86",
         "vllm::nemotron_shortcut_gdp",
         "vllm::nemotron_shortcut_sdsa_indexer",
         "vllm::sparse_attn_indexer",

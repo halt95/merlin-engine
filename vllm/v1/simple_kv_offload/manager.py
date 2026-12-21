@@ -26,6 +26,7 @@ from vllm.merlin import (
     kv_host_tier_hooks,
     kv_host_tier_lifecycle,
     kv_host_tier_plans,
+    kv_host_tier_quorum,
     kv_host_tier_retention,
     kv_host_tier_runtime,
     kv_host_tier_units,
@@ -239,6 +240,12 @@ class SimpleCPUOffloadScheduler:
             kv_cache_config, offload_capacity, num_cpu_blocks
         )
         self.num_cpu_blocks = self.cpu_kv_cache_config.num_blocks
+        # The workers' arenas hold the engine's
+        # count; the scheduler's own must be the same number (fail closed).
+        if kv_host_tier.is_active(vllm_config):
+            kv_host_tier.check_scheduler_block_count(
+                kv_cache_config, self.num_cpu_blocks
+            )
         self.prefix_cacheable_group_ids = (
             self.cpu_kv_cache_config.prefix_cacheable_group_ids
         )
@@ -292,6 +299,9 @@ class SimpleCPUOffloadScheduler:
             and bool(spec_config.uses_target_hidden_states)
             and not keep_tail
         )
+        # Tiny units counted in one
+        # rank's FA pages on the qualified NemoChonk geometry only.
+        self._tiny_rank_pages = kv_host_tier.tiny_counts_rank_pages(vllm_config)
         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
@@ -473,6 +483,11 @@ class SimpleCPUOffloadScheduler:
         self.load_txn_failures = 0
         self.load_stale_epoch_completions = 0
         self.txn_report_mismatches = 0
+        # The load transaction is the
+        # authority over the per-request receive count.
+        self.recv_quorum = kv_host_tier_quorum.ReceiveQuorum(
+            strict=getattr(self, "_tiny_rank_pages", False)
+        )
 
         if self.tier_runtime is not None:
             self._census()
@@ -599,6 +614,7 @@ class SimpleCPUOffloadScheduler:
                     and not gpu_block_pool.prefill_chunk_size
                 ),
                 chain_sliding=getattr(self, "_dflash_keep_tail", False),
+                rank_pages=getattr(self, "_tiny_rank_pages", False),
             )
         # Write-back engine on the tier state.
         if self.writeback is not None:
@@ -799,7 +815,17 @@ class SimpleCPUOffloadScheduler:
             for start in issued
         ):
             # No completion means no proof of quiescence. Keep all leases.
-            raise RuntimeError("host-tier transfer timed out; storage quarantined")
+            # This is a fail-stop (the engine dies), not a recovery: the
+            # stuck storage is never reused.
+            # - name the transfers and the ranks that did not report.
+            raise RuntimeError(
+                "host-tier transfer timed out; storage quarantined: "
+                + "; ".join(
+                    kv_host_tier_quorum.stuck_transfers(
+                        self, now, kv_host_tier_lifecycle.TRANSFER_TIMEOUT_S
+                    )
+                )
+            )
 
 
     def _census(self):
@@ -897,6 +923,9 @@ class SimpleCPUOffloadScheduler:
                 "SimpleCPU tier plans: %s",
                 " ".join(f"{name}={value}" for name, value in plans.items()),
             )
+        # SYMMETRY / LOSSES evidence.
+        if self.tier_runtime is not None:
+            kv_host_tier_quorum.log_evidence(self, self._sched_step)
 
     # TODO(yifan): this API now only matches the suffix part of the prefix cache. A more
     # general API should scan blocks in both GPU and CPU block pool in a single pass.
@@ -1092,6 +1121,10 @@ class SimpleCPUOffloadScheduler:
             # One store event = one demotion txn.
             if self.writeback is not None:
                 self.writeback.issue(store_event, store_gpu)
+                # Issued txn registry.
+                kv_host_tier_quorum.note_issued(
+                    self, "store", (self.cache_epoch, store_event, 0), len(store_cpu)
+                )
             if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
                 for req_id in store_req_ids:
@@ -1154,6 +1187,10 @@ class SimpleCPUOffloadScheduler:
                 self._reqs_to_load[req_id].load_event = event
                 self._reqs_to_load[req_id].issued_at = time.monotonic()
                 self._load_event_to_reqs[event] = [req_id]
+                self.recv_quorum.on_issue(req_id)
+                kv_host_tier_quorum.note_issued(
+                    self, "load", (self.cache_epoch, event, 0), len(cpu)
+                )
                 load_transfers.append((event, gpu, cpu))
             load_event = load_transfers[0][0]
         elif load_req_ids:
@@ -1786,9 +1823,13 @@ class SimpleCPUOffloadScheduler:
             meta, SimpleCPUOffloadWorkerMetadata
         ):
             for key, reports in meta.load_reports.items():
+                # Per-rank evidence.
+                kv_host_tier_quorum.note_load_reports(self, key, reports)
                 self.report_load_txn(
                     key, [(r, ok, quiet) for r, (ok, quiet) in reports.items()]
                 )
+            self.recv_quorum.release_into(connector_output)
+            kv_host_tier_quorum.note_worker_ledgers(self, meta)
 
         # --- Load completions ---
         # A failed restore: un-key its host
@@ -1804,6 +1845,19 @@ class SimpleCPUOffloadScheduler:
                 and self.tier_plans.withhold_receive(
                     req_id, state, req_id in failed_recving
                 )
+            ):
+                connector_output.finished_recving.discard(req_id)
+                continue
+            # A receive counted before
+            # its DMA transaction resolved on every rank stays held.
+            if self.tier_runtime is not None and not self.recv_quorum.admit(
+                req_id,
+                None
+                if state is not None and state.notify_only
+                else self.load_txn_key(req_id),
+                self._load_resolved,
+                req_id in failed_recving,
+                self._load_acks,
             ):
                 connector_output.finished_recving.discard(req_id)
                 continue
@@ -1854,6 +1908,8 @@ class SimpleCPUOffloadScheduler:
             # A settled or unknown demotion txn
             # (duplicate report) never reaches the report-count path.
             if wb is not None:
+                if self.tier_runtime is not None:
+                    kv_host_tier_quorum.note_unowned_store(self, event_idx, meta)
                 continue
             total = self._store_event_pending_counts.get(event_idx, 0) + count
             if total >= self._expected_worker_count:
@@ -1861,6 +1917,9 @@ class SimpleCPUOffloadScheduler:
                 self._process_store_event(event_idx)
             else:
                 self._store_event_pending_counts[event_idx] = total
+        # The reconciliation line.
+        if self.tier_runtime is not None:
+            kv_host_tier_quorum.maybe_cutoff(self)
 
 
     def _report_store_txn(
@@ -1878,20 +1937,11 @@ class SimpleCPUOffloadScheduler:
         transfer = self._store_event_to_blocks.get(
             event_idx
         ) or self._abandoned_store_event_to_blocks.get(event_idx)
-        reports: list[tuple[int, bool, bool]] = []
-        dropped = 0
-        for (epoch, txn, _batch), ranks in meta.store_reports.items():
-            if txn != event_idx:
-                continue
-            if transfer is not None and epoch != transfer.cache_epoch:
-                # A report from another cache epoch proves nothing here.
-                self.txn_report_mismatches += 1
-                dropped += 1
-                continue
-            reports.extend((r, ok, quiet) for r, (ok, quiet) in ranks.items())
-        legacy = meta.store_ack_ranks.get(event_idx)
-        if legacy is not None:
-            reports.extend((r, True, True) for r in legacy)
+        # Per-rank evidence and strict
+        # full-key store quorum (no legacy fallback on NemoChonk).
+        reports, dropped = kv_host_tier_quorum.collect_store_reports(
+            self, event_idx, transfer, meta
+        )
         if not reports:
             if event_idx in meta.completed_store_events and not dropped:
                 raise RuntimeError(
@@ -1900,6 +1950,11 @@ class SimpleCPUOffloadScheduler:
                 )
             return
         state = wb.report(event_idx, reports)
+        if state in (
+            kv_host_tier_lifecycle.TxnState.COMMIT,
+            kv_host_tier_lifecycle.TxnState.UNWIND,
+        ):
+            kv_host_tier_quorum.note_store_resolved(self, event_idx)
         if state is kv_host_tier_lifecycle.TxnState.COMMIT:
             self._process_store_event(event_idx)
         elif state is kv_host_tier_lifecycle.TxnState.UNWIND:
@@ -1930,6 +1985,11 @@ class SimpleCPUOffloadScheduler:
         already resolved (a duplicate report is a no-op)."""
         if key in self._load_resolved:
             return None
+        # Only the full issued key.
+        if self.tier_runtime is not None and not kv_host_tier_quorum.load_key_ok(
+            self, key
+        ):
+            return None
         epoch, event, batch = key
         acks = self._load_acks.get(key)
         if acks is None:
@@ -1944,6 +2004,9 @@ class SimpleCPUOffloadScheduler:
             return state
         del self._load_acks[key]
         self._load_resolved[key] = None
+        # Per-rank evidence.
+        if self.tier_runtime is not None:
+            kv_host_tier_quorum.participation(self).resolved("load", key, acks.ranks)
         while len(self._load_resolved) > 8192:
             self._load_resolved.pop(next(iter(self._load_resolved)))
         # A transport failure is an UNWIND only. A load that succeeded for an
@@ -1966,6 +2029,9 @@ class SimpleCPUOffloadScheduler:
             ):
                 continue
             if self.tier_runtime is not None:
+                self.recv_quorum.on_txn_final(
+                    req_id, kv_host_tier_quorum.txn_outcome(unwound, failed)
+                )
                 self._tier_load_finished(req_id, failed, stale=failed and not unwound)
             completed = self._cleanup_load_request(req_id)
             if completed:

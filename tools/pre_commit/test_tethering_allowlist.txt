@@ -129,6 +129,7 @@ tests/models/qwen4_exp/test_qsa_prefill_ladder_parity_gpu.py  # tracked by the f
 tests/models/qwen4_exp/test_qsa_prefill_smem_ladder.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qsa_sparse_prefill_grouped.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qwen4_decode_step.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_qwen4_hcsp_prefill.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qwen4_moe_align.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qwen4_qsa_prefill_split_fused.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qwen4_sm86_kernels.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline

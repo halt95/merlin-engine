@@ -28,7 +28,7 @@ Super VL only, as on the 3.0.2 card: with thinking off, a send counts if it retu
 
 The thinking-on cells read 95.4 tok/s at 4K and 108.6 tok/s at 131K on 2026-11-09. The time per event was 34.5–35.8 ms on every 4K and 131K send in both runs, so the differences between the two runs follow tokens per event (MTP acceptance), not step time.
 
-![Nemotron 3.5 Super VL · Merlin 3.0.2.1 over context depth, previous build: cold prefill, single-stream decode and decode step time](../../models/nemotron-super-vl/benchmarks/merlin-3.0.2.1/svl-merlin-3.0.2.1-ctx-pp-tg-itl.png)
+![Nemotron 3.5 Super VL · Merlin 3.0.2.1 over context depth, previous build: cold prefill, single-stream decode and decode step time](svl-merlin-3.0.2.1-ctx-pp-tg-itl.png)
 
 ## 2. Exact 262K
 

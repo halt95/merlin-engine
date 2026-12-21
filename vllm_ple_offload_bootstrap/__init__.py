@@ -213,6 +213,12 @@ def main() -> None:
         _install_import_gate()
     from vllm.v1.ple_offload.worker import PleOffloadWorker
 
+    device_capability = payload.get("device_capability")
+    if device_capability is not None:
+        from vllm.v1.ple_offload.cuda_guard import set_cached_device_capability
+
+        set_cached_device_capability(device_capability)
+
     PleOffloadWorker.proc_main(
         vllm_config=vllm_config,
         num_workers=int(payload["num_workers"]),

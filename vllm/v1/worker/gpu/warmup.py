@@ -469,7 +469,9 @@ def run_context_prefill_warmup(
 
 
 @contextmanager
-def _measure_sizing_step(model_runner: GPUModelRunner) -> Iterator[None]:
+def _measure_sizing_step(
+    model_runner: GPUModelRunner, label: str = "step"
+) -> Iterator[None]:
     """Record how far a sizing step grows torch's reservation from an emptied
     cache, as serving starts once the cache is sized. Unlike the allocated
     peak, this includes fragmentation, e.g. a large per-layer workspace that
@@ -487,14 +489,41 @@ def _measure_sizing_step(model_runner: GPUModelRunner) -> Iterator[None]:
     stats = torch.accelerator.memory_stats(device)
     reserved_before = stats.get("reserved_bytes.all.current", 0)
     allocated_before = stats.get("allocated_bytes.all.current", 0)
+    # Free parts of split segments before.
+    split_before = stats.get("inactive_split_bytes.all.current", 0)
     yield
     stats = kv_cache.record_transient_peak()
     left_allocated = max(
         stats.get("allocated_bytes.all.current", 0) - allocated_before, 0
     )
-    kv_cache.torch_reserve_growth_bytes = max(
-        kv_cache.torch_reserve_growth_bytes,
-        stats.get("reserved_bytes.all.peak", 0) - reserved_before - left_allocated,
+    # Keep what torch cannot release at its
+    # cap. Serving runs under set_torch_memory_limit, and at the cap torch frees
+    # its cached whole free segments before it grows, so of the reservation
+    # growth only allocated bytes and the free parts of split segments (in use
+    # around them, e.g. a workspace that no longer fits the segment a kept buffer
+    # split) must stay free. The sum of the two peaks bounds that; the
+    # reservation growth stays the cap on it.
+    reserved_growth = (
+        stats.get("reserved_bytes.all.peak", 0) - reserved_before - left_allocated
+    )
+    allocated_peak = stats.get("allocated_bytes.all.peak", 0) - allocated_before
+    split_peak = stats.get("inactive_split_bytes.all.peak", 0) - split_before
+    held = reserved_growth
+    from vllm.merlin.nemochonk.scope import is_nemochonk
+
+    if is_nemochonk(getattr(model_runner, "model_config", None)):
+        held = min(held, allocated_peak + split_peak - left_allocated)
+    kv_cache.torch_reserve_growth_bytes = max(kv_cache.torch_reserve_growth_bytes, held)
+    # Log-only: which step sets the kept transient.
+    logger.info(
+        "KV sizing step %s: reservation growth %.3f GiB, allocated peak %.3f GiB, "
+        "split-segment free peak %.3f GiB, left allocated %.3f GiB; %.3f GiB kept",
+        label,
+        reserved_growth / 2**30,
+        allocated_peak / 2**30,
+        split_peak / 2**30,
+        left_allocated / 2**30,
+        held / 2**30,
     )
 
 
@@ -531,7 +560,9 @@ def run_kv_cache_sizing_warmup(
             max_prompt_len,
             prompt_logprobs=prompt_logprobs,
             prefill_only_fallback=True,
-            mixed_step_context=_measure_sizing_step(model_runner),
+            mixed_step_context=_measure_sizing_step(
+                model_runner, "prompt-logprobs"
+            ),
         )
         prompt_logprobs = None
     run_mixed_prefill_decode_warmup(
@@ -541,7 +572,9 @@ def run_kv_cache_sizing_warmup(
         max_num_tokens,
         prompt_logprobs=prompt_logprobs,
         prefill_only_fallback=True,
-        mixed_step_context=_measure_sizing_step(model_runner),
+        mixed_step_context=_measure_sizing_step(
+            model_runner, f"full-budget prompt_logprobs={prompt_logprobs}"
+        ),
     )
     if model_runner.model_config.use_mla:
         from vllm.model_executor.layers.attention.mla_attention import (
@@ -555,7 +588,8 @@ def run_kv_cache_sizing_warmup(
                 model_runner.vllm_config
             )
         )
-        with _measure_sizing_step(model_runner):
+
+        with _measure_sizing_step(model_runner, "MLA context"):
             run_context_prefill_warmup(
                 model_runner, worker_execute_model, worker_sample_tokens, workspace_size
             )

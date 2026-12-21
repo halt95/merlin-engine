@@ -43,6 +43,8 @@ class MoEActivation(Enum):
     GELU_NO_MUL = "gelu_no_mul"
     GELU_TANH_NO_MUL = "gelu_tanh_no_mul"
     RELU2_NO_MUL = "relu2_no_mul"
+    # Mistral Large 5 experts: tanh-clamped ReLU^2
+    CLAMPED_RELU2_NO_MUL = "clamped_relu2_no_mul"
 
     @property
     def is_gated(self) -> bool:
@@ -133,6 +135,7 @@ _APPLY_MOE_ACTIVATIONS = frozenset(
         MoEActivation.GELU_NO_MUL,
         MoEActivation.GELU_TANH_NO_MUL,
         MoEActivation.RELU2_NO_MUL,
+        MoEActivation.CLAMPED_RELU2_NO_MUL,
     }
 )
 
@@ -171,6 +174,8 @@ class ApplyMoEActivationConfig:
     beta: float = 0.0
     activation_situ_beta: float | None = None
     activation_situ_linear_beta: float | None = None
+    # Tanh clamp scale of CLAMPED_RELU2_NO_MUL
+    activation_clamped_relu2_limit: float | None = None
 
     @classmethod
     def from_configs(
@@ -194,6 +199,7 @@ class ApplyMoEActivationConfig:
             beta=0.0 if beta is None else beta,
             activation_situ_beta=moe_config.activation_situ_beta,
             activation_situ_linear_beta=moe_config.activation_situ_linear_beta,
+            activation_clamped_relu2_limit=moe_config.activation_clamped_relu2_limit,
         )
 
 
@@ -407,6 +413,21 @@ def apply_moe_activation(
     elif activation == MoEActivation.RELU2_NO_MUL:
         F.relu(input, inplace=True)
         torch.square(input, out=output)
+    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        limit = config.activation_clamped_relu2_limit
+        assert limit is not None, (
+            "CLAMPED_RELU2_NO_MUL requires activation_clamped_relu2_limit "
+            "from FusedMoEConfig"
+        )
+        if input.is_cuda and input.stride(-1) == 1 and output.stride(-1) == 1:
+            # sm_8x Marlin experts: one Triton pass (same rounding as below).
+            from vllm.merlin.nemochonk.moe_mxfp4_marlin_sm86 import clamped_relu2
+
+            clamped_relu2(input, float(limit), out=output)
+            return output
+        # The clamp is rounded to the input dtype before squaring.
+        clamped = (limit * torch.tanh(input.float() / limit)).to(input.dtype)
+        output.copy_(F.relu(clamped).square())
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 

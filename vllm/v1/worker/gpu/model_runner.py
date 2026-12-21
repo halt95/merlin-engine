@@ -71,6 +71,9 @@ from vllm.merlin.inkling2_kv_groups import (
     ring_off_reason as _ring_off_reason,
 )
 from vllm.merlin.prompt_logprobs import prompt_logprobs_chunk_size
+from vllm.merlin.qwen4_tail_graph import (
+    maybe_capture_tail_graphs, note_tail_graph_output,
+)
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
@@ -374,6 +377,7 @@ def _host_embed_tables(runner) -> None:
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     _pp_look = None  # also on runners built bare
+    _post_verify_tail_graph = None  # likewise
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -523,6 +527,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculative_config.uses_aux_hidden_states
             )
 
+        # Post-propose lookup hook (knob-off: None).
+        self._lookup_hook = None
+        if envs.MERLIN_SPEC_LOOKUP and self.speculator is not None:
+            from vllm.merlin.spec_lookup import LookupProposeHook
+
+            self._lookup_hook = LookupProposeHook(
+                self.vllm_config, self.device, self.req_states, self.speculator
+            )
+
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
 
@@ -563,6 +576,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         # None unless MERLIN_HY4_PP_LOOKAHEAD is on.
         self._pp_look = hy4_pp_lookahead.create(self)
+        # Standalone post-verify tail CUDA graph;
+        # None unless MERLIN_NEMOCHONK_POST_VERIFY_TAIL_GRAPH=1 (default off).
+        from vllm.merlin.nemochonk.post_verify_tail_graph import (
+            create_post_verify_tail_graph,
+        )
+
+        self._post_verify_tail_graph = create_post_verify_tail_graph(
+            max_num_reqs=self.max_num_reqs,
+            num_speculative_steps=self.num_speculative_steps,
+            device=self.device,
+        )
 
         # Comms before memory profiling
         self.four_card_head = four_card_draft_head.build(self.vllm_config, self.device)
@@ -603,6 +627,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.req_states.max_model_len = max_model_len
         if self.speculator is not None:
             self.speculator.update_max_model_len(max_model_len)
+
+        if self._lookup_hook is not None:
+            self._lookup_hook.update_max_model_len(max_model_len)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         tasks: list[SupportedTask] = []
@@ -744,6 +771,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     "compute_logits_local",
                     type(self.model).__name__,
                 )
+
+
+        if getattr(getattr(self, "four_card_head", None), "c1", False):
+            self.four_card_head.bind_target(self)
 
         # Initialize samplers. Model states may override via custom_sampler().
         config_processors = self.model_config.logits_processors or ()
@@ -1453,6 +1484,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy_mm_inputs, mm_budget
                 )
 
+        # The replicated layout's peak
+        # (no-op unless MERLIN_QWEN4_HCSP_PREFILL=1); the SP step is the one below.
+        from vllm.merlin.qwen4_hcsp_prefill import profile_replicated_step
+
+        profile_replicated_step(self, randomize_inputs)
+
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens,
             skip_attn=True,
@@ -1655,6 +1692,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if self.speculator is not None:
                         with self.draft_context():
                             self.speculator.capture()
+                    maybe_capture_tail_graphs(self)
+                    # Post-verify tail graphs, in
+                    # the quiescent capture phase after every forward capture
+                    # (none is open). Real capture only: the graphs allocate
+                    # nothing and the staging buffers are a few KiB.
+                    if self._post_verify_tail_graph is not None and not profile_only:
+                        from vllm.merlin.nemochonk.post_verify_tail_graph import (
+                            warmup_runner_tail_graphs,
+                        )
+
+                        warmup_runner_tail_graphs(self)
                     if self.adaptive_verification is not None and not profile_only:
                         self.profile_adaptive_verification()
                         # Release the profiling runs' activations, or the
@@ -1714,6 +1762,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+
+        if self._lookup_hook is not None:
+            self._lookup_hook.remove_request(req_idx, req_id)
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -1799,6 +1850,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.adaptive_verification.add_request(req_index)
             if self.speculator is not None:
                 self.speculator.add_request(req_index, new_req_data)
+
+            if self._lookup_hook is not None:
+                self._lookup_hook.add_request(req_index, new_req_data)
 
             if self.pooling_runner is not None:
                 assert new_req_data.pooling_params is not None
@@ -1951,6 +2005,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_toks = self.adaptive_verification.get_num_tokens(
                     num_tokens_per_req, draft_tokens
                 )
+            # Drop no-drafter all-miss batches to width 1.
+            elif (
+                self._lookup_hook is not None
+                and self.pcp_manager is None
+                and not scheduler_output.has_structured_output_spec_decode
+            ):
+                dropped = self._lookup_hook.maybe_drop_batch_drafts(
+                    num_scheduled_tokens, num_draft_tokens_np, idx_mapping_np
+                )
+                if dropped is not None:
+                    (
+                        num_scheduled_tokens,
+                        num_draft_tokens_np,
+                        num_toks,
+                        max_query_len,
+                    ) = dropped
 
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
@@ -2034,6 +2104,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        # Respect worker-dropped no-drafter batches.
+        if (
+            self._lookup_hook is not None
+            and batch_req_state.num_draft_tokens_np is None
+        ):
+            draft_tokens = None
         num_draft_tokens_per_req = None
         if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
             # No draft token scheduled (common case).
@@ -2271,7 +2347,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
-        greedy_output = try_vocab_parallel_sample(
+        # PP0 is waiting before broadcast.
+        head = getattr(self, "four_card_head", None)
+        split_target = getattr(head, "c1", False) and head.verify_rows(input_batch)
+        greedy_output = None if split_target else try_vocab_parallel_sample(
             self, hidden_states, input_batch, grammar_output
         )
         if greedy_output is not None:
@@ -2295,7 +2374,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # before computing the partial-vocab logits, so that the all-to-all
             # produces full-vocab logits for just the locally-owned requests.
             sample_hidden_states = hidden_states[sorted_logits_indices]
-            local_logits = self.model.compute_logits_local(sample_hidden_states)
+            # Split BF16 target rows
+            local_logits = (
+                head.target_local(sample_hidden_states)
+                if split_target
+                else self.model.compute_logits_local(sample_hidden_states)
+            )
             logits = all_to_all_vocab_shards(
                 local_logits,
                 shard_metadata.num_logits_per_rank,
@@ -2344,6 +2428,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             draft_logits, drop_draft_reqs = verify_draft_plan(
                 self.speculator, input_batch
             )
+            # Mask padded lookup draft positions.
+            invalid_draft_mask = (
+                self._lookup_hook.get_invalid_drafts(input_batch)
+                if self._lookup_hook is not None
+                else None
+            )
+            if getattr(draft_logits, "request_rows", False):
+                # DEBUG-level freshness check
+                draft_logits.assert_fresh(input_batch)
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,
@@ -2351,6 +2444,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # A custom rejection sampler never sees the argument: only the
                 # hybrid's mixed batch sets it.
                 **({} if drop_draft_reqs is None else {"drop_draft_reqs": drop_draft_reqs}),
+                **({} if invalid_draft_mask is None else {"invalid_draft_mask": invalid_draft_mask}),
             )
 
         if shard_metadata is not None:
@@ -2388,7 +2482,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.is_last_pp_rank:
             assert self.sampler is not None
             output_bin_counts = self.sampler.penalties_state.output_bin_counts
-        post_update(
+        # One argument list for the tail graph
+        # and eager post_update.
+        post_args = (
             idx_mapping,
             self.req_states.num_computed_tokens.gpu,
             self.req_states.last_sampled_tokens,
@@ -2402,6 +2498,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             draft_tokens,
             self.req_states.draft_tokens,
         )
+        # Replay the captured post-verify tail
+        # graph when opted in and eligible; otherwise eager post_update.
+        tail = self._post_verify_tail_graph
+        if tail is None or not tail.run(*post_args):
+            post_update(*post_args)
         # post_update wrote num_computed_tokens on the GPU: older snapshots are stale.
         self.req_states.nct_epoch += 1
 
@@ -2647,6 +2748,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if not batch_req_state.decode_graph_eligible:
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
+            # Use dropped max_query_len on width-1 fallback.
+            elif self._lookup_hook is not None:
+                max_query_len = int(batch_req_state.num_scheduled_tokens.max())
             if self.pcp_manager is not None:
                 num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
                     batch_req_state.num_scheduled_tokens,
@@ -3167,6 +3271,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 raise RuntimeError("PLE test fault: exc_async_output")
             # Same wire order as PP1:
             # sampled tokens/counts, head round trips, then draft tokens.
+            # Verification precedes samples.
+            head = getattr(self, "four_card_head", None)
+            if getattr(head, "c1", False) and (rows := head.verify_rows(input_batch)):
+                head.serve(rows, 1)
             before_drafts = None
             if (
                 getattr(self, "four_card_head", None) is not None
@@ -3272,6 +3380,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
+        note_tail_graph_output(self, async_output)
+        # Feed committed AsyncOutput tokens to incremental index.
+        if self._lookup_hook is not None:
+            self._lookup_hook.record_async_output(input_batch, async_output)
 
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
@@ -3330,12 +3442,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
+                # Exclude lookup-sourced outcomes from adaptive estimator.
+                obs_num_sampled, obs_num_rejected = (
+                    self._lookup_hook.mask_estimator_outcomes(
+                        input_batch, num_sampled, num_rejected
+                    )
+                    if self._lookup_hook is not None
+                    else (num_sampled, num_rejected)
+                )
                 self.speculator.prepare_propose(
-                    input_batch, num_sampled, num_rejected, self.sampler
+                    input_batch, obs_num_sampled, obs_num_rejected, self.sampler
                 )
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            # Build incremental lookup plan before propose.
+            propose_num_spec = num_spec_tokens
+            lookup_plan = None
+            if self._lookup_hook is not None:
+                lookup_plan, propose_num_spec = self._lookup_hook.prepare_step(
+                    input_batch,
+                    num_spec_tokens,
+                    dp_sync_state=dp_sync_state,
+                )
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -3349,9 +3478,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.req_states.next_prefill_tokens,
                     self.sampler.sampling_states.temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
-                    num_speculative_tokens=num_spec_tokens,
+                    num_speculative_tokens=propose_num_spec,
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
+                )
+            # Post-propose lookup draft override.
+            if self._lookup_hook is not None and lookup_plan is not None:
+                draft_tokens = self._lookup_hook.post_propose(
+                    lookup_plan,
+                    input_batch,
+                    draft_tokens,
+                    num_sampled,
+                    self.req_states.last_sampled_tokens,
+                    num_spec_tokens,
                 )
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
@@ -3364,8 +3503,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
+                # Attribute lookup confidences instead of inner drafter's.
+                conf_probs = self.speculator.draft_token_confidence_probs
+                if self._lookup_hook is not None:
+                    conf_probs = self._lookup_hook.adjust_adaptive_confidences(
+                        conf_probs, input_batch
+                    )
                 self.adaptive_verification.record_confidences(
-                    self.speculator.draft_token_confidence_probs, input_batch
+                    conf_probs, input_batch
                 )
 
         if self.num_speculative_steps > 0:
@@ -3375,6 +3520,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )
+            # Drop sync drafts on lookup-only misses.
+            if self._lookup_hook is not None:
+                self._lookup_hook.apply_sync_draft_filter(
+                    self.draft_tokens_handler, input_batch
+                )
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:
                 self.pp_handler.broadcast_drafts(draft_tokens)
@@ -3403,6 +3553,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         Must run before the drafter overwrites the draft tokens being verified.
         """
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
+            # width-1 drops return explicit zeros.
+            if self._lookup_hook is not None and self.speculator is not None:
+                return self._lookup_hook.adjust_drafted_and_verified(
+                    input_batch, None, None
+                )
             return None, None
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
@@ -3410,6 +3565,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
+        # Count only valid lookup draft slots.
+        if self._lookup_hook is not None:
+            return self._lookup_hook.adjust_drafted_and_verified(
+                input_batch, num_drafted, num_verified
+            )
         return num_drafted, num_verified
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
@@ -3501,6 +3661,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             BreakableCUDAGraphWrapper.clear_all_graphs()
         if self._pp_look is not None:  # final counters
             self._pp_look.shutdown()
+        # Drop the tail graphs before teardown.
+        if self._post_verify_tail_graph is not None:
+            self._post_verify_tail_graph.reset()
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
         # The last counter line and dump.
@@ -3534,6 +3697,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if speculator is not None:
             speculator.shutdown()
             self.speculator = None
+
+        if getattr(self, "_lookup_hook", None) is not None:
+            self._lookup_hook.shutdown()
+            self._lookup_hook = None
         if hasattr(self, "model"):
             clear_layer_kv_caches(self.model.modules())
             remove_bytecode_hooks(self.model)

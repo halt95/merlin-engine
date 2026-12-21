@@ -9,7 +9,7 @@ merlin pull inkling2-mini && merlin serve inkling2-mini <folder>
 
 Both pick the profile by card count.
 
-Links: [Hugging Face](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · bench cards [1 card](benchmarks/2026-11-27/BENCH-CARD.md), [2 cards](benchmarks/2026-11-27/TP2-BENCH-CARD.md), [4 cards](benchmarks/2026-11-27/TP4-BENCH-CARD.md) · [checksums](checkpoint.sha256)
+Links: [Hugging Face](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · bench cards [1 card](../../benchmarks/2026-11-27/Inkling-2-Mini-BENCH-CARD.md), [2 cards](../../benchmarks/2026-11-27/Inkling-2-Mini-TP2-BENCH-CARD.md), [4 cards](../../benchmarks/2026-11-27/Inkling-2-Mini-TP4-BENCH-CARD.md) · [checksums](checkpoint.sha256)
 
 ## Rows
 
@@ -35,7 +35,7 @@ Config: BF16 activations, FP8 E4M3 KV, host embeddings, full-vocabulary DSpark d
 | `--tp N`, `GPUS=` | Narrow the layout |
 | `--profile ID` | Name any row |
 | `MAXLEN=262144` | Put in front of the serve command to serve 262,144 tokens instead of the 1M default on the two- and four-card rows (optional override; the 262K pool is the same size) |
-| `--swarm` | Experimental, off by default (8 sessions). Accepted on the two- and four-card 3090 rows only, 24 sessions, needs the KV host cache at 12 GiB per rank. Tested on four cards, stalled on two; refused on every other row |
+| `--swarm` | Experimental, off by default (8 sessions). Accepted on the two- and four-card 3090 rows only, 24 sessions, needs the KV host cache at 12 GiB per rank. On two cards 24 agents now run to the end, with pauses: in our test on 2026-12-19 39 of 2,676 steps took 1 second or longer, 424 took half a second or longer, and the longest took 1.64 s. Refused on every other row |
 | `MERLIN_INKLING2_PCIE_IPC_AR=0` | Opt out of the PCIe all-reduce (on by default on the two multi-card 3090 rows); four-card greedy output is not bit-identical to NCCL, so set it when that must match |
 | `KV_SCALES=<sidecar.json>` | Calibrated per-layer FP8 KV scales from `tools/inkling2_kv_calibrate.py` (untested on hardware) |
 | `MERLIN_KV_TIER_INKLING_ANSWER_UNITS=1` | **Off by default.** With the KV RAM cache on, a finished request also stores a restore unit at the end of its answer, so a follow-up turn that extends the previous prompt and answer restores the answer tokens too. With it off the stored unit stops at the end of the prompt, so the answer of the previous turn is recomputed. Not part of a release gate |
@@ -44,8 +44,8 @@ Config: BF16 activations, FP8 E4M3 KV, host embeddings, full-vocabulary DSpark d
 
 - No quality, residency or host-tier qualification claim; the embedding table stays in host RAM and its RAM need is unmeasured.
 - Every 48 GB Ada figure is an estimate; no Ada card has run the model.
-- See the [3.0.3.0 known limits](../../docs/CHANGELOG.md#known-limits-in-3030), the [3.0.2.4 known limits](../../docs/CHANGELOG.md#known-limits) and the [hardware matrix](../../docs/merlin/hardware-matrix.md).
+- Known limits by release: [CHANGELOG](../../docs/CHANGELOG.md). Other cards: [hardware](../../docs/merlin/hardware-matrix.md).
 
 ## Licence
 
-The upstream card declares Apache-2.0 and links a separate [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/); preserve both references. Text and notice in [`licenses/`](licenses/).
+The upstream card declares Apache-2.0 and links a separate [Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/); preserve both references. Text and notice in [`licenses/`](licenses).

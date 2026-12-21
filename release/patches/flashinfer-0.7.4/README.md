@@ -1,3 +1,5 @@
+> **Kept for history, not used by this release.** This is the 0.7.4 series. The release installer refuses this wheel pin. The current series is under [`../flashinfer-0.7.6.post1/`](../flashinfer-0.7.6.post1/README.md), which still points here for the build notes.
+
 # FlashInfer 0.7.4: sm_86 FP8 small-q verify tile
 
 This directory ports the 0.7.2.post1 series in `../flashinfer-0.7.2.post1/` to

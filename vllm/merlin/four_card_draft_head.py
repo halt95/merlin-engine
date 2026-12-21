@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Draft-only TP2xPP2 vocabulary exchange, from the earlier four-card prototype.
 
-The two stage-0 cards load 303.1 MiB each during profiled model loading.
-The target head, full-vocabulary gather, sampling and rejection stay on
-the last stage. Both stages use the same scheduler-derived exchange plan.
+Stage 0 holds one quarter head per card (303.1 MiB on Flash-Next,
+384 MiB on NemoChonk). Target projection, sampling and rejection stay on
+the last stage. NemoChonk exchanges full FP32 rows by request owner.
+Both stages use the same scheduler-derived exchange plan.
 Default off: no extra weight, buffers or communicator are constructed.
 """
 
@@ -135,6 +136,14 @@ def _project_quarter(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
     return torch.nn.functional.linear(hidden, weight)
 
 
+def _is_ml5(config) -> bool:
+    hf = getattr(getattr(config, "model_config", None), "hf_config", None)
+    return any(
+        arch in ("MistralLarge5ForCausalLM", "MistralLarge5ForConditionalGeneration")
+        for arch in (getattr(hf, "architectures", None) or ())
+    )
+
+
 def check_config(vllm_config) -> tuple[int, ...]:
     """Config-only refusals, identical on every rank. Returns the ladder."""
     from vllm.config.compilation import CUDAGraphMode
@@ -154,8 +163,13 @@ def check_config(vllm_config) -> tuple[int, ...]:
         reasons.append(f"pipeline parallel 2 (got {pc.pipeline_parallel_size})")
     if pc.data_parallel_size != 1:
         reasons.append(f"data parallel 1 (got {pc.data_parallel_size})")
-    if pc.prefill_context_parallel_size != 1 or pc.decode_context_parallel_size != 1:
-        reasons.append("no context parallelism")
+    ml5 = _is_ml5(vllm_config)
+    allowed_dcp = (1, 2) if ml5 else (1,)
+    if (
+        pc.prefill_context_parallel_size != 1
+        or pc.decode_context_parallel_size not in allowed_dcp
+    ):
+        reasons.append("PCP1 with DCP1 or DCP2" if ml5 else "no context parallelism")
     if getattr(pc, "enable_dbo", False):
         reasons.append("no dual-batch overlap")
     if topk_cfg is None and (spec is None or spec.method != "mtp"):
@@ -163,7 +177,7 @@ def check_config(vllm_config) -> tuple[int, ...]:
     else:
         if spec.rejection_sample_method not in ("standard", "block"):
             reasons.append("exact rejection sampling (no synthetic acceptance)")
-        if spec.uses_dynamic_speculative_decoding():
+        if spec.uses_dynamic_speculative_decoding() and not ml5:
             reasons.append("fixed K (no dynamic speculative schedule)")
         if spec.use_local_argmax_reduction:
             reasons.append("use_local_argmax_reduction off")
@@ -171,7 +185,24 @@ def check_config(vllm_config) -> tuple[int, ...]:
             getattr(spec, "draft_lm_head_quantization", None) is not None
         ):
             reasons.append("an unquantized draft head")
-    if mc.head_dtype != mc.dtype or mc.dtype != torch.bfloat16:
+    if ml5:
+        from vllm.merlin import draft_head_gemm
+
+        if draft_head_gemm.is_enabled():
+            reasons.append("VLLM_MERLIN_DRAFT_HEAD_KERNEL off for FP32 logits")
+        if mc.dtype != torch.bfloat16 or mc.head_dtype != torch.float32:
+            reasons.append("BF16 weights with FP32 logits")
+        if not pc.enable_batch_sharded_sampling:
+            reasons.append("--enable-batch-sharded-sampling")
+        if (
+            spec is None
+            or spec.method != "mtp"
+            or spec.draft_sample_method != "probabilistic"
+            or spec.enable_adaptive_verification
+            or getattr(vllm_config, "watermark_config", None) is not None
+        ):
+            reasons.append("probabilistic MTP without watermark or acceptance estimator")
+    elif mc.head_dtype != mc.dtype or mc.dtype != torch.bfloat16:
         reasons.append("a BF16 head in the model dtype")
     vocab = mc.get_vocab_size()
     # The head pads its vocabulary to a multiple of 64 rows; an unpadded
@@ -180,7 +211,7 @@ def check_config(vllm_config) -> tuple[int, ...]:
         reasons.append(f"an unpadded vocabulary (got {vocab})")
     if topk_cfg is not None and vocab >= (1 << 31):
         reasons.append(f"vocab_size < 2^31 for packed top-k ids (got {vocab})")
-    if topk_cfg is None:
+    if topk_cfg is None and not ml5:
         from vllm.merlin import draft_head_gemm
 
         if not draft_head_gemm.is_enabled():
@@ -197,6 +228,10 @@ def check_config(vllm_config) -> tuple[int, ...]:
     vocab_split(vocab, pc.tensor_parallel_size, 0)
     if topk_cfg is not None:
         return ()
+    if ml5:
+        # Both PP stages consume the scheduled K for this step, including
+        # dynamic K. Only the head runs outside a FULL body graph.
+        return tuple(range(1, SPLIT_CAP + 1))
     return graph_ladder(vllm_config)
 
 
@@ -302,7 +337,9 @@ class FourCardDraftHead:
                 cap, self.hidden_size, dtype=self.dtype, device=device
             )
             self.peer_logits = (
-                torch.zeros(cap, self.split.quarter, dtype=self.dtype, device=device)
+                torch.zeros(
+                    cap, self.split.quarter, dtype=mc.head_dtype, device=device
+                )
                 if self.is_last
                 else None
             )
@@ -740,6 +777,10 @@ def build(vllm_config, device: torch.device) -> FourCardDraftHead | None:
     """Every rank, at runner init: the head state when the switch is on."""
     if not is_enabled():
         return None
+    if _is_ml5(vllm_config):
+        from vllm.merlin.nemochonk.split_head import NemoDraftHead
+
+        return NemoDraftHead(vllm_config, device)
     return FourCardDraftHead(vllm_config, device)
 
 
@@ -752,6 +793,9 @@ def load_rows(head: FourCardDraftHead, load_format: str) -> None:
 def attach(head: FourCardDraftHead, speculator, load_format: str) -> None:
     """Every rank, after model load (a pairwise step: both stages)."""
     load_dummy = load_format == "dummy"
+    if getattr(head, "attach_mtp", None) is not None:
+        head.attach_mtp(speculator)
+        return
     if head.topk_mode:
         if not head.is_last:
             if head.weight is None:

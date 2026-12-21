@@ -53,7 +53,10 @@ EVENTS = (
     # plan did not adopt), the once-per-admission outcome ledger, run-length
     # detectors. ``restore_cap_wait`` / ``yield_incomplete`` / ``lane2_late`` /
     # ``backing_revoked`` are owned by the plans / copy-scheduler counters and
-    # reach the same metric through ``TierRuntime.extra_counters``.
+    # reach the same metric through ``TierRuntime.extra_counters``, as do the
+    # receive quorum's ``recv_holds`` / ``recv_released`` / ``recv_untracked``
+    # (``kv_host_tier_quorum.ReceiveQuorum.counters``; 
+    # nemochonk-kvtier: a box run requires recv_untracked == 0).
     "split_lost_gpu_ckpt_host_fa", "split_lost_host_ckpt_gpu_fa",
     "split_lost_mixed_positional", "split_lost_none",
     "split_lost_tokens_gpu_ckpt_host_fa", "split_lost_tokens_host_ckpt_gpu_fa",

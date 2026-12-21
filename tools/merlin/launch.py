@@ -41,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import native_build as NB  # noqa: E402
 import kv_disk as KD  # noqa: E402
 import ple_store as PS  # noqa: E402
+import packcheck  # noqa: E402
 import registry as R  # noqa: E402
 import context_size as C  # noqa: E402
 
@@ -53,6 +54,7 @@ CHECKPOINTS: dict[str, tuple[str, str]] = {
     "swift1.5-huihui": ("flash-next", "models/swift1.5-huihui"),
     "qwen4-35b-a3b": ("flash-next", "models/qwen4-35b-a3b"),  # rows fn-qwen4-35b-*
     "qwen4-35b-a3b-abliterated": ("flash-next", "models/qwen4-35b-a3b-abliterated"),  # clone of qwen4-35b-a3b: rows fn-qwen4-35b-abliterated-*
+    "qwen4-35b-a3b-thinkingcap": ("flash-next", "models/qwen4-35b-a3b-thinkingcap"),  # BottleCap AI ThinkingCap-Qwen4-35B-A3B on P3 recipe: rows fn-qwen4-35b-thinkingcap-*
     "27b": ("27b", "models/qwen38-27b"),
     "27b-thinkingcap": ("27b", "models/thinkingcap"),
     "nemotron-super-vl": ("svl", "models/nemotron-super-vl"),
@@ -60,14 +62,16 @@ CHECKPOINTS: dict[str, tuple[str, str]] = {
     "inkling2-mini": ("inkling2-mini", "models/inkling2-mini"),
 }
 FAMILY = {"flash-next": "flash-next", "27b": "27b", "svl": "svl", "ornith": "ornith",
-          "hy4flash": "hy4flash", "inkling2-mini": "inkling2-mini"}
+          "hy4flash": "hy4flash", "inkling2-mini": "inkling2-mini",
+          "nemochonk": "nemochonk"}
 # launch.py-only checkpoints: no recipe folder of the kind CHECKPOINTS names (no models/<dir>/
 # serve shims, one checksum list per pack instead: models/hy4flash/checkpoint.sha256 for the FP8 Engram pack and
 # checkpoint-bf16.sha256 for the BF16 one). merlin serve / list / verify / pull / doctor take it by name through
 # serve_cli.CHECKPOINTS; setup_cli enumerates CHECKPOINTS only, and offers it as its own choice (hy4_setup).
 # Only the family is read.
 LAUNCH_ONLY_CHECKPOINTS: dict[str, tuple[str, ...]] = {
-    "hy4flash": ("hy4flash",)
+    "hy4flash": ("hy4flash",),
+    "nemochonk": ("nemochonk",),  # a Mistral-format folder, no recipe directory
 }
 
 # Family constants: values no profile or checkpoint has ever varied (the engine's CLI contract per family).
@@ -89,8 +93,33 @@ QWEN4_ABLITERATED = "qwen4-35b-a3b-abliterated"  # huihui-ai/Huihui-Qwen4-35B-A3
 # and it is small enough to hash on every serve and verify (tokenizer.json is tens of MB; a chat template is edited by users).
 ABLITERATED_MARKER_FILE = "merges.txt"
 ABLITERATED_MARKER_SHA256 = "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
-# flash-next.json checkpoints that are Qwen 4 (rows fn-qwen4-35b-* and the clone's fn-qwen4-35b-abliterated-*)
-QWEN4_CHECKPOINTS = frozenset({"qwen4-35b-a3b", QWEN4_ABLITERATED})
+# Every PUBLISHED Huihui pack is told apart by the sha256 of a small top-level file that its checksum list carries and the
+# vanilla lists never do; any one match names the Huihui lane. The R3 pack, a pack the Merlin builder makes from the Huihui source
+# (it copies every non-weight file of the source over) and a plain Hugging Face Huihui folder carry the top-level merges.txt. The
+# older published packs (3.0.2.6, the main and ple-bf16 revisions) have no top-level merges.txt but their own scale table and
+# QUANT-NOTE.json (vanilla's table is 73fa53f813ee).
+ABLITERATED_PACK_SIGNATURES = (
+    ("qsa_kv_scales.json", "984cfb63cc82c488fc79d783fdf3b18b65f2c653dfa1de7ecb6e37c9fa11b1e9"),
+    ("QUANT-NOTE.json", "911cebeb0e99039a110e382d6fd7ffeb3698bc0b4c89fdc674ef25b3baa40bc2"),
+    (ABLITERATED_MARKER_FILE, ABLITERATED_MARKER_SHA256),
+)
+# The vanilla pack's own top-level tokenizer_config.json (the R3 Huihui pack ships Qwen's instead, 316eca80). A folder with this
+# file and no Huihui signature is positively the vanilla pack; a folder with neither is unknown and is named with a warning.
+VANILLA_PACK_TOKENIZER_CONFIG_SHA256 = "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+QWEN4_THINKINGCAP = "qwen4-35b-a3b-thinkingcap"  # bottlecapai/ThinkingCap-Qwen4-35B-A3B on Merlin's P3 rotated W4A16 recipe
+THINKINGCAP_SOURCE_REVISION = "debbacbf319359d7ba2ec924da7dce4d4ffe44cf"  # pinned HF source commit (Apache-2.0)
+# ThinkingCap pack signatures (filename, 64-hex sha256): TC's own calibrated qsa_kv_scales.json (the vanilla
+# pack's is 73fa53f813ee, the Huihui pack's 984cfb63cc82), because HF publication strips QUANT-NOTE.json. Local builds are
+# also identified by QUANT-NOTE.json / qsa_kv_scales.provenance.json.
+THINKINGCAP_PACK_SIGNATURES: tuple[tuple[str, str], ...] = (
+    ("qsa_kv_scales.json", "7abedad8f81d44ac264e689e0ee00028ff3201c92dc3c711bb8e38b07b195be3"),
+)
+# flash-next.json checkpoints that are Qwen 4 (rows fn-qwen4-35b-*, fn-qwen4-35b-abliterated-* and fn-qwen4-35b-thinkingcap-*)
+QWEN4_CHECKPOINTS = frozenset({"qwen4-35b-a3b", QWEN4_ABLITERATED, QWEN4_THINKINGCAP})
+QWEN4_35B_A3B_RECIPE = "qwen4-35b-a3b"
+QWEN4_ABLITERATED_SCALES = "models/qwen4-35b-a3b-abliterated/scales/qsa_kv_scales.json"  # the Huihui pack's table: a byte copy of the vanilla one, sha256 73fa53f813ee
+QWEN4_THINKINGCAP_SCALES = "models/qwen4-35b-a3b-thinkingcap/scales/qsa_kv_scales.json"  # TC's own calibrated QSA table, sha256 7abedad8f81d (the pack carries the same bytes)
+QWEN4_35B_A3B_SCALES = "models/qwen4-35b-a3b/scales/qsa_kv_scales.json"  # the pack's table, in the tree
 QWEN4_MAX_TP = 4  # TP4 needs the TP4 Marlin scale permutation fix; TP4 with EP off passed GSM8K-300 against TP2 x PP2 on 4 x RTX 3090. Above 4 is not supported.
 QWEN4_TP_REFUSAL = ("Qwen4-35B-A3B with tensor parallel > 4 has never run; "
                     "use TP4 (expert parallelism off) or TP2 with pipeline parallel")
@@ -185,6 +214,10 @@ QWEN3_LITERAL_SPANS = "MERLIN_QWEN3_LITERAL_SPANS"  # Qwen3 parser literal spans
 # test can drive the failed-transfer path (vllm/merlin/kv_host_tier_faults.py). Never for serving: passed only when nonzero and
 # only with the tier on, with a loud note.
 FN_KV_HOST_TIER_FAULTS = ("MERLIN_KV_HOST_TIER_FAIL_LOADS", "MERLIN_KV_HOST_TIER_FAIL_STORES")
+# Debug one-rank faults (the NemoChonk lane reads them, other families strip them): the global ranks FAIL_LOADS
+# applies to, a restore delay in ms and its ranks. Refused unless the tier is on, like the fault quotas.
+FN_KV_HOST_TIER_FAULT_RANKS = ("MERLIN_KV_HOST_TIER_FAIL_LOADS_RANKS", "MERLIN_KV_HOST_TIER_LOAD_DELAY_MS",
+                               "MERLIN_KV_HOST_TIER_LOAD_DELAY_RANKS")
 # The host-tier pacing knobs and the debug census (vllm/merlin/kv_host_tier_writeback.GATE_ENVS + the census switch);
 # passed through with the tier on only. The engine validates the integers; the census takes exactly 0 or 1. The
 # admission flag (kv_host_tier_policy.admission_mode) takes a mode name, default off.
@@ -216,6 +249,10 @@ FN_KV_HOST_TIER_GATES = ("MERLIN_KV_HOST_TIER__COPY_CREDITS", "MERLIN_KV_HOST_TI
                          "MERLIN_KV_HOST_TIER__RESTORE_CREDITS_PER_SLOT",
                          # Restore seat hold: 0 or 1 (unset = off).
                          "MERLIN_KV_HOST_TIER__RESTORE_SEAT_HOLD",
+                         # Room-plan cap: eviction plans per write-back walk (0 = off).
+                         "MERLIN_KV_HOST_TIER__ROOM_PLAN_CAP",
+                         # Room plan-ahead: 0 or 1 (unset = off).
+                         "MERLIN_KV_HOST_TIER__ROOM_PLAN_AHEAD",
                          # Seconds a rank waits for the host-wide arena lock (positive whole number).
                          "MERLIN_KV_HOST_TIER__ARENA_LOCK_TIMEOUT_S",
                          # The host-wide lock file on storage every container shares,
@@ -231,7 +268,8 @@ SPEC_RESIDUAL_DIAG_OUT = "MERLIN_SPEC_RESIDUAL_DIAG_OUT"
 FN_WORKLOAD_TILE = "MERLIN_FLASHINFER_WORKLOAD_TILE"  # the opt-in FlashInfer prefill tile; not used on Flash-Next
 FN_QWEN35_EAGER = "MERLIN_QWEN35_EAGER"  # vLLM 0.35 eager path of the Qwen3.8-27B / Qwen3.5 lanes; not used on Flash-Next
 # Every knob that is refused unless the tier is on: a layout pass that plans with the tier off leaves them out.
-FN_KV_HOST_TIER_NEEDS_ON = (*FN_KV_HOST_TIER_FAULTS, *FN_KV_HOST_TIER_GATES, FN_KV_HOST_TIER_CENSUS)
+FN_KV_HOST_TIER_NEEDS_ON = (*FN_KV_HOST_TIER_FAULTS, *FN_KV_HOST_TIER_FAULT_RANKS, *FN_KV_HOST_TIER_GATES,
+                            FN_KV_HOST_TIER_CENSUS)
 # Every family: an SSE comment line (": keep-alive") every 15 s while a stream sends
 # nothing (queued, a long prefill, between tokens), under the 30-60 s read timeouts of
 # common proxies. The engine's own default is 0 (off); a
@@ -527,15 +565,19 @@ RETIRED_KNOBS = {  # read by nothing; a value in the environment is a stale shel
 }
 # MERLIN_ engine opt-outs that merlin serve / setup must not strip (the engine validates the value itself).
 FN_ENGINE_PASSTHROUGH = (
-    "MERLIN_QWEN4_HC_FUSED", "MERLIN_QWEN4_HC_PREFILL_FUSED", "MERLIN_SM86_SKINNY_GEMM", "MERLIN_QWEN4_GDN_BA_OVERLAP", "MERLIN_QWEN4_MOE_ALIGN_FUSED", "MERLIN_QWEN4_QSA_SPARSE_PREFILL", "MERLIN_DFLASH_NO_BLOCK_DROP", "MERLIN_SAMPLED_VERIFY_EXACT_MASK",
+    "MERLIN_QWEN4_HC_FUSED", "MERLIN_QWEN4_HC_PREFILL_FUSED", "MERLIN_SM86_SKINNY_GEMM", "MERLIN_QWEN4_GDN_BA_OVERLAP", "MERLIN_QWEN4_MOE_ALIGN_FUSED", "MERLIN_QWEN4_QSA_SPARSE_PREFILL", "MERLIN_QWEN4_QSA_GROUPED_LOGICAL_ORDER", "MERLIN_DFLASH_NO_BLOCK_DROP", "MERLIN_SAMPLED_VERIFY_EXACT_MASK",
+    "MERLIN_QWEN4_GDN_W8_SMALLM",  # qwen4-gdn-w8-smallm
     "MERLIN_FA2_TRITON_SPLITKV", "MERLIN_DFLASH_SM86_LINEAR",
     "MERLIN_QWEN4_SUFFIX_DRAFT", "MERLIN_QWEN4_SUFFIX_WIDE", "MERLIN_QWEN4_DFLASH_ADAPTIVE_W",
     "MERLIN_QWEN4_QSA_V_HEADROOM",  # qwen4-qsa-v-headroom
+    "MERLIN_QWEN4_HC_SM8X_DOWN", "MERLIN_QWEN4_HC_SM8X_SMALL_M",  # qwen4-hc-sm8x (opt-in)
     "MERLIN_QWEN4_PLE_GPU_READY",  # qwen4-ple-gpu-ready
     "MERLIN_QWEN4_SPARSE_VERIFY_LOGITS",  # qwen4-sparse-verify
+    "MERLIN_QWEN4_TAIL_GRAPH",  # q4-tail-graph
     # qwen4-qsa-prefill-split / qwen4-qsa-prefill-fused-topk
     "MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT", "MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT_MIN_LEN", "MERLIN_QWEN4_QSA_INDEXER_FUSED_TOPK",
     "MERLIN_QWEN4_QSA_INDEXER_DIGEST_DIR",  # selection digests for the identity check
+    "MERLIN_QWEN4_HCSP_PREFILL", "MERLIN_QWEN4_HCSP_PREFILL_MIN_TOKENS",  # qwen4-hcsp-prefill (on by default on the 2 x 3090 Qwen4 rows)
     # q4-sm86-kernels
     "MERLIN_QWEN4_SM86_GDN_PREFILL", "MERLIN_QWEN4_SM86_QSA_DECODE", "MERLIN_QWEN4_QSA_E4M3_FOLD", "MERLIN_QWEN4_QSA_PAD_ZERO",
     "MERLIN_STREAMING_IDLE_EVICT", "MERLIN_STREAMING_IDLE_EVICT_S", "MERLIN_STREAMING_CLOSE_RELEASE",
@@ -543,13 +585,24 @@ FN_ENGINE_PASSTHROUGH = (
     "MERLIN_PCIE_IPC_TUNE_BUS_IDS",  # pcie-ipc-tune-bus-ids (GitHub PR #20): tune-file keying, default 0
     # gh26 (GitHub PR #26): spec-decode kernels without batch-size specialisation
     "MERLIN_SPEC_JIT_NOSPEC",
+    "MERLIN_DFLASH_PREFILL_WINDOW",  # dflash-prefill-window: drafter prefill pruning, default 1; 0 = opt-out / A/B arm
     # gh27 (GitHub PR #27): PLE short-conv kernels without state_idx_stride specialisation
     "MERLIN_QWEN4_PLE_CONV_NOSPEC",
     # GitHub PR #34: causal_conv1d update kernel without batch specialisation
     "MERLIN_CAUSAL_CONV1D_NOSPEC",
     "MERLIN_HY4_OCC_KERNELS",  # hy4-occ-kernels (GitHub PR #40): Hy4 high-occupancy decode / skip-OOB scorer, default 0
     "MERLIN_KV_TIER_INKLING_ANSWER_UNITS",  # kv-tier-answer-units: Inkling answer-token host-tier units, default 0
+    # 24-agent swarm test: host-tier admission index and scheduler GC freeze, both default 0
+    "MERLIN_KV_TIER_ADMISSION_INDEX", "MERLIN_KV_TIER_GC_FREEZE",
+    # INKSWARM24 step-cost: host-tier step-cost switches, all default 0
+    "MERLIN_KV_TIER_TOUCH_INDEX", "MERLIN_KV_TIER_ANCHOR_INDEX",
+    "MERLIN_KV_TIER_DEFER_CLAIM", "MERLIN_KV_TIER_FAMILY_LOOKUP",
+    # Inkling step-cost write-back / planner step-cost switches, all default 0
+    "MERLIN_KV_TIER_DIRTY_VICTIMS", "MERLIN_KV_TIER_WALK_HUB_DIRTY",
+    "MERLIN_KV_TIER_INCR_CANDIDATES", "MERLIN_KV_TIER_EVENT_SELECT_SKIP",
     "MERLIN_SCRIPT_GUARD",  # script-guard-serve: server-wide Latin-script guard; build() also checks and defaults it
+    "MERLIN_SPEC_LOOKUP",  # spec-lookup-1469: shared per-step lookup drafter (DFlash2, MTP, no-drafter); strict 0/1 read by the engine; engine default off, the launcher defaults it on for Qwen4-35B-A3B DFlash2 / MTP plans, MERLIN_SPEC_LOOKUP=0 opts out
+    "MERLIN_SPEC_LOOKUP_MAX_BATCH",  # lookup-cutoff: no-drafter lookup proposes only at <= N requests; the plan's CUDA graphs follow it
 )
 # Knobs a user's shell may carry that the Flash-Next profile sets itself (or leaves at the engine default):
 # dropped on top of MERLIN_* and FN_UNSET so a stale export cannot change a qualified profile.
@@ -634,7 +687,8 @@ def distributed_ports(port: str) -> tuple[int, int]:
 # Gate knobs the engine takes as 0 = rows only (``_e2_nonneg_int``); every other whole-number gate is a positive count
 # (``_e2_positive_int``), so 0 is refused here as the engine would at boot.
 FN_KV_HOST_TIER_GATES_NONNEG = ("MERLIN_KV_HOST_TIER__COPY_BYTES_D_MIB",
-                                "MERLIN_KV_HOST_TIER__MAX_PENDING_STORE_BLOCKS")
+                                "MERLIN_KV_HOST_TIER__MAX_PENDING_STORE_BLOCKS",
+                                "MERLIN_KV_HOST_TIER__ROOM_PLAN_CAP")
 # On/off gate knobs: exactly 0 or 1, as the engine's _e2_strict_switch takes them.
 FN_KV_HOST_TIER_GATES_SWITCH = ("MERLIN_KV_HOST_TIER__VERIFY_RESTORE",
                                 "MERLIN_KV_HOST_TIER__FALLBACK_BOUNDARY",
@@ -644,7 +698,8 @@ FN_KV_HOST_TIER_GATES_SWITCH = ("MERLIN_KV_HOST_TIER__VERIFY_RESTORE",
                                 "MERLIN_KV_HOST_TIER__GUARD_REQUIRED_KEYS",
                                 "MERLIN_KV_HOST_TIER__RESTORE_START_ANY_STEP",
                                 "MERLIN_KV_HOST_TIER__RESTORE_CREDITS_PER_SLOT",
-                                "MERLIN_KV_HOST_TIER__RESTORE_SEAT_HOLD", FN_KV_HOST_TIER_CONTAINER_OK)
+                                "MERLIN_KV_HOST_TIER__RESTORE_SEAT_HOLD", "MERLIN_KV_HOST_TIER__ROOM_PLAN_AHEAD",
+                                FN_KV_HOST_TIER_CONTAINER_OK)
 
 
 def _kv_tier_gates(environ_in: dict[str, str], env: dict[str, str]) -> None:
@@ -737,7 +792,7 @@ def _kv_disk_ranks(p: dict[str, Any]) -> int:
 def _kv_disk_tier_final(model: str, p: dict[str, Any], environ: dict[str, str], plan: "Plan") -> None:
     """(KVD-5). The NVMe KV cache knobs (``MERLIN_KV_DISK_TIER*``), the same on every family. Unset or blank
     knobs change nothing and print nothing. A set knob is checked as the engine reads it and passed through; the cache needs the RAM
-    tier on (``FN_KV_HOST_TIER`` as the family resolved it) and is refused on Super VL only (Inkling 2 Mini is allowed). Families that pass their
+    tier on (``FN_KV_HOST_TIER`` as the family resolved it) and is refused on Super VL and NemoChonk (kv_disk.REFUSED_MODELS; Inkling 2 Mini is allowed). Families that pass their
     environment through would hand an unchecked value to the engine, so every such name is dropped first and the checked ones re-added."""
     for k in [k for k in plan.env if k.startswith(KD.PREFIX)]:
         plan.env.pop(k)
@@ -776,11 +831,11 @@ def warn_retired(env: dict[str, str]) -> None:
 
 
 # --------------------------------------------------------------------------------------------
-# Checkpoint-owned chat template, sampling defaults and parsers (Qwen 4 day one, docs/merlin/qwen4-27b-day-one.md)
+# Checkpoint-owned chat template, sampling defaults and parsers (Qwen 4 day one, docs/how-to-serve.md)
 # --------------------------------------------------------------------------------------------
-QWEN4_DOC = "docs/merlin/qwen4-27b-day-one.md"
+QWEN4_DOC = "docs/how-to-serve.md"
 # Qwen4-35B-A3B (the qwen4-35b-a3b recipe): its own page and the rows that have run (4 x and 2 x RTX 3090)
-QWEN4_35B_DOC = "docs/merlin/qwen4.md"
+QWEN4_35B_DOC = "models/qwen4-35b-a3b/README.md"
 QWEN4_35B_TESTED = "tested on 4 x and 2 x RTX 3090"
 QWEN4_ROUTES = ("27b", "flash-next")  # QWEN4_ROUTE values: the recipe an unrecognised Qwen 4 checkpoint is served with
 
@@ -873,6 +928,120 @@ def _tensor_names(ckpt: str) -> set[str] | None:
         return {k for k in head if k != "__metadata__"} if isinstance(head, dict) else None
     except (OSError, ValueError):
         return None
+
+
+# A quantised payload tensor and the scale tensor that dequantises it travel together. A checkpoint that carries the
+# payload without its scale loads (default_loader tracks loaded weights only for unquantised models) and serves wrong
+# output, so the launcher refuses it from the tensor names alone (index or one header; no shard bytes are read).
+_QUANT_PAYLOADS = (  # (payload suffix, accepted scale suffixes)
+    ("weight_packed", ("weight_scale", "weight_scale_inv")),  # compressed-tensors int4/int8 packed, NVFP4/MXFP4
+    ("qweight", ("scales",)),                                  # GPTQ / AWQ / AutoRound
+)
+
+
+def quant_scale_problems(names: set[str]) -> list[str]:
+    """Payload tensors in ``names`` that have no scale tensor beside them (sorted ``<payload>: no <scale>`` lines).
+    Only the packed-payload names are checked: a plain ``.weight`` may be BF16, so its absent scale proves nothing."""
+    bad = []
+    for n in names:
+        for payload, scales in _QUANT_PAYLOADS:
+            if n == payload or n.endswith(("." + payload, "_" + payload)):
+                stem = n[: len(n) - len(payload)]
+                if not any(stem + sc in names for sc in scales):
+                    bad.append(f"{n}: no {' / '.join(stem + sc for sc in scales)}")
+                break
+    return sorted(bad)
+
+
+# Two vendor layouts the suffix table above never matches (it keys on ``weight_packed`` / ``qweight``).
+# Inkling-2-Mini ships stacked expert payloads ``model.llm.layers.N.mlp.experts.{w13,w2}_weight`` with ``<payload>_scale``
+# beside them (NVFP4 experts also ``_amax`` and ``_outer_scale_denominator``), and names the precision of each payload
+# in hf_quant_config.json ``model.parameter_groups`` (compute_dtype nvfp4 / mxfp8; every other tensor is unquantised).
+# That group list is the gate: a checkpoint without it is not checked, and the BF16 reference export (it keeps the
+# hf_quant_config.json but drops the expert scales on purpose) is exempt through ``text_config.merlin_bf16_experts``.
+_VENDOR_EXPERT_SCALES = {  # compute_dtype -> scale tensor suffixes the stacked expert payload needs
+    "nvfp4": ("_scale", "_amax", "_outer_scale_denominator"),
+    "mxfp8": ("_scale",),
+}
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _vendor_expert_payloads(ckpt: str) -> dict[str, str]:
+    """{expert payload tensor: compute_dtype} for a vendor-quantised Inkling checkpoint, else {}."""
+    d = Path(ckpt)
+    qc = _read_json(d / "hf_quant_config.json")
+    groups = qc.get("model", {}).get("parameter_groups") if isinstance(qc, dict) and isinstance(qc.get("model"), dict) else None
+    if not isinstance(groups, list):
+        return {}
+    cfg = _read_json(d / "config.json")
+    text = cfg.get("text_config") if isinstance(cfg, dict) else None
+    if isinstance(text, dict) and text.get("merlin_bf16_experts"):
+        return {}
+    out: dict[str, str] = {}
+    for g in groups:
+        fmt = g.get("compute_dtype") if isinstance(g, dict) else None
+        tensors = g.get("tensors") if isinstance(g, dict) else None
+        if fmt in _VENDOR_EXPERT_SCALES and isinstance(tensors, list):
+            out.update({t: fmt for t in tensors if isinstance(t, str)})
+    return out
+
+
+def vendor_expert_scale_problems(names: set[str], payloads: dict[str, str]) -> list[str]:
+    """Stacked expert payloads that hf_quant_config.json declares quantised and the index lists, without their scale
+    tensors (sorted ``<payload>: no <scale>`` lines). A declared payload absent from ``names`` is not judged here."""
+    bad = []
+    for name, fmt in payloads.items():
+        if name in names:
+            missing = [name + sc for sc in _VENDOR_EXPERT_SCALES[fmt] if name + sc not in names]
+            if missing:
+                bad.append(f"{name}: no {' / '.join(missing)}")
+    return sorted(bad)
+
+
+def _modelopt_nvfp4(ckpt: str) -> bool:
+    """config.json ``quantization_config`` or a ModelOpt hf_quant_config.json ``quantization`` block declares NVFP4."""
+    d = Path(ckpt)
+    cfg = _read_json(d / "config.json")
+    qc = _read_json(d / "hf_quant_config.json")
+    blocks = [cfg.get("quantization_config") if isinstance(cfg, dict) else None,
+              qc.get("quantization") if isinstance(qc, dict) else None]
+    return any(isinstance(b, dict) and str(b.get("quant_algo", "")).upper() == "NVFP4"
+               and str(b.get("quant_method", "modelopt")).lower() == "modelopt" for b in blocks)
+
+
+def modelopt_nvfp4_problems(names: set[str]) -> list[str]:
+    """ModelOpt NVFP4 linears carry a per-block ``weight_scale`` and a per-tensor ``weight_scale_2`` (the global scale);
+    one without the other dequantises to garbage. Keyed on ``weight_scale`` because a plain ``.weight`` may be BF16."""
+    return sorted(f"{n}: no {n}_2" for n in names if n.endswith(".weight_scale") and n + "_2" not in names)
+
+
+def check_quant_scales_present(ckpt: str) -> None:
+    """Refuse (rc 78) a local checkpoint whose index or header lists a packed quantised payload without its scale
+    tensor. Quiet when the names cannot be read (a hub id, no index): the engine's post-load scale checks
+    (vllm/merlin/quant_scales.py) still run on the values."""
+    names = _tensor_names(ckpt)
+    if not names:
+        return
+    bad = quant_scale_problems(names)
+    if _modelopt_nvfp4(ckpt):
+        bad += modelopt_nvfp4_problems(names)
+    payloads = _vendor_expert_payloads(ckpt)
+    if payloads:
+        bad += vendor_expert_scale_problems(names, payloads)
+    bad = sorted(bad)
+    if bad:
+        shown = "; ".join(bad[:3]) + (f"; ... {len(bad)} in all" if len(bad) > 3 else "")
+        raise ConfigRefusal(
+            f"incomplete quantised checkpoint {ckpt}: {len(bad)} packed tensor(s) have no scale tensor ({shown}). "
+            "The engine would load it silently and serve wrong output. Re-download or re-run the quantiser; "
+            "`merlin verify` checks a release checkpoint.")
 
 
 def checkpoint_mtp_modules(ckpt: str, cfg: dict[str, Any] | None) -> tuple[int, str]:
@@ -1072,9 +1241,10 @@ def _whole_knob(name: str, raw: str, well_formed: bool, what: str) -> int:
 # Resolution
 # --------------------------------------------------------------------------------------------
 def load_profile(
-    model: str, profile_id: str, kv: str | None = None, kv_dtype: str | None = None,
+    model: str, profile_id: str, kv: str | None = None, kv_dtype: str | None = None, checkpoint: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    reg = R.with_kv_dtype(R.load_registry(model), kv_dtype)
+    # The rows as this checkpoint serves them, before any check or KV variant
+    reg = R.with_kv_dtype(R.for_checkpoint(R.load_registry(model), checkpoint), kv_dtype)
     if kv_dtype is not None and kv == "bf16":
         raise R.ProfileError("KV_DTYPE=fp8 conflicts with --kv bf16; unset KV_DTYPE for BF16")
     p = R.get_profile(reg, profile_id)
@@ -1093,6 +1263,7 @@ def default_checkpoint(model: str, profile: dict[str, Any]) -> str:
         "ornith": "ornith1.5",
         "hy4flash": "hy4flash",
         "inkling2-mini": "inkling2-mini",
+        "nemochonk": "nemochonk",
     }[model]
 
 
@@ -1112,12 +1283,12 @@ def build(
     registry row's own status otherwise.
 
     Pure apart from the directory-existence reads behind the Flash-Next VENV / CACHE_ROOT fallbacks and the read of the
-    checkpoint's config.json (an unrecognised Qwen 4 checkpoint serves its own template, see _use_ckpt_template);
-    nothing is executed and nothing is written. The host checks (tree, venv, toolchain, topology, files) run in ``run``.
+    checkpoint's config.json, metadata and sampled expert bytes for qrecipe rotation checks.
+    Nothing is executed and nothing is written. The host checks (tree, venv, toolchain, topology, files) run in ``run``.
     """
     repo = Path(repo or REPO)
     try:
-        reg, p = load_profile(model, profile_id, kv, environ.get("KV_DTYPE"))
+        reg, p = load_profile(model, profile_id, kv, environ.get("KV_DTYPE"), checkpoint)
     except R.ProfileError as e:
         raise ConfigRefusal(str(e)) from None
     blocked = R.blocked_reason(p)
@@ -1193,6 +1364,10 @@ def build(
         import inkling2_lane
 
         plan = inkling2_lane.build(sys.modules[__name__], reg, p, checkpoint, ckpt, env, extra, repo)
+    elif model == "nemochonk":
+        import nemochonk_lane
+
+        plan = nemochonk_lane.build(sys.modules[__name__], reg, p, checkpoint, ckpt, env, extra, repo)
     elif model == "hy4flash":
         plan = _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo)
     else:
@@ -1230,6 +1405,8 @@ def build(
         default_length = p["serve"].get("max_model_len") or (reg.get("base") or reg.get("launch", {})).get("max_model_len", 0)
         if model == "inkling2-mini":  # (no RoPE)
             inkling2_lane.validate_plan(sys.modules[__name__], plan)
+        elif model == "nemochonk":  # (NoPE attention, no RoPE)
+            nemochonk_lane.validate_plan(sys.modules[__name__], plan)
         else:
             C.apply(plan, _flag_values(plan.args + plan.extra), _flag_values(plan.extra), default_length)
     except ValueError as e:
@@ -1242,9 +1419,17 @@ def build(
     plan.numa = numa.prefix
     if numa.note:
         plan.notes.append(numa.note)
-    refusal = moe_rotation_refusal(_read_config(plan.ckpt), environ, _flag_values(plan.args + plan.extra))
+    cfg = _read_config(plan.ckpt)
+    refusal = moe_rotation_refusal(cfg, environ, _flag_values(plan.args + plan.extra))
     if refusal:
         raise ConfigRefusal(refusal)
+    try:
+        note = packcheck.check_rotation(Path(plan.ckpt), cfg or {}, _moe_rotation_record(cfg))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        raise ConfigRefusal(f"MoE rotation pack check failed for {plan.ckpt}: {exc}. "
+                            "Restore the config, build files and expert shards from the same build.") from None
+    if note:
+        plan.notes.append(note)
     return plan
 
 
@@ -1660,6 +1845,9 @@ def swarm_not_qualified(pid: str) -> str:
                "borrowed from another lane, not a qualified cap)")
     else:
         why = f"{pid} has no qualified swarm cap"
+    if pid.startswith("nemochonk-"):
+        why += (" (NemoChonk's KV RAM cache is qualified at the row's default cap only; "
+                "--kv-ram-cache SIZE without --swarm turns it on)")
     return (f"--swarm (SWARM=1): {why}. Rows that have one: {rows}. Drop --swarm to serve "
             f"{pid} at its default cap, or choose one of those rows (--profile / --tp)")
 
@@ -1919,7 +2107,7 @@ def _q4_dflash2_k(env: dict[str, str], geo: dict, draft: str | None, ckpt_cfg: d
                      f"block {default + 1})")
     # Every Qwen4 row serves it by default
     lead = "this row's default drafter" if row_default else "opt-in"
-    state = (f"{lead}; measured once on the reference host, see docs/merlin/qwen4.md" if geo.get("status") == "tested"
+    state = (f"{lead}; measured once on the reference host, see models/qwen4-35b-a3b/README.md" if geo.get("status") == "tested"
              else f"{lead} and untested")
     notes.append(f"note: SPEC=dflash2 on Qwen4-35B-A3B is {state}: {geo['draft']} at "
                  f"{geo['draft_revision'][:12]}; target KV stays {geo.get('target_kv', 'fp8_e4m3')}, the draft KV is BF16")
@@ -1934,6 +2122,130 @@ QWEN4_SUFFIX_WIDE_SWITCH = "MERLIN_QWEN4_SUFFIX_WIDE"
 QWEN4_ADAPTIVE_W_SWITCH = "MERLIN_QWEN4_DFLASH_ADAPTIVE_W"
 QWEN4_ADAPTIVE_W_MAX_CHUNK = 2048  # the adaptive verify width's extra graphs run out of memory on a 32K prompt above this chunk
 QWEN4_SUFFIX_MAX_DRAFT = 15
+# spec-lookup-1469: MERLIN_SPEC_LOOKUP=1 on a no-drafter (SPEC=none) plan makes the engine synthesize a lookup-only
+# speculative config of this fixed K (vllm/merlin/spec_lookup_config.py NO_DRAFTER_LOOKUP_K; a test pins the two together).
+# Every sequence then schedules 1 + K tokens, though the plan carries no --speculative-config. The engine reads the switch
+# strictly ("1" is on).
+SPEC_LOOKUP_SWITCH = "MERLIN_SPEC_LOOKUP"
+SPEC_LOOKUP_NO_DRAFTER_K = 4
+# lookup-cutoff: no-drafter lookup proposes drafts only while a step has at most this many requests
+# (vllm/merlin/spec_lookup_config.py DEFAULT_LOOKUP_MAX_BATCH; a test pins the two together). Above it every step is plain
+# width-1 decode, so the plan's width-1 graphs are the lookup-off plan's and the width-1 + K graphs stop at N requests.
+SPEC_LOOKUP_MAX_BATCH = "MERLIN_SPEC_LOOKUP_MAX_BATCH"
+SPEC_LOOKUP_DEFAULT_MAX_BATCH = 2
+
+
+def _spec_lookup_no_drafter_k(environ_in: dict[str, str], spec_method: str) -> int:
+    """The verify width K the engine adds to a SPEC=none plan with MERLIN_SPEC_LOOKUP=1 (0 otherwise: the plan is unchanged)."""
+    if spec_method == "none" and environ_in.get(SPEC_LOOKUP_SWITCH) == "1":
+        return SPEC_LOOKUP_NO_DRAFTER_K
+    return 0
+
+
+def _qwen4_lookup_default(p: dict, env: dict[str, str], environ_in: dict[str, str], ckpt: str, notes: list[str]) -> None:
+    """spec-lookup-1469-default: lookup drafting ships enabled on the Qwen4-35B-A3B lanes only (the registry's
+    qwen4-35b-a3b / qwen4-35b-a3b-abliterated rows and any official Qwen 4 MoE checkpoint),
+    under DFlash2 and MTP. The engine's own default stays off, so every other lane is untouched. Nothing is defaulted when
+    the caller exports MERLIN_SPEC_LOOKUP (=0 opts out, any other value reaches the engine's strict check), names
+    SPEC=none (the identity reference), or opts into the suffix hybrid (MERLIN_QWEN4_SUFFIX_DRAFT=1) or the wide suffix
+    (MERLIN_QWEN4_SUFFIX_WIDE=1): the engine refuses those beside lookup, and an explicit choice is never overridden.
+    The lookup drafter replaces the suffix hybrid under DFlash2, so the hybrid is switched off with it (the engine
+    refuses both on); a caller's own MERLIN_QWEN4_SUFFIX_DRAFT=0 is kept. The concurrency cutoff (N=2) applies to the
+    no-drafter plan only (MERLIN_SPEC_LOOKUP_MAX_BATCH)."""
+    if SPEC_LOOKUP_SWITCH in environ_in:
+        return
+    if (environ_in.get(QWEN4_SUFFIX_SWITCH) or "").strip() == "1" or (environ_in.get(QWEN4_SUFFIX_WIDE_SWITCH) or "").strip() == "1":
+        return
+    spec = (env.get("SPEC") or "mtp").strip()
+    if spec not in ("dflash2", "mtp"):
+        return
+    if p.get("checkpoint") not in QWEN4_CHECKPOINTS and official_qwen4_kind(_read_config(ckpt)) != "moe":
+        return
+    env[SPEC_LOOKUP_SWITCH] = environ_in[SPEC_LOOKUP_SWITCH] = "1"
+    if spec == "dflash2" and QWEN4_SUFFIX_SWITCH not in environ_in:
+        environ_in[QWEN4_SUFFIX_SWITCH] = "0"
+    notes.append(f"note: {p['id']} serves with lookup drafting by default ({SPEC_LOOKUP_SWITCH}=1"
+                 f"{f', {QWEN4_SUFFIX_SWITCH}=0: lookup replaces the suffix hybrid' if spec == 'dflash2' else ''});"
+                 f" {SPEC_LOOKUP_SWITCH}=0 turns it off")
+
+
+HCSP_SWITCH, HCSP_MIN_TOKENS = "MERLIN_QWEN4_HCSP_PREFILL", "MERLIN_QWEN4_HCSP_PREFILL_MIN_TOKENS"
+HCSP_DEFAULT_MIN_TOKENS = 2048  # the engine's own default threshold
+HCSP_DEFAULT_ROWS = ("fn-qwen4-35b-2x3090", "fn-qwen4-35b-abliterated-2x3090", "fn-qwen4-35b-thinkingcap-2x3090")
+
+
+def _qwen4_hcsp_default(p: dict, environ_in: dict[str, str], extra: list[str], spec_method: str, chunk: str | None,
+                        decode_step: int, notes: list[str]) -> None:
+    """qwen4-hcsp-prefill: long prompt steps share the hyper-connection work between both cards by default on the
+    2 x 3090 Qwen4 rows under DFlash2, the setup it was measured on (first token about 8 % sooner at 32K and 131K). The
+    engine refuses the switch at PP > 1 and when no prompt step reaches its threshold, or a decode step does: the MTP and
+    --swarm chunks (1,024), a small CHUNK and a very high SEQS therefore keep it off. An exported switch always wins."""
+    if HCSP_SWITCH in environ_in or p["id"] not in HCSP_DEFAULT_ROWS or spec_method != "dflash2":
+        return
+    if any(x.split("=")[0] in ("--enable-hc-sp", "--enable-dbo", "--ubatch-size", "--compilation-config", "-cc") for x in extra):
+        return  # the engine refuses the first three beside the switch; a caller's capture sizes may reach the threshold
+    raw = (environ_in.get(HCSP_MIN_TOKENS) or str(HCSP_DEFAULT_MIN_TOKENS)).strip()
+    if not raw.isdigit() or chunk is None or int(chunk) < int(raw) or decode_step >= int(raw):
+        return
+    environ_in[HCSP_SWITCH] = "1"
+    notes.append(f"note: {p['id']} splits long prompt steps over both cards by default ({HCSP_SWITCH}=1); {HCSP_SWITCH}=0 turns it off")
+
+
+def _engine_cudagraph_rules(repo: Path):
+    """The engine's CUDA-graph size rules (vllm/merlin/cudagraph_sizes.py, standard library only), read from ``repo``,
+    else this checkout."""
+    import importlib.util
+    path = Path(repo) / "vllm/merlin/cudagraph_sizes.py"
+    if not path.is_file():
+        path = REPO / "vllm/merlin/cudagraph_sizes.py"
+    try:
+        spec = importlib.util.spec_from_file_location("_merlin_cudagraph_sizes", path)
+        rules = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = rules
+        spec.loader.exec_module(rules)
+    except OSError as e:
+        raise LaunchError(f"cannot read the engine's CUDA-graph size rule {path} ({e})", 2) from None
+    return rules
+
+
+def _spec_lookup_cutoff(environ_in: dict[str, str], k: int, seqs: str, repo: Path) -> int | None:
+    """lookup-cutoff: the no-drafter lookup concurrency cutoff N (MERLIN_SPEC_LOOKUP_MAX_BATCH, a positive whole number,
+    default SPEC_LOOKUP_DEFAULT_MAX_BATCH) of a lookup-only plan (``k`` > 0), or None when it changes no graph: no lookup,
+    N >= SEQS, or an engine tree whose rules predate the cutoff."""
+    if not k:
+        return None
+    raw = environ_in.get(SPEC_LOOKUP_MAX_BATCH)
+    if raw is not None and not (raw.isascii() and raw.isdigit() and int(raw) >= 1):
+        raise ConfigRefusal(f"{SPEC_LOOKUP_MAX_BATCH} must be a positive whole number (requests), got '{raw}'")
+    n = SPEC_LOOKUP_DEFAULT_MAX_BATCH if raw is None else int(raw)
+    if n >= int(seqs) or not hasattr(_engine_cudagraph_rules(repo), "lookup_cutoff_capture"):
+        return None
+    return n
+
+
+def _spec_lookup_capture(capture: list[int], k: int, seqs: str, budget: str, repo: Path,
+                         cutoff: int | None = None) -> tuple[list[int], tuple[list[int], list[int]] | None]:
+    """spec-lookup-1469: the capture list the engine records for a lookup-only plan, and None or the (prefill token sizes,
+    decode request sizes) pair the plan states with it. The engine does not capture an explicit list as given: it rounds
+    each size up to whole requests at the decode widths 1 and 1 + K and captures every request count at both widths (32
+    graphs from the 17 a SEQS=24 list names). The plan declares that list, settled so the engine keeps it unchanged, by the
+    engine's own rule (``_engine_cudagraph_rules``): the memory plan counts every graph and the argv lists what is captured.
+    A plan without the lookup (``k`` 0) is unchanged.
+
+    lookup-cutoff: with a cutoff (``cutoff``, from ``_spec_lookup_cutoff``) ``capture`` is the lookup-off list. The width-1
+    graphs keep its request counts and the prefill graphs its sizes (above the cutoff every step is plain decode and pads to
+    the lookup-off graph); the width-1 + K graphs run at ``cutoff`` requests or fewer and add only their token counts. The
+    plan states the prefill and decode sizes beside the recorded list, so the engine feeds no rounding back."""
+    if not k:
+        return capture, None
+    rules = _engine_cudagraph_rules(repo)
+    if cutoff is not None:
+        recorded, decode = rules.lookup_cutoff_capture(capture, k, cutoff, int(seqs), int(budget))
+        return recorded, (sorted({s for s in capture if s <= int(budget)}), decode)
+    return rules.settled_capture_sizes(
+        capture, rules.lookup_decode_query_lens(1 + k, k, int(seqs)), int(seqs), int(budget)), None
+
+
 QWEN4_SUFFIX_MAX_RUNNING = 2
 
 
@@ -2309,6 +2621,8 @@ def _fn_prefill_runs_final(plan: Plan) -> None:
         raise ConfigRefusal("an extra --speculative-config without a whole num_speculative_tokens: the prefill runs' "
                             f"step budget cannot be sized from it; give num_speculative_tokens, or {advice}")
     k = int(spec.get("num_speculative_tokens", 0))
+    if not spec and plan.env.get(SPEC_LOOKUP_SWITCH) == "1":
+        k = SPEC_LOOKUP_NO_DRAFTER_K  # spec-lookup-1469: the engine synthesizes the lookup-only config (no drafting slots)
     # Every method verifies 1 + K tokens per decode row (the formula below). Drafting slots per row
     # (SpeculativeConfig.max_num_new_slots_for_drafting): 0 for MTP, EAGLE, n-gram and DFlash; parallel drafting
     # K - 1; a draft model 1, or K with parallel drafting. The prefill lookahead is 0 for n-gram, 1 for EAGLE-family
@@ -2689,6 +3003,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         env["SPEC"] = environ_in["SPEC"] = "dflash2"
         spec_defaulted = True
         notes.append(f"note: {p['id']} serves DFlash2 by default (SPEC=dflash2); SPEC=mtp (--spec mtp) selects the MTP head")
+    _qwen4_lookup_default(p, env, environ_in, ckpt, notes)  # spec-lookup-1469-default
     # SPEC=dflash2 on a profile with a qualified DFlash2 geometry (serve.dflash2: PP split, chunk, KV pin) takes it as
     # its defaults; KV_BYTES / CHUNK / PP_PARTITION still override.
     # A Qwen4-35B-A3B row takes SPEC=dflash2 only from its own serve.qwen4_dflash2
@@ -2802,6 +3117,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     if q4dfl is not None and spec_method == "dflash2":
         spec_k = _q4_dflash2_k(env, q4dfl, dflash2_model, ckpt_cfg, notes, row_default=row_default_spec(p) == "dflash2")
     engine_k = _q4_suffix_k(environ_in, q4dfl, spec_method, spec_k, notes)
+    lookup_k = _spec_lookup_no_drafter_k(environ_in, spec_method)  # 0 unless SPEC=none with MERLIN_SPEC_LOOKUP=1
     warm = env.get("WARM") or str(p["warm"])
     if warm not in ("0", "1"):
         raise ConfigRefusal(f"WARM must be 1 (default) or 0, got '{warm}'")
@@ -2814,7 +3130,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
                             "when enabling it")
     block = _int_knob(env, "BLOCK_SIZE", False, str(base.get("block_size", 4096)), 1)
     if env.get("BLOCK_SIZE"):
-        minimum = _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else engine_k, ckpt_cfg)
+        minimum = _flash_next_min_block(lay["tp"], fp8, lookup_k if spec_method == "none" else engine_k, ckpt_cfg)
         if int(block) < minimum:
             # The floor comes from hand-copied checkpoint dimensions: a note, never a refusal.
             notes.append(f"note: BLOCK_SIZE={block} is below {minimum}, the estimated hybrid-state floor for Flash-Next "
@@ -2826,10 +3142,11 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     if lpt == "0":
         lpt = None
     runs = _fn_prefill_runs(env, environ_in, extra, chunk, block,
-                            _flash_next_min_block(lay["tp"], fp8, 0 if spec_method == "none" else engine_k, ckpt_cfg), notes,
+                            _flash_next_min_block(lay["tp"], fp8, lookup_k if spec_method == "none" else engine_k, ckpt_cfg), notes,
                             lpt)
     seqs, maxlen = _shape_knobs(env, _session_cap(_q4_dflash2_seats(p, q4dfl, spec_method), environ_in, notes),
                                 str(srv.get("max_model_len", base["max_model_len"])), 1, notes)  # (a 1M row)
+    _qwen4_hcsp_default(p, environ_in, extra, spec_method, chunk, int(seqs) * (1 + engine_k), notes)  # qwen4-hcsp-prefill default
     # topology mode (the selector itself runs in the host phase)
     auto_topo = env.get("AUTO_TOPO", "0")
     if auto_topo in ("0", ""):
@@ -3161,7 +3478,10 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         spec = f'{{"method":"mtp","num_speculative_tokens":{R.MTP_K},"draft_sample_method":"probabilistic"{draft_spec}}}'
     # The row's list is the MTP K=3 ladder (registry rule); a DFlash2 K above it
     # (Qwen 4's K=7) needs graphs up to SEQS x (K + 1) or c5-8 runs eager
-    capture = _seqs_capture(srv["capture_sizes"], seqs, str(srv["max_num_seqs"]), 0 if spec is None else spec_k, R.MTP_K)
+    # lookup-cutoff: with a cutoff the lookup verify width runs at <= N requests, so the list is the lookup-off one
+    lookup_cut = _spec_lookup_cutoff(environ_in, lookup_k if spec is None else 0, seqs, repo)
+    capture = _seqs_capture(srv["capture_sizes"], seqs, str(srv["max_num_seqs"]),
+                            (0 if lookup_cut else lookup_k) if spec is None else spec_k, R.MTP_K)
     if engine_k > spec_k:
         # The 16-wide suffix verify runs at <= 2 sequences (2 x 16 = 32 tokens, inside
         # the 8-seat list's top of 64): a list below that (SEQS < 4) gains the sizes up to it, else it is unchanged
@@ -3173,7 +3493,13 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     except R.ProfileError as e:
         raise ConfigRefusal(str(e)) from None
     # The budget holds the engine's verify width (1024 + 8 x 16 = 1152 with the switch on)
-    budget = _fn_prefill_runs_env(env, environ_in, extra, runs, chunk, seqs, engine_k, notes, spec_ticks)
+    # spec-lookup-1469: SPEC=none with the lookup drafter verifies 1 + 4 tokens per sequence (the MTP-K budget holds 1 + 3)
+    budget = _fn_prefill_runs_env(env, environ_in, extra, runs, chunk, seqs, max(engine_k, lookup_k), notes, spec_ticks)
+    capture, capture_split = _spec_lookup_capture(capture, lookup_k if spec is None else 0, seqs, budget, repo, lookup_cut)
+    # lookup-cutoff: the prefill and decode sizes beside the recorded list (only a lookup-only plan with a cutoff)
+    split_json = "" if capture_split is None else (
+        ',"prefill_cudagraph_capture_token_sizes":[' + ",".join(map(str, capture_split[0]))
+        + '],"decode_cudagraph_capture_request_sizes":[' + ",".join(map(str, capture_split[1])) + "]")
     args = [
         "--served-model-name", *names,
         "--host", env.get("HOST") or "127.0.0.1", "--port", env.get("PORT") or str(base.get("port", 8000)),
@@ -3193,7 +3519,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         "--limit-mm-per-prompt", '{"image":42,"video":0}', "--mm-processor-cache-gb", "0",
         "--mm-processor-kwargs", f'{{"size":{{"longest_edge":{img_cap_px},"shortest_edge":65536}}}}',
         "--compilation-config",
-        '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[' + ",".join(map(str, capture)) + "]}",
+        '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[' + ",".join(map(str, capture)) + "]" + split_json + "}",
         "--enable-prefix-caching", "--enable-prompt-tokens-details",
     ]
     if lpt is not None:
@@ -4901,7 +5227,7 @@ def _load_topo_order():
 
 
 def _topology(plan: Plan) -> None:
-    """The AUTO_TOPO selector integration (models/flash-next/docs/topology-selector.md)."""
+    """The AUTO_TOPO selector integration (models/flash-next/README.md)."""
     t = plan.topo
     env = plan.env
     plan.prefix = []
@@ -5111,6 +5437,7 @@ def check_ple_store(plan: Plan, ple: str) -> None:
     if ple in PLE_TEST_TABLES and not (ple == "bfloat16" and _qwen4_bf16_asked(getattr(plan, "caller_env", None) or {})):
         raise ConfigRefusal(f"--ple-store disk serves the FP8, INT6 g32 and Qwen 4 BF16 tables only, not the {ple} test table: "
                             "use --ple-store ram")
+    _say(PS.DISK_WARNING)  # One line whenever the table is on disk
     for text in PS.storage_warnings(plan.ckpt):
         _say(f"WARNING: {text}")
 
@@ -5255,14 +5582,128 @@ def check_scales_provenance(plan: Plan) -> None:
               f"--max-model-len <N> -- --hf-overrides '<the YaRN override>'", file=sys.stderr)
 
 
+def _recipe_list(name: str, repo: Path, caller_env: dict[str, str]) -> Path:
+    """The checksum list the folder is verified against: the recipe's, or a Qwen 4 BF16 PLE pack's own (PLE_TABLE=bf16)."""
+    import setup_cli
+
+    if name in QWEN4_CHECKPOINTS and _qwen4_ple_variant(caller_env) == "bf16":
+        return setup_cli.qwen4_bf16_list(name, repo)
+    return setup_cli.checksum_list(name, repo)
+
+
+def _is_overlay(d: Path) -> bool:
+    """An INT6 overlay folder is recognised by its own marker (ple_pack.OVERLAY_MARKER), never by a name suffix: only its
+    base and pack carry verified markers."""
+    import ple_pack
+
+    return (d / ple_pack.OVERLAY_MARKER).is_file()
+
+
+def _marker_current(name: str, d: Path, repo: Path, caller_env: dict[str, str]) -> bool:
+    """True when ``d`` is verified as ``name`` right now, by the check ``merlin serve`` and ``merlin verify`` apply:
+    setup_cli.marker_ok (marker model, checksum-list hash, exact file set, every file's size and mtime), or, for an INT6
+    overlay, setup_cli.overlay_reason (its base and pack markers and the generated files). Stat only, no shard bytes.
+    Any error, a malformed marker included, is 'not current' (fail closed)."""
+    import setup_cli
+
+    try:
+        if _is_overlay(d):
+            return setup_cli.overlay_reason(name, d, repo) is None
+        lst = _recipe_list(name, repo, caller_env)
+        sums = setup_cli.parse_checksums(lst)[0] if lst.is_file() else {}
+        return bool(sums) and setup_cli.marker_ok(d, name, sums, setup_cli.sha256_file(lst))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, setup_cli.SetupError):
+        return False  # fail closed: an unreadable or malformed marker or list must never pass
+
+
+def _verify_once(name: str, d: Path, repo: Path, caller_env: dict[str, str]) -> list[str]:
+    """Option C: hash the folder once against the recipe's checksum list (an INT6 overlay: its FP8
+    base and its pack, then the overlay's links and generated files), which writes the verified marker so later launches
+    only stat. Returns the problems (empty = verified). A read-only folder verifies and warns that the marker cannot be
+    written (every launch then rehashes). Files that are missing or whose config.json differs are reported before any
+    hashing: a different model is refused in seconds, not after 115 GiB."""
+    import ple_pack
+    import setup_cli
+
+    def say(line: str) -> None:
+        print(f"merlin: {line}", file=sys.stderr, flush=True)
+
+    try:
+        if _is_overlay(d):
+            m = ple_pack.read_overlay_marker(d)
+            if not isinstance(m, dict) or m.get("model") != name:
+                return [f"{d} is not the INT6 overlay of {name}"]
+            base, pack = Path(str(m.get("base"))), Path(str(m.get("pack")))
+            targets = [(base, setup_cli.checksum_list(name, repo), name), (pack, setup_cli.pack_list(repo), ple_pack.PACK_MARKER_MODEL)]
+        else:
+            targets = [(d, _recipe_list(name, repo, caller_env), name)]
+        for folder, lst, model in targets:
+            if not lst.is_file():
+                return [f"{lst} is missing from this release: {folder} cannot be verified"]
+            sums = setup_cli.parse_checksums(lst)[0]
+            if not sums:
+                return [f"{lst} lists no files: {folder} cannot be verified"]
+            missing = sorted(n for n in sums if not (folder / n).is_file())
+            if missing:
+                return [f"{n}: missing" for n in missing]
+            cfg = folder / "config.json"
+            if "config.json" in sums and setup_cli.sha256_file(cfg) != sums["config.json"]:
+                return ["config.json: sha256 differs (a different model)"]
+            total = sum((folder / n).stat().st_size for n in sums)
+            say(f"verifying {folder} once against {lst.name}: hashing {len(sums)} files, {total / 2**30:.1f} GiB; this "
+                f"happens on the first start of a hand-downloaded folder only, can take minutes, and is cached in "
+                f"{VERIFIED_MARKER}")
+            try:
+                ok, bad = setup_cli.verify_checkpoint(folder, lst, say=say, model=model)
+            except setup_cli.MarkerWriteError as e:
+                # every file matched; only the marker write failed (disk full, odd mount): verified, so continue
+                print(f"WARN scales: {e}; every launch will rehash this folder until the marker can be written",
+                      file=sys.stderr)
+                continue
+            except OSError as e:
+                # a read error while hashing means the weights were NOT verified: fail closed
+                return [f"{folder}: verification could not complete ({e}); fix the read error or run merlin verify there"]
+            if not ok:
+                return bad
+            if not setup_cli.marker_ok(folder, model, sums, setup_cli.sha256_file(lst)):
+                print(f"WARN scales: {folder} is read-only: it verified, but {VERIFIED_MARKER} cannot be written there, so every "
+                      "launch rehashes it (copy it to a writable folder, or run merlin verify there)", file=sys.stderr)
+        if _is_overlay(d):
+            probs = ple_pack.overlay_problems(d, setup_cli.overlay_sources(name, targets[0][0], targets[1][0], repo))
+            if probs:
+                return [f"INT6 overlay {d} is stale: {'; '.join(probs[:3])}"]
+        return []
+    except (ValueError, setup_cli.SetupError) as e:
+        return [f"verification could not run: {e}"]
+    except OSError as e:  # reading the list or the folder failed: nothing was verified, so fail closed
+        return [f"verification could not run: could not read {d} ({e})"]
+
+
+def _plain_bf16_qwen4_base(name: str, d: Path) -> bool:
+    """``d`` is a stock BF16 Qwen4-35B-A3B folder under one of the two Qwen4-35B-A3B recipes (vanilla
+    ``qwen4-35b-a3b``, or the Huihui clone ``qwen4-35b-a3b-abliterated``): config.json is the official Qwen 4 MoE with that
+    model's shapes (is_qwen4_35b_a3b) and declares no quantisation (a pack's weights are quantised). The two official configs
+    are byte for byte the same, so the config cannot say which model this is: the RECIPE the user selected (``name``) does,
+    and the table is that recipe's registry ``scales`` path (the two files are byte-identical)."""
+    if name not in (QWEN4_35B_A3B_RECIPE, QWEN4_ABLITERATED):
+        return False
+    cfg = _read_config(str(d))
+    if not is_qwen4_35b_a3b(cfg):
+        return False
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    return not (cfg.get("quantization_config") or text.get("quantization_config"))
+
+
 def _check_recipe_scales(plan: Plan) -> None:
-    """Recipe FP8 KV scales only on the checkpoint they were calibrated on. Quiet when the directory carries the
-    recipe's own scales file (the release ships it with the weights) or a verified marker for it (``./setup.sh`` or
-    ``merlin pull`` writes it); a refusal otherwise: when only config.json matches the recipe (same architecture,
-    weights unverified: config.json is byte-identical across Flash-Next, Swift 1.5 and Swift 1.5 Huihui, so a variant
-    name alone does not prove the weights), and when config.json matches no revision of the recipe (a new model).
-    SCALES= (the recipe's own file included, as an explicit choice) or a qsa_kv_scales.json next to the weights
-    bypasses all of it (``scales_recipe`` is then None)."""
+    """Recipe FP8 KV scales only on the checkpoint they were calibrated on. The folder must be VERIFIED as
+    the recipe's checkpoint: a current marker (``./setup.sh`` or ``merlin pull`` writes it; ``_marker_current``). The
+    recipe's own scales file in the folder no longer stands in for that: it identifies the sidecar, not the weights next
+    to it. When the folder claims to be the recipe's checkpoint (it holds the recipe's scales file, its config.json
+    matches, or it is an INT6 overlay) and the marker is missing or stale, the launcher verifies it itself, once
+    (``_verify_once``: a progress line, then the marker is written), and refuses only when a file really differs.
+    A folder whose config.json matches no revision of the recipe and holds none of its files is refused as uncalibrated
+    without hashing. SCALES= (the recipe's own file included, as an explicit choice) or a qsa_kv_scales.json next to
+    the weights bypasses all of it (``scales_recipe`` is then None)."""
     name = plan.scales_recipe
     d = Path(plan.ckpt)
     scales = plan.env.get("VLLM_QSA_KV_SCALES", "")
@@ -5272,26 +5713,36 @@ def _check_recipe_scales(plan: Plan) -> None:
     if not lst:
         print(f"WARN scales: no checkpoint.sha256 for {name}; FP8 KV scales {scales} are not checked against {d}", file=sys.stderr)
         return
-    own = {h for f, h in lst.items() if f.endswith(".json") and "scales" in f}
-    for f in d.glob("*scales*.json"):
-        if f.is_file() and _sha256_file(f) in own:
-            return
-    try:
-        marker = json.loads((d / VERIFIED_MARKER).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        marker = {}
-    if isinstance(marker, dict) and str(marker.get("model", "")).split("+")[0] == name:  # <name>+<PLE table> variants
+    if _marker_current(name, d, plan.repo, plan.caller_env):
         return
+    own = {h for f, h in lst.items() if f.endswith(".json") and "scales" in f}
+    sidecar = any(f.is_file() and _sha256_file(f) in own for f in d.glob("*scales*.json"))
     cfg = d / "config.json"
-    if cfg.is_file() and lst.get("config.json") == _sha256_file(cfg):
-        # A matching config.json does not identify the weights;
+    cfg_matches = cfg.is_file() and lst.get("config.json") == _sha256_file(cfg)
+    if sidecar or cfg_matches or _is_overlay(d):
+        bad = _verify_once(name, d, plan.repo, plan.caller_env)
+        if not bad:
+            return
+        # A matching config.json or scales file does not identify the weights;
         # refuse rather than serve another checkpoint's calibration unannounced
         raise LaunchError(
-            f"unverified: {d} has {name}'s config.json but its weights are not verified as {name} (no release scales "
-            f"file, no {VERIFIED_MARKER}: ./setup.sh or merlin pull writes it), and config.json alone does not tell "
-            f"{name} from its siblings. The FP8 KV scales {scales} were calibrated on {name}. If this is {name}, run "
-            f"merlin pull / ./setup.sh to verify it, or accept the recipe's scales explicitly with SCALES={scales}; "
-            f"for a fine-tune, {fix}.", 1)
+            f"unverified: {d} claims to be {name} but its weights are not verified as {name}: "
+            f"{'; '.join(bad[:4])}{f'; ... {len(bad)} in all' if len(bad) > 4 else ''}. Neither the scales file nor "
+            f"config.json alone tells {name} from its siblings, and the FP8 KV scales {scales} were calibrated on {name}. "
+            f"If this is {name}, run merlin pull / ./setup.sh to repair it, or accept the recipe's scales explicitly "
+            f"with SCALES={scales}; for a fine-tune, {fix}.", 1)
+    if _plain_bf16_qwen4_base(name, d):
+        # The stock Hugging Face BF16 Qwen4-35B-A3B has no pack, marker or sidecar to verify; refusing it left no
+        # FP8-KV way to serve it without a hand-copied sidecar. FP8 KV stays on, on the in-tree table of the SELECTED recipe
+        # (``scales`` is that recipe's registry path: qwen4-35b-a3b's, or qwen4-35b-a3b-abliterated's).
+        # The two files are byte-identical (sha256 73fa53f813ee): the table the Merlin packs ship, calibrated on vanilla
+        # Qwen4-35B-A3B (same architecture, shapes and activations up to weight quantisation). The launcher says so. It
+        # never drops to BF16 KV.
+        print(f"WARN scales: {d} is the plain Hugging Face BF16 {name} (official Qwen 4 config, no quantization_config, "
+              f"no {CKPT_SCALES} beside the weights): serving FP8 KV on the shipped table {scales}, which ships with the Merlin "
+              f"{name} pack and was calibrated on vanilla Qwen4-35B-A3B. Fine-tune users: run tools/qsa_calibrate.py to make your own scales, then {fix}",
+              file=sys.stderr)
+        return
     raise ConfigRefusal(
         f"uncalibrated: {d} is not a {name} checkpoint (its config.json differs from "
         f"{CHECKPOINTS[name][1]}/checkpoint.sha256), so the FP8 KV scales {scales}, calibrated on {name}, do not "
@@ -5486,6 +5937,7 @@ def host_phase(plan: Plan) -> None:
     if not os.access(f"{venv}/bin/python", os.X_OK):
         raise LaunchError(f"VENV={venv} has no bin/python (release/install-env.sh creates it)", 1)
     imported = _verify_native(tree, venv, env)
+    check_quant_scales_present(plan.ckpt)
     if fam == "flash-next":
         _refuse_unbuilt_tree(tree, plan.repo, imported)
         marker = plan.profile.get("checkpoint") and R.load_registry("flash-next")["checkpoints"][plan.profile["checkpoint"]].get("checkpoint_marker")
@@ -5524,7 +5976,7 @@ def host_phase(plan: Plan) -> None:
         for w in _hy4_memory_warnings(plan.engram or HY4_ENGRAM_DEFAULT,
                                       store=env.get("VLLM_E2_PLE_STORE", "ram")):
             print(w, file=sys.stderr)
-    if fam in ("svl", "ornith", "hy4flash", "inkling2-mini"):
+    if fam in ("svl", "ornith", "hy4flash", "inkling2-mini", "nemochonk"):
         os.makedirs(env["VLLM_CACHE_ROOT"], exist_ok=True)
         os.makedirs(env["TRITON_CACHE_DIR"], exist_ok=True)
 
@@ -5896,6 +6348,27 @@ def hold_as_pid1_orphan(server_pid: int, *, alive=_pid_alive, sleep=None) -> boo
     return True
 
 
+SUPERVISOR_PID_ENV = "_MERLIN_SUPERVISOR_PID"
+
+
+def _bind_instance_to_supervisor() -> None:
+    """An --instances supervisor killed with SIGKILL cannot run _stop_instances."""
+    parent = os.environ.pop(SUPERVISOR_PID_ENV, None)
+    if parent is None or not sys.platform.startswith("linux"):
+        return
+
+    import ctypes
+    import signal
+
+    # PR_SET_PDEATHSIG survives the exec into vllm. Never signal a stored PID.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, int(signal.SIGKILL), 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    if os.getppid() != int(parent):  # lost the supervisor before prctl
+        os._exit(1)
+
+
 SERVE_LOCK = "serve.lock"  # .merlin/serve.lock: shared by every server of a checkout, exclusive while setup installs
 SERVE_LOCK_FD_ENV = "MERLIN_SERVE_LOCK_FD"  # an --instances child: the descriptor number its parent passed (pass_fds)
 _SERVE_LOCK_FD: int | None = None  # this process's shared hold (inheritable: it survives the exec into vllm)
@@ -6076,6 +6549,54 @@ def _sha_list(repo: Path, name: str) -> dict[str, str]:
     return out
 
 
+def _thinkingcap_sidecar(d: Path) -> str | None:
+    """Identify a local ThinkingCap-Qwen4-35B-A3B pack from its small provenance sidecars."""
+    for fname in ("QUANT-NOTE.json", "qsa_kv_scales.provenance.json"):
+        f = d / fname
+        try:
+            if not f.is_file() or f.stat().st_size > 65536:
+                continue
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if fname == "QUANT-NOTE.json":
+            prov = data.get("provenance")
+            if isinstance(prov, dict) and (
+                prov.get("source_revision") == THINKINGCAP_SOURCE_REVISION
+                or "thinkingcap" in str(prov.get("source_repo", "")).lower()
+            ):
+                return fname
+        else:
+            model = str(data.get("model", "")).lower()
+            if "tc-qwen4-35b-a3b" in model or "thinkingcap-qwen4-35b-a3b" in model or THINKINGCAP_SOURCE_REVISION[:8] in model:
+                return fname
+    return None
+
+
+def _qwen4_35b_pack_kind(d: Path) -> tuple[str, str | None]:
+    """Tell a Qwen4-35B-A3B folder's pack apart from config.json-identical ones: ("thinkingcap", file) when a
+    top-level file hashes to one of THINKINGCAP_PACK_SIGNATURES or a small provenance sidecar names ThinkingCap, ("huihui", file)
+    when a top-level file hashes to one of ABLITERATED_PACK_SIGNATURES, ("vanilla", file) when the vanilla pack's
+    tokenizer_config.json is there, else ("unknown", None). Only small top-level files are hashed."""
+    for name, want in THINKINGCAP_PACK_SIGNATURES:
+        f = d / name
+        if f.is_file() and _sha256_file(f) == want:
+            return "thinkingcap", name
+    sidecar = _thinkingcap_sidecar(d)
+    if sidecar is not None:
+        return "thinkingcap", sidecar
+    for name, want in ABLITERATED_PACK_SIGNATURES:
+        f = d / name
+        if f.is_file() and _sha256_file(f) == want:
+            return "huihui", name
+    f = d / "tokenizer_config.json"
+    if f.is_file() and _sha256_file(f) == VANILLA_PACK_TOKENIZER_CONFIG_SHA256:
+        return "vanilla", f.name
+    return "unknown", None
+
+
 def identify_checkpoint(
     ckpt: str, repo: Path | None = None, environ: dict[str, str] | None = None,
 ) -> tuple[str, list[str]]:
@@ -6086,7 +6607,7 @@ def identify_checkpoint(
 
     A Qwen-4-named config.json outside the Flash-Next (qwen4_exp) lineage is never guessed: QWEN4_ROUTE=27b (dense,
     Qwen3.5 lineage) or QWEN4_ROUTE=flash-next (Qwen4Exp lineage) names the recipe, else this refuses
-    (docs/merlin/qwen4-27b-day-one.md). Passing the checkpoint name instead of a directory skips this.
+    (docs/how-to-serve.md). Passing the checkpoint name instead of a directory skips this.
     """
     repo = Path(repo or REPO)
     environ = os.environ if environ is None else environ
@@ -6128,16 +6649,37 @@ def identify_checkpoint(
                 f"QWEN4_ROUTE (or set it to flash-next); see {QWEN4_DOC}")
         if qwen4_kind == "moe" and is_qwen4_35b_a3b(cfg):
             # Qwen4-35B-A3B has its own rows (fn-qwen4-35b-*), sized on its shapes
-            marker = d / ABLITERATED_MARKER_FILE  # top level only: both packs carry tokenizer-compat/merges.txt
-            if marker.is_file() and _sha256_file(marker) == ABLITERATED_MARKER_SHA256:  # the Huihui pack: same shapes, its own lane
-                notes.append(f"note: {ckpt} carries the Huihui pack's {ABLITERATED_MARKER_FILE} (sha256 {ABLITERATED_MARKER_SHA256[:12]}): "
+            kind, signed = _qwen4_35b_pack_kind(d)  # top level only: both packs carry tokenizer-compat/merges.txt
+            if kind == "thinkingcap":  # a ThinkingCap-Qwen4-35B-A3B pack: same shapes, its own lane
+                tc_sig = dict(THINKINGCAP_PACK_SIGNATURES).get(signed or "")
+                why = f"{signed} (sha256 {tc_sig[:12]})" if tc_sig else f"{signed} provenance"
+                notes.append(f"note: {ckpt} carries ThinkingCap-Qwen4-35B-A3B's {why}: "
+                             f"the {QWEN4_THINKINGCAP} recipe (fn-qwen4-35b-thinkingcap-*: same geometry and whole-block KV pins as "
+                             f"qwen4-35b-a3b, marked untested until box validation). FP8 KV scales: the checkpoint's own qsa_kv_scales.json, "
+                             f"else {QWEN4_THINKINGCAP_SCALES}; see {QWEN4_35B_DOC}")
+                return QWEN4_THINKINGCAP, notes
+            if kind == "huihui":  # a published Huihui pack: same shapes, its own lane
+                notes.append(f"note: {ckpt} carries the Huihui pack's {signed} (sha256 {dict(ABLITERATED_PACK_SIGNATURES)[signed][:12]}): "
                              f"the {QWEN4_ABLITERATED} recipe (the qwen4-35b-a3b lane on fn-qwen4-35b-abliterated-*: the same rows "
-                             f"and values, qualified by identity with the vanilla pack); see {QWEN4_35B_DOC}")
+                             f"and values, qualified by identity with the vanilla pack). FP8 KV scales: the checkpoint's own qsa_kv_scales.json, else (a "
+                             f"plain BF16 Huihui folder) the tree's {QWEN4_ABLITERATED_SCALES} with a warning; see {QWEN4_35B_DOC}")
+                if signed == ABLITERATED_MARKER_FILE and not (d / "tokenizer-compat").is_dir():
+                    # a plain Hugging Face folder: Huihui forked Qwen's tokenizer files, so a plain vanilla BF16 folder would match too
+                    notes.append(f"warning: {ckpt} has no tokenizer-compat/ (a plain Hugging Face folder) and is named {QWEN4_ABLITERATED} only because "
+                                 f"its merges.txt matches the Huihui pack's; Qwen's own tokenizer files may be the same bytes. If this is the vanilla "
+                                 f"BF16 model, name it: merlin serve qwen4-35b-a3b {ckpt}")
                 return QWEN4_ABLITERATED, notes
+            if kind == "unknown":
+                notes.append(f"warning: {ckpt} could not be told apart from the Huihui abliterated or ThinkingCap packs (config.json is identical, and none "
+                             f"of the Huihui pack's shipped files [{', '.join(n for n, _ in ABLITERATED_PACK_SIGNATURES)}], ThinkingCap provenance/signatures, "
+                             f"or the vanilla pack's tokenizer_config.json matched): serving it as qwen4-35b-a3b. "
+                             f"If it is Huihui, name it: merlin serve {QWEN4_ABLITERATED} {ckpt}; "
+                             f"if it is ThinkingCap, name it: merlin serve {QWEN4_THINKINGCAP} {ckpt}")
             notes.append(f"note: {ckpt} is Qwen4-35B-A3B ({_config_names(cfg).strip()}): the qwen4-35b-a3b recipe (the "
                          "Flash-Next recipe on its own rows, fn-qwen4-35b-*, sized on Qwen 4's shapes; the rows are "
                          f"{QWEN4_35B_TESTED}, every other row untested: the row's own status is on its profile line). FP8 KV "
-                         f"scales: the checkpoint's own qsa_kv_scales.json (Flash-Next's are refused); see {QWEN4_35B_DOC}")
+                         f"scales: the checkpoint's own qsa_kv_scales.json, else (a plain BF16 checkpoint) the tree's {QWEN4_35B_A3B_SCALES} "
+                         f"with a warning (Flash-Next's are refused); see {QWEN4_35B_DOC}")
             return "qwen4-35b-a3b", notes
         notes.append(f"note: {ckpt} is an official Qwen 4 {qwen4_kind} checkpoint ({_config_names(cfg).strip()}): serving it "
                      "with the flash-next recipe (Qwen4Exp lineage; untested on Qwen 4 weights). The recipe's FP8 KV "
@@ -6311,11 +6853,12 @@ def select_p2p_twin(profile_id: str, environ: dict[str, str],
 
 
 def main(argv: list[str] | None = None) -> int:
+    _bind_instance_to_supervisor()
     ap = argparse.ArgumentParser(prog="launch.py", description=__doc__.split("\n\n")[0])
 
     ap.add_argument(
         "--model",
-        choices=("flash-next", "27b", "svl", "ornith", "hy4flash", "inkling2-mini"),
+        choices=("flash-next", "27b", "svl", "ornith", "hy4flash", "inkling2-mini", "nemochonk"),
         help="registry (default: the profile's)",
     )
     ap.add_argument("--profile", required=True, help="profile id (tools/merlin/profiles/*.json)")
@@ -6336,6 +6879,7 @@ def main(argv: list[str] | None = None) -> int:
 
                         else "hy4flash" if a.profile.startswith("hy4flash-")
                         else "inkling2-mini" if a.profile.startswith("inkling2-mini-")
+                        else "nemochonk" if a.profile.startswith("nemochonk-")
                         else "flash-next")
     # <checkpoint-dir> positional, or MODEL= from the environment (then every argument is an extra vllm arg)
     if rest and not rest[0].startswith("-"):

@@ -10,11 +10,17 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.merlin.dflash_prefill_window import (
+    DFlashPrefillWindowState,
+    clip_intervals,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.merlin.qwen4_tail_graph import maybe_dflash_prep_tail_graph
 from vllm.merlin.spec_jit_nospec import nospec as _spec_nospec  # (gh26)
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -138,6 +144,18 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
 
+        self._prefill_window_state = DFlashPrefillWindowState(self.max_num_reqs)
+
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        self._prefill_window_state.add_request(req_index, new_req_data)
+
+
+    def reset_state(self) -> None:
+        self._prefill_window_state.reset()
+        super().reset_state()
+
     @property
     def attn_vllm_config(self) -> VllmConfig:
         # The draft's attention differs from the target's in causality.
@@ -224,15 +242,24 @@ class DFlashSpeculator(DraftModelSpeculator):
         aux_hidden_states: list[torch.Tensor] | None,
         num_rejected: torch.Tensor,
         dummy_run: bool,
+
+        active_intervals: list[tuple[int, int]] | None = None,
     ) -> None:
         """Eager work before a FULL replay: stage the inputs _prepare_graph_forward
         reads and store the context rows past the graph's num_context rows."""
         num_reqs = input_batch.num_reqs
         num_target_tokens = input_batch.num_tokens
         num_context = self._num_graph_context_tokens(num_graph_reqs)
-        self._store_hidden_states(
-            num_target_tokens, last_hidden_states, aux_hidden_states, num_context
-        )
+
+        if active_intervals is None:
+            self._store_hidden_states(
+                num_target_tokens, last_hidden_states, aux_hidden_states, num_context
+            )
+        else:
+            graph_tokens = min(num_target_tokens, num_context)
+            self._store_hidden_states(
+                graph_tokens, last_hidden_states, aux_hidden_states, num_context
+            )
         if self._num_rejected is not None:
             self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])
             # Zero padded graph slots so replayed
@@ -247,9 +274,19 @@ class DFlashSpeculator(DraftModelSpeculator):
             self._context_slot_mappings[:, num_target_tokens:num_context].fill_(
                 PAD_SLOT_ID
             )
-        else:
+        elif active_intervals is None:
             # Prefill context beyond the graph's rows is stored before replay.
             self._precompute_context_kv(num_context, num_target_tokens)
+        else:
+            # Store only in-window / prefix-reachable prefill rows beyond the
+            # graph's context rows.
+            for start, end in clip_intervals(
+                active_intervals, num_context, num_target_tokens
+            ):
+                self._store_hidden_states_range(
+                    start, end, last_hidden_states, aux_hidden_states
+                )
+                self._precompute_context_kv(start, end)
 
     def load_draft_model(
         self,
@@ -369,6 +406,21 @@ class DFlashSpeculator(DraftModelSpeculator):
                     )
                 }
 
+
+        self._prefill_window_state.configure(
+            vllm_config=self.vllm_config,
+            kv_cache_config=kv_cache_config,
+            draft_kv_cache_group_ids=self.draft_kv_cache_group_ids,
+            cp_size=self.block_tables.cp_size,
+            dcp_size=self.dcp_size,
+            has_pcp=self.pcp_manager is not None,
+            context_kv_only=self.context_kv_only,
+            has_custom_context_anchor=(
+                type(self).prepare_context_anchor
+                is not DFlashSpeculator.prepare_context_anchor
+            ),
+        )
+
     @torch.inference_mode()
     def _run_model(
         self,
@@ -462,6 +514,24 @@ class DFlashSpeculator(DraftModelSpeculator):
             context_slots,
         )
 
+
+    def _store_hidden_states_range(
+        self,
+        start: int,
+        end: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> None:
+        if start >= end:
+            return
+        if aux_hidden_states:
+            hidden_states = self.model.combine_hidden_states(
+                torch.cat([h[start:end] for h in aux_hidden_states], dim=-1)
+            )
+        else:
+            hidden_states = last_hidden_states[start:end]
+        self.hidden_states[start:end].copy_(hidden_states)
+
     def _store_hidden_states(
         self,
         num_tokens: int,
@@ -482,13 +552,10 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
         if start == num_tokens:
             return
-        if aux_hidden_states:
-            hidden_states = self.model.combine_hidden_states(
-                torch.cat([h[start:num_tokens] for h in aux_hidden_states], dim=-1)
-            )
-        else:
-            hidden_states = last_hidden_states[start:num_tokens]
-        self.hidden_states[start:num_tokens].copy_(hidden_states)
+
+        self._store_hidden_states_range(
+            start, num_tokens, last_hidden_states, aux_hidden_states
+        )
 
     def prepare_context_anchor(
         self,
@@ -577,6 +644,22 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
             return self.draft_tokens[:num_reqs]
 
+        # Skip context-KV projection on
+        # prefill tokens outside the drafter's sliding window and prefix cache.
+        prefill_window = getattr(self, "_prefill_window_state", None)
+        active_intervals = (
+            None
+            if (
+                prefill_window is None
+                or dummy_run
+                or is_profile
+                or self.pcp_manager is not None
+            )
+            else prefill_window.active_token_intervals(input_batch, num_reqs)
+        )
+        if num_speculative_tokens == 0 and active_intervals == []:
+            return self.draft_tokens[:num_reqs]
+
         if self.pcp_manager is not None and not dummy_run:
             self.block_tables.gather_block_tables(
                 input_batch.idx_mapping, num_reqs_padded=num_reqs
@@ -586,8 +669,16 @@ class DFlashSpeculator(DraftModelSpeculator):
         # That buffer's address is what the captured CUDA graph reads from at replay.
         assert self.draft_kv_cache_group_id >= 0
         query_pad_end = self._query_pad_end()
+        # MERLIN_QWEN4_TAIL_GRAPH=1: dispatch once, then
+        # replay the captured input prep (the loop below + _prepare_graph_replay)
+        # when this step matches a captured key. None = switch off / no candidate.
+        tail = maybe_dflash_prep_tail_graph(
+            self, input_batch, last_hidden_states, aux_hidden_states, num_sampled,
+            num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
+            query_pad_end, num_speculative_tokens, dp_sync_state, dummy_run, is_profile,
+        )
         # Support multiple draft KV cache groups by preparing inputs once for each
-        for i, gid in enumerate(self.draft_kv_cache_group_ids):
+        for i, gid in enumerate(() if tail and tail.replayed else self.draft_kv_cache_group_ids):
             block_stride = self.block_tables.block_sizes[gid]
             group = self.attn_groups[gid][0]
             if group.kernel_block_stride:
@@ -629,10 +720,18 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
-            )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+
+            if active_intervals is None:
+                self._store_hidden_states(
+                    num_target_tokens, last_hidden_states, aux_hidden_states
+                )
+                self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            else:
+                for start, end in active_intervals:
+                    self._store_hidden_states_range(
+                        start, end, last_hidden_states, aux_hidden_states
+                    )
+                    self._precompute_context_kv(start, end, dummy_run)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
@@ -645,7 +744,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             else (None, num_query_tokens)
         )
         # Every DFlash step has exactly num_query_per_req tokens, so we can use FULL CGs
-        batch_desc, batch_sync = dispatch_cg_and_sync_dp(
+        batch_desc, batch_sync = tail[:2] if tail else dispatch_cg_and_sync_dp(
             self.query_cudagraph_manager,
             num_reqs,
             num_batch_tokens,
@@ -661,7 +760,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             batch_sync.num_tokens_across_dp if batch_sync is not None else None
         )
 
-        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+        if tail and tail.replayed:  # the replay staged it
+            pass
+        elif batch_desc.cg_mode == CUDAGraphMode.FULL:
             assert batch_desc.num_reqs is not None
             self._prepare_graph_replay(
                 input_batch,
@@ -670,8 +771,10 @@ class DFlashSpeculator(DraftModelSpeculator):
                 aux_hidden_states,
                 num_rejected,
                 dummy_run,
+
+                active_intervals=active_intervals,
             )
-        else:
+        elif active_intervals is None:
             self._store_hidden_states(
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )
@@ -679,6 +782,18 @@ class DFlashSpeculator(DraftModelSpeculator):
                 num_reqs, input_batch.query_start_loc, num_rejected
             )
             self._precompute_context_kv(0, num_target_tokens, dummy_run)
+        else:
+            for start, end in active_intervals:
+                self._store_hidden_states_range(
+                    start, end, last_hidden_states, aux_hidden_states
+                )
+            # Same order as the unpruned branch (no-op on the base class;
+            # custom anchors disable pruning).
+            self.prepare_context_anchor(
+                num_reqs, input_batch.query_start_loc, num_rejected
+            )
+            for start, end in active_intervals:
+                self._precompute_context_kv(start, end, dummy_run)
 
         is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
         # During FULL cudagraph with a model that supports decode metadata updates,

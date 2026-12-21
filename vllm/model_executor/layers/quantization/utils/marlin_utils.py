@@ -190,7 +190,7 @@ def verify_marlin_supports_shape(
     if input_size_per_partition % GPTQ_MARLIN_MIN_THREAD_K != 0:
         raise ValueError(
             f"Weight input_size_per_partition = "
-            f"{input_size_per_partition} is not divisible "
+            f"{input_size_per_partition} is not divisible by "
             f"by min_thread_k = {GPTQ_MARLIN_MIN_THREAD_K}. "
             "Consider reducing tensor_parallel_size or running "
             "with --quantization gptq."
@@ -452,9 +452,8 @@ def _marlin_gemm(
     use_atomic_add: bool = False,
     use_fp32_reduce: bool = False,
     is_zp_float: bool = False,
+    allow_w8_small_m: bool = False,
 ) -> torch.Tensor:
-    if workspace is None:
-        workspace = get_marlin_workspace(a.device)
     # A matched rule launches its pinned
     # tile; OFF and unmatched calls fall through to the direct call below. The
     # table is parsed once per process and the device limits are read once per
@@ -478,6 +477,8 @@ def _marlin_gemm(
             max_shared_mem=max_shared_mem,
         )
         if cfg is not None:
+            if workspace is None:
+                workspace = get_marlin_workspace(a.device)
             logger.warning_once(
                 "MERLIN_MARLIN_DENSE_CFG: M/N/K=%s/%s/%s tile=%s; ack=bitwise "
                 "records a bitwise-equality qualification, it does not prove it",
@@ -489,6 +490,34 @@ def _marlin_gemm(
                 use_atomic_add, use_fp32_reduce, is_zp_float,
                 thread_k_override=cfg[0], thread_n_override=cfg[1],
             )
+    # Qwen4 GDN INT8 small-M W8A16 GEMM
+    # (GitHub #18 re-port by forlayo); default off, None falls back to stock Marlin.
+    if allow_w8_small_m:
+        from vllm.merlin.envs import read_registered
+
+        if read_registered("MERLIN_QWEN4_GDN_W8_SMALLM"):
+            from vllm.merlin.lebeche_w8_gemm import maybe_w8_small_m_gemm
+
+            out = maybe_w8_small_m_gemm(
+                a,
+                b_q_weight,
+                b_bias,
+                b_scales,
+                global_scale,
+                b_zeros,
+                b_q_type_id,
+                size_m,
+                size_n,
+                size_k,
+                use_atomic_add,
+                use_fp32_reduce,
+                is_zp_float,
+                allow_w8_small_m=allow_w8_small_m,
+            )
+            if out is not None:
+                return out
+    if workspace is None:
+        workspace = get_marlin_workspace(a.device)
     return torch.ops._C.marlin_gemm(
         a,
         None,
@@ -523,6 +552,7 @@ def _marlin_gemm_fake(
     use_atomic_add: bool = False,
     use_fp32_reduce: bool = False,
     is_zp_float: bool = False,
+    allow_w8_small_m: bool = False,
 ) -> torch.Tensor:
     return torch.empty((size_m, size_n), device=a.device, dtype=a.dtype)
 
@@ -735,6 +765,7 @@ def apply_gptq_marlin_linear(
     input_size_per_partition: int,
     bias: torch.Tensor | None = None,
     use_fp32_reduce: bool = USE_FP32_REDUCE_DEFAULT,
+    allow_w8_small_m: bool = False,
 ) -> torch.Tensor:
     reshaped_x = input.reshape(-1, input.shape[-1])
     out_shape = input.shape[:-1] + (output_size_per_partition,)
@@ -765,6 +796,7 @@ def apply_gptq_marlin_linear(
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=use_fp32_reduce,
         is_zp_float=False,
+        allow_w8_small_m=allow_w8_small_m,
     )
 
     output = marlin_unpad_output(output, output_size_per_partition, padded_n)

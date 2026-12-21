@@ -98,6 +98,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         return None
 
     def _configure_decode_metadata_update(self) -> None:
+        # Sample between single-pass graphs.
+        if getattr(getattr(self, "four_card_head", None), "body_graph", False):
+            self.supports_decode_metadata_update = False
+            return
         if self.num_speculative_steps == 1:
             self.supports_decode_metadata_update = False
             return
@@ -268,6 +272,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.decode_cudagraph_manager is not None
                 self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+
+                head = getattr(self, "four_card_head", None)
+                if getattr(head, "body_graph", False):
+                    head.finish_replay(num_reqs, num_speculative_steps)
             else:
                 self._decode(
                     num_reqs,

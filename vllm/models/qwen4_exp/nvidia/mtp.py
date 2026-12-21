@@ -257,6 +257,15 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         if self.uses_host_embed_table and getattr(
             config, "tie_word_embeddings", False
         ):
+            # On by default now: a tied checkpoint
+            # keeps its table on the GPU unless VLLM_HOST_EMBED_TABLE=1 was explicit.
+            from vllm import envs as _envs
+
+            if _envs.VLLM_HOST_EMBED_TABLE is not True:
+                self.uses_host_embed_table = False
+        if self.uses_host_embed_table and getattr(
+            config, "tie_word_embeddings", False
+        ):
             raise ValueError(
                 "VLLM_HOST_EMBED_TABLE=1 is incompatible with "
                 "tie_word_embeddings=True"

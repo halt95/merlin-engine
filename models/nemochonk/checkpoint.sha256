@@ -1,0 +1,11 @@
+# SHA-256 of the 8 checkpoint files of mistralai/NemoChonk-Nano-95B-A7B-Preview (Hugging Face revision 734979ee6f2e51b194a223139ce58b00f7a6dde2, the Mistral-format checkpoint Merlin tested);
+# run 'sha256sum -c' inside the checkpoint directory. README.md (the model card) and .gitattributes are not listed: card edits change them.
+# Generated from the Hugging Face file metadata (large files: the LFS sha256; small files: downloaded and hashed).
+6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b  LICENSE.md
+f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e  consolidated-00001-of-00004.safetensors
+6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e  consolidated-00002-of-00004.safetensors
+c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5  consolidated-00003-of-00004.safetensors
+259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54  consolidated-00004-of-00004.safetensors
+9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c  consolidated.safetensors.index.json
+71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297  params.json
+27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c  tekken.json

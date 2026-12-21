@@ -292,6 +292,25 @@ def guard_pin_errors(p):
     return []
 
 
+# inkswarm-defaults (INKSWARM24 box arm F): the 12 host-tier step-cost switches the engine reads (default off in
+# vllm/merlin/envs.py, which stays so for every other lane). An Inkling plan with the KV RAM cache on (--swarm, or a
+# --kv-ram-cache / MERLIN_KV_HOST_TIER_GIB > 0) exports each as 1 unless the caller exports it (0 wins; blank = unset).
+HOST_TIER_STEP_COST_WORDS = (
+    "MERLIN_KV_TIER_GC_FREEZE",  # vllm/merlin/kv_host_tier_gc.py:49
+    "MERLIN_KV_HOST_TIER__ROOM_PLAN_AHEAD",  # vllm/merlin/kv_host_tier_writeback.py:309
+    "MERLIN_KV_TIER_FAMILY_LOOKUP",  # vllm/merlin/kv_tier_lookup.py:552
+    "MERLIN_KV_TIER_DIRTY_VICTIMS",  # vllm/merlin/kv_host_tier_writeback.py:700
+    "MERLIN_KV_TIER_WALK_HUB_DIRTY",  # vllm/merlin/kv_host_tier_writeback.py:701
+    "MERLIN_KV_TIER_INCR_CANDIDATES",  # vllm/merlin/kv_host_tier_units.py:420
+    "MERLIN_KV_TIER_EVENT_SELECT_SKIP",  # vllm/merlin/kv_host_tier_writeback.py:703
+    "MERLIN_KV_TIER_SCONV_SHARED_BOUNDARIES",  # vllm/merlin/kv_alloc_fast.py:80
+    "MERLIN_KV_TIER_SCONV_ALLOC_PLAN",  # vllm/merlin/kv_alloc_fast.py:84
+    "MERLIN_KV_TIER_RELEASE_FAST",  # vllm/merlin/kv_alloc_fast.py:88
+    "MERLIN_KV_TIER_RUNNING_FAMILY_ALLOC",  # vllm/merlin/kv_alloc_fast.py:92
+    "MERLIN_KV_TIER_TWIN_SHADOW",  # vllm/v1/core/kv_tier_state.py (a duplicate block is not copied twice)
+)
+
+
 def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     original = dict(env)
     s, lane = p["serve"], reg["launch"]
@@ -321,6 +340,12 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     else:
         env.pop(L.FN_KV_HOST_TIER, None)
     L._kv_tier_gates(original, env)
+    if tier:  # inkswarm-defaults (INKSWARM24): the host tier's step-cost fixes ship on; the engine defaults stay off
+        on = [k for k in HOST_TIER_STEP_COST_WORDS if not (original.get(k) or "").strip()]
+        env.update(dict.fromkeys(on, "1"))
+        if on:
+            notes.append(f"KV RAM cache step-cost fixes on by default ({len(on)} of {len(HOST_TIER_STEP_COST_WORDS)} switches); "
+                         "export a word as 0 to turn it off")
     census = L._kv_tier_census(original, env)
     if census:
         notes.append(census)

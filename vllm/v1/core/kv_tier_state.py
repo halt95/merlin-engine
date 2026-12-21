@@ -68,7 +68,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
@@ -158,6 +158,18 @@ class TierBlockCounters:
     reclaimed_twin: int = 0
 
 
+def _stepcost_parity_on() -> bool:
+    """MERLIN_KV_TIER_STEPCOST_PARITY=1 (debug, CPU soaks): every
+    shortcut of the step-cost paths re-runs its reference and raises on a
+    difference."""
+    import os
+
+    return os.environ.get("MERLIN_KV_TIER_STEPCOST_PARITY", "") == "1"
+
+
+_STEPCOST_PARITY = _stepcost_parity_on()
+
+
 def _twin_shadow_on() -> bool:
     """MERLIN_KV_TIER_TWIN_SHADOW (twin shadow), default off."""
     try:
@@ -209,16 +221,34 @@ class BlockTierState:
         # spare published host units, so its reclaim is not a missed-copy loss.
         self.rule_a_dropped_fn: Callable[[KVCacheBlock], bool] | None = None
         self.counters = TierBlockCounters()
-        # Twin shadow (``shadowed_twin``): off unless
-        # MERLIN_KV_TIER_TWIN_SHADOW=1. Not yet proven lookup-equivalent and
-        # draw-safe (a review finding), so the default keeps every DIRTY twin
-        # copied and protected.
+        # Twin shadow (``shadowed_twin``): on with
+        # MERLIN_KV_TIER_TWIN_SHADOW=1, which the launcher sets for Inkling:
+        # with it off, an agent swarm's shared-prompt twins re-copied each
+        # other and every walk that met one judged the whole swarm's owner set
+        # (``held_capped``) and copied nothing. The known gaps are below
+        # (``shadowed_twin``); neither loses a key's restore point.
         self.twin_shadow = _twin_shadow_on()
         # The running requests' write frontiers, set every
         # scheduler step by the write-back (``WriteBack.note_frontiers``):
         # blocks a running request may still write. Their content is not
         # final, so no lane copies them (``is_ready``, ``is_frontier``).
-        self.live_ids: frozenset[int] = frozenset()
+        self._live_ids: frozenset[int] = frozenset()
+        # Shared incremental index hub (``kv_host_tier_index.TierIndexHub``).
+        self._index_hub: Any = None
+
+    @property
+    def live_ids(self) -> frozenset[int]:
+        return self._live_ids
+
+    @live_ids.setter
+    def live_ids(self, value: frozenset[int]) -> None:
+        old = self._live_ids
+        if value is old or value == old:
+            return
+        self._live_ids = value
+        hub = self._index_hub
+        if hub is not None:
+            hub.on_live_ids_changed(old ^ value)
 
     # -- step / readiness inputs --------------------------------------
     def advance_step(self, step: int) -> None:
@@ -227,7 +257,10 @@ class BlockTierState:
     def set_acked_step(self, acked_step: int) -> None:
         """Every rank has retired every step <= ``acked_step`` (forward run,
         deferred commits executed or reported masked)."""
+        prev = self.acked_step
         self.acked_step = max(self.acked_step, acked_step)
+        if self._index_hub is not None and self.acked_step > prev:
+            self._index_hub.on_acked_step(self.acked_step)
 
     def mark_masked(self, producer: str | None, produced_step: int) -> list[int]:
         """A rank skipped the commit of ``producer``'s row at
@@ -243,6 +276,8 @@ class BlockTierState:
         if bids:
             self._masked.add(ident)
             self.counters.masked_blocks += len(bids)
+            if self._index_hub is not None:
+                self._index_hub.on_masked(bids)
         return bids
 
     # -- queries --------------------------------------------------------------
@@ -288,7 +323,7 @@ class BlockTierState:
         (``WriteBack._issues_whole``). A ref-0 block in a stale set is no
         frontier for any of them (a stale twin must not resolve to
         its sibling while both count as copies)."""
-        return block.block_id in self.live_ids and block.ref_cnt > 0
+        return block.block_id in self._live_ids and block.ref_cnt > 0
 
     def is_content_ready(self, block: KVCacheBlock) -> bool:
         """The block's current content is final on every rank (its stamped,
@@ -326,6 +361,8 @@ class BlockTierState:
         """A host block now holds a copy of content ``cid`` (0: unstamped
         source, which no GPU content can match)."""
         self.host_src[host_block_id] = cid
+        if self._index_hub is not None:
+            self._index_hub.on_host_src_changed(host_block_id)
 
     def supersede_host_copies(
         self,
@@ -374,6 +411,8 @@ class BlockTierState:
             else:
                 host_pool.cached_block_hashes_by_block.pop(other.block_id, None)
             host_pool._emit_block_removed_events(sorted(contested, key=repr))
+            if self._index_hub is not None:
+                self._index_hub.on_host_keys_removed(other, contested)
             # The row stays keyed but its owners changed: the units reading
             # it re-derive (a whole-row eviction is heard through the host
             # pool's unkey hook instead).
@@ -426,7 +465,7 @@ class BlockTierState:
 
     def shadowed_twin(self, block: KVCacheBlock) -> bool:
         """Twin shadow: ``block`` is a duplicate-key GPU twin no restore
-        depends on. Always False unless MERLIN_KV_TIER_TWIN_SHADOW=1
+        depends on. Always False with MERLIN_KV_TIER_TWIN_SHADOW=0
         (``twin_shadow``).
 
         Two GPU blocks can carry one key with different content ids (no
@@ -440,18 +479,25 @@ class BlockTierState:
         the keys' restore point: it is copied, or protected while DIRTY, by
         the ordinary rules.
 
-        Fails closed (False): unstamped content; ``block`` itself not
+        Fails closed (False): no content-ready twin off the write frontier
+        (a running request's frontier is never canonical); unstamped
+        content; ``block`` itself not
         content-ready (an ack-pending candidate is a recorded dependency);
         ``block`` canonical under any key; different canonical twins under
         different keys (conflicting aliases: a copy of either would publish
         and supersede under both keys).
 
-        Known gaps, why it is off by default: the canonical pick does not
-        apply the unified lookup's same-step publication exclusions or its
-        token-coverage check, and the admission gate judges a multi-block
-        draw before any pop, so a draw that takes the canonical twin first
-        and this twin second reclaims the new canonical twin. Side-effect
-        free (no backing counters)."""
+        Known gaps (it was off by default at first): the
+        canonical pick does not apply the unified lookup's same-step
+        publication exclusions or its token-coverage check, and the
+        admission gate judges a multi-block draw before any pop, so a draw
+        that takes the canonical twin first and this twin second reclaims
+        the new canonical twin. Neither removes the key from the host: a
+        restore of the key still finds a copy of the same tokens, and the
+        unit table loses no unit (only the bytes may differ from what a GPU
+        hit on the reclaimed twin would have returned, and the second case
+        books one ``demote_missed_running`` row). Side-effect free (no
+        backing counters)."""
         if not self.twin_shadow:
             return False
         key = block.block_hash
@@ -466,7 +512,15 @@ class BlockTierState:
         for k in keys:
             canon = None
             for twin in gpu.get_blocks(k):
-                if not twin.is_null and self.is_content_ready(twin):
+                # A running request's write frontier is never the
+                # key's canonical twin (``UnitTable._gpu_block`` resolves a
+                # unit's key off the frontier too): the finished turn's own
+                # page keeps the restore point.
+                if (
+                    not twin.is_null
+                    and self.is_content_ready(twin)
+                    and not self.is_frontier(twin)
+                ):
                     canon = twin
                     break
             if canon is None or canon is block:
@@ -478,6 +532,90 @@ class BlockTierState:
         return True
 
     def state(self, block: KVCacheBlock) -> BlockState:
+        """24-agent swarm test: the same answer and the same backing counters
+        as ``_state_ref`` with the content stamp read once (the reference
+        read it up to 2 + keys times per call; the write-back walks call this
+        ~8k times a step). MERLIN_KV_TIER_STEPCOST_PARITY=1 checks every
+        call against the reference."""
+        bid = block.block_id
+        if bid in self._demoting and not block.is_null:
+            return BlockState.DEMOTING
+        key = block.block_hash
+        if block.is_null or key is None:
+            out = BlockState.CLEAN
+        elif (
+            self.eligible_group_ids is not None
+            and get_group_id(key) not in self.eligible_group_ids
+        ):
+            out = BlockState.CLEAN
+        else:
+            stamp = self._stamp[bid]
+            if stamp is not None and stamp.gen != self.generation[bid]:
+                stamp = None
+            if stamp is not None and (
+                stamp.producer, stamp.produced_step
+            ) in self._masked:
+                out = BlockState.CLEAN
+            elif (
+                self.retains_fn is not None
+                and not self.retains_fn(block)
+                and not self._host_holds_foreign(block)
+            ):
+                out = BlockState.CLEAN
+            else:
+                out = (
+                    BlockState.CLEAN
+                    if self._host_backs_cid(
+                        block, key,
+                        None if stamp is None or not stamp.cid else stamp.cid,
+                    )
+                    else BlockState.DIRTY
+                )
+        if _STEPCOST_PARITY:
+            self._check_state(block, out)
+        return out
+
+    def _host_backs_cid(
+        self, block: KVCacheBlock, key: BlockHashWithGroupId, cid: int | None
+    ) -> bool:
+        """``host_backs`` with the content id read by the caller: the same
+        keys in the same order, the same ``backing_unproven`` /
+        ``backing_foreign`` counts."""
+        host = self.host_pool
+        if host is None:
+            return False
+        index = host.cached_block_hash_to_block
+        src = self.host_src
+        counters = self.counters
+        aliases = self.pool.cached_block_hashes_by_block.get(block.block_id, ())
+        for k in (key, *aliases):
+            copies = index.get_blocks(k)
+            if not copies:
+                return False
+            if cid is None:
+                counters.backing_unproven += 1
+                return False
+            for h in copies:
+                if src.get(h.block_id) == cid:
+                    break
+            else:
+                counters.backing_foreign += 1
+                return False
+        return True
+
+    def _check_state(self, block: KVCacheBlock, out: BlockState) -> None:
+        """Parity (debug): the reference answer, its counter moves undone."""
+        c = self.counters
+        saved = (c.backing_unproven, c.backing_foreign)
+        ref = self._state_ref(block)
+        c.backing_unproven, c.backing_foreign = saved
+        if ref is not out:
+            raise AssertionError(
+                f"tier state parity: block {block.block_id} {out!r} != {ref!r}"
+            )
+
+    def _state_ref(self, block: KVCacheBlock) -> BlockState:
+        """The reference ``state`` (the plain code), for the parity check."""
         if block.block_id in self._demoting and not block.is_null:
             return BlockState.DEMOTING
         if not self.is_eligible(block) or self.is_masked(block):
@@ -536,6 +674,8 @@ class BlockTierState:
             self._demoting[block.block_id] = ticket
             tickets.append(ticket)
         self.counters.demote_issued += len(tickets)
+        if self._index_hub is not None and tickets:
+            self._index_hub.on_demote_changed([t.block.block_id for t in tickets])
         return tickets
 
     def demote_still_valid(self, ticket: DemoteTicket) -> bool:
@@ -589,6 +729,8 @@ class BlockTierState:
         if back:
             self.pool.free_blocks(back)
         self.pool.free_blocks_to_front(front)
+        if self._index_hub is not None and tickets:
+            self._index_hub.on_demote_changed([t.block.block_id for t in tickets])
         return done
 
     def is_demoting(self, block: KVCacheBlock) -> bool:
@@ -600,19 +742,22 @@ class BlockTierState:
         self._by_producer.setdefault((stamp.producer, stamp.produced_step), set()).add(
             bid
         )
+        if self._index_hub is not None:
+            self._index_hub.on_stamp_changed(bid, stamp)
 
     def _drop_content(self, bid: int) -> None:
         stamp = self._valid_stamp(bid)
         self.generation[bid] += 1
-        if stamp is None:
-            return
-        ident = (stamp.producer, stamp.produced_step)
-        owners = self._by_producer.get(ident)
-        if owners is not None:
-            owners.discard(bid)
-            if not owners:
-                del self._by_producer[ident]
-                self._masked.discard(ident)
+        if stamp is not None:
+            ident = (stamp.producer, stamp.produced_step)
+            owners = self._by_producer.get(ident)
+            if owners is not None:
+                owners.discard(bid)
+                if not owners:
+                    del self._by_producer[ident]
+                    self._masked.discard(ident)
+        if self._index_hub is not None:
+            self._index_hub.on_stamp_dropped(bid)
 
     def on_published(self, block: KVCacheBlock, request: Request) -> None:
         """``request`` published a key on ``block`` (cache_full_blocks /
@@ -727,6 +872,8 @@ class BlockTierState:
             self.counters.reclaimed_free += 1
             # Allocation generation: unhashed reuse is new content too.
             self.generation[block.block_id] += 1
+            if self._index_hub is not None:
+                self._index_hub.on_block_gen_bumped(block.block_id)
 
     def on_front_requeued(self, num_blocks: int) -> None:
         self.counters.front_requeued += num_blocks
@@ -740,6 +887,8 @@ class BlockTierState:
         self._demoting.clear()
         self.host_src.clear()
         self.epoch += 1
+        if self._index_hub is not None:
+            self._index_hub.on_tier_reset()
         if self.listener is not None:
             self.listener.on_gpu_reset()
 
@@ -777,7 +926,8 @@ def iter_pool_reclaims(
         head = front[0] if front else cur
         if head is None or head is tail:
             return
-        junctions = [b for b in junctions if b.block_id not in out]
+        if junctions:
+            junctions = [b for b in junctions if b.block_id not in out]
         if (
             head.block_hash is not None
             and head.block_id not in unhashed

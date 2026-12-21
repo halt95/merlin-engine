@@ -5,6 +5,7 @@
 import os
 import queue
 import threading
+import time
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 from typing import Any
@@ -36,6 +37,43 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 _PROCESS_LIFETIME_REGISTERED_STORAGE: list[torch.Tensor] = []
+
+# Bounded wait (seconds) for the request thread to recycle the oldest D2H event
+# when a launch finds the pool empty. Past it the launch fails closed.
+_D2H_SLOT_WAIT_S = 120.0
+# A slot wait at or above this many seconds is
+# counted and reported (rate-limited INFO), so a stall the fix absorbs is visible.
+_SLOT_WAIT_REPORT_S = 0.05
+_SLOT_WAIT_LOG_EVERY_S = 10.0
+
+
+class _SlotWaitStats:
+    """Counts slot waits; logs at most once per _SLOT_WAIT_LOG_EVERY_S."""
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.total_s = 0.0
+        self.max_s = 0.0
+        self.last_log = 0.0
+
+    def add(self, waited_s: float, what: str) -> None:
+        if waited_s < _SLOT_WAIT_REPORT_S:
+            return
+        self.n += 1
+        self.total_s += waited_s
+        self.max_s = max(self.max_s, waited_s)
+        now = time.monotonic()
+        if now - self.last_log >= _SLOT_WAIT_LOG_EVERY_S:
+            logger.info(
+                "PLE offload %s: %d waits >= %.0f ms since the last report, "
+                "total %.1f ms, max %.1f ms (latest %.1f ms)",
+                what, self.n, _SLOT_WAIT_REPORT_S * 1e3, self.total_s * 1e3,
+                self.max_s * 1e3, waited_s * 1e3,
+            )
+            self.n, self.total_s, self.max_s, self.last_log = 0, 0.0, 0.0, now
+
+
+_SLOT_WAITS = _SlotWaitStats()
 
 
 def _unlink_filename_shared_storage(
@@ -598,10 +636,22 @@ class PleOffloadConnector:
         assert self._d2h_event_pool is not None, "PLE D2H event pool is not initialized"
         try:
             d2h_done_event = self._d2h_event_pool.get_nowait()
-        except queue.Empty as exc:
-            raise RuntimeError(
-                "PLE has more requests than configured concurrent batches"
-            ) from exc
+        except queue.Empty:
+            # GPU-ready sends no longer gate on the request thread, so it may
+            # still be recycling the oldest batch's event. That event's
+            # D2H is ordered only after earlier work, so it never waits on
+            # this thread; events are still reused only after synchronize().
+            wait_start = time.monotonic()
+            try:
+                d2h_done_event = self._d2h_event_pool.get(
+                    timeout=_D2H_SLOT_WAIT_S
+                )
+                _SLOT_WAITS.add(time.monotonic() - wait_start, "launch waited for a D2H slot")
+            except queue.Empty as exc:
+                raise RuntimeError(
+                    "PLE has more requests than configured concurrent batches "
+                    f"(no D2H event recycled within {_D2H_SLOT_WAIT_S:.0f} s)"
+                ) from exc
         self._enqueue_cuda_inputs(request, d2h_done_event)
         if _FAULT is not None and _FAULT.fires(
             "drop_request",

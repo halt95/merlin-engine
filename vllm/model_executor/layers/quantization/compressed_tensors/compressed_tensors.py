@@ -1028,6 +1028,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 symmetric=weight_quant.symmetric,
                 group_size=weight_quant.group_size,
                 layer_name=layer_name,
+                actorder=getattr(weight_quant, "actorder", None),
             )
 
         act_quant_format = is_activation_quantization_format(format)

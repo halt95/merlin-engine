@@ -1,0 +1,97 @@
+# NemoChonk Nano 95B-A7B on 4× RTX 3090
+
+Mistral's NemoChonk Nano 95B-A7B Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) on four RTX 3090 24 GB: FP8 KV, MTP K=3, decode context parallelism (`DCP=2`), the vision tower resident and a 1,048,576-token (1M) native context. **New in 3.0.3.1.** The default profile is tested on our test machine; every other profile is untested.
+
+It is a hybrid mixture-of-experts model with about 7B active parameters: 32 gated-delta-product linear-attention layers, 8 sparse-attention layers, 28 MoE layers (512 routed experts, top 10) and a Pixtral-style vision encoder. Merlin serves the dense trunk in 8-bit weights (W8A16; `W8A16_TRUNK=0` keeps BF16), the sparse attention and head in BF16, and the routed experts through Marlin W4A16.
+
+- **Hardware:** four RTX 3090 with CUDA peer-to-peer, Linux x86_64. Four 3090s without P2P have their own tested profile (a 3,821,320-token pool; 136.5 tok/s for one request against 166.9 with P2P). The three-card layouts (TP1×PP3, 262,144 context) and profiles for 1 to 8 cards of 20 to 80 GB are untested: [hardware](../../docs/merlin/hardware-matrix.md).
+- **Install:** `./setup.sh --model nemochonk` downloads the checkpoint (63.3 GB) at the tested revision and checks every file; `merlin pull nemochonk` and `merlin verify` cover it too (see Install below).
+- **Licence:** Mistral 5 Ecosystem Open-Weight License, a modified MIT licence. A hosted service, or a company with more than 1 billion US dollars of revenue in any 12 months, needs a separate commercial licence from Mistral. Read the [licence](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/LICENSE.md) before serving it to others. The engine is Apache-2.0 ([LICENSE](../../LICENSE)).
+
+## Install and serve
+
+One command installs Merlin, downloads the Mistral-format checkpoint (63.3 GB) at the revision we tested, checks every file and starts the server. Read the model's [licence](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/LICENSE.md) first; setup shows it and asks before the download. The weights in newer revisions up to 2026-12-18 are the same files; only the model card changed.
+
+```bash
+git clone https://github.com/halt95/merlin-engine.git
+cd merlin-engine
+./setup.sh --model nemochonk
+```
+
+Setup picks the profile `merlin serve nemochonk` would pick for your GPUs, refuses hardware without a NemoChonk profile and a host with too little free RAM, and keeps finished files if a download stops (run it again to continue). `--dry-run` prints the plan with sizes; `--models-dir DIR` chooses the folder (default `~/models/nemochonk`). `merlin pull nemochonk` downloads and checks the checkpoint only; `merlin verify DIR --checkpoint nemochonk` checks a folder again against [`checkpoint.sha256`](checkpoint.sha256).
+
+You need [uv](https://docs.astral.sh/uv/) on your PATH, git, curl, `patch`, `flock` (package `util-linux`), GCC/G++ 11 or newer (13 or newer recommended), an NVIDIA driver with CUDA 13 (R580 or newer) and Linux x86_64 with glibc 2.34 or newer. The installer fetches Python 3.13 through uv.
+
+Manual alternative: install the engine as in [release/install-0.35.md](../../release/install-0.35.md), then `venv/bin/hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 734979ee6f2e51b194a223139ce58b00f7a6dde2 --local-dir /path/to/NemoChonk-Nano-95B-A7B-Preview` and check it with `sha256sum -c` against [`checkpoint.sha256`](checkpoint.sha256) inside that folder.
+
+```bash
+# Start the default profile (nemochonk-pp2tp2-3090)
+venv/bin/merlin serve nemochonk /path/to/NemoChonk-Nano-95B-A7B-Preview
+
+# Inspect or record the resolved KV pool without a byte pin
+POOL_ONLY=1 venv/bin/merlin serve nemochonk /path/to/NemoChonk-Nano-95B-A7B-Preview
+
+# Run the named-only, untested TP4 profile: a profiling boot first, then set KV_BYTES to a pin that passed
+POOL_ONLY=1 venv/bin/merlin serve nemochonk /path/to/NemoChonk-Nano-95B-A7B-Preview --profile nemochonk-tp4-3090
+```
+
+`merlin serve nemochonk <folder>` checks that `params.json` and `tekken.json` exist in `<folder>` and uses `--tokenizer-mode mistral --config-format mistral --load-format mistral`.
+
+## Profiles
+
+Defined in [`tools/merlin/profiles/nemochonk.json`](../../tools/merlin/profiles/nemochonk.json).
+
+| Profile | Layout | Context | Status |
+|---|---|---|---|
+| `nemochonk-pp2tp2-3090` (default) | TP2×PP2 + EP, `DCP=2`, MTP K=3, vision | 1,048,576 | tested |
+| `nemochonk-tp4-3090` (`--profile`, needs `KV_BYTES` or `POOL_ONLY=1`) | TP4, no EP, no DCP | 262,144 | untested |
+
+Default settings worth knowing: FP8 KV (`fp8_ds_mla`), FP32 recurrent state, 8 sessions (`SEQS`, up to 16), 4,096-token prefill chunks, 4 images per prompt, generation defaults `temperature 1.0, top_p 1.0, min_p 0.005`, Mistral reasoning and tool-call parsers, served name `nemochonk-nano` on `127.0.0.1:8000`. KV pin: 5,322,240,000 bytes per card (1,800 blocks), a pool of about 3.17 million tokens. A larger pool ran out of memory on images sent after two 262K prompts, so the default stays at 1,800 blocks.
+
+## Settings
+
+Set launcher settings in front of the command, for example `SEQS=4 CHUNK=2048 venv/bin/merlin serve nemochonk /path/to/weights`. Raising `SEQS` above 8, `CHUNK` above 4,096 or `IMAGES` above 4, changing `DCP`, `PP_PARTITION` or `VISION`, or `W8A16_TRUNK=0` with the default head split changes the memory plan: the launcher then refuses unless you pass `KV_BYTES` or `POOL_ONLY=1`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `KV_BYTES` | built in | Per-card KV pin. `POOL_ONLY=1` drops the pin and prints the pool |
+| `DCP` | `2` | Splits the single KV head's tokens across each TP2 pair: about twice the pool for a slower decode step |
+| `DCP_COMM`, `DCP_SELECT` | `ipc`, `fused` | How the DCP ranks exchange data; the defaults are the tested ones |
+| `SEQS`, `CHUNK`, `IMAGES`, `MAXLEN` | `8`, `4096`, `4`, `1048576` | Sessions, prefill chunk, images per prompt, context (never above 1M) |
+| `SPLIT_HEAD` | `1` | Splits the draft head over all four cards: faster decode for about 13 % less KV pool |
+| `W8A16_TRUNK` | `1` | 8-bit trunk weights; KLD against the unmodified path: mean 1.2e-3, p99 1.9e-2 |
+| `SPEC` | `mtp` | `none` is for measurement boots only |
+| `HOST`, `PORT`, `SERVED`, `GPUS` | `127.0.0.1`, `8000`, `nemochonk-nano`, `0,1,2,3` | Endpoint and cards |
+
+Refused rather than changed: any KV dtype other than FP8, any lower-bit trunk or non-BF16 dtype, a non-FP32 recurrent state, reduced draft vocabulary, `SPEC_K` other than 3, `MAXLEN` above 1M, `DCP` on layouts without it, CPU weight offload while images are on, and `--kv-disk-cache`. `ADAPTIVE_MTP=1` is refused on every profile with pipeline stages (it stopped the engine with eight requests at once); the fix is planned for 3.0.3.2.
+
+## KV RAM cache
+
+`--kv-ram-cache` keeps prefix KV blocks that no longer fit on the GPUs in host RAM and restores them instead of reading the prompt again. It adds no context and no sessions. Off by default; experimental; default profile only.
+
+```bash
+merlin serve nemochonk <folder> --kv-ram-cache 32g
+```
+
+`32g` per server (8 GiB per card) is the size we tested; the smallest is `4g`. The cache is locked in RAM, so the memlock limit must allow it (`LimitMEMLOCK=infinity`, `ulimit -l unlimited`, or `lxc.prlimit.memlock` on LXC), and `merlin serve` and `merlin doctor` refuse a host without room for the cache plus the server's 18.5 GiB (about 51 GiB free for `32g`). In our test on four RTX 3090 (a pool cut to about 1.07 million tokens so it filled up), five prompts from 1,793 to 262,144 tokens came back from RAM with identical output, and a restore we made fail fell back to reading the prompt again. Limits: prompts up to 1,792 tokens are never copied; with a full pool, requests pause and resume far more often than without the cache; restores under heavy load are lightly tested. Refused with the cache: every other profile, `DCP=0`, `SPEC=none`, `POOL_ONLY=1`, `--swarm` and `--kv-disk-cache`.
+
+## Figures
+
+Four RTX 3090 at 220 W, default profile, 2026-12-19 ([bench card](../../benchmarks/2026-12-21/NemoChonk-Nano-95B-A7B-BENCH-CARD.md)):
+
+| Measurement | Result |
+|---|---|
+| One request, 4K prompt, decode (median of 8 prompts) | 166 to 175 tok/s (three runs) |
+| Eight requests, total decode | 603 to 635 tok/s |
+| Cold time to first token, 32K / 131K / 262K / 1M prompt | 3.75 s / 14.6 s / 33.3 s / 256 s |
+| GSM8K | 49 of 50 |
+| Needles at 100K, 250K and 1M; images | 3 of 3; 5 of 5 |
+
+Single-request speed depends on how many drafted tokens are accepted, so it varies by prompt. Startup takes about 4 minutes (about 8 on the first start after a fresh install). One 1M request fits the pool; two 262K requests at once were tested, larger mixes were not.
+
+## Known limits
+
+- Three profiles are labelled `tested`: four RTX 3090 with P2P (the default) and without it, and three RTX 3090 with P2P at 262,144 context (no speed measured there). The figures come from one machine; every other profile is `untested`.
+- Chinese, Japanese and Korean characters are masked in replies by default, as on every Merlin model since 3.0.3.0. Start with `MERLIN_SCRIPT_GUARD=off` to allow them.
+- Image-cap overrides sent per request (`mm_processor_kwargs`) can still exceed VRAM.
+- The KV cache cannot spill to disk.

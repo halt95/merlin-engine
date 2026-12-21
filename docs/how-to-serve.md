@@ -1,19 +1,17 @@
-# How to serve
+# Serving
 
-From GPUs to a running, OpenAI-compatible endpoint in one command. Merlin runs on Linux x86-64 with glibc 2.34 or newer and NVIDIA Ampere or Ada cards (sm_80, sm_86, sm_89). RAM and disk needs per checkpoint: [SETUP.md](SETUP.md).
+From GPUs to a running, OpenAI-compatible endpoint. Merlin runs on Linux x86-64 with glibc 2.34 or newer and NVIDIA Ampere or Ada cards (sm_80, sm_86, sm_89). Install, RAM and disk needs: [SETUP.md](SETUP.md). Tested hardware: [hardware.md](merlin/hardware-matrix.md). Optional features (RAM and NVMe KV cache, swarm, lookup drafting): [features.md](features.md).
 
-## 1. Install and start
+## Start
 
 ```bash
 git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine
 ./setup.sh                              # Flash-Next, the recommended default
 ./setup.sh --model 27b --port 8100      # Qwen3.8-27B
-./setup.sh --model qwen4-35b-a3b        # Qwen4-35B-A3B
 ./setup.sh --yes --model <name>         # no questions, recommended answers
 ```
 
-Setup checks the host, asks a few questions (Enter takes each recommended answer), shows every download with its size and asks once, then installs into `venv/` and starts the server on `127.0.0.1`. Nothing needs sudo.
-It is ready when `merlin: Ready: ...` prints (`MERLIN_READY_BANNER=0` turns that line off); the first start compiles kernels and takes longer.
+Setup checks the host, asks a few questions (Enter takes each recommended answer), shows every download with its size and asks once, then installs into `venv/` and starts the server on `127.0.0.1`. Nothing needs sudo. The server is ready when `merlin: Ready: ...` prints; the first start compiles kernels and takes longer.
 
 | Later | Command |
 |---|---|
@@ -23,15 +21,35 @@ It is ready when `merlin: Ready: ...` prints (`MERLIN_READY_BANNER=0` turns that
 | See the plan, change nothing | `./setup.sh --dry-run` |
 | Stop the server | Ctrl+C |
 
-## 2. Merlin commands
+## Models
 
-`./setup.sh` remembers its answers per model; `merlin serve` takes the same choices as flags. All setup options: [SETUP.md](SETUP.md#flags).
+One server runs one model. Setup keeps its answers per model, so switching back downloads nothing. Names are the `--model` value of `./setup.sh` and the first argument of `merlin serve`; the model name is what requests put in `"model"`.
 
-Commands run from the checkout as `venv/bin/merlin`.
+| Model | Serve | Model name in requests | Port |
+|---|---|---|---|
+| [Flash-Next](../models/flash-next/README.md) | `./setup.sh --model flash-next` | `flash-next-v2` | 8000 |
+| [Swift1.5](../models/swift1.5/README.md) | `./setup.sh --model swift1.5` | `flash-next-v2` | 8000 |
+| [Swift1.5-Huihui](../models/swift1.5-huihui/README.md) | `./setup.sh --model swift1.5-huihui` | `flash-next-swift-huihui` | 8000 |
+| [Qwen4-35B-A3B](../models/qwen4-35b-a3b/README.md) | `./setup.sh --model qwen4-35b-a3b` | `qwen4-35b-a3b` (alias `qwen4`) | 8000 |
+| [Qwen4-35B-A3B-abliterated](../models/qwen4-35b-a3b-abliterated/README.md) | `./setup.sh --model qwen4-35b-a3b-abliterated` | `qwen4-35b-a3b-abliterated` (alias `qwen4-abliterated`) | 8000 |
+| [ThinkingCap-Qwen4-35B-A3B](../models/qwen4-35b-a3b-thinkingcap/README.md) | `./setup.sh --model qwen4-35b-a3b-thinkingcap` | `qwen4-35b-a3b-thinkingcap` (alias `qwen4-thinkingcap`) | 8000 |
+| [Qwen3.8-27B](../models/qwen38-27b/README.md) | `./setup.sh --model 27b` | `qwen38-27b` | 8100 |
+| [ThinkingCap 27B](../models/thinkingcap/README.md) | `./setup.sh --model 27b-thinkingcap` | `qwen38-27b` | 8100 |
+| [Nemotron 3.5 Super VL](../models/nemotron-super-vl/README.md) | `./setup.sh --model nemotron-super-vl` | `svl` | 8000 |
+| [Ornith 1.5](../models/ornith1.5/README.md) | `./setup.sh --model ornith1.5` | `ornith` | 8000 |
+| [Hy4 Flash](../models/hy4flash/README.md) | `./setup.sh --model hy4flash` | `hy4flash` | 8000 |
+| [Inkling 2 Mini](../models/inkling2-mini/README.md) (experimental) | `./setup.sh --model inkling2-mini` | `inkling2-mini` | 8000 |
+| [NemoChonk Nano 95B-A7B](../models/nemochonk/README.md) | `merlin serve nemochonk /path/to/weights` (not offered by setup) | `nemochonk-nano` | 8000 |
+
+`venv/bin/merlin pull <name>` downloads and verifies a model without serving it.
+
+## Commands
+
+Run from the checkout as `venv/bin/merlin`.
 
 | Command | What it does |
 |---|---|
-| `merlin serve <model>` | serve on the largest tested layout for the GPUs found |
+| `merlin serve <model> [dir]` | serve on the largest tested layout for the GPUs found |
 | `merlin serve <model> --dry-run` | print the profile, cards, environment and command; start nothing |
 | `merlin list [model]` | every profile: checkpoint, status, hardware, launcher |
 | `merlin pull <model>` | download and verify only |
@@ -45,41 +63,63 @@ Commands run from the checkout as `venv/bin/merlin`.
 |---|---|
 | `--tp N` | pick the layout by tensor-parallel size |
 | `--profile <id>` | force one profile (checked against your hardware) |
-| `--instances N` | N servers on separate cards and consecutive ports, in the foreground |
+| `--instances N` | N servers on separate cards and consecutive ports, in the foreground; if one exits, all stop |
 | `--wait-ready SECONDS` | with `--instances`: wait until every instance answers `/health` |
 | `--context SIZE` | tokens per request (`512k` = 524,288); past 262K adds YaRN ([below](#longer-context-with-yarn-flash-next)) |
-| `--spec mtp\|dflash2` | drafter; DFlash2 is the default on every Qwen4 row (`--spec dflash2 --swarm` is also an opt-in on four RTX 3090 Flash-Next) |
-| `--swarm` | experimental: more concurrent requests where the model page lists it (KV RAM cache) |
-| `--kv-ram-cache SIZE` | experimental: keep evicted prefixes in host RAM (for example `24g`) |
-| `--kv-disk-cache SIZE --kv-disk-dir PATH` | experimental, untested until gated: a third level on local NVMe under the RAM cache ([NVMe KV cache](merlin/kv-disk-cache.md)) |
+| `--spec mtp\|dflash2` | drafter; DFlash2 is the default on every Qwen4 row |
+| `--swarm` | experimental: more concurrent requests ([features](features.md#swarm)) |
+| `--kv-ram-cache SIZE` | experimental: keep evicted prefixes in host RAM ([features](features.md#kv-ram-cache)) |
+| `--kv-disk-cache SIZE --kv-disk-dir PATH` | experimental: a third level on local NVMe ([features](features.md#nvme-kv-cache-experimental)) |
 | `--ple fp8\|int6` | Flash-Next and Swift1.5 embedding table; `int6` saves about 9 GiB of host RAM |
-| `--ple-store ram\|disk` | experimental: keep the Flash-Next, Qwen4 or Hy4 Flash table on NVMe ([below](#the-ple-table-on-nvme-experimental)) |
+| `--ple-store ram\|disk` | experimental: keep the embedding table on NVMe; default `ram` (about 2-3 % slower decode on disk) |
 | `-- <vLLM args>` | pass anything after `--` straight to vLLM |
 
-Setup takes `--tp`, `--instances`, `--context`, `--spec`, `--swarm`, `--kv-ram-cache`, `--ple` and `--ple-store` like `merlin serve` (plus `--model`, `--models-dir`, `--host`, `--api-key`, `--port`, `--yes`, `--reconfigure`); it has no `--profile`, `--wait-ready` or `-- <vLLM args>`: use `merlin serve` for those.
-Per-model limits of each flag are on the [model pages](../models/README.md); every flag and environment variable is in the [CHANGELOG](CHANGELOG.md#3030-new-flags-and-environment-variables) (the newest table; earlier releases have their own).
+Setup takes the same `--tp`, `--instances`, `--context`, `--spec`, `--swarm`, `--kv-ram-cache`, `--ple` and `--ple-store` (plus `--model`, `--models-dir`, `--host`, `--api-key`, `--port`, `--yes`, `--reconfigure`, `--no-prebuild`). It has no `--profile`, `--wait-ready` or `-- <vLLM args>`. Per-model limits of each flag are on the model pages.
 
-Common environment variables:
+A launcher that refuses a combination on purpose exits with code 78 before anything loads, and says why; fix the command instead of retrying.
 
-- `GPUS=0,1` picks cards; `PORT=8101` the port (`MERLIN_SKIP_PORT_CHECK=1` skips the in-use check).
-- `HOST=0.0.0.0` with `VLLM_API_KEY` serves on your network.
-- `SEQS` and `MAXLEN` override the session cap and context length; `P2P=on` or `P2P=off` picks the P2P row.
-- `PLE_TABLE=bf16` serves the Qwen4 BF16 table pack (`merlin serve` has no `--ple bf16`).
+## Environment settings
 
-#### Hosts with more than one NUMA node
+Set with `VAR=value merlin serve ...`. An exported value wins over the profile's default; `=0` turns an "on" switch off. Launcher knobs not listed here keep their defaults; `merlin serve --dry-run` prints every value in use.
 
-On a host where more than one NUMA node holds memory (a two-socket board, or cards on different sockets) the launcher starts the engine under `numactl --interleave=all`, so the host-RAM tables (PLE, n-gram) spread over every memory controller instead of sitting on one. A community run on a cross-NUMA 2× A30 host measured +2 to +7 % decode with prefill unchanged ([discussion #56](https://github.com/halt95/merlin-engine/discussions/56) by [privat](https://github.com/privat)). The plan notes say `NUMA: N nodes, engine memory interleaved`, and `merlin doctor` prints the node count, each card's node and whether interleave will be used. A single-node host is not touched.
+| Name | Default | What it does |
+|---|---|---|
+| `GPUS` | all | cards to use, for example `0,1`; the layout follows the count |
+| `PORT`, `HOST` | 8000 (27B 8100), `127.0.0.1` | listen port and address; `MERLIN_SKIP_PORT_CHECK=1` skips the in-use check |
+| `VLLM_API_KEY` | none | API key; always set it with `HOST=0.0.0.0` |
+| `SEQS`, `MAXLEN` | profile | override the session cap and the context length |
+| `P2P` | auto | `on` or `off` picks the P2P row |
+| `PLE_TABLE` | `fp8` | `bf16` serves the Qwen4 BF16 table pack |
+| `CHAT_TEMPLATE`, `USE_CKPT_TEMPLATE` | the recipe's template | `CHAT_TEMPLATE=<file>` serves another chat template; `USE_CKPT_TEMPLATE=1` uses the checkpoint's own template and sampling, `0` the recipe's |
+| `QWEN4_ROUTE` | by checkpoint name | `27b` or `flash-next`: which recipe serves a Qwen 4 checkpoint whose class name is not recognised (untested route; calibrate with `SCALES=`, size with `KV_BYTES=auto`) |
+| `MERLIN_READY_BANNER` | on | `0` turns off the `Ready` line |
+| `MERLIN_SCRIPT_GUARD` | `latin` | masks CJK, Hiragana, Katakana and Hangul tokens; `off` turns it off ([below](#script-guard)) |
+| `MERLIN_NUMA_INTERLEAVE` | auto | `0` never wraps the engine in `numactl`; `1` forces it ([below](#hosts-with-more-than-one-numa-node)) |
+| `AUTO_TOPO` | off | `1` orders a multi-GPU group by PCIe topology; `strict` refuses to start instead of guessing |
+| `VLLM_MERLIN_HEALTH_STALL_S` | `120` | `/health` returns 503 after this many seconds without an engine step while requests wait; `0` turns it off |
+| `MERLIN_SPEC_LOOKUP` | on for Qwen4 lanes | lookup drafts ([features](features.md#lookup-drafting)); `=0` turns them off |
+| `MERLIN_QWEN4_HCSP_PREFILL` | on for Qwen4 on 2 RTX 3090 with DFlash2 | long-prompt split over both cards ([features](features.md#prefill-split)); `=0` turns it off |
+| `MERLIN_DFLASH_PREFILL_WINDOW` | on | DFlash and DFlash2 skip drafter work on long-prompt rows nothing can read; tokens unchanged; `=0` turns it off |
+| `MERLIN_QWEN4_QSA_SPARSE_PREFILL` | on | grouped-row sparse prefill kernel for Qwen4; `=0` uses the per-row kernel |
+| `MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT` | on | split the Qwen4 indexer across ranks at 65,536 tokens and above; `=0` replicates it |
+| `MERLIN_QWEN4_QSA_GROUPED_LOGICAL_ORDER` | on | long Qwen4 prompts give the same output whatever ran before them; `=0` restores the old order |
+| `VLLM_HOST_EMBED_TABLE` | on (Qwen4) | Qwen4 token embeddings in host RAM; `=0` opts out |
+| `VLLM_E2_SCHED_MISS_DEFER_S` | `120` | hybrid models under oversubscription: seconds a cold request may wait behind prefix-pinned ones so follow-up turns keep their cache hit; `0` is strict arrival order |
+| `VLLM_E2_SCHED_COHERENT_YIELD` | `1` | under the same load, free blocks from whole sessions instead of one pin at a time; `0` is stock behaviour |
+| `MERLIN_KV_DISK_TIER_GIB`, `MERLIN_KV_DISK_TIER_DIR` | off | what `--kv-disk-cache` and `--kv-disk-dir` set; the rest are in [features](features.md#nvme-kv-cache-experimental) |
+
+The Qwen4 kernel switches that are off by default (`MERLIN_QWEN4_QSA_INDEXER_FUSED_TOPK`, `MERLIN_QWEN4_HC_SM8X_DOWN`, `MERLIN_QWEN4_HC_SM8X_SMALL_M`, `MERLIN_QWEN4_TAIL_GRAPH`, `MERLIN_QWEN4_GDN_W8_SMALLM`) are not for normal use: they are slower, unfinished or for later releases.
+
+### Hosts with more than one NUMA node
+
+On a host where more than one NUMA node holds memory (a two-socket board, or cards on different sockets) the launcher starts the engine under `numactl --interleave=all`, so the host-RAM tables spread over every memory controller. A community run on a cross-NUMA 2x A30 host measured +2 to +7 % decode with prefill unchanged ([discussion #56](https://github.com/halt95/merlin-engine/discussions/56) by [privat](https://github.com/privat)). `merlin doctor` prints the node count and whether interleave will be used; a single-node host is not touched.
 
 - Needs `numactl` on `PATH` (`sudo apt install numactl`). Without it, or where it cannot run (a container whose seccomp profile blocks `set_mempolicy` needs `--cap-add SYS_NICE`), the launcher prints one warning and starts the engine as before.
-- `MERLIN_NUMA_INTERLEAVE=0` turns it off; `=1` forces it on (also on a one-node host) and refuses to start when `numactl` is missing.
-- A `numactl` or `taskset` you started the launcher under (a memory policy or a narrower CPU set) is kept and nothing is wrapped around it; so is the placement the `AUTO_TOPO` selector picks.
+- A `numactl` or `taskset` you started the launcher under is kept; nothing is wrapped around it.
 
-#### The PLE table on NVMe (experimental)
+### The PLE table on NVMe (experimental)
 
-`--ple-store disk` reads the Flash-Next (also Qwen4 and Hy4 Flash) embedding table from NVMe instead of RAM (about 2 % slower). Default is `ram`.
-
-- Use it only if RAM is tight and the checkpoint is on local NVMe.
-- Do not modify the checkpoint files while serving.
+`--ple-store disk` reads the embedding table (Flash-Next, Qwen4, Hy4 Flash) from NVMe instead of RAM. On 2x RTX 3090 it measured about 2-3 % slower decode and up to about 5 % slower prefill than RAM (4k-1M context); results depend on the disk and the page cache. The default is `ram`, and setup never picks `disk` for you; `merlin serve` warns whenever it is on. Use it only if RAM is tight and the checkpoint is on local NVMe, and do not modify the checkpoint files while serving.
 
 ### Longer context with YaRN (Flash-Next)
 
@@ -91,29 +131,14 @@ venv/bin/merlin serve ~/models/flash-next -- --max-model-len 393216 --hf-overrid
 
 | Length | `factor` | `max_position_embeddings` | `--max-model-len` | Tested with |
 |---|---|---|---|---|
-| 393K | 1.5 | 393216 | 393216 | 🟢 MTP and DFlash2 |
-| 524K | 2.0 | 524288 | 524288 | 🟢 MTP |
-| 917K | 4.0 | 1048576 | 917504 | historical (3.0.2.x recipe evidence; not available on 3.0.3.0: the launcher refuses a context above the 886,980-token pool) |
+| 393K | 1.5 | 393216 | 393216 | MTP and DFlash2 |
+| 524K | 2.0 | 524288 | 524288 | MTP |
 
-The drafter keeps its native RoPE, so acceptance can drop past 262K.
+The drafter keeps its native RoPE, so acceptance can drop past 262K. A context above the profile's KV pool is refused.
 
-## 3. Talk to it
+## Talk to it
 
-The server speaks the OpenAI API at `http://127.0.0.1:8000/v1`, and `/v1/messages`. Each checkpoint answers to a model name:
-
-| Checkpoint | `--model` | Model name in requests | Default port |
-|---|---|---|---|
-| Flash-Next | `flash-next` | `flash-next-v2` | 8000 |
-| Swift1.5 | `swift1.5` | `flash-next-v2` | 8000 |
-| Swift1.5-Huihui | `swift1.5-huihui` | `flash-next-swift-huihui` | 8000 |
-| Qwen3.8-27B | `27b` | `qwen38-27b` | 8100 |
-| ThinkingCap | `27b-thinkingcap` | `qwen38-27b` | 8100 |
-| Nemotron 3.5 Super VL | `nemotron-super-vl` | `svl` | 8000 |
-| Ornith 1.5 | `ornith1.5` | `ornith` | 8000 |
-| Hy4 Flash | `hy4flash` | `hy4flash` | 8000 |
-| Qwen4-35B-A3B | `qwen4-35b-a3b` | `qwen4-35b-a3b` (alias `qwen4`) | 8000 |
-| Qwen4-35B-A3B-abliterated | `qwen4-35b-a3b-abliterated` | `qwen4-35b-a3b-abliterated` (alias `qwen4-abliterated`) | 8000 |
-| Inkling 2 Mini (experimental) | `inkling2-mini` | `inkling2-mini` | 8000 |
+The server speaks the OpenAI API at `http://127.0.0.1:8000/v1`, and `/v1/messages`.
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
@@ -123,95 +148,83 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 ```python
 from openai import OpenAI
 
-# The client reads OPENAI_API_KEY: set it to anything when served locally, to the key setup generated on a network (step 4).
+# The client reads OPENAI_API_KEY: any value locally, the generated key on a network.
 client = OpenAI(base_url="http://127.0.0.1:8000/v1")
 reply = client.chat.completions.create(model="flash-next-v2", messages=[{"role": "user", "content": "Say hello."}])
 print(reply.choices[0].message.content)
 ```
 
-Coding agents and chat clients (opencode, Cline/Roo, Aider, Continue): [Connect a client](clients.md).
+Coding agents and chat clients: [clients.md](clients.md).
 
-- **Images:** up to 8 MP (Nemotron 3.4 MP, one-card 27B 4 MP). Untrusted clients: add `-- --allowed-media-domains <host>`.
-- **Health.** `/health` returns 503 when the engine completes no step for 120 s with requests in flight (`VLLM_MERLIN_HEALTH_STALL_S` changes it, `0` turns it off).
-
-Thinking is on by default; a short `max_tokens` can end inside the reasoning with empty `content`.
-
-Since 3.0.3.0 (vLLM 0.35): a chat request with no tools keeps tool-call markup as literal text on the Qwen and Flash-Next models, and Inkling 2 Mini parses it. `stop_token_ids` takes at most 128 ids per request.
+- **Images:** up to 8 MP (Nemotron 3.4 MP, one-card 27B 4 MP). For untrusted clients add `-- --allowed-media-domains <host>`.
+- **Thinking** is on by default; a short `max_tokens` can end inside the reasoning with empty `content`.
+- A chat request with no tools keeps tool-call markup as literal text on the Qwen and Flash-Next models; `stop_token_ids` takes at most 128 ids.
 
 | Model | Turn thinking off per request |
 |---|---|
 | Qwen3.8 checkpoints | `"chat_template_kwargs": {"enable_thinking": false}` |
-| Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated | `"reasoning_effort": "off"` |
+| Qwen4-35B-A3B and its abliterated and ThinkingCap variants | `"reasoning_effort": "off"` |
 | Hy4 Flash | `"chat_template_kwargs": {"reasoning_effort": "no_think"}` |
 | Inkling 2 Mini | always reasons |
 
-### Script guard (multilingual use)
+### Script guard
 
-The script guard is on by default on every model: it masks CJK, Hiragana, Katakana and Hangul tokens in thinking and in answers, so a server that must answer in those scripts needs it off. `MERLIN_SCRIPT_GUARD=off` turns it off for the server (export it before `merlin serve`); `"vllm_xargs": {"merlin_script": "off"}` turns it off for one request. Details: the [options table](CHANGELOG.md#3030-new-flags-and-environment-variables).
+On by default on every model: it masks CJK, Hiragana, Katakana and Hangul tokens in thinking and answers, so an English prompt does not come back with stray Chinese. Cost on Qwen4, 2x RTX 3090: -0.2 % at one stream, -0.8 % at eight. A server that must answer in those scripts needs it off: `MERLIN_SCRIPT_GUARD=off` for the server, or `"vllm_xargs": {"merlin_script": "off"}` for one request. `"merlin_script_scope": "content"` masks only the answer.
 
-## 4. Serve on your network
+## Serve on your network
 
 Answer `network` at the Access question (or pass `--host 0.0.0.0`). Setup generates a key, shows it once and keeps it in `.merlin/api-key`; clients send it as a bearer token:
 
 ```bash
 export OPENAI_API_KEY="$(cat .merlin/api-key)"
-export SERVER_HOST="my-server"   # this machine's name or address
-curl -s "http://$SERVER_HOST:8000/v1/models" -H "Authorization: Bearer $OPENAI_API_KEY"
+curl -s "http://my-server:8000/v1/models" -H "Authorization: Bearer $OPENAI_API_KEY"
 ```
 
-Started by hand (`merlin serve`), set `HOST=0.0.0.0` and `VLLM_API_KEY`; without a key every client that can reach the machine gets in.
-Merlin is meant for your own network: put a reverse proxy with TLS in front before opening it wider. Streams send a keep-alive every 15 s; `-- --sse-keep-alive-interval 0` turns it off.
+Started by hand, set `HOST=0.0.0.0` and `VLLM_API_KEY`; without a key every client that can reach the machine gets in. Merlin is meant for your own network: put a reverse proxy with TLS in front before opening it wider.
 
-## 5. Choose your GPUs
-
-Setup's Layout question covers the common cases. By hand:
+## Choose your GPUs
 
 ```bash
 GPUS=5,6 venv/bin/merlin serve ~/models/27b                  # 27B on GPUs 5 and 6 (TP=2)
 GPUS=9,10,11,12 PORT=8101 venv/bin/merlin serve ~/models/27b # 27B on GPUs 9-12, its own port
 venv/bin/merlin serve ~/models/27b --tp 1 --instances 4      # four one-GPU servers, ports 8100-8103
-venv/bin/merlin serve ~/models/flash-next --dry-run                 # print the plan, start nothing
 ```
 
-- **`GPUS=`** (or `CUDA_VISIBLE_DEVICES=`) uses exactly those cards; the layout follows the count.
-- **`--instances N`** runs in the foreground; if one instance exits, all stop (exit 1).
-- **`AUTO_TOPO=1`** (opt-in) orders any multi-GPU group by PCIe topology; with `MERLIN_PCIE_IPC_TUNE_BUS_IDS=1` the tuned IPC cache records the PCI bus order and re-tunes when it changes. `AUTO_TOPO=strict` refuses to start instead of guessing.
-- **Without P2P,** run several one-GPU 27B servers: `merlin serve` prints the `--tp 1 --instances N` command.
-- **Optional RTX 3090 upgrades:** PCIe P2P and Zagitta's GPU unlock both speed Merlin up and neither is required; see [the unlock](merlin/hardware-matrix.md#optional-host-upgrade-gpu-unlock-geforce-ga102).
+Without P2P, run several one-GPU 27B servers; `merlin serve` prints the `--tp 1 --instances N` command. Which layouts are tested for which model: [hardware.md](merlin/hardware-matrix.md).
 
-## 6. Which GPUs run what
+How `merlin serve` picks:
 
-The tested hardware, every profile and the full table for other cards are in the [hardware matrix](merlin/hardware-matrix.md); `venv/bin/merlin list` prints the profiles on your machine.
+- **Profile.** With no `--profile`, the largest tested layout that fits one card class on this host; if no tested row fits, the largest untested one, labelled as such. `--tp N` limits the tensor-parallel size; `--profile ID` names a row (still checked against the hardware). `--instances N` prefers the layout with the most tested instances (16 x 3090 `--instances 2` starts two tested quads, not two untested octos).
+- **Cards.** `GPUS=` / `CUDA_VISIBLE_DEVICES=` always win. Otherwise idle cards are taken (a card holding more than 1 GiB is skipped), tested cards first, never across card classes.
+- **Host memory.** A Flash-Next start is refused when the host memory available now is below the layout's resident floor (about 69 GiB at four workers, plus about 2 GiB per worker above four). The reclaimable page cache (`inactive_file`) is not counted as used.
+- **Reduced pools.** A card under its row's VRAM class (A10, A10G and L4 report 22.5 GiB) gets a KV pin lowered by the shortfall, in whole blocks, shown as `reduced pool`; rows that keep a smaller class's pin (`serve.pin_vram_gib`) lose nothing on a larger card.
+- `merlin
+list [checkpoint] [--arch sm_80|sm_86|sm_89] [--cards N] [--vram GB]` prints every profile with its status and hardware.
 
-### Which checkpoint runs where
+## Running under systemd
 
-Full 262K-token conversations held at once; `merlin serve` and `./setup.sh` pick the setup from the GPUs they find. 🟢 tested on our hardware, ⚫ the engine's estimate, not yet run by us.
+`merlin serve` exits **78** when it refuses a configuration on purpose (an unqualified row or flag combination, a value out of range, a checkpoint that does not match its row). Retrying repeats it, so a supervisor must not restart it.
 
-| Setup | Flash-Next, Swift1.5, Huihui | Qwen3.8-27B, ThinkingCap | Ornith 1.5 | Qwen4-35B-A3B |
-|---|---|---|---|---|
-| 1× RTX 3090 | needs 4 cards | 🟢 1 | needs 4 cards | no row |
-| 2× RTX 3090 | needs 4 cards | 🟢 3 | needs 4 cards | 🟢 4 |
-| 4× RTX 3090 | 🟢 3 | 🟢 7 | 🟢 3 | 🟢 15 |
-| 8× RTX 3090 | ⚫ 16 | 🟢 2 servers × 7 | 🟢 2 servers × 3 | ⚫ ~20 (`--profile`; ~35 with `--spec mtp`) |
-
-Without P2P the same layouts run with P2P off (the 2-card Qwen4 row needs P2P).
-Qwen4 TP4 (`--tp 4`, expert parallelism off) is opt-in, tested on 4× RTX 3090; TP4 with expert parallelism and TP above 4 are refused.
-Other cards and models: [hardware matrix](merlin/hardware-matrix.md).
-
-## 7. Switch or add a model
-
-One server runs one model. To add another:
-
-```bash
-./setup.sh --model ornith1.5      # its own questions and folder; only its checkpoint is downloaded
-./setup.sh --model swift1.5       # back again: saved answers, nothing to download
-./setup.sh --model hy4flash       # picks its row from the cards it finds
-venv/bin/merlin pull 27b          # download and verify only, without serving
+```ini
+[Service]
+ExecStart=/opt/merlin-engine/venv/bin/merlin serve /models/flash-next
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+RestartPreventExitStatus=78
+LimitMEMLOCK=infinity
 ```
 
-Answers are kept per model, so one model's folder, port and layout never apply to another.
+| Exit | Meaning | Restart? |
+|---|---|---|
+| 0 | a stop you asked for | no |
+| 78 | configuration refused by design | never: fix the unit or the environment |
+| 1 | engine start or verification failed, host-RAM floor missed | yes, bounded by `StartLimitBurst` |
+| 2 | usage error, port in use, unreadable file | yes, bounded |
+| 3 | no usable profile for the GPUs found | yes, bounded |
 
-## 8. When something is wrong
+## When something is wrong
 
 | Symptom | What to do |
 |---|---|
@@ -222,11 +235,10 @@ Answers are kept per model, so one model's folder, port and layout never apply t
 | `/health` returns 503 | The engine stalled for 120 s or hit an error (see the log at ERROR). Restart the server. |
 | A download broke off or a checksum failed | Run `./setup.sh` again; it resumes and names any file to delete. |
 | Qwen4 PLE pack mismatch | Set `PLE_TABLE=bf16` for the BF16 pack, or unset it. |
-| Qwen4 shards unverified | Run `merlin verify <dir> --checkpoint qwen4-35b-a3b`. |
 | Filing a bug | `merlin doctor --report` writes one redacted file; read it, then attach it. |
 
-All options and where each file lives: [SETUP.md](SETUP.md).
+More: [SETUP.md](SETUP.md).
 
-## 9. Uninstall
+## Uninstall
 
 Delete `.merlin/`, `venv/`, `.vllm-cache/` and the `.build-*` files in the checkout, the models folder (`~/models/<model>` by default), and `~/.cache/uv` if nothing else uses uv. Nothing else was written: no packages, services, shell profiles or system paths.

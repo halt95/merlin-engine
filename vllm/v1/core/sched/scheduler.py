@@ -1021,6 +1021,7 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     pp_decode_deferred_rows = 0  # decode rows the cap moved to a later step
+    pp_decode_rows_scheduled = 0  # decode rows of the latest step (PP decode trace)
 
     def _pp_decode_cap(self) -> int | None:
         """Max decode rows one step may schedule, or None for no cap.
@@ -1531,6 +1532,10 @@ class Scheduler(SchedulerInterface):
                     duplicate_encoder_inputs,
                 )
 
+        # The step's decode rows, for the
+        # VLLM_MERLIN_PP_DECODE_TRACE line (vllm/merlin/pp_decode_trace.py).
+        self.pp_decode_rows_scheduled = num_decodes_scheduled
+
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
         scheduled_loras: set[int] = set()
@@ -1927,6 +1932,20 @@ class Scheduler(SchedulerInterface):
                         effective_computed_tokens = max(
                             0, num_computed_tokens - self.prefix_replay_tokens
                         )
+                    # Upstream #70473: a
+                    # local hit on a block this step's forward is still filling
+                    # waits a step. Skip only this request, before the budget
+                    # and allocation checks, so independent requests behind it
+                    # are still admitted.
+                    if num_new_local_computed_tokens > 0 and (
+                        self.kv_cache_manager.defers_hit(new_computed_blocks)
+                    ):
+                        pool = self.kv_cache_manager.block_pool
+                        pool.same_step_deferrals = (
+                            getattr(pool, "same_step_deferrals", 0) + 1
+                        )
+                        skip_request(request_queue)
+                        continue
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue
@@ -2483,6 +2502,16 @@ class Scheduler(SchedulerInterface):
                         and self._landed_load_cannot_progress(request)
                     ):
                         self._release_landed_load(request)
+                        skip_request(request_queue)
+                        continue
+                    # Skip only the deferred request so independent waiting
+                    # requests behind it can still be admitted this step.
+                    defers_hit = getattr(kv_cache_manager, "defers_hit", None)
+                    if (
+                        deferred
+                        and defers_hit is not None
+                        and defers_hit(new_computed_blocks) is True
+                    ):
                         skip_request(request_queue)
                         continue
                     if young_miss:

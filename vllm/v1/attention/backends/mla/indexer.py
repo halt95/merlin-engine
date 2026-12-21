@@ -975,6 +975,17 @@ def _supports_native_decode(next_n: int) -> bool:
 def _use_flattening(vllm_config: VllmConfig) -> bool:
     speculative_config = vllm_config.speculative_config
     next_n = 1 + vllm_config.num_speculative_tokens
+    # DCP spec batches on sm_8x are
+    # flattened here (one row per query token, per-row localized bounds). The
+    # NemoChonk sm_8x indexer builder keeps native rows over this unless
+    # MERLIN_NEMOCHONK_IDX_DECODE=flat (zero-sync pack/unpack).
+    if (
+        next_n > 1
+        and vllm_config.parallel_config.decode_context_parallel_size > 1
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(80)
+    ):
+        return True
     return not _supports_native_decode(next_n) or (
         speculative_config is not None
         and speculative_config.enable_adaptive_verification
@@ -1581,7 +1592,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
-                require_uniform=not (self.use_flattening or self.supports_varlen),
+                # The NemoChonk sm_8x
+                # builder writes native padded `[B, width]` rows, so mixed draft
+                # widths (q=4 next to q=3) stay decode rows; upstream: always False.
+                require_uniform=not (
+                    self.use_flattening
+                    or self.supports_varlen
+                    or getattr(self, "accepts_mixed_decode_widths", False)
+                ),
                 treat_short_extends_as_decodes=not self.use_pcp,
             )
         )
@@ -1895,7 +1913,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             schedule_metadata = self.scheduler_metadata_buffer
-            if current_platform.is_cuda() and has_deep_gemm():
+            # DeepGEMM ships in the wheel but has no
+            # sm_8x kernels; no paged-logits schedule below SM90.
+            if (
+                current_platform.is_cuda()
+                and has_deep_gemm()
+                and current_platform.support_deep_gemm()
+            ):
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
                     self.kv_cache_spec.num_states,
@@ -1978,7 +2002,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
         decode.decode_lens.fill_(1)
 
-        if current_platform.is_cuda() and has_deep_gemm():
+        # DeepGEMM ships in the wheel but has no
+        # sm_8x kernels; no paged-logits schedule below SM90.
+        if (
+            current_platform.is_cuda()
+            and has_deep_gemm()
+            and current_platform.support_deep_gemm()
+        ):
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,
                 self.kv_cache_spec.num_states,

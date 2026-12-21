@@ -1752,6 +1752,8 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             "ngram",
             "ngram_gpu",
             "dflash",
+
+            "merlin_lookup",
         }:
             raise NotImplementedError(
                 "Qwen4Exp speculative decoding supports only its native MTP "

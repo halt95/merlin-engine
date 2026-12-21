@@ -1,4 +1,4 @@
-NOTICE — Merlin 3.0.3.0
+NOTICE — Merlin 3.0.3.1
 Copyright 2026 halt95 (Merlin modifications)
 
 Upstream attribution
@@ -44,7 +44,7 @@ Changed upstream paths include:
   vllm/v1/attention/backends/flashinfer.py
   vllm/v1/core/kv_cache_manager.py
   vllm/v1/core/sched/scheduler.py
-  vllm/v1/worker/gpu_model_runner.py
+  vllm/v1/worker/gpu/model_runner.py
   vllm/v1/worker/gpu_worker.py
   README.md
   SECURITY.md
@@ -73,9 +73,9 @@ vllm-project/vllm#68633 (Apache-2.0). The Inkling 2 lane
 (vllm/models/inkling2/, csrc/inkling2/, the vllm/merlin/inkling2* modules
 and the Inkling renderer, parser and DSpark speculator files) builds on the
 upstream vLLM Inkling 2 work, all Apache-2.0: vllm-project/vllm#67325
-(Inkling 2 Small, at f12c742269), #67880 (Hopper support, at c1e16b92c3),
-#68761 (expert GEMMs: inkling2 nvidia/moe.py, ops/moe_sm90.py and
-ops/trtllm_bmm.py, at 5f12afc9ef) and #69028 (Inkling 2 Mini, at
+(Inkling 2 Small, at f12c742269), vllm-project/vllm#67880 (Hopper support, at c1e16b92c3),
+vllm-project/vllm#68761 (expert GEMMs: inkling2 nvidia/moe.py, ops/moe_sm90.py and
+ops/trtllm_bmm.py, at 5f12afc9ef) and vllm-project/vllm#69028 (Inkling 2 Mini, at
 eb7981b5f9). csrc/inkling2/allreduce_conv_mix.cu, conv_mix.cu and
 seq_parallel.cu are carried unmodified from #69028 at eb7981b5f9. The Qwen 4 lane
 (the qwen4 config classes under vllm/transformers_utils/configs/, the qwen4 registry
@@ -90,7 +90,7 @@ base and compare:
   git diff --name-status --no-renames 4cc0dd4cb9 HEAD
   git diff 4cc0dd4cb9 HEAD -- <path>
 
-For the published release, use the merlin-v3.0.3.0 tag in place of HEAD. Source
+For the published release, use the merlin-v3.0.3.1 tag in place of HEAD. Source
 files retain their applicable notices. Each modified upstream file, including
 CMakeLists.txt and the modified csrc/ files, carries the line "Modified by the Merlin
 project; see NOTICE." This central record supplements those notices.
@@ -172,8 +172,10 @@ incoai (the Qwen3.8-Flash-Next-DFlash2 drafter, Apache-2.0, downloaded by setup 
 the club-3090 community (an sm_80 FP8 KV decoder port shared in github.com/noonghunna/club-3090 discussion #1735,
 which informed the sm_80 FP8 KV opt-in; Merlin serves it through its own sm_86 byte-decoder path); DominikBucko (MTP INT4 packing
 recipe); Neiko2002, Yarikdevcom, noonghunna and tfriedel (independent work on the same hardware class); Intel (AutoRound experts: the Flash-Next family and the 3.0.2.x Qwen4-35B-A3B pack only; the 3.0.3.0 Qwen4 packs use Merlin's own rotated W4A16 recipe, not AutoRound); RadixArk (FP8 PLE table; the Qwen4-35B-A3B-Dflash2 drafter); Qwen, UkisAI,
-huihui-ai, philbert, BottleCap AI, NVIDIA and ornith-ai (source models and checkpoints).
-The RadixArk Qwen4-35B-A3B-Dflash2 drafter is licensed Apache-2.0 (LICENSE added to its Hugging Face repository on 2026-12-07, commit e2d573467f835d61d460885e34eb2b0fdd52f187; the download pin cb9d9b2187 predates that commit and has byte-identical serving files) and is not shipped; setup and `merlin pull` fetch it at a pinned revision by default on every Qwen4-35B-A3B row, the abliterated lane included, and `--spec mtp` opts out.
+huihui-ai, philbert, BottleCap AI, NVIDIA, ornith-ai and Mistral AI (source models and checkpoints);
+forlayo (the small-M W8A16 GDN GEMM kernel, GitHub #18, 3.0.3.1); brandon-nuttall also for the RTX 3080 20 GB and 8 x RTX 3090
+measurements and bench cards of 3.0.3.1, GitHub #43 and GitHub #44.
+The RadixArk Qwen4-35B-A3B-Dflash2 drafter is licensed Apache-2.0 (LICENSE added to its Hugging Face repository on 2026-12-07, commit e2d573467f835d61d460885e34eb2b0fdd52f187; the download pin cb9d9b2187 predates that commit and has byte-identical serving files) and is not shipped; setup and `merlin pull` fetch it at a pinned revision by default on every Qwen4-35B-A3B row, the abliterated and ThinkingCap lanes included, and `--spec mtp` opts out.
 
 FlashInfer and templates
 ------------------------
@@ -214,15 +216,23 @@ under models/<model>/licenses/ for its terms and provenance:
   models/inkling2-mini/licenses/    Apache-2.0 and the acceptable-use policy
   models/qwen4-35b-a3b/licenses/    Apache-2.0 (Qwen4-35B-A3B)
   models/qwen4-35b-a3b-abliterated/licenses/  Apache-2.0 (Qwen4-35B-A3B-abliterated, huihui-ai)
+  models/qwen4-35b-a3b-thinkingcap/licenses/  Apache-2.0 (ThinkingCap-Qwen4-35B-A3B, BottleCap AI)
 
 Built with Qwen: the Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B,
-ThinkingCap, Ornith 1.5, Qwen4-35B-A3B and Qwen4-35B-A3B-abliterated recipes serve checkpoints derived from Qwen models by the Qwen team
+ThinkingCap, Ornith 1.5, Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated and ThinkingCap-Qwen4-35B-A3B recipes serve checkpoints derived from Qwen models by the Qwen team
 (Alibaba Cloud). Qwen is a trademark of Alibaba Cloud.
 
-Required ThinkingCap notice: Copyright 2026 BottleCap AI
-(https://bottlecapai.com). ThinkingCap weights use PolyForm Small Business
+Required ThinkingCap (27B) notice: Copyright 2026 BottleCap AI
+(https://bottlecapai.com). ThinkingCap-Qwen3.8-27B weights use PolyForm Small Business
 1.0.0 plus BottleCap AI's additional personal-use permission; see
 models/thinkingcap/licenses/ThinkingCap-LICENSE,
 models/thinkingcap/licenses/ThinkingCap-NOTICE and
 models/thinkingcap/licenses/LICENSE-PolyForm-Small-Business-1.0.0.txt.
 The Qwen materials within that checkpoint retain their Apache-2.0 terms.
+ThinkingCap-Qwen4-35B-A3B (models/qwen4-35b-a3b-thinkingcap/) is licensed Apache-2.0.
+
+NemoChonk Nano 95B-A7B Preview (Mistral AI) is not distributed with Merlin; users download it from
+https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview. Its weights use the Mistral 5 Ecosystem
+Open-Weight License, a modified MIT licence. A separate commercial licence from Mistral is required to offer the
+model as a hosted service, and for companies with more than 1 billion US dollars of revenue in any 12 months.
+LICENSE.md in that repository is the binding text.

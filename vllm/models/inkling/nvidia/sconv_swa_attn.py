@@ -262,8 +262,13 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             )
 
             return InklingSconvTailManager.layer_config(
-                spec, sliding_window=self.sliding_window, sconv_tail=tail
+                spec,
+                sliding_window=self.sliding_window,
+                sconv_tail=tail,
+                same_step_hits=False,
             )
         return SlidingWindowManager.layer_config(
-            spec, sliding_window=self.sliding_window
+            spec,
+            sliding_window=self.sliding_window,
+            same_step_hits=False,
         )

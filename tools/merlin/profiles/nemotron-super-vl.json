@@ -8,7 +8,7 @@
  },
  "reference": {
   "note": "The Super VL launcher is the recipe under models/nemotron-super-vl/ and is not rendered here. Pool and headroom numbers are read from the 2026-10-16 reference-host runs, not re-measured here. The KV pin is measured on the reference host (svl-quad-3090) and provisional on every other row.",
-  "public_release": "Merlin 3.0.0 checkpoint, public on Hugging Face (halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin, pinned revision a0c5c92c01ac87bee8fd94299897970bc83072bf); tested on the reference host per the 2026-10-20 bench card (models/nemotron-super-vl/benchmarks/2026-10-20)"
+  "public_release": "Merlin 3.0.0 checkpoint, public on Hugging Face (halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin, pinned revision a0c5c92c01ac87bee8fd94299897970bc83072bf); tested on the reference host per the 2026-10-20 bench card (benchmarks/2026-10-20/Super-VL-BENCH-CARD.md)"
  },
  "profiles": [
   {
@@ -60,7 +60,7 @@
    "p2p": "Required for the tested numbers: the launcher sets VLLM_SKIP_P2P_CHECK=1 NCCL_P2P_LEVEL=SYS NCCL_PROTO=Simple (custom all-reduce on) and the reference host runs full P2P. No non-P2P host has been run.",
    "evidence": [
     "Reference-host runs 2026-10-16 (4 x RTX 3090, full P2P): RecoverSSM + MTP3 booted at the 2.50 GiB pin, pool 1,392,275 tokens (5.31 x 262K); 3 x 131K load passed. Stage-1 free memory under load 870 MiB at layer partition 46,42 (64 MiB at 44,44); stage 0 283 MiB on GPU 0 / 544 MiB on GPU 1 before the front-end CUDA-context fix. The 3.0.0 bench card has since run (next line).",
-    "Merlin 3.0.0 release bench card (2026-10-20, release wheel, 4 x RTX 3090 at 220 W, full P2P; models/nemotron-super-vl/benchmarks/2026-10-20): decode 97 / 101 / 91 tok/s at 4K / 131K / 262K (thinking on), 5 x 262K and 9 x 131K resident with 0 preemptions, 8 MP image correct (686 MiB lowest free), pool 1,392,275 at a 262K context; its agent, GSM8K and needle rows are from the pre-release build.",
+    "Merlin 3.0.0 release bench card (2026-10-20, release wheel, 4 x RTX 3090 at 220 W, full P2P; benchmarks/2026-10-20/Super-VL-BENCH-CARD.md): decode 97 / 101 / 91 tok/s at 4K / 131K / 262K (thinking on), 5 x 262K and 9 x 131K resident with 0 preemptions, 8 MP image correct (686 MiB lowest free), pool 1,392,275 at a 262K context; its agent, GSM8K and needle rows are from the pre-release build.",
     "Supporting: the Merlin 3.0.0 pre-release bench run (2026-10-17, 4 x RTX 3090 at 220 W, full P2P): Super VL row PASS with no flags; GSM8K 195/200, needle 262K 23/23 and 131K 10/10, pool 1,392,275.",
     "2026-10-21, max_model_len 1,048,576 (the 1M default): a 1,048,052-token needle found exactly (731 s to the answer), the 262K needle and the 8 MP image passed, 5 x 262K and 9 x 131K needle prompts sent at once all answered, minimum free 666 MiB (reference-host run).",
     "2026-10-22, the 1M default (reference-host run): pool 1,856,367 tokens at the 2.50 GiB pin, as on 2026-10-21; an identical 1,048,052-token re-send was served with 1,047,936 tokens cached, 3.05 s to first token, 0 preemptions."

@@ -189,6 +189,10 @@ class KVCacheCoordinator(ABC):
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
+        # Default-off Inkling allocation fast paths.
+        from vllm.merlin.kv_alloc_fast import AllocFastState
+
+        self._alloc_fast = AllocFastState(self)
 
 
     def find_longest_union_hit(
@@ -253,6 +257,22 @@ class KVCacheCoordinator(ABC):
             The number of blocks to allocate.
 
         """
+        # Class-level running-request prediction.
+        if self._alloc_fast.running_family_alloc:
+            fast = self._alloc_fast.try_predict_running(
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                num_encoder_tokens,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap,
+                prefill_end,
+                pool,
+            )
+            if fast is not None:
+                return fast
         num_blocks_to_allocate = 0
         if self.retention_interval != 0:
             prefill_end = 0
@@ -337,6 +357,8 @@ class KVCacheCoordinator(ABC):
         ):
             assert all(len(blocks) == 0 for blocks in new_computed_blocks)
             return
+        # Fresh admission clears any stale fast state.
+        self._alloc_fast.on_request_admitting(request_id)
 
         # Two-phase allocation (issue #33775): first touch every group's local
         # cache-hit blocks, then allocate external blocks for every group. This
@@ -392,6 +414,13 @@ class KVCacheCoordinator(ABC):
             The new allocated blocks.
 
         """
+        # Class-level running-request allocation.
+        if self._alloc_fast.running_family_alloc:
+            fast = self._alloc_fast.try_allocate_running(
+                request_id, num_tokens, num_tokens_main_model
+            )
+            if fast is not None:
+                return fast
         return tuple(
             manager.allocate_new_blocks(
                 request_id,
@@ -482,6 +511,8 @@ class KVCacheCoordinator(ABC):
             return False
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
+        # Clear cached fast-path state on reset.
+        self._alloc_fast.on_reset()
         return True
 
     def free(self, request: Request) -> None:
@@ -495,6 +526,8 @@ class KVCacheCoordinator(ABC):
         tier = self.block_pool.tier
         if tier is not None and tier.listener is not None:
             tier.listener.replay_records.pop(request.request_id, None)
+        # Clear per-request fast-path caches.
+        self._alloc_fast.on_request_freed(request.request_id)
         retained: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
@@ -519,6 +552,8 @@ class KVCacheCoordinator(ABC):
             reversed, then concatenated group by group).
 
         """
+        # Clear per-request fast-path caches.
+        self._alloc_fast.on_request_freed(request.request_id)
         blocks: list[KVCacheBlock] = []
         retained: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
@@ -547,6 +582,12 @@ class KVCacheCoordinator(ABC):
                 manager types ignore it.
 
         """
+        # Skip unchanged sliding-window/SConv releases.
+        if self._alloc_fast.release_fast:
+            self._alloc_fast.remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+            return
         for manager in self.single_type_managers:
             manager.remove_skipped_blocks(
                 request_id, processed_computed_tokens, num_prompt_tokens
@@ -581,6 +622,17 @@ class KVCacheCoordinator(ABC):
         """Notify each manager that a new step is starting."""
         for manager in self.single_type_managers:
             manager.new_step_starts()
+
+    def defers_hit(
+        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> bool:
+        """Whether any group must wait a step to take this hit."""
+        return any(
+            manager.defers_hit(blocks)
+            for manager, blocks in zip(
+                self.single_type_managers, new_computed_blocks, strict=True
+            )
+        )
 
     def invalidate_step_publications(self, request_id: str) -> None:
         """Evict what ``request_id`` published this step, in every group."""
@@ -783,6 +835,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         self.verify_and_split_kv_cache_groups()
+        # Rebuild families after final hit alignment.
+        self._alloc_fast.rebuild()
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:

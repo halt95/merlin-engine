@@ -8,6 +8,10 @@ kernel is bit-identical and why it is gated by an on-device probe.
 
 import torch
 
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    ReplicatedLinear,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -18,6 +22,8 @@ from .hc_prefill import (
     hc_prefill_serves_fused_pre,
     hc_prefill_stages_for,
 )
+
+from .hc_sm8x import hc_sm8x_down, hc_sm8x_up_gate_mix
 
 # SiLU -> up projection -> gate mix in one kernel.
 # The unfused chain is hc_silu (bf16 out) -> F.linear (cuBLAS, fp32 accumulate,
@@ -302,15 +308,36 @@ def hc_fused_pre(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Down(+inject) projection -> fused SiLU/up/gate mix; returns
     (block_input, injection) as the unfused GatedResidual pre chain does."""
+    # MERLIN_QWEN4_HC_SM8X_DOWN / _SMALL_M (both off
+    # by default; off, this function runs exactly as before)
     if module.use_combine:
-        down_and_injection = module.input_mix_weight_down_block_inject(xn)
-        split_sizes = [module.hc_lowrank, module.hc_count, module.pad_size]
-        lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
+        if getattr(module, "_use_hc_sm8x_down", False) and isinstance(
+            module.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+        ):
+            # The raw (pre-SiLU) projection: the fused op applies the SiLU.
+            lowrank, injection = hc_sm8x_down(
+                xn,
+                module.input_mix_weight_down_block_inject.weight,
+                module.hc_lowrank,
+                module.hc_count,
+                False,
+            )
+        else:
+            down_and_injection = module.input_mix_weight_down_block_inject(xn)
+            split_sizes = [module.hc_lowrank, module.hc_count, module.pad_size]
+            lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
     else:
         lowrank, injection = module.input_mix_weight_down(xn), None
-    block_input = hc_up_gate_mix(
-        lowrank, module.input_mix_weight_up.weight, xn, module.hc_count
-    )
+    if getattr(module, "_use_hc_sm8x_small_m", False) and isinstance(
+        module.input_mix_weight_up, ReplicatedLinear
+    ):
+        block_input = hc_sm8x_up_gate_mix(
+            lowrank, module.input_mix_weight_up.weight, xn, module.hc_count, True, False
+        )
+    else:
+        block_input = hc_up_gate_mix(
+            lowrank, module.input_mix_weight_up.weight, xn, module.hc_count
+        )
     return block_input, injection
 
 

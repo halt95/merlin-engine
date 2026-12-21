@@ -38,19 +38,7 @@ headers are incompatible". Overriding `CUDA_HOME` with another toolkit is accept
 warning and is untested. The lock holds one CUDA release: nvcc, crt, nvvm and nvJitLink 13.0.88, CCCL 13.0.85, runtime
 13.0.96. A 13.0 compiler is also below the reference driver's CUDA 13.3, so its PTX loads.
 
-Qualification status of this locked route (vLLM 0.35.0, torch 2.14.0, FlashInfer 0.7.6.post1, Merlin 3.0.3.0): the
-FlashInfer sm_86 tile patches compile ahead of time on it (CPU host, 2026-12-08).
-For the previous route (vLLM 0.33.0, torch 2.14.0, FlashInfer 0.7.2.post1): at the 3.0.2 release
-gate Flash-Next, Qwen3.8-27B (1, 2 and 4 GPUs), Nemotron 3.5 Super VL and Ornith 1.5 booted and served on it
-(2026-11-04), building their FlashInfer JIT modules on sm_86, and the live tile proof passed on the 27B TP2 boot; a
-fresh install from the 3.0.2 release wheel was not done; on 3.0.2.1 a fresh install from the release wheel passed on the
-reference host (2026-11-12: install, verify and identity checks); on 3.0.2.2 a fresh install from the release wheel passed
-on a 4× RTX 3090 host (2026-11-21: clean clone of tag `merlin-v3.0.2.2`, setup with no Hugging Face token,
-ENVIRONMENT VERIFIED, boot and requests OK);
-on 3.0.2.3 a fresh install from the release wheel passed on a CPU-only host (2026-11-28: the release wheel installed on the CPU-only build host, `--verify` printed ENVIRONMENT VERIFIED, and `ldd` and import checks on Ubuntu 22.04 (glibc 2.35) passed; no GPU, no model boot); on 3.0.2.5 a fresh install from the 3.0.2.5 release wheel passed on 2 x RTX 3090 (2026-12-07: `--verify` passed, `merlin pull` verified the checkpoint and the DFlash2 drafter, a bare `merlin serve` was ready in 676 s with its cold kernel compile, serving 10 seats, a 4,096 chunk, DFlash2 and a 1,596,516-token pool; chat, streaming, tool calls and the `--spec mtp` opt-out OK). The ReplaySSM `checkpointing_ssu` module does not compile for sm_86 on any toolkit; it needs sm_90.
-For the previous route (vLLM 0.32.0, FlashInfer 0.7.0.post1), a CPU-only venv built from its lock with
-`--require-hashes` compiled the served configurations' FlashInfer JIT modules for sm_80, sm_86 and sm_89 (2026-10-17),
-and release-wheel installs were then served on it (2026-10-20).
+The locked route (vLLM 0.35.0, torch 2.14.0, FlashInfer 0.7.6.post1) has its FlashInfer sm_86 tile patches compiled ahead of time on a CPU host. Earlier routes were checked by fresh installs from the release wheel on a 4× RTX 3090 host and on CPU-only hosts; those checks are in the release notes of each version.
 
 Select a host compiler supported by the toolkit; the container uses GCC/G++ 14.
 The locked wheels provide nvcc. An inherited `CUDA_HOME` replaces them; CUDA 13.0 is the tested
@@ -67,8 +55,8 @@ The FlashInfer 0.7.6.post1 tile tooling is integrated. From the repository root,
 release wheel (about 1.5 minutes; the installer checks it against `release/merlin-wheel.sha256`):
 
 ```bash
-curl -fLO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.0/vllm-0.35.0+merlin3.0.3.0.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.0.89ebf9e7a9-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
+curl -fLO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.1/vllm-0.35.0+merlin3.0.3.1.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.1.89ebf9e7a9-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
 ```
 
 Without `MERLIN_WHEEL` the installer compiles the engine instead (about 1.5 hours on 8 cores):

@@ -34,7 +34,7 @@ done < <(compgen -e)
 [ -z "$(git -C "$REPO" status --porcelain --untracked-files=no)" ] \
   || die "commit or discard tracked changes before building the release wheel"
 COMMIT="$(git -C "$REPO" rev-parse --short=10 HEAD)"
-# MERLIN_WHEEL_RELEASE=3.0.3.0 puts the release in the local version: 0.35.0+merlin3.0.3.0.<commit>
+# MERLIN_WHEEL_RELEASE=3.0.3.1 puts the release in the local version: 0.35.0+merlin3.0.3.1.<commit>
 # (release/wheel.py accepts it and the old 0.35.0+merlin.<commit>). Unset keeps the old form.
 REL="${MERLIN_WHEEL_RELEASE:-}"
 [ -z "$REL" ] || [[ "$REL" =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "MERLIN_WHEEL_RELEASE must be dotted digits (e.g. 3.0.2.2), not '$REL'"

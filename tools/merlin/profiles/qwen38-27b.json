@@ -9,7 +9,25 @@
  },
  "reference": {
   "note": "The 27B launchers are the recipe under models/qwen38-27b/ and are not rendered here; every number below is read from those launchers' header comments, not re-measured here.",
-  "public_release": "Merlin 3.0.2 recipe, checkpoint public on Hugging Face (halt95/Qwen3.8-27B-W4A16-Merlin, pinned revision 7a0af39f63dd4fb0733c23d3ec126762074a503f); tested on the reference host per the 2026-11-02 bench card (models/qwen38-27b/benchmarks/2026-11-02/BENCH-CARD.md)"
+  "public_release": "Merlin 3.0.2 recipe, checkpoint public on Hugging Face (halt95/Qwen3.8-27B-W4A16-Merlin, pinned revision 7a0af39f63dd4fb0733c23d3ec126762074a503f); tested on the reference host per the 2026-11-02 bench card (benchmarks/2026-11-02/Qwen3.8-27B-BENCH-CARD.md)"
+ },
+ "variants": {
+  "27b-thinkingcap": {
+   "base": "27b",
+   "ids": null,
+   "test_status": "inherit",
+   "rows": {}
+  }
+ },
+ "tested_packs": {
+  "27b": {
+   "list": "models/qwen38-27b/checkpoint.sha256",
+   "id": "5b31fb47a2824a5a"
+  },
+  "27b-thinkingcap": {
+   "list": "models/thinkingcap/checkpoint.sha256",
+   "id": "8e978b2a41bc23e9"
+  }
  },
  "profiles": [
   {
@@ -124,7 +142,7 @@
    },
    "p2p": "Required for the tested numbers: P2P=on (this row's default) sets VLLM_SKIP_P2P_CHECK=1 NCCL_P2P_LEVEL=SYS. Without peer-to-peer, merlin serve picks 27b-tp2-3090-nop2p, or run this row with P2P=off. Bench numbers are measured with the Zagitta gpu-unlock kernel module plus P2P. RTX 3090s without P2P have no run on this release; the no-P2P passes were on cloud-hosted machines (see this row's evidence and 27b-tp2-3090-nop2p).",
    "evidence": [
-    "Qualified on the reference host: 4 x RTX 3090 at 220 W, PCIe Gen4 x16, with peer-to-peer (bench card models/qwen38-27b/benchmarks/2026-10-20)."
+    "Qualified on the reference host: 4 x RTX 3090 at 220 W, PCIe Gen4 x16, with peer-to-peer (bench card benchmarks/2026-10-20/Qwen3.8-27B-BENCH-CARD.md)."
    ],
    "notes": [
     "Pins and sequence caps are the K=4 figures.",
@@ -260,8 +278,8 @@
    },
    "p2p": "Required for the tested numbers (four-way P2P). P2P=on also sets the four host-sync settings (p2p_on_env); the all-reduce settings of the TP2 row are not set on this row.",
    "evidence": [
-    "Qualified on the reference host: 4 x RTX 3090 at 220 W, PCIe Gen4 x16, with peer-to-peer (bench card models/qwen38-27b/benchmarks/2026-10-20).",
-    "Merlin 3.0.0 release bench card (2026-10-20, release wheel, RecoverSSM on; models/qwen38-27b/benchmarks/2026-10-20, four cards): pool 2,012,105, decode 252.4 / 235.4 / 224.0 tok/s at 32K / 131K / 259K (thinking on), 7 x 262K and 14 x 131K resident with 0 preemptions, 8 agents 752 tok/s, GSM8K-200 197/200, needles 5/5 at 131K and 12/12 at 262K; 8 MP image headroom at chunk 4096: 862 MiB lowest free (one image, two at once, four in one prompt).",
+    "Qualified on the reference host: 4 x RTX 3090 at 220 W, PCIe Gen4 x16, with peer-to-peer (bench card benchmarks/2026-10-20/Qwen3.8-27B-BENCH-CARD.md).",
+    "Merlin 3.0.0 release bench card (2026-10-20, release wheel, RecoverSSM on; benchmarks/2026-10-20/Qwen3.8-27B-BENCH-CARD.md, four cards): pool 2,012,105, decode 252.4 / 235.4 / 224.0 tok/s at 32K / 131K / 259K (thinking on), 7 x 262K and 14 x 131K resident with 0 preemptions, 8 agents 752 tok/s, GSM8K-200 197/200, needles 5/5 at 131K and 12/12 at 262K; 8 MP image headroom at chunk 4096: 862 MiB lowest free (one image, two at once, four in one prompt).",
     "Supporting: the pre-release bench run (2026-10-17, RecoverSSM on): 27B pair PASS, decode 198.7 / 172.6 / 157.7 tok/s at 32K / 131K / 258K; ThinkingCap check PASS, 32/32 checks."
    ],
    "notes": [
@@ -397,10 +415,10 @@
     "basis": "Measured under emulation, not on a 20 GB card: the 20 GB emulation run on the reference host (2026-11-06): 4 x RTX 3090 each holding 4,096 MiB of ballast so it looks like a 20 GB card, vLLM started with --gpu-memory-utilization 0.80 on the 24 GB cards to pass the startup check a 20 GB card passes at the shipped 0.96. The 27b-tp2-3090 profile as it was on that date (the earlier capture list, which this row keeps) with only the KV pin cut to 561 whole blocks of 16,711,680 B (960 tokens, fp8_e4m3 KV) = 9,375,252,480 B booted and served a 262K prefill, 8 x 32K and a c1 decode with 1,617 MiB minimum free per card; vLLM logged 525,224 tokens (floor(blocks x 262,144 / 280)). Resident by this registry's rule (D = 280 / 143 blocks per session + 1 null block) the pin holds 2 x 262K or 3 x 131K. Text-only maximum measured, not the default: 605 blocks (10,110,566,400 B, pool 566,418, 2 x 262K / 4 x 131K) served the same requests with only 897 MiB free per card, too little for the 8 MP image headroom; the 2.4x pin (629,145 tokens, 11,230,248,960 B) ran out of memory.",
     "kv_blocks": 561
    },
-   "p2p": "The launcher takes P2P=on|off from merlin serve / preflight. Community-measured on 2 x modded RTX 3080 20 GB (2026-11-15, models/qwen38-27b/benchmarks/2026-11-15-2x3080-20g/BENCH-CARD.md): P2P=on over the dynamic-BAR1 615.71.09 driver route (noon-at-cgn/geforce-dynbar1-p2p) gains +17-58% decode and +42-79% cold prefill vs the NCCL host route; on a 595-era static-BAR1 stack NCCL P2P hangs the first warmup allreduce, so keep it off there. The dynamic-BAR1 driver (noon-at-cgn/geforce-dynbar1-p2p) is a patched third-party stack that Merlin does not ship or test; P2P stays off on the static-BAR1 595-era stack, as reported.",
+   "p2p": "The launcher takes P2P=on|off from merlin serve / preflight. Community-measured on 2 x modded RTX 3080 20 GB (2026-11-15, benchmarks/2026-11-15-2x3080-20g/Qwen3.8-27B-community-BENCH-CARD.md): P2P=on over the dynamic-BAR1 615.71.09 driver route (noon-at-cgn/geforce-dynbar1-p2p) gains +17-58% decode and +42-79% cold prefill vs the NCCL host route; on a 595-era static-BAR1 stack NCCL P2P hangs the first warmup allreduce, so keep it off there. The dynamic-BAR1 driver (noon-at-cgn/geforce-dynbar1-p2p) is a patched third-party stack that Merlin does not ship or test; P2P stays off on the static-BAR1 595-era stack, as reported.",
    "evidence": [
     "None on a 20 GB card. Emulated: the 20 GB emulation run on the reference host (2026-11-06): 4 x RTX 3090 each holding 4,096 MiB of ballast so it looks like a 20 GB card, vLLM started with --gpu-memory-utilization 0.80 on the 24 GB cards to pass the startup check a 20 GB card passes at the shipped 0.96; this row's pin served a 262K prefill, 8 x 32K and c1 decode (1,617 MiB minimum free per card); a text-only maximum of 605 blocks fit with 897 MiB free; the 2.4x pin ran out of memory.",
-    "Community-validated 2026-11-15 on 2 x modded RTX 3080 20 GB (GA102 10de:2206, TP2, P2P=on, 48 GiB RAM KV tier): full bench suite vs the same host on the static-BAR1 route; decode ladder 134.9/101.6/80.1 tok/s (4K/131K/262K), cold prefill 1585-864 tok/s (39K-236K), GSM8K-200 191/200 unchanged; see models/qwen38-27b/benchmarks/2026-11-15-2x3080-20g/BENCH-CARD.md."
+    "Community-validated 2026-11-15 on 2 x modded RTX 3080 20 GB (GA102 10de:2206, TP2, P2P=on, 48 GiB RAM KV tier): full bench suite vs the same host on the static-BAR1 route; decode ladder 134.9/101.6/80.1 tok/s (4K/131K/262K), cold prefill 1585-864 tok/s (39K-236K), GSM8K-200 191/200 unchanged; see benchmarks/2026-11-15-2x3080-20g/Qwen3.8-27B-community-BENCH-CARD.md."
    ],
    "notes": [
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",

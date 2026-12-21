@@ -15,12 +15,19 @@ from enum import Enum
 from functools import cached_property
 from typing import TYPE_CHECKING, cast
 
+from vllm.merlin.kv_host_tier_index import (
+    SparseGroupLayout,
+    assert_plan_parity,
+)
+from vllm.v1.core import kv_tier_state as _kts
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     FullAttentionManager,
+    InklingSconvTailManager,
     SlidingWindowManager,
 )
 
@@ -101,6 +108,37 @@ class _NullSource:
 _NULL = _NullSource()
 
 
+def _sparse_tuple(layout) -> tuple[PrefixSource | None, ...]:
+    """A finder's layout with null entries as None. 24-agent swarm test: a
+    type test per position, the ``is_null`` property only for a non-source
+    (the dense layouts of the sliding-window and recurrent groups are mostly
+    null: ~158k positions an admission)."""
+    src = PrefixSource
+    return tuple([
+        s if type(s) is src else (None if s.is_null else s) for s in layout
+    ])
+
+
+def _present(group):
+    """``(index, source)`` for the non-None positions of a sparse group, in
+    order (O(present) for ``SparseGroupLayout``; C-level ``compress`` for
+    dense tuples)."""
+    if isinstance(group, SparseGroupLayout):
+        yield from group.items
+        return
+    from itertools import compress
+
+    for idx in compress(range(len(group)), group):
+        yield idx, group[idx]
+
+
+def _sources(group):
+    """Non-None ``PrefixSource``s of a group layout (O(present) for sparse)."""
+    if isinstance(group, SparseGroupLayout):
+        return group.sources
+    return filter(None, group)
+
+
 @dataclass(frozen=True)
 class PrefixSlot:
     group_id: int
@@ -118,7 +156,7 @@ class PrefixHitPlan:
     gpu_boundary: int
     shared_prefix_boundary: int
     # None is legitimate sparse padding, never an unresolved host hole.
-    groups: tuple[tuple[PrefixSource | None, ...], ...]
+    groups: tuple[tuple[PrefixSource | None, ...] | SparseGroupLayout, ...]
     block_sizes: tuple[int, ...]
     gpu_pools: tuple[BlockPool, ...]
     proof_sources: tuple[PrefixSource, ...] = ()
@@ -147,8 +185,7 @@ class PrefixHitPlan:
                 bool(self.boundary % size and idx == self.boundary // size),
             )
             for gid, group in enumerate(self.groups)
-            for idx, source in enumerate(group)
-            if source is not None
+            for idx, source in _present(group)
             for size in (self.block_sizes[gid],)
         )
 
@@ -298,6 +335,55 @@ class _UnionView:
         self.used.extend(result)
         return result
 
+    def _get_cached_single(self, gid: int, index: int) -> PrefixSource | None:
+        """Single-group fast path of ``get_cached_block(hashes[index], [gid])``.
+
+        Produces the exact same ``PrefixSource`` (or ``None``) and updates
+        ``self.cache``, ``self.blocked`` and ``self.used`` identically without
+        per-probe list allocation.
+        """
+        if len(self.indices) != len(self.hashes):
+            index = self.indices[self.hashes[index]]
+        source = self._exact(gid, index)
+        manager = self.coordinator.single_type_managers[gid]
+        if isinstance(manager, FullAttentionManager) and (
+            source is None or source.tier is Tier.HOST
+        ):
+            size = manager.block_size
+            end = (index + 1) * self.hash_block_size
+            top = min(
+                ((end - 1) // size + 1) * size // self.hash_block_size,
+                len(self.hashes),
+            )
+            for later in range(top - 1, index, -1):
+                later_source = self._exact(gid, later)
+                if later_source is not None:
+                    if source is None or later_source.tier is Tier.GPU:
+                        source = later_source
+                    if source.tier is Tier.GPU:
+                        break
+        if (
+            isinstance(manager, SlidingWindowManager)
+            and source is not None
+            and source.tier is Tier.HOST
+            and self.bound is not None
+        ):
+            size = manager.block_size
+            page_start = index * self.hash_block_size // size * size
+            lowest = max(
+                page_start // self.hash_block_size,
+                -(-self.bound // self.hash_block_size) - 1,
+            )
+            for earlier in range(index - 1, lowest - 1, -1):
+                gpu = self._exact(gid, earlier)
+                if gpu is not None and gpu.tier is Tier.GPU:
+                    source = gpu
+                    break
+        if source is None:
+            return None
+        self.used.append(source)
+        return source
+
 
 def closure_alignment(coordinator: KVCacheCoordinator, alignment: int) -> int:
     """The boundary grid that closes every compression group:
@@ -321,6 +407,61 @@ def closure_alignment(coordinator: KVCacheCoordinator, alignment: int) -> int:
             if isinstance(ratio, int) and ratio > 1:
                 grid = lcm(grid, ratio)
     return grid
+
+
+def _run_group_finder(
+    manager,
+    gid: int,
+    view: _UnionView,
+    bound: int,
+    alignment: int,
+    num_request_tokens: int | None,
+) -> tuple[tuple[PrefixSource | None, ...], int, list[PrefixSource]]:
+    """Run ``manager.find_longest_cache_hit`` at ``bound`` with the block-
+    granular SW extra-retention descent loop."""
+    descents = 0
+    while True:
+        view.used = []
+        view.bound = min(bound, len(view.hashes) * view.hash_block_size)
+        blocks, length = manager.find_longest_cache_hit(
+            block_hashes=view.hashes,
+            max_length=view.bound,
+            kv_cache_group_ids=[gid],
+            block_pool=cast("BlockPool", view),
+            block_size=manager.group_block_size,
+            manager_config=manager.manager_config,
+            alignment_tokens=alignment,
+            dcp_world_size=manager.dcp_world_size,
+            # The request length L, as the GPU lookup passes it: a
+            # DFlash/DSpark drafter's sliding-window groups back only the
+            # tail, so a hit at h needs [L - window + 1, h), not the
+            # window below every candidate h (vllm#64109).
+            num_request_tokens=num_request_tokens,
+        )
+        if not 0 <= length <= bound:
+            raise ValueError("group finder exceeded the candidate boundary")
+        if not length:
+            break
+        # The block-granular SW finder omits extra_retained_tokens. Every page
+        # the GPU-hit table retains below the hit goes into the layout as data
+        # (restored like the rest); if one is missing this candidate is not a
+        # restore point and the search descends to the next lower candidate,
+        # it does not end at zero.
+        layout = _sw_retained_layout(
+            view, manager, gid, length, alignment, blocks[0]
+        )
+        if not isinstance(layout, int):
+            blocks = [layout]
+            break
+        # Every candidate that still needs the missing page fails too, so the
+        # next search ends below it; and the number of descents is capped (each
+        # re-runs the finder at O(bound)), a group past the cap takes a miss.
+        bound = min(length - alignment, layout)
+        descents += 1
+        if bound <= 0 or descents > MAX_SW_DESCENTS:
+            blocks, length = ([[]], 0)
+            break
+    return _sparse_tuple(blocks[0]), length, list(view.used)
 
 
 def _resolve(
@@ -376,68 +517,386 @@ def _resolve(
             manager = managers[gid]
             # No EAGLE margin or drop since vllm#66234: lookahead hashes cover
             # the tokens a drafter reads past a boundary, as on the GPU lookup.
-            bound = run
-            descents = 0
-            while True:
-                view.used = []
-                view.bound = min(bound, len(view.hashes) * view.hash_block_size)
-                blocks, length = manager.find_longest_cache_hit(
-                    block_hashes=view.hashes,
-                    max_length=view.bound,
-                    kv_cache_group_ids=[gid],
-                    block_pool=cast("BlockPool", view),
-                    block_size=manager.group_block_size,
-                    manager_config=manager.manager_config,
-                    alignment_tokens=alignment,
-                    dcp_world_size=manager.dcp_world_size,
-                    # The request length L, as the GPU lookup passes it: a
-                    # DFlash/DSpark drafter's sliding-window groups back only the
-                    # tail, so a hit at h needs [L - window + 1, h), not the
-                    # window below every candidate h (vllm#64109).
-                    num_request_tokens=num_request_tokens,
-                )
-                if not 0 <= length <= bound:
-                    raise ValueError("group finder exceeded the candidate boundary")
-                if not length:
-                    break
-                # The block-granular SW finder omits
-                # extra_retained_tokens. Every page the GPU-hit table retains
-                # below the hit goes into the layout as data (restored like
-                # the rest); if one is missing this candidate is not a
-                # restore point and the search descends to the next lower
-                # candidate, it does not end at zero.
-                layout = _sw_retained_layout(
-                    view, manager, gid, length, alignment, blocks[0]
-                )
-                if not isinstance(layout, int):
-                    blocks = [layout]
-                    break
-                # Every candidate that still needs the missing page
-                # fails too, so the next search ends below it; and the number
-                # of descents is capped (each re-runs the finder at O(bound)),
-                # a group past the cap takes a miss.
-                bound = min(length - alignment, layout)
-                descents += 1
-                if bound <= 0 or descents > MAX_SW_DESCENTS:
-                    blocks, length = ([[]], 0)
-                    break
-            groups[gid] = tuple(
-                None if source.is_null else cast(PrefixSource, source)
-                for source in blocks[0]
+            layout, length, used = _run_group_finder(
+                manager, gid, view, run, alignment, num_request_tokens
             )
+            groups[gid] = layout
             lengths.append(length)
-            dependencies.extend(view.used)
+            dependencies.extend(used)
             longest = max(longest, length)
             run = min(run, length - length % closure)
         next_cap = min(lengths)
         next_cap -= next_cap % closure
         if next_cap == cap:
-            data = {source for group in groups for source in group if source}
+            # 24-agent swarm test: set.update per group (C), not a Python
+            # step per dense position (99 groups x ~1.6k positions).
+            data: set = set()
+            for group in groups:
+                data.update(_sources(group))
             proofs = tuple(dict.fromkeys(
                 source for source in dependencies if source not in data
             ))
             return tuple(groups), cap, longest, proofs
         cap = next_cap
+    return tuple(() for _ in managers), 0, longest, ()
+
+
+def _family_lookup_on() -> bool:
+    """``MERLIN_KV_TIER_FAMILY_LOOKUP`` (default off): group prefix-cacheable
+    managers into spec families, lock ``cap`` on one representative per family,
+    and verify siblings directly at ``cap`` (falling back to the group finder
+    on any mismatch)."""
+    try:
+        from vllm.merlin.envs import read_registered
+
+        return bool(read_registered("MERLIN_KV_TIER_FAMILY_LOOKUP"))
+    except Exception:
+        return False
+
+
+def _family_key(manager) -> tuple:
+    """Equivalence key for coalesced admission lookup (Inkling 99 groups -> 5
+    families: target FA, draft FA, target SWA, target sconv tail, draft
+    DFlash SWA)."""
+    params = getattr(manager.manager_config, "params", None)
+    return (
+        type(manager),
+        manager.group_block_size,
+        getattr(params, "sliding_window", 0),
+        getattr(params, "extra_retained_tokens", 0),
+        getattr(params, "sconv_tail", None),
+        getattr(manager, "dcp_world_size", 1),
+        getattr(params, "attention_chunk_size", 0),
+    )
+
+
+def _fill_sw_extra_retained(
+    view: _UnionView,
+    manager,
+    gid: int,
+    cap: int,
+    block_size: int,
+    hbs: int,
+    by_idx: dict[int, PrefixSource],
+) -> bool:
+    """Fill extra retained pages for block-granular sliding-window groups,
+    matching ``_sw_retained_layout`` at ``length == cap``."""
+    from vllm.merlin.kv_restore_dependencies import group_dependency_pages
+
+    data, _ = group_dependency_pages(
+        "sliding",
+        cap,
+        block_size,
+        sliding_window=manager.sliding_window,
+        extra_retained_tokens=manager.extra_retained_tokens,
+    )
+    count = (cap + block_size - 1) // block_size
+    for page in data:
+        if page >= count or page in by_idx:
+            continue
+        end = min((page + 1) * block_size, cap)
+        if end % hbs:
+            return False
+        src = view._get_cached_single(gid, end // hbs - 1)
+        if src is None:
+            return False
+        by_idx[page] = src
+    return True
+
+
+def _verify_sibling_at_cap(
+    manager,
+    gid: int,
+    view: _UnionView,
+    cap: int,
+    alignment: int,
+    num_request_tokens: int | None,
+) -> tuple[
+    tuple[PrefixSource | None, ...] | SparseGroupLayout, list[PrefixSource]
+] | None:
+    """Directly verify that sibling ``gid`` achieves ``length == cap``.
+
+    Probes only the pages required at ``cap`` (1 tail block for Inkling sconv,
+    ~8-9 window blocks for SWA, full pages for FA, tail window for DFlash SWA)
+    and returns a ``SparseGroupLayout`` for sparse families without allocating
+    dense null padding. Returns ``None`` on any miss or unsupported geometry so
+    the caller falls back to ``_run_group_finder``.
+    """
+    if manager.dcp_world_size != 1:
+        return None
+    hbs = view.hash_block_size
+    block_size = manager.group_block_size
+    if block_size % hbs != 0:
+        return None
+    hashes_len = len(view.hashes)
+    if cap <= 0 or cap > hashes_len * hbs or cap % alignment != 0:
+        return None
+    scale = block_size // hbs
+    mtype = type(manager)
+    view.used = []
+    view.bound = cap
+
+    # 1. FullAttentionManager (exact class or subclass sharing finder)
+    if mtype.find_longest_cache_hit is FullAttentionManager.find_longest_cache_hit:
+        num_full, rem = divmod(cap, block_size)
+        if rem:
+            fine_grained = (
+                alignment < block_size
+                and block_size % alignment == 0
+                and alignment == hbs
+            )
+            if not fine_grained:
+                return None
+        out: list[PrefixSource] = []
+        for p in range(num_full):
+            src = view._get_cached_single(gid, (p + 1) * scale - 1)
+            if src is None:
+                return None
+            out.append(src)
+        if rem:
+            src = view._get_cached_single(gid, cap // hbs - 1)
+            if src is None:
+                return None
+            out.append(src)
+        return tuple(out), list(view.used)
+
+    # 2. DFlashSlidingWindowManager (subclass of SlidingWindowManager)
+    if mtype is DFlashSlidingWindowManager:
+        fine_grained = (
+            alignment < block_size
+            and block_size % alignment == 0
+            and hbs == alignment
+        )
+        req_tokens = cap if num_request_tokens is None else num_request_tokens
+        num_retained = manager.num_retained_tokens
+        first_block = max(req_tokens - num_retained, 0) // block_size
+        if fine_grained:
+            units = cap // hbs
+            window_units = first_block * scale
+            num_blocks = (cap + block_size - 1) // block_size
+            if units <= window_units:
+                return (
+                    SparseGroupLayout(num_blocks, (), has_host=False),
+                    list(view.used),
+                )
+            tail_idx = (units - 1) // scale
+            top = min((tail_idx + 1) * scale, hashes_len)
+            cached_tail = None
+            for keyed_units in range(top, units - 1, -1):
+                src = view._get_cached_single(gid, keyed_units - 1)
+                if src is not None:
+                    cached_tail = src
+                    break
+            if cached_tail is None:
+                return None
+            full_map: dict[int, PrefixSource] = {}
+            for i in range(tail_idx - 1, first_block - 1, -1):
+                src = view._get_cached_single(gid, (i + 1) * scale - 1)
+                if src is None:
+                    return None
+                full_map[i] = src
+            items = [(i, full_map[i]) for i in range(first_block, tail_idx)]
+            items.append((tail_idx, cached_tail))
+            return SparseGroupLayout(num_blocks, tuple(items)), list(view.used)
+        if cap % block_size != 0 or alignment % block_size != 0:
+            return None
+        max_num_blocks = cap // block_size
+        by_idx: dict[int, PrefixSource] = {}
+        for i in range(first_block, max_num_blocks):
+            src = view._get_cached_single(gid, (i + 1) * scale - 1)
+            if src is None:
+                return None
+            by_idx[i] = src
+        if manager.extra_retained_tokens > 0 and not _fill_sw_extra_retained(
+            view, manager, gid, cap, block_size, hbs, by_idx
+        ):
+            return None
+        return (
+            SparseGroupLayout(max_num_blocks, tuple(sorted(by_idx.items()))),
+            list(view.used),
+        )
+
+    # 3. SlidingWindowManager and InklingSconvTailManager
+    if mtype is SlidingWindowManager or mtype is InklingSconvTailManager:
+        fine_grained = (
+            alignment < block_size
+            and block_size % alignment == 0
+            and hbs == alignment
+        )
+        if fine_grained:
+            units = cap // hbs
+            tail_idx = (units - 1) // scale
+            top = min((tail_idx + 1) * scale, hashes_len)
+            cached_tail = None
+            for keyed_units in range(top, units - 1, -1):
+                src = view._get_cached_single(gid, keyed_units - 1)
+                if src is not None:
+                    cached_tail = src
+                    break
+            if cached_tail is None:
+                return None
+            num_retained = manager.num_retained_tokens
+            first_idx = max(0, cap - num_retained) // block_size
+            if first_idx > tail_idx:
+                return None
+            items = []
+            for i in range(first_idx, tail_idx):
+                src = view._get_cached_single(gid, (i + 1) * scale - 1)
+                if src is None:
+                    return None
+                items.append((i, src))
+            items.append((tail_idx, cached_tail))
+            return SparseGroupLayout(tail_idx + 1, tuple(items)), list(view.used)
+        if cap % block_size != 0:
+            return None
+        max_num_blocks = cap // block_size
+        need = max(1, (manager.sliding_window - 1 + block_size - 1) // block_size)
+        first_idx = max(0, max_num_blocks - need)
+        by_idx = {}
+        for i in range(max_num_blocks - 1, first_idx - 1, -1):
+            src = view._get_cached_single(gid, (i + 1) * scale - 1)
+            if src is None:
+                return None
+            by_idx[i] = src
+        if manager.extra_retained_tokens > 0 and not _fill_sw_extra_retained(
+            view, manager, gid, cap, block_size, hbs, by_idx
+        ):
+            return None
+        return (
+            SparseGroupLayout(max_num_blocks, tuple(sorted(by_idx.items()))),
+            list(view.used),
+        )
+
+    return None
+
+
+def _resolve_coalesced(
+    coordinator: KVCacheCoordinator,
+    view: _UnionView,
+    max_length: int,
+    num_request_tokens: int | None = None,
+) -> tuple[
+    tuple[tuple[PrefixSource | None, ...] | SparseGroupLayout, ...],
+    int,
+    int,
+    tuple[PrefixSource, ...],
+]:
+    """5-family coalesced prefix resolution (exact).
+
+    Groups active managers by ``_family_key`` (preserving ``active`` first-
+    appearance order so ``families[0][0] == active[0]`` locks the exact same
+    ``longest`` / ``shared_prefix_boundary`` as ``_resolve``). Runs the full
+    finders on one representative per family until the representatives agree on
+    ``cap``, then verifies each family's siblings directly at ``cap`` (falling
+    back to the group finder and lowering ``cap`` on any mismatch).
+    """
+    managers = coordinator.single_type_managers
+    alignment = (
+        view.hash_block_size
+        if coordinator.enable_partial_hash_hits
+        else coordinator.scheduler_block_size
+    )
+    active = [
+        gid for gid, manager in enumerate(managers)
+        if manager.prefix_cacheable(manager.manager_config)
+    ]
+    active.sort(key=lambda gid: not isinstance(managers[gid], FullAttentionManager))
+    fam_map: dict[tuple, list[int]] = {}
+    families: list[list[int]] = []
+    for gid in active:
+        fk = _family_key(managers[gid])
+        bucket = fam_map.get(fk)
+        if bucket is None:
+            bucket = [gid]
+            fam_map[fk] = bucket
+            families.append(bucket)
+        else:
+            bucket.append(gid)
+    # No multi-group family: reference path avoids any overhead.
+    if len(families) == len(active):
+        return _resolve(coordinator, view, max_length, num_request_tokens)
+
+    cap = min(max(0, max_length), len(view.hashes) * view.hash_block_size)
+    closure = closure_alignment(coordinator, alignment)
+    chunk = coordinator.block_pool.prefill_chunk_size
+    if chunk:
+        if chunk % closure:
+            raise ValueError("prefill chunk does not close restore dependencies")
+        closure = chunk
+    cap -= cap % closure
+    longest = 0
+    groups: list[tuple[PrefixSource | None, ...] | SparseGroupLayout] = [
+        ()
+    ] * len(managers)
+    deps_by_gid: list[Sequence[PrefixSource]] = [()] * len(managers)
+    if not active:
+        cap = 0
+
+    while cap > 0:
+        # Phase A: lock cap across the family representatives (e.g. 5 of 99).
+        run = cap
+        rep_lengths: list[int] = []
+        for fam in families:
+            rep = fam[0]
+            if run <= 0:
+                groups[rep] = ()
+                deps_by_gid[rep] = ()
+                rep_lengths.append(0)
+                continue
+            layout, length, used = _run_group_finder(
+                managers[rep], rep, view, run, alignment, num_request_tokens
+            )
+            groups[rep] = layout
+            deps_by_gid[rep] = used
+            rep_lengths.append(length)
+            longest = max(longest, length)
+            run = min(run, length - length % closure)
+        next_cap = min(rep_lengths)
+        next_cap -= next_cap % closure
+        if next_cap != cap:
+            cap = next_cap
+            continue
+
+        # Phase B: verify siblings directly at the locked cap.
+        mismatch = False
+        run = cap
+        for fam in families:
+            for gid in fam[1:]:
+                manager = managers[gid]
+                verified = _verify_sibling_at_cap(
+                    manager, gid, view, cap, alignment, num_request_tokens
+                )
+                if verified is not None:
+                    layout, used = verified
+                    groups[gid] = layout
+                    deps_by_gid[gid] = used
+                    continue
+                layout, length, used = _run_group_finder(
+                    manager, gid, view, run, alignment, num_request_tokens
+                )
+                groups[gid] = layout
+                deps_by_gid[gid] = used
+                longest = max(longest, length)
+                run = min(run, length - length % closure)
+                if length < cap:
+                    mismatch = True
+                    break
+            if mismatch:
+                break
+        if mismatch:
+            cap = run
+            continue
+
+        data: set = set()
+        for group in groups:
+            data.update(_sources(group))
+        proofs = tuple(dict.fromkeys(
+            source
+            for gid in active
+            for source in deps_by_gid[gid]
+            if source not in data
+        ))
+        return tuple(groups), cap, longest, proofs
     return tuple(() for _ in managers), 0, longest, ()
 
 
@@ -487,6 +946,177 @@ def _sw_retained_layout(view, manager, gid: int, length: int, alignment: int,
     return out
 
 
+def _find_longest_union_hit_ref(
+    coordinator: KVCacheCoordinator,
+    hashes: tuple[BlockHash, ...],
+    max_length: int,
+    host_pool: BlockPool | None,
+    *,
+    version: VersionReader,
+    epoch: int,
+    num_request_tokens: int,
+) -> PrefixHitPlan:
+    """Uncached reference two-tier prefix resolution."""
+    if host_pool is None:
+        gpu_view = _UnionView(coordinator, None, hashes, version)
+        groups, boundary, longest, proofs = _resolve(
+            coordinator, gpu_view, max_length, num_request_tokens
+        )
+        gpu_boundary = boundary
+        provisional = gpu_view.blocked
+    else:
+        view = _UnionView(coordinator, host_pool, hashes, version)
+        groups, boundary, longest, proofs = _resolve(
+            coordinator, view, max_length, num_request_tokens
+        )
+        provisional = view.blocked
+        if not any(
+            source.tier is Tier.HOST
+            for group in groups for source in _sources(group)
+        ) and not any(source.tier is Tier.HOST for source in proofs):
+            # Every source is on the GPU: the GPU tier alone resolves the
+            # same boundary (no second resolve).
+            gpu_boundary = boundary
+        else:
+            # The GPU-only bound, sharing the union view's GPU probes.
+            gpu_view = _UnionView(coordinator, None, hashes, version, union=view)
+            _, gpu_boundary, _, _ = _resolve(
+                coordinator, gpu_view, boundary, num_request_tokens
+            )
+            provisional = provisional or gpu_view.blocked
+    return PrefixHitPlan(
+        epoch, boundary, gpu_boundary,
+        longest if longest > boundary else 0,
+        groups, tuple(m.block_size for m in coordinator.single_type_managers),
+        tuple(m.block_pool for m in coordinator.single_type_managers),
+        proofs, hashes, max_length, provisional,
+    )
+
+
+def _find_longest_union_hit_family(
+    coordinator: KVCacheCoordinator,
+    hashes: tuple[BlockHash, ...],
+    max_length: int,
+    host_pool: BlockPool | None,
+    *,
+    version: VersionReader,
+    epoch: int,
+    num_request_tokens: int,
+) -> PrefixHitPlan:
+    """Two-tier prefix resolution using 5-family coalesced lookup."""
+    if host_pool is None:
+        gpu_view = _UnionView(coordinator, None, hashes, version)
+        groups, boundary, longest, proofs = _resolve_coalesced(
+            coordinator, gpu_view, max_length, num_request_tokens
+        )
+        gpu_boundary = boundary
+        provisional = gpu_view.blocked
+    else:
+        view = _UnionView(coordinator, host_pool, hashes, version)
+        groups, boundary, longest, proofs = _resolve_coalesced(
+            coordinator, view, max_length, num_request_tokens
+        )
+        provisional = view.blocked
+        if not any(
+            (group.has_host if isinstance(group, SparseGroupLayout)
+             else any(s.tier is Tier.HOST for s in _sources(group)))
+            for group in groups
+        ) and not any(source.tier is Tier.HOST for source in proofs):
+            gpu_boundary = boundary
+        else:
+            gpu_view = _UnionView(coordinator, None, hashes, version, union=view)
+            _, gpu_boundary, _, _ = _resolve_coalesced(
+                coordinator, gpu_view, boundary, num_request_tokens
+            )
+            provisional = provisional or gpu_view.blocked
+    return PrefixHitPlan(
+        epoch, boundary, gpu_boundary,
+        longest if longest > boundary else 0,
+        groups, tuple(m.block_size for m in coordinator.single_type_managers),
+        tuple(m.block_pool for m in coordinator.single_type_managers),
+        proofs, hashes, max_length, provisional,
+    )
+
+
+def _assert_family_plan_parity(got: PrefixHitPlan, ref: PrefixHitPlan) -> None:
+    """Assert exact structural parity between family-coalesced and reference
+    ``PrefixHitPlan`` (used under ``MERLIN_KV_TIER_STEPCOST_PARITY=1``)."""
+    from vllm.merlin.kv_host_tier_index import _src_key
+
+    if (
+        got.epoch != ref.epoch
+        or got.boundary != ref.boundary
+        or got.gpu_boundary != ref.gpu_boundary
+        or got.shared_prefix_boundary != ref.shared_prefix_boundary
+    ):
+        raise AssertionError(
+            f"family lookup scalar parity: got=({got.epoch},{got.boundary},"
+            f"{got.gpu_boundary},{got.shared_prefix_boundary}) vs "
+            f"ref=({ref.epoch},{ref.boundary},{ref.gpu_boundary},"
+            f"{ref.shared_prefix_boundary})"
+        )
+    if got.boundary == got.max_length and got.provisional != ref.provisional:
+        raise AssertionError(
+            f"family lookup provisional parity at full boundary: "
+            f"got={got.provisional} vs ref={ref.provisional}"
+        )
+    if len(got.groups) != len(ref.groups):
+        raise AssertionError("family lookup group count diverged")
+    for gid, (gg, rg) in enumerate(zip(got.groups, ref.groups)):
+        if len(gg) != len(rg):
+            raise AssertionError(
+                f"family lookup group {gid} len {len(gg)} != {len(rg)}"
+            )
+        for idx, (gs, rs) in enumerate(zip(gg, rg)):
+            if _src_key(gs) != _src_key(rs):
+                raise AssertionError(
+                    f"family lookup group {gid}[{idx}] diverged: "
+                    f"{_src_key(gs)} != {_src_key(rs)}"
+                )
+    gp = [_src_key(s) for s in got.proof_sources]
+    rp = [_src_key(s) for s in ref.proof_sources]
+    if gp != rp:
+        raise AssertionError(f"family lookup proofs diverged: {gp} != {rp}")
+    gs = [
+        (s.group_id, s.block_index, _src_key(s.source), s.valid_tokens, s.private_tail)
+        for s in got.slots
+    ]
+    rs = [
+        (s.group_id, s.block_index, _src_key(s.source), s.valid_tokens, s.private_tail)
+        for s in ref.slots
+    ]
+    if gs != rs:
+        raise AssertionError("family lookup slots diverged")
+
+
+def _index_use_staged(
+    version: VersionReader, host_pool: BlockPool | None, hub
+) -> bool | None:
+    """Whether ``version`` matches the standard indexable predicates.
+
+    Returns ``False`` for plain ``tier_version``, ``True`` for ``TierPlans.version``
+    with empty ``_fused_rows``, and ``None`` for custom/request-local readers
+    (bypassing the shared admission index).
+    """
+    if version is tier_version:
+        return False
+    owner = getattr(version, "__self__", None)
+    if (
+        owner is not None
+        and type(owner).__name__ == "TierPlans"
+        and getattr(version, "__name__", None) == "version"
+    ):
+        if getattr(owner, "_fused_rows", ()):
+            return None
+        sched = getattr(owner, "sched", None)
+        if sched is not None and host_pool in (None, sched.cpu_block_pool):
+            rt = getattr(sched, "tier_runtime", None)
+            units = rt.units if rt is not None else None
+            if units is hub.units:
+                return True
+    return None
+
+
 def find_longest_union_hit(
     coordinator: KVCacheCoordinator,
     block_hashes: Sequence[BlockHash],
@@ -514,39 +1144,68 @@ def find_longest_union_hit(
         and host_pool.hash_block_size != coordinator.block_pool.hash_block_size
     ):
         raise ValueError("GPU and host hash units differ")
-    if host_pool is None:
-        gpu_view = _UnionView(coordinator, None, hashes, version)
-        groups, boundary, longest, proofs = _resolve(
-            coordinator, gpu_view, max_length, num_request_tokens
-        )
-        gpu_boundary = boundary
-        provisional = gpu_view.blocked
-    else:
-        view = _UnionView(coordinator, host_pool, hashes, version)
-        groups, boundary, longest, proofs = _resolve(
-            coordinator, view, max_length, num_request_tokens
-        )
-        provisional = view.blocked
-        if not any(
-            source is not None and source.tier is Tier.HOST
-            for group in groups for source in group
-        ) and not any(source.tier is Tier.HOST for source in proofs):
-            # Every source is on the GPU: the GPU tier alone resolves the
-            # same boundary (no second resolve).
-            gpu_boundary = boundary
-        else:
-            # The GPU-only bound, sharing the union view's GPU probes.
-            gpu_view = _UnionView(coordinator, None, hashes, version, union=view)
-            _, gpu_boundary, _, _ = _resolve(
-                coordinator, gpu_view, boundary, num_request_tokens
+    tier = getattr(coordinator.block_pool, "tier", None)
+    hub = getattr(tier, "_index_hub", None) if tier is not None else None
+    if (
+        hub is not None
+        and hub.admission is not None
+        and hub.gpu_pool is coordinator.block_pool
+        and (host_pool is None or host_pool is hub.host_pool)
+    ):
+        use_staged = _index_use_staged(version, host_pool, hub)
+        if use_staged is not None:
+            plan = hub.admission.resolve(
+                coordinator,
+                hashes,
+                max_length,
+                host_pool,
+                version,
+                epoch,
+                num_request_tokens,
+                use_staged=use_staged,
             )
-            provisional = provisional or gpu_view.blocked
-    return PrefixHitPlan(
-        epoch, boundary, gpu_boundary,
-        longest if longest > boundary else 0,
-        groups, tuple(m.block_size for m in coordinator.single_type_managers),
-        tuple(m.block_pool for m in coordinator.single_type_managers),
-        proofs, hashes, max_length, provisional,
+            if _kts._STEPCOST_PARITY:
+                ref = _find_longest_union_hit_ref(
+                    coordinator,
+                    hashes,
+                    max_length,
+                    host_pool,
+                    version=version,
+                    epoch=epoch,
+                    num_request_tokens=num_request_tokens,
+                )
+                assert_plan_parity(plan, ref)
+            return plan
+    if _family_lookup_on():
+        plan = _find_longest_union_hit_family(
+            coordinator,
+            hashes,
+            max_length,
+            host_pool,
+            version=version,
+            epoch=epoch,
+            num_request_tokens=num_request_tokens,
+        )
+        if _kts._STEPCOST_PARITY:
+            ref = _find_longest_union_hit_ref(
+                coordinator,
+                hashes,
+                max_length,
+                host_pool,
+                version=version,
+                epoch=epoch,
+                num_request_tokens=num_request_tokens,
+            )
+            _assert_family_plan_parity(plan, ref)
+        return plan
+    return _find_longest_union_hit_ref(
+        coordinator,
+        hashes,
+        max_length,
+        host_pool,
+        version=version,
+        epoch=epoch,
+        num_request_tokens=num_request_tokens,
     )
 
 
@@ -727,6 +1386,9 @@ def place_restore_destinations(
     managers = coordinator.single_type_managers
     pool = coordinator.block_pool
     destinations = pool.get_new_blocks(len(restore_slots))
+    tier = getattr(pool, "tier", None)
+    hub = getattr(tier, "_index_hub", None) if tier is not None else None
+    lane1 = hub.lane1 if hub is not None else None
     for (gid, index), block in zip(restore_slots, destinations):
         manager = managers[gid]
         table = manager.req_to_blocks[request_id]
@@ -734,7 +1396,10 @@ def place_restore_destinations(
             raise RuntimeError(
                 "host-tier restore slot has no placeholder in the block table"
             )
+        old = table[index]
         table[index] = block
+        if lane1 is not None:
+            lane1.on_table_replaced(gid, request_id, index, old, block)
         if num_computed_tokens % manager.block_size and (
             index == num_computed_tokens // manager.block_size
         ):

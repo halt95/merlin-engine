@@ -305,7 +305,16 @@ class CoreEngineProcManager:
             local_dp_ranks.append(local_index)
             self.processes.append(
                 context.Process(
-                    target=EngineCoreProc.run_engine_core,
+
+                    # Linux tracks the spawning thread. An embedded caller's
+                    # temporary thread may finish while its server stays live.
+                    target=_run_owned_core,
+                    args=(
+                        EngineCoreProc.run_engine_core,
+                        os.getpid()
+                        if threading.current_thread() is threading.main_thread()
+                        else None,
+                    ),
                     name=f"EngineCore_DP{global_index}" if is_dp else "EngineCore",
                     kwargs=common_kwargs
                     # Inherited by fork/spawn alike.
@@ -414,6 +423,16 @@ class CoreEngineProcManager:
             for proc in self.processes
             if proc.exitcode is not None
         }
+
+
+def _run_owned_core(target: Callable, parent_pid: int | None, **kwargs) -> None:
+    if parent_pid is not None:
+        from vllm.v1.executor.multiproc_executor import (
+            _install_worker_parent_death_signal,
+        )
+
+        _install_worker_parent_death_signal(parent_pid)
+    target(**kwargs)
 
 
 class SignalCallback:

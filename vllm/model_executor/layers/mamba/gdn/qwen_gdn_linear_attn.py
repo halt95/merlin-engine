@@ -1097,6 +1097,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.gdn_decode_kernel = "XPU"
 
         self.use_gdn_recoverssm = self._uses_gdn_recoverssm()
+        from vllm.merlin.spec_lookup_config import (
+            is_lookup_only_spec,
+        )
+
         (
             self.gdn_decode_kernel,
             self.enable_fused_gdn_spec_decode,
@@ -1106,6 +1110,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.use_gdn_recoverssm,
             self.enable_packed_recurrent_decode,
             has_spec_decode=self.speculative_config is not None,
+
+            plain_decode_steps=is_lookup_only_spec(self.speculative_config),
         )
         if self.use_gdn_recoverssm:
             logger.info_once(
@@ -1145,6 +1151,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         packed_recurrent_decode: bool,
         *,
         has_spec_decode: bool = True,
+        plain_decode_steps: bool = False,
     ) -> tuple[str, bool, bool]:
         """(decode kernel, fused packed forward, packed recurrent decode).
 
@@ -1157,9 +1164,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         decode is off. The fused packed forward stays on: it calls _forward_core
         for prefill and verify rows alike and only fuses the input split and the
         gated norm. Turning it off sends every prefill chunk down the unfused path.
+
+        `plain_decode_steps` (no-drafter lookup): the builder classifies a
+        step with no draft in any row as plain decode, so those steps take the
+        SPEC=none layer path: no fused packed forward and the packed recurrent
+        decode as configured. Spec steps still verify on Triton + RecoverSSM.
         """
         enable_fused_forward = gdn_decode_kernel == "cuda" and has_spec_decode
         if use_recoverssm:
+
+            if plain_decode_steps:
+                return "triton", False, packed_recurrent_decode
             return "triton", enable_fused_forward, False
         return gdn_decode_kernel, enable_fused_forward, packed_recurrent_decode
 

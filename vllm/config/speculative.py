@@ -76,6 +76,7 @@ _NESTED_HF_CONFIG_KEYS = frozenset(
 
 MTPModelTypes = Literal[
     "deepseek_mtp",
+    "mistral_large5_mtp",
     "dots3_note_mtp",
     "mimo_mtp",
     "mimo_v2_mtp",
@@ -117,6 +118,7 @@ SpeculativeMethod = Literal[
     "draft_model",
     "dfly",
     "suffix",
+    "merlin_lookup",
     EagleModelTypes,
     NgramGPUTypes,
     DSparkModelTypes,
@@ -851,6 +853,15 @@ class SpeculativeConfig:
             )
 
             return get_mistral_large_4_dspark_config(text_config)
+        # NemoChonk MTP draft, its KV forced to FP8
+        if getattr(text_config, "model_type", None) == "mistral_large5" and getattr(
+            text_config, "mtp_config", None
+        ):
+            from vllm.models.mistral.mistral_large5.config_remap import (
+                get_merlin_ml5_mtp_config,
+            )
+
+            return get_merlin_ml5_mtp_config(text_config)
         use_v32_mtp = hf_config.model_type in ("deepseek_v32", "glm_moe_dsa")
         if hf_config.model_type == "dots3_note":
             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)
@@ -2188,6 +2199,7 @@ class SpeculativeConfig:
                 "ngram",
                 "suffix",
                 "extract_hidden_states",
+                "merlin_lookup",
             )
             else self.draft_model_config.model
         )

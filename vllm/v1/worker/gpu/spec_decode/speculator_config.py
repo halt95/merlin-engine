@@ -370,6 +370,8 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
+
+    "merlin_lookup": "vllm.merlin.spec_lookup_config.MerlinLookupSpeculatorConfig",
 }
 
 # Combined checkpoints need a model-specific transform before the draft's

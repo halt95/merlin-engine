@@ -27,7 +27,7 @@ to the last event. With MTP, read the median event interval (ITL) together with 
 The gain is the time per decode step: the median event interval is 12.82 ms against 15.39 ms at 4K thinking on and
 15.14 against 17.48 ms at 131K, while the tokens per event are level (4.00 against 4.00 at 4K).
 
-![Qwen3.8-27B · Merlin 3.0.2.2 over context depth: cold prefill, single-stream decode and decode step time; four cards measured on 3.0.2.2, one and two cards the 3.0.2.1 figures](../../models/qwen38-27b/benchmarks/merlin-3.0.2.2/qwen38-27b-merlin-3.0.2.2-ctx-pp-tg-itl.png)
+![Qwen3.8-27B · Merlin 3.0.2.2 over context depth: cold prefill, single-stream decode and decode step time; four cards measured on 3.0.2.2, one and two cards the 3.0.2.1 figures](qwen38-27b-merlin-3.0.2.2-ctx-pp-tg-itl.png)
 
 ## 2. Exact 262K
 

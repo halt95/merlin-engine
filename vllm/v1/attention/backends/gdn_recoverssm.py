@@ -141,6 +141,25 @@ def _check_context_binding(
         )
 
 
+def reset_recoverssm_contexts(attn_groups: Any) -> int:
+    """Drop every RecoverSSM builder's commit context in attn_groups after the
+    KV cache views were rebound (extend_kv_cache). A context built during
+    warmup is bound to the warmup-sized views; the stale-binding check stays
+    the guard for any rebind that does not come through here."""
+    dropped = 0
+    for group in attn_groups:
+        for builder in getattr(group, "metadata_builders", ()):
+            reset = getattr(builder, "reset_recoverssm_context", None)
+            if reset is not None and reset():
+                dropped += 1
+    if dropped:
+        logger.info(
+            "RecoverSSM: %d commit context(s) rebuilt on the rebound KV cache",
+            dropped,
+        )
+    return dropped
+
+
 def recoverssm_reuse_gathers(
     block_table_tensor: torch.Tensor,
     masks: torch.Tensor | None,
@@ -200,6 +219,24 @@ def _promote(meta: GDNAttentionMetadata, **extra: Any) -> GDNRecoverSSMMetadata:
     return out
 
 
+def is_plain_decode_step(
+    plain_decode_steps: bool, num_decode_draft_tokens_cpu: torch.Tensor | None
+) -> bool:
+    """True when a no-drafter lookup step has no draft in any row.
+
+    ``num_decode_draft_tokens_cpu`` is -1 for non-decode rows and the draft
+    count for decode rows (0 on a width-1 row). Such a step runs exactly as
+    SPEC=none: the committed state is the RecoverSSM checkpoint (column 0, conv
+    history in slots [0, width-1)), which the plain decode kernels read and
+    advance in place. Any row with a draft keeps the whole step on the verify
+    path."""
+    return (
+        plain_decode_steps
+        and num_decode_draft_tokens_cpu is not None
+        and not bool((num_decode_draft_tokens_cpu > 0).any())
+    )
+
+
 class GDNRecoverSSMMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     _overrides_num_accepted_tokens = True
@@ -227,6 +264,25 @@ class GDNRecoverSSMMetadataBuilder(GDNAttentionMetadataBuilder):
         self._capturing = False
         # Model Runner V2 is the only runner (upstream #63373).
         self.supports_update_block_table = device.type == "cuda"
+        # No-drafter lookup: a step with no draft in any row (all-miss,
+        # width 1) builds plain-decode metadata, so the GDN layers run the
+        # SPEC=none decode path (packed recurrent kernel, in-place state) and
+        # the step records no RecoverSSM commit. The width-1 capture builds the
+        # same way, so FULL decode graphs of query length 1 are plain decode.
+        from vllm.merlin.spec_lookup_config import is_lookup_only_spec
+
+        self.plain_decode_steps: bool = is_lookup_only_spec(
+            vllm_config.speculative_config
+        )
+
+    def reset_recoverssm_context(self) -> bool:
+        """Drop the commit context once the KV cache views were rebound (the
+        extensible KV cache extended after warmup): the next build
+        re-creates it from the live views. True if a context was dropped."""
+        dropped = self._context is not None
+        self._context = None
+        self._context_binding = None
+        return dropped
 
     def _get_context(self):
         if self._context is not None:
@@ -272,6 +328,8 @@ class GDNRecoverSSMMetadataBuilder(GDNAttentionMetadataBuilder):
     ) -> "GDNRecoverSSMMetadata":
         m = common_attn_metadata
         rows = None
+        if is_plain_decode_step(self.plain_decode_steps, num_decode_draft_tokens_cpu):
+            num_decode_draft_tokens_cpu = None
         if self.use_spec_decode and num_decode_draft_tokens_cpu is not None:
             if self._capturing and m.is_prefilling is None:
                 # CUDA graph capture: dummy decode batches, every row a spec window.

@@ -200,7 +200,7 @@ def layer_specs(
             dtype=torch.bfloat16,
         )
         specs[f"{name}.conv_state{suffix}"] = swa.layer_config(
-            conv, sliding_window=kernel
+            conv, sliding_window=kernel, same_step_hits=False
         )
     return specs
 

@@ -1,0 +1,26 @@
+ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin: notice for the ThinkingCap-Qwen4-35B-A3B checkpoint
+
+The ThinkingCap-Qwen4-35B-A3B lane (tools/merlin/launch.py, tools/merlin/profiles/flash-next.json, the
+fn-qwen4-35b-thinkingcap-* rows and models/qwen4-35b-a3b-thinkingcap/) serves the checkpoint
+halt95/ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin. This file covers that checkpoint; the engine and the rest of the
+repository are covered by NOTICE and LICENSE at the root.
+
+That checkpoint is an independent quantised derivative of bottlecapai/ThinkingCap-Qwen4-35B-A3B (Apache-2.0 per its
+model card, not affiliated with or endorsed by BottleCap AI or Qwen), a fine-tune of Qwen4-35B-A3B by the Qwen team
+(Qwen/Qwen4-35B-A3B on Hugging Face), quantised with Merlin's own (original) rotated-GPTQ W4A16 recipe, built on the
+published GPTQ, YAQA, QuaRot and SpinQuant methods (routed experts INT4, group size 128, symmetric, solved by
+sequential GPTQ after an expert-internal Hadamard rotation; see ../../qwen4-35b-a3b/licenses/Qwen4-NOTICE). The pack's
+MTP head is Qwen's 2026-12-07 head (its 31 mtp.* tensors equal those of the source and Qwen4-35B-A3B pack), its
+recurrent state dtype is float32 (mamba_ssm_dtype float32), and its FP8 KV scales are calibrated on ThinkingCap.
+Pinned source revision: debbacbf319359d7ba2ec924da7dce4d4ffe44cf (2026-12-17). LICENSE-Apache-2.0-Qwen.txt next to
+this file is the Apache-2.0 licence text ("Copyright 2026 Alibaba Cloud"); the Apache-2.0 terms apply to the quantised
+checkpoint as a derivative work. The pack is published as halt95/ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin
+(revision b0036abd1448af3e7cbcdcb9dba625d664616e79; BF16 PLE branch fd517e6969a76e990a3912760e3d487f48f61c00).
+
+The default DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2) is licensed Apache-2.0 (LICENSE added to its Hugging Face
+repository on 2026-12-07, commit e2d573467f835d61d460885e34eb2b0fdd52f187; the download pin cb9d9b2187 predates that
+commit and has byte-identical serving files); it is downloaded from RadixArk by setup and merlin pull, not
+redistributed; --spec mtp opts out.
+
+"Qwen", "Alibaba Cloud" and "BottleCap AI" are their owners' names, used here only to describe the origin of the
+weights.

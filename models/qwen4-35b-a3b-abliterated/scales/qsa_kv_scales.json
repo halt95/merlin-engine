@@ -1,0 +1,42 @@
+{
+ "language_model.model.layers.11.self_attn.attn": {
+  "k_scale": 0.019796316964285715,
+  "v_scale": 0.2111607142857143
+ },
+ "language_model.model.layers.15.self_attn.attn": {
+  "k_scale": 0.025781250000000002,
+  "v_scale": 0.08962053571428573
+ },
+ "language_model.model.layers.19.self_attn.attn": {
+  "k_scale": 0.04204799107142858,
+  "v_scale": 0.06690848214285715
+ },
+ "language_model.model.layers.23.self_attn.attn": {
+  "k_scale": 0.025013950892857146,
+  "v_scale": 0.11417410714285715
+ },
+ "language_model.model.layers.27.self_attn.attn": {
+  "k_scale": 0.031459263392857144,
+  "v_scale": 0.10066964285714286
+ },
+ "language_model.model.layers.3.self_attn.attn": {
+  "k_scale": 0.01864536830357143,
+  "v_scale": 0.010435267857142858
+ },
+ "language_model.model.layers.31.self_attn.attn": {
+  "k_scale": 0.02562779017857143,
+  "v_scale": 0.05064174107142858
+ },
+ "language_model.model.layers.35.self_attn.attn": {
+  "k_scale": 0.02639508928571429,
+  "v_scale": 0.051562500000000004
+ },
+ "language_model.model.layers.39.self_attn.attn": {
+  "k_scale": 0.030385044642857146,
+  "v_scale": 0.026855468750000003
+ },
+ "language_model.model.layers.7.self_attn.attn": {
+  "k_scale": 0.01902901785714286,
+  "v_scale": 0.018491908482142858
+ }
+}

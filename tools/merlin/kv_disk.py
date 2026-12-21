@@ -74,14 +74,14 @@ DEFAULT_WRITE_GIB_PER_DAY = 200  # the engine's default; shown in notes and docs
 DEFAULT_RESERVE_GIB = 10  # free space kept beyond the cache when the engine knob is not set
 MODES = ("rw", "ro")
 
-# 3.0.3.0: the NVMe core (the flags and knobs above) ships; fused restore (KVD-6) and GDN compaction (KVD-7) are parked
-# to 3.0.3.1. They have no launcher flag, only these engine knobs. One constant per parked part; 3.0.3.1 empties it (the engine keeps
+# 3.0.3.0 shipped the NVMe core (the flags and knobs above); fused restore (KVD-6) and GDN compaction (KVD-7) stay parked
+# to 3.0.3.2. They have no launcher flag, only these engine knobs. One constant per parked part; 3.0.3.2 empties it (the engine keeps
 # the same two in vllm/merlin/envs.py). Any non-blank value is refused, so nothing is dropped silently; only a 0/1 sub-switch given as
-# "0" (off, what 3.0.3.0 does anyway) passes.
+# "0" (off, what 3.0.3.1 does anyway) passes.
 PARKED_FUSED = ("MERLIN_KV_DISK_TIER__FUSED", "MERLIN_KV_DISK_TIER__FUSED_CHUNK_ROWS", "MERLIN_KV_DISK_TIER__FUSED_WINDOW",
                 "MERLIN_KV_DISK_TIER__FUSED_MIN_ROWS")
 PARKED_COMPACT = ("MERLIN_KV_DISK_TIER__COMPACT", "MERLIN_KV_DISK_TIER__COMPACT_STRICT", "MERLIN_KV_DISK_TIER__COMPACT_AUDIT")
-PARKED = "{name} (fused NVMe restore / GDN compaction) is not available in 3.0.3.0; it arrives in 3.0.3.1."
+PARKED = "{name} (fused NVMe restore / GDN compaction) is not available in 3.0.3.1; it is planned for 3.0.3.2."
 
 
 def refuse_parked(environ: Mapping[str, str]) -> None:
@@ -95,9 +95,12 @@ def refuse_parked(environ: Mapping[str, str]) -> None:
 # Lanes where the disk tier is refused (the RAM tier under it is not qualified there, or the lane is gated).
 REFUSED_MODELS = {
     "svl": "the KV RAM cache is not qualified on Super VL, so there is no RAM tier to put the disk cache under",
+    # The KV plugin on NemoChonk is the RAM level only
+    "nemochonk": "the NVMe KV cache is refused on NemoChonk (it has the RAM cache only, "
+                 "--kv-ram-cache)",
 }
 EXPERIMENTAL = "experimental, untested until gated"
-DOC = "docs/merlin/kv-disk-cache.md"
+DOC = "docs/features.md"
 MEMORY_FS = ("tmpfs", "ramfs", "devtmpfs", "overlay", "aufs", "squashfs", "proc", "sysfs")
 GOOD_FS = ("ext4", "xfs", "btrfs", "f2fs", "zfs", "ext3", "ntfs3", "exfat", "bcachefs")
 
@@ -314,7 +317,7 @@ def validate_env(env: Mapping[str, str], *, model: str, ranks: int, ram_gib_per_
     Raises KvDiskError for a typo'd knob name, a value the engine would refuse, the disk tier without the RAM tier, a refused
     lane, or any knob set while the tier is off. ``ram_gib_per_rank`` is the RAM tier as the launcher resolved it (0 = off).
     """
-    refuse_parked(env)  # 3.0.3.0: fused restore and compaction arrive in 3.0.3.1
+    refuse_parked(env)  # fused restore and compaction are planned for 3.0.3.2
     given = {k: str(v).strip() for k, v in env.items() if k.startswith(PREFIX) and str(v).strip() != ""}
     if not given:
         return None

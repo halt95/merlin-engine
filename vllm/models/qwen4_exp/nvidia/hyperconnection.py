@@ -26,6 +26,8 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+# qwen4-hc-prefill, qwen4-hc-sm8x
+from vllm.merlin.qwen4_hc import hc_pre, hc_up_gate_mix, init_hc_switches
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -53,9 +55,6 @@ from .ops.hc import (
     hc_up_gate_mix_triton,
     hc_up_gate_mix_triton_supported,
 )
-from .ops.hc_fused import hc_fused_eligible, hc_fused_pre
-
-from .ops.hc_prefill import hc_prefill_eligible, hc_prefill_up_gate_mix
 
 
 # ---------------------------------------------------------------------------
@@ -176,10 +175,9 @@ class GatedResidual(nn.Module):
                 # Processed-weight loading builds the model on meta.
                 torch.accelerator.current_device_index(),
             )
-        # MERLIN_QWEN4_HC_FUSED, ops/hc_fused.py
-        self._use_hc_fused = hc_fused_eligible(self)
-        # MERLIN_QWEN4_HC_PREFILL_FUSED, ops/hc_prefill.py
-        self._use_hc_prefill = hc_prefill_eligible(self)
+        # qwen4-hc-prefill, qwen4-hc-sm8x - the HC
+        # switches (the two sm8x ones off by default), vllm/merlin/qwen4_hc.py
+        init_hc_switches(self, w_up)
 
     def _down_and_inject(
         self, xn: torch.Tensor
@@ -238,10 +236,10 @@ class GatedResidual(nn.Module):
             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
-        # sm8x prefill: fused up/gate-mix when the
-        # on-device probe proved it bit-identical, else the chain below
-        if self._use_hc_prefill and not lora:
-            return hc_prefill_up_gate_mix(lowrank, w_up, xn, self.hc_count)
+        # qwen4-hc-sm8x - sm8x small-M / prefill
+        # up-gate mix (vllm/merlin/qwen4_hc.py), else the chain below
+        if (self._use_hc_prefill or self._use_hc_sm8x_small_m) and not lora:
+            return hc_up_gate_mix(self, lowrank, w_up, xn)
 
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
@@ -256,9 +254,9 @@ class GatedResidual(nn.Module):
             self.hc_count,
         )
 
-        # SiLU -> up -> gate mix in one kernel
-        if self._use_hc_fused:
-            block_input, injection = hc_fused_pre(self, xn)
+        # qwen4-hc-sm8x - fused / split-K pre chain
+        if self._use_hc_fused or self._use_hc_sm8x_down:
+            block_input, injection = hc_pre(self, xn)
             return hidden_states, block_input, injection
         lowrank, injection = self._down_and_inject(xn)
         block_input = self._up_gate_mix(lowrank, xn)
@@ -287,9 +285,9 @@ class GatedResidual(nn.Module):
             self.hc_count,
         )
 
-        # SiLU -> up -> gate mix in one kernel
-        if self._use_hc_fused:
-            block_input, injection = hc_fused_pre(self, xn)
+        # qwen4-hc-sm8x - fused / split-K pre chain
+        if self._use_hc_fused or self._use_hc_sm8x_down:
+            block_input, injection = hc_pre(self, xn)
             return hidden_states, block_input, injection
         lowrank, injection = self._down_and_inject(xn)
         block_input = self._up_gate_mix(lowrank, xn)

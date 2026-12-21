@@ -1020,6 +1020,23 @@ def warmup_qsa_sparse_paged_attention(
         strides=tuple(block_table.stride()),
     )
     token_to_req_ptr = TritonWarmupTensor(torch.int32)
+    # A step with prefill and decode rows
+    # passes the row-to-request map sliced at its first prefill row, 16-byte
+    # aligned only when the decode rows are a multiple of 4. Triton keys on
+    # that, so the prefill configs are warmed unaligned too (the last round).
+    mixed_profiles = set()
+    if not physical_indices:
+        for rows in range(1, max_num_rows + 1):
+            mixed_profiles.add(
+                _select_config(
+                    rows,
+                    num_kv_heads,
+                    True,
+                    selection_width,
+                    is_fp8=key_cache.dtype != torch.bfloat16,
+                    capability=qsa_dispatch_capability(),
+                )
+            )
     output_ptr = TritonWarmupTensor(
         torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
     )
@@ -1032,7 +1049,11 @@ def warmup_qsa_sparse_paged_attention(
     num_cache_blocks = kv_cache.shape[0]
 
     warmed: list[tuple[int | str, ...]] = []
-    for block_n, warps, num_tiles, num_splits in sorted(profiles):
+    num_aligned = len(profiles)
+    rounds = sorted(profiles) + sorted(mixed_profiles)
+    for i, (block_n, warps, num_tiles, num_splits) in enumerate(rounds):
+        if i == num_aligned:
+            token_to_req_ptr = TritonWarmupTensor(torch.int32, aligned=False)
         if num_splits == 1:
             partial_output_ptr = output_ptr
             partial_lse_ptr = output_ptr

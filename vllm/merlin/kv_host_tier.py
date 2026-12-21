@@ -16,8 +16,10 @@ upstream rules:
 
 - RecoverSSM: ``--use-replayssm`` refuses every KV connector upstream. The tier
   is allowed under Flash-Next (Qwen4Exp) GDN/PLE, dense Qwen3.5 GDN (the
-  27B lanes) and Qwen3.5 MoE GDN (Ornith 1.5) RecoverSSM in align mode
-  on Model Runner V2 (``recoverssm_allows``). Its stores copy only blocks the
+  27B lanes), Qwen3.5 MoE GDN (Ornith 1.5) and NemoChonk GDP (Mistral
+  Large 5; only its qualified geometry, see
+  ``nemochonk_tier_refusal``) RecoverSSM in align mode on Model Runner V2
+  (``recoverssm_allows``). Its stores copy only blocks the
   scheduler hashed, after a compute-done event; boundary hand-offs are held
   until every rank acknowledges the actual writer's completion; on
   non-last PP ranks the runner frees a step's finished/preempted rows before the deferred commit
@@ -63,8 +65,10 @@ CONNECTOR = "MerlinKVHostTierConnector"
 # Architectures whose RecoverSSM path the tier is qualified for: Flash-Next
 # (Qwen4Exp) GDN/PLE, dense Qwen3.5 GDN (Qwen3.8-27B, ThinkingCap) and
 # Qwen3.5 MoE GDN (Ornith 1.5: the same GDN layers, RecoverSSM state and
-# FA + MTP KV groups as the dense model). The NemotronH Mamba-2 RecoverSSM
-# lanes are not.
+# FA + MTP KV groups as the dense model) and,
+#, NemoChonk GDP (GDN's RecoverSSM builder) on its
+# qualified geometry only (``nemochonk_tier_refusal``). The NemotronH Mamba-2
+# RecoverSSM lanes are not.
 _QUALIFIED_RECOVERSSM_ARCHS: tuple[str, ...] | None = None
 
 
@@ -74,6 +78,7 @@ def _qualified_archs() -> tuple[str, ...]:
         from vllm import flashnext_family
         from vllm.config.vllm import (
             _DENSE_QWEN35_RECOVERSSM_ARCHS,
+            _NEMOCHONK_RECOVERSSM_ARCHS,
             _QWEN35_MOE_RECOVERSSM_ARCHS,
         )
 
@@ -81,8 +86,152 @@ def _qualified_archs() -> tuple[str, ...]:
             *flashnext_family.archs(),
             *_DENSE_QWEN35_RECOVERSSM_ARCHS,
             *_QWEN35_MOE_RECOVERSSM_ARCHS,
+            *_NEMOCHONK_RECOVERSSM_ARCHS,
         )
     return _QUALIFIED_RECOVERSSM_ARCHS
+
+
+# The one geometry the tier is
+# qualified on for NemoChonk: the
+# nemochonk-pp2tp2-3090 row, PP2 x TP2 (+EP), DCP2 inside each TP2 pair at
+# interleave 1 for the target AND the MTP drafter (one packed attention row,
+# DCP-sharded alike), MTP K=3 with RecoverSSM, a pinned KV pool (the
+# extensible KV cache + connector path never ran on a tier lane), and no NVMe
+# level under the RAM tier.
+NEMOCHONK_TIER_TP, NEMOCHONK_TIER_PP, NEMOCHONK_TIER_DCP = 2, 2, 2
+NEMOCHONK_TIER_SPEC_K = 3
+# The two stage splits the tier is qualified on: the even split (G = 4 GDP
+# groups) and the ship split 21,19 (G = 5, the stage-group planner's per-stage
+# split: vllm/merlin/kv_stage_groups.py). Any other split stays refused.
+NEMOCHONK_TIER_PARTITIONS = ("20,20", "21,19")
+NEMOCHONK_DISK_REFUSAL = (
+    "the NVMe KV disk cache is refused on NemoChonk (it has the RAM "
+    "tier only). Set MERLIN_KV_DISK_TIER_GIB=0 or drop "
+    "--kv-disk-cache"
+)
+
+
+def _is_nemochonk(vllm_config: "VllmConfig") -> bool:
+    from vllm.config.vllm import _NEMOCHONK_RECOVERSSM_ARCHS
+
+    model_config = getattr(vllm_config, "model_config", None)
+    return (
+        model_config is not None
+        and getattr(model_config, "architecture", None) in _NEMOCHONK_RECOVERSSM_ARCHS
+    )
+
+
+def nemochonk_tier_refusal(vllm_config: "VllmConfig") -> str | None:
+    """Why the host-RAM tier may not
+    run on this NemoChonk config, or None (qualified, or not NemoChonk).
+
+    Reads the effective merged config: the parallel layout the engine
+    resolved, the drafter's resolved DCP (``draft_decode_context_parallel_size``
+    may be set to 1 by an override, which leaves the draft cache unsharded and
+    changes the grouping the tier was qualified on), the speculative method
+    and K, the replay switch, the KV pin and the disk-tier knob."""
+    if not _is_nemochonk(vllm_config):
+        return None
+    why: list[str] = []
+    par = vllm_config.parallel_config
+    tp = par.tensor_parallel_size
+    pp = par.pipeline_parallel_size
+    dcp = par.decode_context_parallel_size
+    if (tp, pp) != (NEMOCHONK_TIER_TP, NEMOCHONK_TIER_PP):
+        why.append(f"needs PP2 x TP2 (got TP{tp} x PP{pp})")
+    if dcp != NEMOCHONK_TIER_DCP:
+        why.append(
+            f"needs decode context parallel 2 (got DCP={dcp}); DCP off with the "
+            "tier is refused"
+        )
+    if getattr(par, "cp_kv_cache_interleave_size", 1) != 1:
+        why.append(
+            "needs --cp-kv-cache-interleave-size 1 (got "
+            f"{par.cp_kv_cache_interleave_size})"
+        )
+    if getattr(par, "prefill_context_parallel_size", 1) != 1:
+        why.append("needs prefill context parallel 1")
+    if getattr(par, "data_parallel_size", 1) != 1:
+        why.append("needs data parallel 1")
+    if not getattr(par, "enable_expert_parallel", False):
+        why.append("needs expert parallel (--enable-expert-parallel)")
+    # The cache is qualified on the 20,20 and 21,19 stage splits (G = 4 and
+    # G = 5 GDP groups; the stage-group planner sizes each stage's groups).
+    # Unset = the engine's even split of the 40 decoder layers, 20,20.
+    import vllm.envs as envs
+
+    part = (envs.VLLM_PP_LAYER_PARTITION or "").replace(" ", "")
+    if part not in ("", *NEMOCHONK_TIER_PARTITIONS):
+        why.append(
+            "needs VLLM_PP_LAYER_PARTITION "
+            f"{' or '.join(NEMOCHONK_TIER_PARTITIONS)} or unset (got {part!r}; "
+            "no other stage split is qualified with the cache)"
+        )
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is None:
+        why.append("needs the MTP drafter (SPEC=mtp; SPEC=none is not qualified)")
+    else:
+        if getattr(spec, "method", None) != "mtp":
+            why.append(f"needs speculative method mtp (got {spec.method!r})")
+        if getattr(spec, "num_speculative_tokens", None) != NEMOCHONK_TIER_SPEC_K:
+            why.append(
+                f"needs num_speculative_tokens {NEMOCHONK_TIER_SPEC_K} (got "
+                f"{spec.num_speculative_tokens})"
+            )
+        draft_tp = getattr(spec, "draft_tensor_parallel_size", None)
+        if draft_tp not in (None, tp):
+            why.append(
+                f"needs the MTP drafter at TP {tp} like the target (got draft "
+                f"TP={draft_tp})"
+            )
+        draft_dcp = getattr(spec, "draft_decode_context_parallel_size", None)
+        draft_dcp = dcp if draft_dcp is None else draft_dcp
+        if draft_dcp != NEMOCHONK_TIER_DCP:
+            why.append(
+                f"needs the MTP drafter at DCP 2 like the target (got draft "
+                f"DCP={draft_dcp}: an unsharded draft cache is a different "
+                "grouping)"
+            )
+    if not vllm_config.cache_config.use_replayssm:
+        why.append("needs RecoverSSM (--use-replayssm with the MTP drafter)")
+    if vllm_config.cache_config.kv_cache_memory_bytes is None:
+        why.append(
+            "needs a pinned KV pool (--kv-cache-memory-bytes; POOL_ONLY=1 / the "
+            "extensible KV cache with a connector is not qualified)"
+        )
+    # The engine's own parser (``0`` and ``00`` mean off; a value it rejects,
+    # e.g. ``""`` or `` 64``, is a boot error anyway and refuses here too).
+    from vllm.merlin.envs import _e2_nonneg_int
+
+    try:
+        disk_on = _e2_nonneg_int("MERLIN_KV_DISK_TIER_GIB") > 0
+    except ValueError:
+        disk_on = True
+    if disk_on:
+        why.append(NEMOCHONK_DISK_REFUSAL)
+    if not why:
+        return None
+    return (
+        f"{KNOB} on NemoChonk is qualified only on the nemochonk-pp2tp2-3090 "
+        "geometry: " + "; ".join(why)
+    )
+
+
+def tiny_counts_rank_pages(vllm_config: "VllmConfig") -> bool:
+    """the too-small-to-copy
+    predicate counts one rank's FA pages (896 tokens) instead of DCP-sharded
+    rows (1,792) on the qualified NemoChonk geometry only, so its one-row
+    units are written back. Every other lane (DCP2 Hy4 Flash included) keeps
+    its row-based threshold; changing one is its own card."""
+    return _is_nemochonk(vllm_config) and nemochonk_tier_refusal(vllm_config) is None
+
+
+def check_nemochonk(vllm_config: "VllmConfig") -> None:
+    """refuse an unqualified
+    NemoChonk tier config at config time, before any weight loads."""
+    why = nemochonk_tier_refusal(vllm_config)
+    if why is not None:
+        raise ValueError(why)
 
 
 def tier_gib() -> int:
@@ -189,6 +338,9 @@ def post_init(vllm_config: "VllmConfig") -> None:
             f"{KNOB} needs --enable-prefix-caching: the host tier stores and "
             "finds blocks by their prefix-cache hashes"
         )
+    # Both paths: a hand-written
+    # tier-shaped config is the tier too.
+    check_nemochonk(vllm_config)
     world_size = vllm_config.parallel_config.world_size
     if is_kv_host_tier(vllm_config.kv_transfer_config, world_size):
         return
@@ -244,6 +396,8 @@ def check_gate_envs(gib: int) -> None:
         wb.max_pending_store_blocks()
         wb.fallback_boundary()
         wb.shared_row_lone()
+        wb.room_plan_cap()
+        wb.room_plan_ahead()
         wb.evict_duplicates_first()
         wb.restore_start_any_step()
         wb.restore_credits_per_slot()
@@ -1112,7 +1266,9 @@ def recoverssm_allows(vllm_config: "VllmConfig") -> bool:
     Only the tier, only RecoverSSM (spec decode on; plain ReplaySSM keeps its
     replay buffer and writes the pool checkpoint back on flush), only Mamba
     prefix caching (the former align mode, vllm#63830),
-    only the Flash-Next and Qwen3.5 GDN (dense 27B, MoE Ornith) architectures.
+    only the Flash-Next and Qwen3.5 GDN (dense 27B, MoE Ornith) architectures
+    and NemoChonk GDP on its qualified geometry (
+    nemochonk-kvtier).
     """
     model_config = vllm_config.model_config
     return (
@@ -1121,6 +1277,7 @@ def recoverssm_allows(vllm_config: "VllmConfig") -> bool:
         and vllm_config.cache_config.enable_prefix_caching
         and model_config is not None
         and model_config.architecture in _qualified_archs()
+        and nemochonk_tier_refusal(vllm_config) is None
     )
 
 
@@ -1233,6 +1390,30 @@ def set_worker_block_count(
     ).num_blocks
     for cfg in (scheduler_config, *worker_configs):
         cfg.merlin_kv_host_tier_num_blocks = num_blocks
+
+
+def check_scheduler_block_count(cfg: "KVCacheConfig", num_blocks: int) -> None:
+    """Boot check, scheduler side: the host block count the scheduler derived
+    must equal the one the engine resolved and handed to every worker.
+
+    The workers size their arenas from ``merlin_kv_host_tier_num_blocks``
+    (``set_worker_block_count``, resolved before ``pipeline_stages`` is set);
+    the scheduler derives its own from ``max(stage.bytes_per_block)``. A larger
+    scheduler count hands out host row ids past a worker's arena (an
+    out-of-bounds host copy); a smaller one leaves rows no block ever uses and
+    means the two sizings drifted apart. Either way the boot stops here, before
+    any request. A config with no resolved count is left to the workers, which
+    refuse it themselves (``worker_block_count``).
+    """
+    want = cfg.merlin_kv_host_tier_num_blocks
+    if want is not None and num_blocks != want:
+        raise RuntimeError(
+            f"host-RAM KV tier: the scheduler's host block count {num_blocks} "
+            f"differs from the {want} the workers' arenas were sized for; the "
+            "two sizings (widest PP stage tensors at engine init vs the "
+            "pipeline stages' bytes per block) disagree on this stage split, "
+            "so host row ids would not match the arenas"
+        )
 
 
 def worker_block_count(cfg: "KVCacheConfig", capacity_blocks: int) -> int:

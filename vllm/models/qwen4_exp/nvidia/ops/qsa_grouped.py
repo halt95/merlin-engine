@@ -34,6 +34,20 @@ decode and the BF16 rounding before the gate are the stock ones. The tile
 partition and the order in which a row's tokens enter the online softmax
 differ (union order, split-K), so the result matches stock up to FP32
 summation order, not bit for bit.
+
+``MERLIN_QWEN4_QSA_GROUPED_LOGICAL_ORDER`` (strict 0/1, default 1):
+the union is ordered by (request, logical block) instead of by physical
+block. With physical keys the softmax order, and so the FP32 bits, followed
+where the KV allocator happened to place the request's pages: the same prompt
+gave different output depending on what ran before it in the boot (
+pages [26, 18] vs [10, 11]). Logical keys make the order a function of the
+request's own selection only. Steps 1-3 change: the key is
+``(request * LB_SPAN + logical_block) * ROWS + row_in_group`` (LB_SPAN = the
+block table's compressed blocks per request), and the union kernel resolves
+each union entry's physical block through the request's block table before it
+stores it, so the attention kernel is unchanged. When a request's pages are
+in ascending physical order the two orders coincide and the output is
+bit-identical to the physical-order kernel. ``=0`` restores physical order.
 """
 
 from __future__ import annotations
@@ -70,6 +84,27 @@ def grouped_prefill_on() -> bool:
     import vllm.envs as envs
 
     return bool(envs.MERLIN_QWEN4_QSA_SPARSE_PREFILL)
+
+
+@lru_cache(maxsize=1)
+def grouped_logical_order_on() -> bool:
+    """MERLIN_QWEN4_QSA_GROUPED_LOGICAL_ORDER, read once and frozen."""
+    import vllm.envs as envs
+
+    return bool(envs.MERLIN_QWEN4_QSA_GROUPED_LOGICAL_ORDER)
+
+
+def logical_key_fits(
+    num_requests: int,
+    page_table_width: int,
+    page_size: int,
+    compress_ratio: int,
+    rows_per_group: int = GROUP_ROWS,
+) -> bool:
+    """Whether ``(request * LB_SPAN + logical_block) * ROWS + row`` stays below
+    INT32_MAX for every request of the block table (CPU only)."""
+    lb_span = page_table_width * (page_size // compress_ratio)
+    return num_requests * lb_span * rows_per_group < _INT32_MAX
 
 
 def block_topk_of(selection_width: int, compress_ratio: int) -> int | None:
@@ -143,6 +178,7 @@ def _qsa_group_keys_kernel(
     PAGE_SIZE: tl.constexpr,
     PAGE_TABLE_WIDTH: tl.constexpr,
     ROWS: tl.constexpr,
+    LOGICAL_ORDER: tl.constexpr = False,
 ) -> None:
     group = tl.program_id(0)
     row_in_group = tl.program_id(1)
@@ -184,7 +220,16 @@ def _qsa_group_keys_kernel(
         tl.maximum(physical_page, 0) * BLOCKS_PER_PAGE
         + (safe_token % PAGE_SIZE) // COMPRESS_RATIO
     )
-    key = tl.where(valid, physical_block * ROWS + row_in_group, 2147483647)
+    if LOGICAL_ORDER:
+        # Order by (request,
+        # logical block): independent of where the allocator put the pages.
+        # The physical checks above still decide validity.
+        LB_SPAN: tl.constexpr = PAGE_TABLE_WIDTH * BLOCKS_PER_PAGE
+        logical_block = safe_token // COMPRESS_RATIO
+        unit = safe_request * LB_SPAN + logical_block
+    else:
+        unit = physical_block
+    key = tl.where(valid, unit * ROWS + row_in_group, 2147483647)
     tl.store(
         keys_ptr + group * stride_keys_group + row_in_group * BLOCK_TOPK + ranks,
         key,
@@ -203,6 +248,13 @@ def _qsa_group_union_kernel(
     NUM_KEYS: tl.constexpr,
     BLOCK_KEYS: tl.constexpr,
     ROWS: tl.constexpr,
+    # Keys hold (request,
+    # logical block) units; resolve each union entry's physical block here.
+    block_table_ptr=None,
+    stride_table_req=0,
+    LOGICAL_ORDER: tl.constexpr = False,
+    LB_SPAN: tl.constexpr = 1,
+    BLOCKS_PER_PAGE: tl.constexpr = 1,
 ) -> None:
     group = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_KEYS)
@@ -227,6 +279,20 @@ def _qsa_group_union_kernel(
     head_i = head.to(tl.int32)
     slot = tl.cumsum(head_i, axis=0) - 1
     out = group * stride_union_group + tl.maximum(slot, 0)
+    if LOGICAL_ORDER:
+        # The keys kernel already checked this page is in the table and the
+        # cache, so the lookup is the one it validated.
+        unit = tl.maximum(block, 0)
+        request = unit // LB_SPAN
+        logical_block = unit % LB_SPAN
+        physical_page = tl.load(
+            block_table_ptr
+            + request.to(tl.int64) * stride_table_req
+            + logical_block // BLOCKS_PER_PAGE,
+            mask=head,
+            other=0,
+        )
+        block = physical_page * BLOCKS_PER_PAGE + logical_block % BLOCKS_PER_PAGE
     tl.store(union_block_ptr + out, block, mask=head)
     tl.store(union_mask_ptr + out, mask, mask=head)
     tl.store(union_count_ptr + group, tl.sum(head_i, axis=0))
@@ -537,9 +603,11 @@ def qsa_sparse_grouped_attention(
     num_splits: int | None = None,
     num_warps: int = DEFAULT_NUM_WARPS,
     num_stages: int = DEFAULT_NUM_STAGES,
+    logical_order_override: bool | None = None,
 ) -> torch.Tensor:
     """Grouped-row launch. Inputs are the stock dispatch's, already
-    dtype-normalized (``kv_dtype``, byte views, scale pointers)."""
+    dtype-normalized (``kv_dtype``, byte views, scale pointers).
+    ``logical_order_override`` (tests) replaces the frozen switch."""
     num_rows = q.shape[0]
     num_kv_heads = k_cache.shape[2]
     group_size = q.shape[1] // num_kv_heads
@@ -550,11 +618,30 @@ def qsa_sparse_grouped_attention(
     num_groups = triton.cdiv(num_rows, rows_per_group)
     num_keys = rows_per_group * block_topk
     device = q.device
+    page_size = k_cache.shape[1]
+    blocks_per_page = page_size // compress_ratio
+    logical_order = (
+        logical_order_override
+        if logical_order_override is not None
+        else grouped_logical_order_on()
+    )
+    if logical_order and not logical_key_fits(
+        block_table.shape[0], block_table.shape[1], page_size, compress_ratio,
+        rows_per_group,
+    ):
+        logger.warning_once(
+            "MERLIN_QWEN4_QSA_GROUPED_LOGICAL_ORDER: %d requests x %d table "
+            "pages overflow the int32 group key; this launch uses physical order.",
+            block_table.shape[0],
+            block_table.shape[1],
+        )
+        logical_order = False
     logger.info_once(
         "MERLIN_QWEN4_QSA_SPARSE_PREFILL: grouped-row QSA sparse prefill active "
-        "(%d rows per group, compress ratio %d).",
+        "(%d rows per group, compress ratio %d, union order %s).",
         rows_per_group,
         compress_ratio,
+        "logical" if logical_order else "physical",
     )
 
     keys = torch.empty((num_groups, num_keys), dtype=torch.int32, device=device)
@@ -576,6 +663,7 @@ def qsa_sparse_grouped_attention(
         PAGE_SIZE=k_cache.shape[1],
         PAGE_TABLE_WIDTH=block_table.shape[1],
         ROWS=rows_per_group,
+        LOGICAL_ORDER=logical_order,
         num_warps=4,
     )
     sorted_keys = torch.sort(keys, dim=1).values
@@ -592,6 +680,11 @@ def qsa_sparse_grouped_attention(
         NUM_KEYS=num_keys,
         BLOCK_KEYS=triton.next_power_of_2(num_keys),
         ROWS=rows_per_group,
+        block_table_ptr=block_table,
+        stride_table_req=block_table.stride(0),
+        LOGICAL_ORDER=logical_order,
+        LB_SPAN=block_table.shape[1] * blocks_per_page,
+        BLOCKS_PER_PAGE=blocks_per_page,
         num_warps=8,
     )
 

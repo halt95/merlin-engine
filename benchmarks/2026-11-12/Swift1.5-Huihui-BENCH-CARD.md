@@ -3,7 +3,7 @@
 > **Provenance.** Maintainer measurements on the reference host: 4 x RTX 3090 at 220 W with P2P enabled (aikitoria's open-gpu-kernel-modules P2P driver) and Zagitta's gpu-unlock, PCIe Gen4, no NVLink, driver 610.43.02. Streams are client-timed; drivers, raw streams and boot logs are not published.
 > Engine: Merlin 3.0.2.1 on vLLM 0.33.0. Every 3.0.2.1 row on this card (sections 1–5) except the thinking-off 8-agent row was measured on the published 3.0.2.1 wheel `0.33.0+merlin.c56eeed392` on 2026-11-11. That row's run on the published wheel ended early and was not used; it keeps its figure, measured 2026-11-11, from the previous build (the 3.0.2.1 wheel `0.33.0+merlin.c56eeed392` as built on 2026-11-10, before the prefill runs change). Served by `merlin serve` with the shipped defaults, on three separate fresh boots: decode, exact-262K and prefill; thinking-on agents and GSM8K-200; thinking-off agents and GSM8K-200. Measured 2026-11-11 (UTC). Decode comparisons use medians; cold prefill is one request per depth and each 8-agent figure is one overlap run.
 >
-> Checkpoint: [halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin). The 3.0.2 column is the [2026-11-05 card](../../models/swift1.5-huihui/benchmarks/2026-11-05/BENCH-CARD.md).
+> Checkpoint: [halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin). The 3.0.2 column is the [2026-11-05 card](../2026-11-05/Swift1.5-Huihui-BENCH-CARD.md).
 > Layout: TP2 × PP2 + EP on four cards (`fn-swift1.5-huihui-quad-3090`), MTP K=3 probabilistic, FP8 KV; thinking-on effort `medium` (the server default); boot 412 s (first start of this configuration: graphs compiled, none loaded from cache); KV pool 924,993 tokens.
 
 ## 1. Single-stream decode ladder
@@ -24,7 +24,7 @@ to the last event. With MTP, read the median event interval (ITL) together with 
 | 130,445 | off | 137.6 | 136.9 | +1 % | 18.10 | 2.46 | 18.57 | 3/3 |
 | 259,616 | off | 130.5 | 128.8 | +1 % | 18.14 | 2.36 | 37.81 | 3/3 |
 
-![Swift1.5-Huihui · Merlin 3.0.2.1 single-stream decode over context, MTP on, against Swift1.5 as the control, published wheel](../../models/swift1.5-huihui/benchmarks/merlin-3.0.2.1/huihui-decode-merlin-3.0.2.1.png)
+![Swift1.5-Huihui · Merlin 3.0.2.1 single-stream decode over context, MTP on, against Swift1.5 as the control, published wheel](huihui-decode-merlin-3.0.2.1.png)
 
 ## 2. Exact 262K
 

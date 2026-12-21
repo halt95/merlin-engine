@@ -337,6 +337,11 @@ class SingleTypeKVCacheManager(ABC):
         pool = self.block_pool
         pool.same_step_deferrals = getattr(pool, "same_step_deferrals", 0) + 1
 
+    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+        """Whether a hit must wait a step because this step's forward fills
+        a block this group cannot read in the same step."""
+        return False
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -582,9 +587,15 @@ class SingleTypeKVCacheManager(ABC):
             )
 
         # Skip blocks are padded with null blocks.
+
+        old_len = len(req_blocks)
         req_blocks.extend([self._null_block] * num_skipped_blocks)
         # Add the remaining computed blocks.
         req_blocks.extend(new_computed_blocks)
+
+        obs = getattr(self.block_pool, "_tier_observer", None)
+        if obs is not None and isinstance(self, FullAttentionManager):
+            obs.on_fa_table_extended(self.kv_cache_group_id, request_id, req_blocks, old_len)
         # All cached hits (including skipped nulls) are already cached; mark
         # them so cache_blocks() will not try to re-cache blocks that already
         # have a block_hash set.
@@ -641,10 +652,16 @@ class SingleTypeKVCacheManager(ABC):
             self._num_unbacked_leading_blocks(num_tokens_main_model),
             num_computed_blocks,
         ) - len(req_blocks)
+
+        old_len = len(req_blocks)
         req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
         num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
         allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
         req_blocks.extend(allocated_blocks)
+
+        obs = getattr(self.block_pool, "_tier_observer", None)
+        if obs is not None and isinstance(self, FullAttentionManager):
+            obs.on_fa_table_extended(self.kv_cache_group_id, request_id, req_blocks, old_len)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
 
@@ -684,14 +701,25 @@ class SingleTypeKVCacheManager(ABC):
             self._num_unbacked_leading_blocks(num_tokens_main_model) - len(req_blocks),
             0,
         )
+
+        old_len = len(req_blocks)
         req_blocks.extend(null_blocks)
         num_required_blocks = cdiv(num_tokens, self.block_size)
         num_new_blocks = num_required_blocks - len(req_blocks)
         if num_new_blocks <= 0:
+
+            if null_blocks:
+                obs = getattr(self.block_pool, "_tier_observer", None)
+                if obs is not None and isinstance(self, FullAttentionManager):
+                    obs.on_fa_table_extended(self.kv_cache_group_id, request_id, req_blocks, old_len)
             return null_blocks + cow_blocks
         else:
             new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
             req_blocks.extend(new_blocks)
+
+            obs = getattr(self.block_pool, "_tier_observer", None)
+            if obs is not None and isinstance(self, FullAttentionManager):
+                obs.on_fa_table_extended(self.kv_cache_group_id, request_id, req_blocks, old_len)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
             return null_blocks + cow_blocks + new_blocks
@@ -774,6 +802,12 @@ class SingleTypeKVCacheManager(ABC):
         assert req_blocks[block_idx] is source_block
         assert not source_block.is_null and source_block.ref_cnt > 0
         req_blocks[block_idx] = cow_block
+
+        obs = getattr(self.block_pool, "_tier_observer", None)
+        if obs is not None and isinstance(self, FullAttentionManager):
+            obs.on_fa_table_replaced(
+                self.kv_cache_group_id, request_id, block_idx, source_block, cow_block
+            )
         self._pending_cow_copies.append((source_block, cow_block))
         cow_block.ref_cnt += 1
 
@@ -843,6 +877,10 @@ class SingleTypeKVCacheManager(ABC):
         for block in blocks[num_cached_blocks:num_full_blocks]:
             if not block.is_null and block.block_hash is not None:
                 self.published_block_ids_this_step.add(block.block_id)
+
+                obs = getattr(self.block_pool, "_tier_observer", None)
+                if obs is not None:
+                    obs.on_step_pub_block(block)
                 self._record_step_publication(request.request_id, block)
 
         self.num_cached_block[request.request_id] = num_full_blocks
@@ -915,6 +953,10 @@ class SingleTypeKVCacheManager(ABC):
         )
         if inserted:
             self.published_block_ids_this_step.add(block.block_id)
+
+            obs = getattr(self.block_pool, "_tier_observer", None)
+            if obs is not None:
+                obs.on_step_pub_block(block)
             self._record_step_publication(request.request_id, block)
 
     def _refine_block_mask(
@@ -972,6 +1014,10 @@ class SingleTypeKVCacheManager(ABC):
         """
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
+
+        obs = getattr(self.block_pool, "_tier_observer", None)
+        if obs is not None and isinstance(self, FullAttentionManager):
+            obs.on_fa_table_freed(self.kv_cache_group_id, request_id)
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
 
@@ -1083,8 +1129,15 @@ class SingleTypeKVCacheManager(ABC):
         for i in range(last_block - 1, first_block - 1, -1):
             if blocks[i] == self._null_block:
                 break
-            freed.append(blocks[i])
+            old = blocks[i]
+            freed.append(old)
             blocks[i] = self._null_block
+
+            obs = getattr(self.block_pool, "_tier_observer", None)
+            if obs is not None and isinstance(self, FullAttentionManager):
+                obs.on_fa_table_replaced(
+                    self.kv_cache_group_id, request_id, i, old, self._null_block
+                )
         if freed:
             self.block_pool.free_blocks(freed)
 
@@ -1142,6 +1195,11 @@ class SingleTypeKVCacheManager(ABC):
         return 0
 
     def new_step_starts(self) -> None:
+
+        if self.published_block_ids_this_step:
+            obs = getattr(self.block_pool, "_tier_observer", None)
+            if obs is not None:
+                obs.on_step_pub_cleared(self.published_block_ids_this_step)
         self.published_block_ids_this_step.clear()
         self._published_blocks_by_req.clear()
 
@@ -1318,6 +1376,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """Left out of prefix caching without a replay window of its own:
         another group's bounded replay recomputes enough tokens to rebuild it
         (e.g. the DeepSeek-V4 compressor states under the SWA replay)."""
+        same_step_hits: bool = True
+        """Whether a request may hit a full block cached in the same step.
+        False for layers whose kernel writes and reads taps in one launch
+        (Inkling short-conv state; upstream vLLM #70473)."""
 
     # Under fine-grained hybrid hits (Mamba prefix caching + hash unit < block)
     # a hit may end inside this group's block: the prompt-tail partial entry
@@ -1401,6 +1463,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # multi-module MTP store-side lag can still reconstruct the window from
         # cached blocks.
         self.extra_retained_tokens = params.extra_retained_tokens
+        self.same_step_hits = params.same_step_hits
 
     @classmethod
     def find_longest_cache_hit(
@@ -1735,6 +1798,69 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """
         return max(0, num_computed_tokens - self.num_retained_tokens)
 
+    def _has_same_step_hit(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        skipped_new_computed_blocks: int,
+    ) -> bool:
+        return (
+            not self.same_step_hits
+            and bool(self.published_block_ids_this_step)
+            and any(
+                not blk.is_null
+                and blk.block_id in self.published_block_ids_this_step
+                for blk in new_computed_blocks[skipped_new_computed_blocks:]
+            )
+        )
+
+    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+        """As upstream #70473: only the contiguous non-null suffix (the blocks
+        this group will actually adopt) can defer the hit; null blocks outside
+        the window and older history never do."""
+        if self.same_step_hits or not self.published_block_ids_this_step:
+            return False
+        for blk in reversed(new_computed_blocks):
+            if blk.is_null:
+                break
+            if blk.block_id in self.published_block_ids_this_step:
+                return True
+        return False
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        if (
+            not self.same_step_hits
+            and request_id not in self.num_cached_block
+            and self.published_block_ids_this_step
+        ):
+            num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+            num_skipped_blocks = (
+                self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+            )
+            skipped_new = max(0, num_skipped_blocks - num_req_blocks)
+            if self._has_same_step_hit(new_computed_blocks, skipped_new):
+                self._note_same_step_deferral()
+                return self.block_pool.num_gpu_blocks + 1
+        return super().get_num_blocks_to_allocate(
+            request_id=request_id,
+            num_tokens=num_tokens,
+            new_computed_blocks=new_computed_blocks,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+
 
 class DFlashSlidingWindowManager(SlidingWindowManager):
     """Regular-attention sliding-window drafter KV read only near the end.
@@ -1809,6 +1935,10 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         self.tail_tokens = params.tail_tokens
         # req_id -> length of the block-table prefix known to be all null.
         self._num_null_prefix_blocks: dict[str, int] = {}
+        # Default-off local release exit.
+        from vllm.merlin.kv_alloc_fast import release_fast_on
+
+        self._release_fast = release_fast_on()
 
     def _remove_blocks_in_range(
         self,
@@ -1824,6 +1954,10 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             return
         last_block = min(last_block, len(blocks))
         start = self._num_null_prefix_blocks.get(request_id, 0)
+        # Skip unchanged DFlash release range.
+        if self._release_fast and last_block <= start:
+            self._num_null_prefix_blocks.setdefault(request_id, start)
+            return
         freed: list[KVCacheBlock] = []
         for i in range(last_block - 1, start - 1, -1):
             if not blocks[i].is_null:
@@ -2119,6 +2253,15 @@ class InklingSconvTailManager(SlidingWindowManager):
         _, self.rollback, self.lookahead = params.sconv_tail
         self._boundaries: dict[str, set[int]] = {}
         self._released: dict[str, int] = {}
+        # Default-off SConv plan and release fast paths.
+        from vllm.merlin import kv_alloc_fast as _kaf
+
+        self._kaf = _kaf
+        self._boundaries_sorted: dict[str, tuple[Any, tuple[int, ...]]] = {}
+        self._alloc_plan_fast = _kaf.sconv_alloc_plan_on()
+        self._release_fast = _kaf.release_fast_on()
+        self._alloc_parity_init = _kaf.alloc_parity_init_on()
+        self._last_alloc_plan: tuple | None = None
 
     def set_prefix_boundaries(
         self, request_id: str, positions: Sequence[int]
@@ -2135,6 +2278,12 @@ class InklingSconvTailManager(SlidingWindowManager):
                 end = max(0, position) // align * align // self.block_size
                 blocks.update(range(max(0, end - need), end))
         self._boundaries[request_id] = blocks
+        # Keep sorted boundaries / cached plan coherent.
+        if self._alloc_plan_fast:
+            self._boundaries_sorted[request_id] = (
+                blocks, tuple(sorted(blocks)) if blocks else (),
+            )
+        self._last_alloc_plan = None
 
     def _backed_indices(
         self, request_id: str, start: int, num_tokens: int, target_end: int
@@ -2173,8 +2322,12 @@ class InklingSconvTailManager(SlidingWindowManager):
         if request_id not in self.num_cached_block:
             skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
             skipped = skipped_tokens // self.block_size
+            skipped_new = max(0, skipped - start)
+            if self._has_same_step_hit(new_computed_blocks, skipped_new):
+                self._note_same_step_deferral()
+                return self.block_pool.num_gpu_blocks + 1
             evictable = self._get_num_evictable_blocks(
-                new_computed_blocks[max(0, skipped - start):]
+                new_computed_blocks[skipped_new:]
             )
             start = max(start + len(new_computed_blocks), skipped)
             external = total_computed_tokens - num_local_computed_tokens
@@ -2187,9 +2340,15 @@ class InklingSconvTailManager(SlidingWindowManager):
                     start = ext_end
         else:
             assert not new_computed_blocks
-        needed = ext_blocks + len(self._backed_indices(
-            request_id, start, num_tokens, num_tokens_main_model
-        ))
+        # Arithmetic sparse plan computed once.
+        if self._alloc_plan_fast:
+            needed = ext_blocks + self._kaf.sconv_plan_and_count(
+                self, request_id, start, num_tokens, num_tokens_main_model
+            )
+        else:
+            needed = ext_blocks + len(self._backed_indices(
+                request_id, start, num_tokens, num_tokens_main_model
+            ))
         if apply_admission_cap:
             assert self.max_admission_blocks_per_request is not None
             cap = min(
@@ -2205,6 +2364,11 @@ class InklingSconvTailManager(SlidingWindowManager):
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
     ) -> list[KVCacheBlock]:
         assert request_id not in self._partial_hit_reqs
+        # Arithmetic plan reuse + zero-block pool exit.
+        if self._alloc_plan_fast:
+            return self._kaf.sconv_allocate_new_blocks(
+                self, request_id, num_tokens, num_tokens_main_model
+            )
         blocks = self.req_to_blocks[request_id]
         start, end = len(blocks), cdiv(num_tokens, self.block_size)
         backed = self._backed_indices(
@@ -2227,6 +2391,20 @@ class InklingSconvTailManager(SlidingWindowManager):
         blocks = self.req_to_blocks.get(request_id, ())
         end = min(last_block, len(blocks))
         start = self._released.get(request_id, 0)
+        # Skip unchanged release range and empty pool free.
+        if self._release_fast:
+            if end <= start:
+                self._released.setdefault(request_id, start)
+                return
+            freed = []
+            for i in range(start, end):
+                if not blocks[i].is_null:
+                    freed.append(blocks[i])
+                    blocks[i] = self._null_block
+            self._released[request_id] = end
+            if freed:
+                self.block_pool.free_blocks(reversed(freed))
+            return
         freed = []
         # The ordinary SWA scan stops at a null. Sparse chunk tails have
         # interior holes; scan each retired table position exactly once.
@@ -2240,6 +2418,10 @@ class InklingSconvTailManager(SlidingWindowManager):
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._boundaries.pop(request_id, None)
         self._released.pop(request_id, None)
+        # Clear cached sorted boundaries and plan.
+        self._boundaries_sorted.pop(request_id, None)
+        if self._last_alloc_plan is not None and self._last_alloc_plan[0] == request_id:
+            self._last_alloc_plan = None
         return super().pop_blocks_for_free(request_id)
 
 
@@ -3433,6 +3615,10 @@ class MambaManager(SingleTypeKVCacheManager):
                             # The moved entry is only filled by this step's
                             # copy, so defer same-step hits on it.
                             self.cached_blocks_this_step.add(cow_block.block_hash)
+
+                            obs = getattr(self.block_pool, "_tier_observer", None)
+                            if obs is not None:
+                                obs.on_step_cached_hash(cow_block.block_hash)
                             self._record_step_publication(request_id, cow_block)
                         if not junction:
                             self._hold_checkpoint(request_id, cow_block)
@@ -3552,6 +3738,10 @@ class MambaManager(SingleTypeKVCacheManager):
             )
             if partial_hash is not None:
                 self.cached_blocks_this_step.add(partial_hash)
+
+                obs = getattr(self.block_pool, "_tier_observer", None)
+                if obs is not None:
+                    obs.on_step_cached_hash(partial_hash)
         if num_cached_blocks_after > num_cached_blocks_before:
             blocks = self.req_to_blocks[request.request_id]
             for idx in range(num_cached_blocks_before, num_cached_blocks_after):
@@ -3563,6 +3753,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 if block.is_null or block.block_hash is None:
                     continue
                 self.cached_blocks_this_step.add(block.block_hash)
+
+                obs = getattr(self.block_pool, "_tier_observer", None)
+                if obs is not None:
+                    obs.on_step_cached_hash(block.block_hash)
                 if self.prefix_caching:
                     self._record_tip(request.request_id, block)
                     assert block.block_hash_num_tokens is not None
@@ -3697,6 +3891,11 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def new_step_starts(self) -> None:
         super().new_step_starts()
+
+        if self.cached_blocks_this_step:
+            obs = getattr(self.block_pool, "_tier_observer", None)
+            if obs is not None:
+                obs.on_step_cached_cleared(self.cached_blocks_this_step)
         self.cached_blocks_this_step.clear()
 
     def _block_aligned_prompt_tail(self, request: Request) -> int:

@@ -2,7 +2,7 @@
 
 This directory ports the 0.7.4 series in `../flashinfer-0.7.4/` to `flashinfer-python==0.7.6.post1`
 (wheel SHA-256 `f5b75b707a27f4efd876ea3557d82411110d376acca1d0239355553b7d6c3608`), the version vLLM
-v0.35.0 pins (`requirements/cuda.txt`, vllm#71868), for the Merlin 3.0.3.0 engine.
+v0.35.0 pins (`requirements/cuda.txt`, vllm#71868), for the Merlin 3.0.3.1 engine.
 
 | Patch | SHA-256 | Touches |
 |---|---|---|

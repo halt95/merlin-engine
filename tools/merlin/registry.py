@@ -13,6 +13,8 @@ Standard library only (Python >= 3.10), no GPU needed. The registry lives in
   other row is labelled "untested / community-validated" until a run says otherwise. A row with a ``blocked``
   reason (a hardware class with no proven fit) is listed but refused by preflight, merlin serve and launch.py. A row's
   ``env`` holds the engine exports it was measured with (the 4 x 20 GB rows: the static cold-expert offload).
+  Each family's rows are written once, under the base checkpoint; ``variants`` lists what Swift 1.5, its Huihui version and
+  the abliterated Qwen4 pack change (``profile_variants.py``).
 * ``qwen38-27b.json`` / ``nemotron-super-vl.json`` / ``ornith.json``: the 27B (1 / 2 / 4 cards), Super VL and Ornith 1.5 rows; their
   ``launch`` block holds the family values ``launch.py`` needs. Their launcher files are shims too.
 
@@ -33,6 +35,10 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:  # loaded by path (runpy), not from this directory
+    sys.path.insert(0, str(HERE))
+import profile_variants  # noqa: E402
+
 PROFILES_DIR = HERE / "profiles"
 LAUNCHERS_DIR = HERE / "launchers"
 
@@ -247,6 +253,19 @@ def _check_hy4_cold_stages(p: dict[str, Any]) -> list[str]:
     return []
 
 
+def _hy4_two_pool_whole_pin(p: dict[str, Any], pin: int) -> bool:
+    """a two-pool row's pin is whole blocks when it equals the bytes of the two pools' blocks its own
+    split gives (main blocks x the KV block bytes + index blocks x the index block bytes): one byte less drops an index block."""
+    srv = p.get("serve") or {}
+    if row_env(p).get(HY4_TWO_POOL_WORD) != "1":
+        return False
+    try:
+        main, index = hy4_two_pool_blocks(pin, srv.get("max_model_len"), srv.get("max_num_batched_tokens"))
+    except (TypeError, ValueError):
+        return False
+    return main * HY4_KV_BLOCK_BYTES + index * HY4_INDEX_BLOCK_BYTES == pin
+
+
 def _check_hy4_capacity(p: dict[str, Any]) -> list[str]:
     """every hy4flash pin is round; a row that records kv_blocks (the PP2 x DCP2 rows)
     must state the engine fit for that pin, not pool / depth."""
@@ -254,10 +273,11 @@ def _check_hy4_capacity(p: dict[str, Any]) -> list[str]:
     pin = srv.get("kv_cache_memory")
     # A two-pool row sizes its pin to the engine's demand, to a multiple of 10 MB
     rnd = HY4_TWO_POOL_PIN_ROUND if row_env(p).get(HY4_TWO_POOL_WORD) == "1" else HY4_PIN_ROUND
-    # a box-checked pin is whole KV blocks: a multiple of the block bytes passes too
-    if type(pin) is not int or pin <= 0 or (pin % rnd and pin % HY4_KV_BLOCK_BYTES):
+    # a pin that is whole KV blocks passes too: a multiple of the block bytes, or on a two-pool row the bytes of both pools' whole blocks
+    if type(pin) is not int or pin <= 0 or (pin % rnd and pin % HY4_KV_BLOCK_BYTES and not _hy4_two_pool_whole_pin(p, pin)):
         return [f"{pid}: kv_cache_memory {pin!r} must be a round whole number of bytes "
-                f"(a multiple of {rnd:,} or of the {HY4_KV_BLOCK_BYTES:,} B KV block), never a GiB-derived figure"]
+                f"(a multiple of {rnd:,} or of the {HY4_KV_BLOCK_BYTES:,} B KV block, or on a two-pool row the whole blocks of both pools), "
+                f"never a GiB-derived figure"]
     if "index_blocks" in cap or row_env(p).get(HY4_TWO_POOL_WORD) == "1":
         return _check_hy4_two_pool_capacity(p, pin)
     if "kv_blocks" not in cap:
@@ -323,18 +343,39 @@ def load_registry(
         "ornith": "ornith.json",
         "hy4flash": "hy4flash.json",  # (launch.py-only lane)
         "inkling2-mini": "inkling2-mini.json",
+        "nemochonk": "nemochonk.json",
     }.get(model)
     if name is None:
         raise ProfileError(
-            f"unknown model {model!r} (flash-next, 27b, svl, ornith, hy4flash or inkling2-mini)"
+            f"unknown model {model!r} (flash-next, 27b, svl, ornith, hy4flash, inkling2-mini or nemochonk)"
         )
     path = (profiles_dir or PROFILES_DIR) / name
     with open(path, encoding="utf-8") as f:
         reg = json.load(f)
-    problems = validate_registry(reg)
+    try:  # a fine-tune's rows are its base's rows plus its listed changes
+        reg = profile_variants.expand(reg)
+        shared = [(name, profile_variants.for_checkpoint(reg, name))
+                  for name, spec in (reg.get("variants") or {}).items() if not spec["ids"]]
+        problems = validate_registry(reg)
+        for name, view in shared:  # the same rows as this checkpoint serves them
+            problems += [f"{name}: {p}" for p in validate_registry(view) if p not in problems]
+    except profile_variants.VariantError as e:
+        raise ProfileError(f"{path}: {e}") from None
+    except (KeyError, TypeError) as e:
+        raise ProfileError(f"{path}: a row lacks a field or has one of the wrong type: {e!r}") from None
     if problems:
         raise ProfileError(f"{path}: " + "; ".join(problems))
     return reg
+
+
+def for_checkpoint(reg: dict[str, Any], checkpoint: str | None) -> dict[str, Any]:
+    """``reg`` as ``checkpoint`` serves it: the 27B's checkpoints share row ids, and one may list changes of its own (the
+    registry's ``variants``, profile_variants.py). Every reader that knows the checkpoint takes its rows from this view;
+    any other checkpoint's view is ``reg`` itself."""
+    try:
+        return profile_variants.for_checkpoint(reg, checkpoint)
+    except profile_variants.VariantError as e:
+        raise ProfileError(str(e)) from None
 
 
 def capture_sizes_for(max_num_seqs: int, k: int = MTP_K) -> list[int]:
@@ -561,10 +602,12 @@ def spec_tick_costs(reg: dict[str, Any], spec: str) -> tuple[int, tuple[float, f
 
 
 # The Qwen4-35B-A3B checkpoints (flash-next.json checkpoints; launch.QWEN4_CHECKPOINTS): the base pack and the abliterated
-# fine-tune's mirror of it (same architecture, same rows' values). A derived checkpoint carries the base's
-# qualification by identity (same architecture, config.json, PLE tables and QSA sidecar): every row field equals the base row's.
+# fine-tune's mirror of it (same architecture, same rows' values). A derived checkpoint reuses the base's row fields (same
+# architecture and geometry, so the same KV pins) but not its qualification: the abliterated pack shares the base's QSA
+# sidecar by byte copy, while ThinkingCap has its own weights and its own QSA scales, so its rows stay marked untested
+# until they are measured on its own pack.
 QWEN4_BASE_CHECKPOINT = "qwen4-35b-a3b"
-QWEN4_DERIVED_CHECKPOINTS = ("qwen4-35b-a3b-abliterated",)
+QWEN4_DERIVED_CHECKPOINTS = ("qwen4-35b-a3b-abliterated", "qwen4-35b-a3b-thinkingcap")
 QWEN4_CHECKPOINT_NAMES = (QWEN4_BASE_CHECKPOINT, *QWEN4_DERIVED_CHECKPOINTS)
 
 QWEN4_DFLASH2_KEYS = ("draft", "draft_revision", "num_speculative_tokens", "kv_cache_memory", "kv_blocks",
@@ -1102,6 +1145,10 @@ def validate_registry(reg: dict[str, Any]) -> list[str]:
         from inkling2_lane import validate_registry as validate_inkling
 
         errs.extend(validate_inkling(reg))
+    if reg["model"] == "nemochonk":
+        from nemochonk_lane import validate_registry as validate_nemochonk
+
+        errs.extend(validate_nemochonk(reg))
     if reg["model"] == "flash-next" and REFERENCE_ID not in seen:
         errs.append(f"reference profile {REFERENCE_ID} is missing")
     if "launch" not in reg:
@@ -1290,6 +1337,13 @@ def restore_unit_min_gib_per_rank(
         hy4_rows, hy4_row_bytes = gate.get("restore_unit_rows"), gate.get("host_row_bytes")
         if isinstance(hy4_rows, int) and isinstance(hy4_row_bytes, int) and hy4_rows > 0 and hy4_row_bytes > 0:
             return max(1, -(-(hy4_rows + 1) * hy4_row_bytes // (1 << 30)))
+    # The DCP2 row's restore unit as the engine manifest counts it (1,792-token
+    # attention rows + one state row per GDP group, the larger PP partition), never the Flash-Next page formula.
+    if model == "nemochonk" and p:
+        kv = p["serve"].get("kv_ram_cache") or {}
+        nc_rows, nc_row_bytes = kv.get("restore_unit_rows"), kv.get("host_row_bytes")
+        if isinstance(nc_rows, int) and isinstance(nc_row_bytes, int) and nc_rows > 0 and nc_row_bytes > 0:
+            return max(1, -(-(nc_rows + 1) * nc_row_bytes // (1 << 30)))
     rows = restore_unit_rows(model, p, spec=spec) if model in RESTORE_UNIT_PAGE_TOKENS else None
     row = host_row_bytes(p, spec=spec)
     if rows and row:
@@ -1307,13 +1361,15 @@ def profiles_for(reg: dict[str, Any], name: str) -> list[dict[str, Any]]:
         return [p for p in reg["profiles"] if "checkpoint" not in p]
     if name in reg.get("checkpoints", {}):
         return [p for p in reg["profiles"] if p.get("checkpoint") == name]
-    return list(reg["profiles"])
+    return list(for_checkpoint(reg, name)["profiles"])
 
 
 def get_profile(reg: dict[str, Any], profile_id: str) -> dict[str, Any]:
     for p in reg["profiles"]:
         if p["id"] == profile_id:
             return p
+    if profile_id in (reg.get("omitted") or {}):
+        raise ProfileError(f"profile {profile_id} is not offered for this checkpoint: {reg['omitted'][profile_id]}")
     raise ProfileError(
         f"no profile {profile_id!r}; known: "
         + ", ".join(p["id"] for p in reg["profiles"])
@@ -1429,7 +1485,7 @@ def diff_vs_reference(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
         checkpoint = reg["checkpoints"][p["checkpoint"]]
         out.append("checkpoint: " + checkpoint["hf_repo"])
         out.append("KV scale sidecar: " + checkpoint["scales"])
-        cmp("served names", reg["base"]["served_names"], checkpoint["served_names"])
+        out.append("served names: " + checkpoint["served_names"])
         cmp("default reasoning effort", REASONING_EFFORT_DEFAULT, checkpoint["reasoning_effort"])
         out.append(f"Full-vocabulary MTP head (DRAFT_HEAD sets its precision; default {DRAFT_HEAD_DEFAULT}); the reduced draft vocabulary was removed in 3.0.1 (REDUCED_DRAFT_VOCAB is refused).")
     return out

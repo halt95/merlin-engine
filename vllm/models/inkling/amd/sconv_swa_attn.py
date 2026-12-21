@@ -199,5 +199,7 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             dtype=self._dtype,
         )
         return SlidingWindowManager.layer_config(
-            spec, sliding_window=self.sliding_window
+            spec,
+            sliding_window=self.sliding_window,
+            same_step_hits=False,
         )

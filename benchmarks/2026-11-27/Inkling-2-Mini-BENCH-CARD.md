@@ -33,7 +33,7 @@ deepest the one-card context holds.
 NA: Inkling 2 Mini always reasons; `reasoning_effort` 0.0 is the minimum. Sends, tok/s: 4,163 on 198.0, 191.2, 206.2;
 136,515 on 139.0, 145.8, 144.1.
 
-![Inkling 2 Mini · Merlin 3.0.2.3 over context depth, one RTX 3090: cold prefill, single-stream decode and decode step time](../../models/inkling2-mini/benchmarks/merlin-3.0.2.3/inkling2-mini-merlin-3.0.2.3-ctx-pp-tg-itl.png)
+![Inkling 2 Mini · Merlin 3.0.2.3 over context depth, one RTX 3090: cold prefill, single-stream decode and decode step time](inkling2-mini-merlin-3.0.2.3-ctx-pp-tg-itl.png)
 
 ## 2. Exact 262K
 

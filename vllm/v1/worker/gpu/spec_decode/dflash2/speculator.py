@@ -108,6 +108,8 @@ def _cache_draft_logits_kernel(
         draft_logits_ptr + row * draft_logits_stride_0 + step * draft_logits_stride_1
     )
     tl.store(logits_base + old_token_ids, -float("inf"), mask=mask)
+    # An overlapping ID can move between lanes.
+    tl.debug_barrier()
     token_ids = tl.load(candidate_ptr + candidate_base + offsets, mask=mask)
     scores = tl.load(scores_ptr + candidate_base + offsets, mask=mask)
     tl.store(logits_base + token_ids, scores, mask=mask)

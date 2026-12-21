@@ -84,6 +84,17 @@ class MetricName:
     WORKER_COST = "vllm:merlin_kv_host_tier_copy_ms_per_block"
 
 
+# The host-row gauges (``refresh_gauges``) walk every host row; a stats
+# drain runs on every engine step, so they refresh at most this often
+# (seconds) there.
+GAUGE_REFRESH_S = 1.0
+# A drain (and the metrics line) reads at most this many host rows of the
+# gauge sweep (``_gauge_tick``); the gauges hold the last whole sweep. A
+# whole-tier walk at a drain cost 0.13 s per 24,576 rows on CPU (5 us a row);
+# at 101,645 rows (12 GiB Inkling) it was most of INKSWARM24 r4's
+# ``update_from_output`` median (~300 ms) on 0.8 s steps.
+GAUGE_SWEEP_ROWS = 4096
+
 # Counter field -> (metric, event label).
 _TOKEN_EVENTS = {
     "hit_tokens": "hit",
@@ -306,6 +317,10 @@ class TierRuntime:
         self.last_v3_line = ""
         self.metrics_every_s = 60.0
         self._clock: Callable[[], float] = time.monotonic
+        self._gauges_t: float | None = None  # last gauge sweep tick in a drain
+        # The sweep in progress: next row index and partial class counts.
+        self._gauge_cursor = 0
+        self._gauge_partial = [0, 0, 0, 0]
         self._cpu_clock: Callable[[], float] = time.process_time
         self._metrics_prev: dict | None = None
         self._metrics_prev_t: float | None = None
@@ -410,6 +425,10 @@ class TierRuntime:
             # None unless the switch or
             # the census is on.
             (getattr(units, "waiting_counters", None), ""),
+            # Short-plan reasons and member
+            # states at non-capacity losses (names ``short_*``, ``lossdiag_*``).
+            (getattr(units, "short_diag", None), ""),
+            (getattr(units, "loss_diag", None), ""),
         )
         for src, prefix in sources:
             if src is None:
@@ -639,8 +658,19 @@ class TierRuntime:
     # -- metrics ------------------------------------------------------------
     def add_stats(self, stats: Any) -> None:
         """Drain the counter deltas and set the occupancy gauges on a
-        SimpleCPUOffloadStats payload."""
-        self.refresh_gauges()
+        SimpleCPUOffloadStats payload. The host-row gauges refresh at most
+        every ``GAUGE_REFRESH_S`` here: this drain runs on every engine step,
+        and the row walk costs 61 ms a call on a 12 GiB tier (98,304 rows,
+        on a CPU server); per decode step it is the suspected share of INKHT2R3's
+        fill-window ITL rise (+12.3 %)."""
+        now = self._clock()
+        last = self._gauges_t
+        if last is None:
+            self.refresh_gauges()  # the first drain: one whole walk
+            self._gauges_t = now
+        elif now - last >= GAUGE_REFRESH_S or now < last:
+            self._gauge_tick()
+            self._gauges_t = now
         self.poll_metrics()
         cur, prev = self.counters, self._drained
         for cause, tokens in self.ledger.miss_tokens.items():
@@ -714,13 +744,57 @@ class TierRuntime:
         table has it, else free and unkeyed); ``leased``: a reader holds a ref;
         ``published``/``provisional``: keyed rows a lookup can / cannot serve
         yet (staged for an assembling unit)."""
+        self._gauge_cursor, self._gauge_partial = 0, [0, 0, 0, 0]
+        self._gauge_rows(0, len(self.cpu_block_pool.blocks))
+        self._gauge_publish()
+        self._gauge_scalars()
+
+    def _gauge_tick(self) -> None:
+        """One bounded slice (``GAUGE_SWEEP_ROWS``) of the host-row sweep;
+        the gauges take the counts when a sweep reaches the last row (the
+        same values ``refresh_gauges`` reads, as of the sweep's slices). A
+        pool of at most one slice is walked whole on every tick."""
+        n = len(self.cpu_block_pool.blocks)
+        start = self._gauge_cursor if self._gauge_cursor < n else 0
+        if start == 0:
+            self._gauge_partial = [0, 0, 0, 0]
+        end = min(n, start + GAUGE_SWEEP_ROWS)
+        self._gauge_rows(start, end)
+        self._gauge_cursor = end
+        if end >= n:
+            self._gauge_publish()
+            self._gauge_cursor = 0
+        self._gauge_scalars()
+
+    def _gauge_publish(self) -> None:
+        published, provisional, idle, leased = self._gauge_partial
         c = self.counters
+        c.host_rows_published, c.host_rows_provisional = published, provisional
+        c.host_rows_idle, c.host_rows_leased = idle, leased
+
+    def _gauge_scalars(self) -> None:
+        """The gauges that read no host row (every tick)."""
+        c = self.counters
+        sched = self.census.scheduler
+        mgr = getattr(sched, "kv_cache_manager", None)
+        c.grace_pins_active = int(getattr(mgr, "num_grace_pins", 0) or 0)
+        c.flat_store_s = int(self.flat_detector.current_flat_s)
+
+    def _gauge_rows(self, start: int, end: int) -> None:
+        """Add the classes of host rows ``[start, end)`` to the sweep's
+        partial counts."""
         pool = self.cpu_block_pool
         units = self.units
-        idle_fn = getattr(units, "_idle_ownerless", None) if units is not None else None
+        # The key-index read, never the planner's structure memo (a sync of
+        # it per stats drain re-derived every unit a shared key reaches).
+        idle_fn = (
+            getattr(units, "idle_ownerless_now", None)
+            or getattr(units, "_idle_ownerless", None)
+            if units is not None else None
+        )
         staged_fn = getattr(units, "is_staged", None) if units is not None else None
         published = provisional = idle = leased = 0
-        for b in pool.blocks:
+        for b in pool.blocks[start:end]:
             if b.is_null:
                 continue
             if b.ref_cnt > 0:
@@ -741,12 +815,11 @@ class TierRuntime:
                 except Exception:
                     free, idle_fn = not keyed, None
                 idle += 1 if free else 0
-        c.host_rows_published, c.host_rows_provisional = published, provisional
-        c.host_rows_idle, c.host_rows_leased = idle, leased
-        sched = self.census.scheduler
-        mgr = getattr(sched, "kv_cache_manager", None)
-        c.grace_pins_active = int(getattr(mgr, "num_grace_pins", 0) or 0)
-        c.flat_store_s = int(self.flat_detector.current_flat_s)
+        part = self._gauge_partial
+        part[0] += published
+        part[1] += provisional
+        part[2] += idle
+        part[3] += leased
 
     def _series_pending(self) -> dict:
         """Cumulative counters from every registered source plus the plans
@@ -842,6 +915,9 @@ class TierRuntime:
         return self._emit_metrics(now, merged, restored)
 
     def _emit_metrics(self, now: float, merged: dict, restored: int) -> str | None:
+        # The line's host row classes: the last whole sweep, advanced by one
+        # slice (a whole walk here was a 0.5 s step once a minute at 12 GiB).
+        self._gauge_tick()
         c = self.counters
         snap = self.ledger.snapshot()
         cpu = self._cpu_clock()

@@ -47,6 +47,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hy4_setup as H  # noqa: E402
 import kv_disk as KD  # noqa: E402
 import launch as L  # noqa: E402
+import nemochonk_lane as NC  # noqa: E402  
+import oom_hint as OH  # noqa: E402
 import preflight as pf  # noqa: E402
 import registry as R  # noqa: E402
 
@@ -117,8 +119,9 @@ class Plan:
 def plan_label(plan: Plan) -> str:
     """The status in the plan's head line: the row's, plus the --swarm launch's when that differs (drafter-aware, the
     same status the concurrency WARN gives), e.g. "tested; --swarm untested" or "untested; --swarm tested"."""
-    if plan.swarm_status and plan.swarm_status != plan.status:
-        return f"{plan.status}; --swarm {plan.swarm_status}"
+    swarm = getattr(plan, "swarm_status", None)  # getattr: the supervisor labels minimal test stubs too
+    if swarm and swarm != plan.status:
+        return f"{plan.status}; --swarm {swarm}"
     return plan.status
 
 
@@ -147,7 +150,7 @@ def _profiles_for(name: str, reg: dict[str, Any]) -> list[dict[str, Any]]:
 def _load(name: str) -> dict[str, Any]:
     if name not in CHECKPOINTS:
         raise CliError(f"unknown checkpoint {name!r}; known: {', '.join(CHECKPOINTS)}")
-    return R.load_registry(CHECKPOINTS[name])
+    return R.for_checkpoint(R.load_registry(CHECKPOINTS[name]), name)  # the rows as this checkpoint serves them
 
 
 def _gpu_selection(environ: dict[str, str]) -> list[int] | None:
@@ -549,6 +552,11 @@ def choose(
                 need = p["match"]["cards"]
                 if want_cards is not None and need != want_cards:
                     continue
+                no_cache = None if profile else _kv_cache_row_refusal(reg, p, inv)
+                if no_cache:
+                    if no_cache not in reasons:
+                        reasons.append(no_cache)
+                    continue
                 cls = f"{'/'.join(p['match']['arch'])} {p['match']['vram_gib']} GB"
                 if need > len(group):
                     reasons.append(f"{p['id']}: needs {need} {cls} cards; this host has {len(group)} of that class")
@@ -595,7 +603,7 @@ def choose(
     # the whole-host explanation; a pinned row's refusal (a blocked row's reason) is its own line above, not repeated
     if why and not why.startswith("mixed GPUs") and not any(r.endswith(why) for r in reasons):
         reasons.append(why)
-    reasons.append(f"run `merlin doctor --model {reg['model']}` for the full report")
+    reasons.append(f"run `merlin doctor --model {name}` for the full report")
     raise CliError(
         f"no usable {name} profile on this hardware.\n  " + "\n  ".join(dict.fromkeys(reasons)), 3
     )
@@ -686,7 +694,8 @@ def _hint_set(reg: dict[str, Any], name: str, inv: pf.Inventory, p: dict[str, An
     largest row of this checkpoint that fits the free cards with a set that runs: P2P-connected where the row needs
     it, passing preflight on exactly those cards (the same side-effect-free check merlin serve applies to them), and
     fitting the host RAM beside the servers in ``beside`` (card counts). A string says why nothing fits."""
-    ranked = [q for q in _ordered_candidates(reg, name, None, None) if _fits_class(q, group)]
+    ranked = [q for q in _ordered_candidates(reg, name, None, None)
+              if _fits_class(q, group) and not _kv_cache_row_refusal(reg, q, inv)]
     rows = [p, *[q for q in ranked if q is not p]] if (tp is not None or profile) else ranked
     pool = [g for g in group if g.index in free]
     sized = [q for q in rows if q["match"]["cards"] <= len(free)]
@@ -732,11 +741,28 @@ def _server_ram_gib(reg: dict[str, Any], inv: pf.Inventory, cards: int) -> float
     if reg["model"] == HY4:
         tier_total = max(0, inv.kv_tier_gib) * cards
         return H.ENGINE_PROCS_GIB + tier_total if inv.hy4_store == "disk" else H.ram_need_gib(tier_total, inv.hy4_engram)
+    if reg["model"] == "nemochonk" and inv.kv_tier_gib > 0:  # the cache on only
+        return _nemochonk_ram_gib(reg, inv.kv_tier_gib, cards)
     return None
 
 
+def _nemochonk_ram_gib(reg: dict[str, Any], tier: int, cards: int) -> float:
+    """NemoChonk with the KV RAM cache: the arenas plus the pinned host embedding shards (nemochonk_lane.host_ram_need_gib),
+    for the widest row of ``cards`` cards."""
+    rows = [q for q in reg["profiles"] if int(q["match"]["cards"]) == int(cards)] or reg["profiles"]
+    return max(NC.host_ram_need_gib(q, tier) for q in rows)
+
+
+def _kv_cache_row_refusal(reg: dict[str, Any], p: dict[str, Any], inv: pf.Inventory) -> str | None:
+    """Why NemoChonk with the KV RAM cache on cannot take row ``p``: the cache runs on one row only, so automatic
+    selection must not move to another one when that row is refused (too little host RAM, too few cards)."""
+    if reg["model"] != "nemochonk" or inv.kv_tier_gib <= 0 or p["id"] == NC.KV_TIER_ROW:
+        return None
+    return f"the KV RAM cache runs on {NC.KV_TIER_ROW} only; --kv-ram-cache 0 serves the other layouts"
+
+
 def _ram_family(reg: dict[str, Any]) -> str:
-    return "Hy4 Flash" if reg["model"] == HY4 else "Flash-Next"
+    return {HY4: "Hy4 Flash", "nemochonk": "NemoChonk"}.get(reg["model"], "Flash-Next")
 
 
 def _fits_ram(reg: dict[str, Any], inv: pf.Inventory, sizes: list[int]) -> bool:
@@ -939,6 +965,13 @@ def _plan_from_report(
                     replace(inv, gpus=rep.inventory.gpus), p, pf._gib(avail), "host memory available now (MemAvailable, capped by the cgroup)"):
                 if level == "FAIL" and code == "ram":
                     raise CliError(text + ". Nothing started.", 1)  # live RAM: transient
+    if check_live_ram and model == "nemochonk" and inv.kv_tier_gib > 0 and inv.source == "probe":
+        avail = _mem_available_mib()
+        need = NC.host_ram_need_gib(p, inv.kv_tier_gib)
+        if avail is not None and pf._gib(avail) < need:  # what the host has left now (running servers are already out of it)
+            raise CliError(f"host memory available now is {pf._gib(avail):.0f} GiB (MemAvailable, capped by the cgroup); "
+                           f"{p['id']} with the KV RAM cache needs ~{need:.1f} GiB resident ({NC.host_ram_text(p, inv.kv_tier_gib)}). "
+                           "Lower --kv-ram-cache or free host memory. Nothing started.", 1)  # live RAM: transient
     if model in ("27b", "svl"):
         if p["match"]["cards"] > 1 and p["match"]["p2p"] == "on" and rep.effective_p2p != "on":
             raise CliError(
@@ -954,7 +987,7 @@ def _plan_from_report(
         env["GPUS"] = env["CUDA_VISIBLE_DEVICES"]
         if p["match"]["cards"] > 1:
             env["P2P"] = rep.effective_p2p if p["match"]["p2p"] == "any" else p["match"]["p2p"]
-    elif model == "inkling2-mini":
+    elif model in ("inkling2-mini", "nemochonk"):  # (P2P-on rows only)
         # An "any" row (48 GB Ada TP2/TP4) follows the cards' peer access; the 3090 rows stay P2P-on only.
         if p["match"]["cards"] > 1 and p["match"]["p2p"] == "any" and rep.effective_p2p in ("on", "off"):
             env["P2P"] = rep.effective_p2p
@@ -967,14 +1000,20 @@ def _plan_from_report(
         spec = (env_in.get("SPEC") or "").strip() or L.row_default_spec(p)
         dfl = p["serve"].get("dflash2") if model == "flash-next" and spec == "dflash2" else None
         q4dfl = p["serve"].get("qwen4_dflash2") if model == "flash-next" and spec == "dflash2" and name in L.QWEN4_CHECKPOINTS else None
+        # The DFlash2 pin is cut by the shortfall itself, not by the MTP pin's rounding to the MTP row's blocks (which would take
+        # up to one more MTP block off), and rounded once, to the DFlash2 row's own blocks.
+        lowered_raw = None
+        if dfl or q4dfl:
+            raw = pf.kv_unrounded_pin_for_vram(p, pf._gib(min(g.vram_mib for g in rep.inventory.gpus)), p["match"]["vram_gib"])
+            lowered_raw = p["serve"]["kv_cache_memory"] - (pin if raw is None else raw)
         if dfl:  # the derivation is from the MTP pin: lower the DFlash2 pin by the same bytes, in its whole blocks
-            lowered = p["serve"]["kv_cache_memory"] - pin
+            lowered = lowered_raw
             bpb = dfl["kv_block_bytes"]  # the pin is a round byte figure, not a whole number of blocks
             pin = max(0, (dfl["kv_cache_memory"] - lowered) // bpb * bpb)
             notes.append(f"SPEC=dflash2: the DFlash2 KV pin is lowered by the same {lowered:,} B for these cards, in whole "
                          f"blocks: KV_BYTES={pin} (in testing: DFlash2 is validated at the qualified pin only)")
         elif q4dfl:  # a Qwen4-35B-A3B row keeps its DFlash2 pin in serve.qwen4_dflash2, 600 MB under the MTP pin
-            lowered = p["serve"]["kv_cache_memory"] - pin
+            lowered = lowered_raw
             blocks = q4dfl.get("kv_blocks")  # the row's pin is a whole number of its binding worker's blocks
             bpb = q4dfl["kv_cache_memory"] // blocks if blocks and q4dfl["kv_cache_memory"] % blocks == 0 else None
             pin = max(0, q4dfl["kv_cache_memory"] - lowered)
@@ -991,6 +1030,8 @@ def _plan_from_report(
             notes.append(f"SPEC=dflash2: the DFlash2 KV pin is lowered by the same {lowered:,} B for these cards{shown}: "
                          f"KV_BYTES={pin} (in testing: DFlash2 is validated at the qualified pin only)")
         env["KV_BYTES"] = str(pin)
+        if rep.adjusted.get("short_mib"):  # the lane knows this pin is derived, not the caller's
+            env["KV_BYTES_DERIVED"] = str(rep.adjusted["short_mib"])
         maxlen = reg.get("launch", {}).get("max_model_len")
         if model == "svl" and maxlen and rep.adjusted["pool_tokens"] < maxlen:
             # Super VL serves its native 1M by default; a reduced pool that cannot hold one 1M session serves 262K
@@ -1001,6 +1042,8 @@ def _plan_from_report(
         if k in env and env_in.get(k) and env_in[k] != env[k]:
             notes.append(f"{k}={env_in[k]} from your environment overrides the derived {k}={env[k]}")
             env[k] = env_in[k]
+            if k == "KV_BYTES":
+                env.pop("KV_BYTES_DERIVED", None)  # the pin is the caller's now
     argv = [sys.executable, str(repo / LAUNCHER), "--model", model, "--profile", p["id"], "--checkpoint", name, "--status", status,
             "--", ckpt, *extra]
     # A row whose default drafter is DFlash2 (serve.default_spec) and a caller
@@ -1214,7 +1257,7 @@ def plan_instances(
                 names = (e.get("MODEL_NAME") or ck.get("served_names") or reg["base"]["served_names"]).split()
                 e["MODEL_NAME"] = " ".join(f"{x}-{i}" for x in names)
             else:
-                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith", "inkling2-mini", HY4) else reg["launch"]["checkpoints"][name]["served"]
+                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith", "inkling2-mini", "nemochonk", HY4) else reg["launch"]["checkpoints"][name]["served"]
                 e["SERVED"] = f"{e.get('SERVED') or default_served}-{i}"
         plan = resolve(name, path, p["id"], inv, extra, repo, e, tp)
         plan.env.update({k: e[k] for k in ("PORT", "MASTER_PORT", "VLLM_PORT", "CACHE_ROOT", "VLLM_CACHE_ROOT", "TRITON_CACHE_DIR",
@@ -1333,6 +1376,20 @@ def _check_kv_host_tier_instances(reg: dict, inv: pf.Inventory, env: dict[str, s
     if reg["model"] in ("flash-next", HY4):
         # Their allocation and instance-count RAM gates already account for the arenas (_server_ram_gib).
         return
+    if reg["model"] == "nemochonk":  # arenas + pinned embedding shards, every instance
+        need_gib = sum(NC.host_ram_need_gib(prof, gib) for prof, _ in sets)
+        ram, what = inv.host.ram_mib, "host RAM"
+        avail = _mem_available_mib()
+        if avail is not None and (ram is None or avail < ram) and inv.source == "probe":
+            ram, what = avail, "host memory available now"  # running servers are already out of it
+        if ram is not None and pf._gib(ram) < need_gib:
+            raise CliError(
+                f"{what} {pf._gib(ram):.0f} GiB cannot hold {n} NemoChonk instance(s) with the KV RAM cache: each needs "
+                f"~{NC.host_ram_need_gib(sets[0][0], gib):.1f} GiB resident ({NC.host_ram_text(sets[0][0], gib)}), "
+                f"~{need_gib:.1f} GiB in all. Lower --kv-ram-cache, start fewer instances, or turn the cache off. Nothing started.",
+                1 if what.startswith("host memory available now") else L.EXIT_CONFIG_REFUSED,
+            )
+        return
     ranks = sum(rank_counts)
     tier_need = gib * ranks
     ram, what = inv.host.ram_mib, "host RAM"
@@ -1358,7 +1415,7 @@ KV_TIER_FAMILY = "flash-next"  # the Flash-Next family (PLE table, DFlash2)
 # The families whose RecoverSSM path the tier is qualified for (vllm/merlin/kv_host_tier.py): Flash-Next and the
 # dense 27B lanes, where the cache is experimental, and Ornith 1.5 (Qwen3.5 MoE), whose hardware qualification has not
 # run yet, so its plans say untested.
-KV_TIER_FAMILIES = ("flash-next", "27b", "ornith", "inkling2-mini", HY4)  # hy4flash: the launcher refuses it on the rows without kv_tier_seqs
+KV_TIER_FAMILIES = ("flash-next", "27b", "ornith", "inkling2-mini", HY4, "nemochonk")  # hy4flash: the launcher refuses it on the rows without kv_tier_seqs
 # --swarm: the families that have rows with a qualified high-concurrency cap (profile ``serve.kv_tier_seqs``:
 # Flash-Next 4 x 3090 24 sessions, 27B TP4 32). A row without that block refuses --swarm and names the rows that have it.
 # inkling2-mini is a swarm family too: --swarm takes the launcher's swarm path (_swarm_prepare), which refuses every row
@@ -1371,7 +1428,9 @@ KV_TIER_UNTESTED = {"27b": "KV RAM cache on the 27B: experimental (RecoverSSM pa
                            "session evicted under heavy concurrent prefill may recompute, output identical)",
                     "ornith": "KV RAM cache on Ornith 1.5: untested ⚫ (the engine accepts it on the RecoverSSM path; "
                               "its hardware qualification has not run yet)",
-                    "inkling2-mini": "Inkling KV RAM cache and swarm: untested; restore qualification pending"}
+                    "inkling2-mini": "Inkling KV RAM cache and swarm: untested; restore qualification pending",
+                    "nemochonk": "NemoChonk KV RAM cache: experimental (RAM level only, DCP=2 on nemochonk-pp2tp2-3090; "
+                                 "tested at 32g per server)"}
 # Above this --kv-ram-cache total (GiB per server) the plan adds an untested note. 48 GiB is the largest size with a
 # recorded run on a row without a swarm cap; a row with one was tested at its swarm size (min_gib_per_rank x ranks,
 # e.g. 64g on the Qwen4 quad rows): kv_ram_cache_tested_gib.
@@ -1572,7 +1631,7 @@ def dflash2_why(strict: bool = True, model: str | None = None) -> str:
     (never at import, so a broken Flash-Next profile cannot stop the other models). strict=False (help text only)
     leaves the figure out when the profiles cannot give it; the notes printed for a DFlash2 launch use strict."""
     if model in L.QWEN4_CHECKPOINTS:  # measured, no pool figure here
-        return ("RadixArk's block-8 drafter (K=7), measured on the reference host (see docs/merlin/qwen4.md): the default on every "
+        return ("RadixArk's block-8 drafter (K=7), measured on the reference host (see models/qwen4-35b-a3b/README.md): the default on every "
                 "Qwen4-35B-A3B row (--spec mtp selects the MTP head, K=3)")
     try:
         pool = f"{R.dflash2_pool_tokens():,}-token "
@@ -1686,7 +1745,7 @@ def _serve_flags(args: argparse.Namespace, name: str, path: str | None) -> int |
     total = parse_kv_ram_cache(args.kv_ram_cache)
     if total and CHECKPOINTS[name] not in KV_TIER_FAMILIES:
         raise CliError("--kv-ram-cache: the KV RAM cache is available for the Flash-Next family, the 27B, Ornith 1.5, "
-                       f"Inkling 2 Mini and Hy4 Flash only, not {name}. Nothing started.")
+                       f"Inkling 2 Mini, Hy4 Flash and NemoChonk (with DCP=2) only, not {name}. Nothing started.")
     return total
 
 
@@ -1894,6 +1953,15 @@ def verification_hint(name: str, path: str, ple: str = "fp8") -> str | None:
         except errors:
             pass
         return f"checkpoint shards are unverified (no current size/mtime stamp); run {shlex.join(['merlin', 'verify', path, '--checkpoint', name])}"
+    if name == "nemochonk":  # models/nemochonk/checkpoint.sha256 (nemochonk_setup): the standard marker of that list
+        import nemochonk_setup
+
+        try:
+            if nemochonk_setup.verified(setup_cli, Path(path), REPO):
+                return None
+        except errors:
+            pass
+        return f"checkpoint shards are unverified (no current size/mtime stamp); run {shlex.join(['merlin', 'verify', path, '--checkpoint', name])}"
     if ple != "fp8":
         try:  # the INT6 overlay: its base and pack carry the markers (serve refuses a stale overlay before this)
             why = setup_cli.overlay_reason(name, Path(path), REPO)
@@ -1987,6 +2055,17 @@ def cmd_verify(args: argparse.Namespace, out: Any) -> int:
             return _verify_hy4(path, args.engram, out)
         if args.engram:
             raise CliError(f"--engram applies to hy4flash only, not {name}")
+        if name == "nemochonk":  # Mistral's folder against models/nemochonk/checkpoint.sha256
+            import nemochonk_setup
+
+            if args.ple == "int6":
+                raise CliError("--ple int6: NemoChonk has no PLE table. Nothing verified")
+            ok, bad, n = nemochonk_setup.verify(setup_cli, path, REPO, say=lambda line: print(line, file=out, flush=True))
+            if not ok:
+                raise CliError(f"NemoChonk checkpoint verification failed in {path}:\n  " + "\n  ".join(bad)
+                               + f"\n  merlin pull nemochonk --models-dir {shlex.quote(str(path))} fetches the missing files", 1)
+            print(f"merlin: checkpoint verified: {n} files in {path}", file=out)
+            return 0
         if args.ple == "int6":
             return _verify_overlay(name, path, out)
         lst, sums = _verification_list(name, _list_variant(name, args.ple))
@@ -2115,16 +2194,10 @@ def cmd_serve(args: argparse.Namespace, extra: list[str], out: Any) -> int:
             print("merlin: missing launch resources, nothing started:\n  " + "\n  ".join(gone), file=sys.stderr)
             return 2
     sys.stdout.flush()
+    wait_ready = getattr(args, "wait_ready", 0.0) or 0.0
     if len(plans) == 1:
-        plan = plans[0]
-        print(f"merlin: {plan.checkpoint} -> {plan.profile_id} [{plan_label(plan)}] on GPUs {','.join(map(str, plan.cards))} -> {plan.launcher}", file=sys.stderr)
-        for n in plan.notes:
-            print(f"merlin: NOTE {n}", file=sys.stderr)
-        for w in plan.warnings:
-            print(f"merlin: WARN {w}", file=sys.stderr)
-        os.execvpe(plan.argv[0], plan.argv, {**os.environ, **plan.env})
-        return 0  # pragma: no cover
-    return launch_instances(plans, Path(os.environ.get("MERLIN_LOG_DIR") or os.getcwd()), wait_ready=getattr(args, "wait_ready", 0.0) or 0.0)
+        return launch_single(plans[0], wait_ready=wait_ready)
+    return launch_instances(plans, Path(os.environ.get("MERLIN_LOG_DIR") or os.getcwd()), wait_ready=wait_ready)
 
 
 def _plan_ports(plan: Plan) -> list[tuple[str, int]]:
@@ -2137,11 +2210,13 @@ def _plan_ports(plan: Plan) -> list[tuple[str, int]]:
     return out
 
 
-def _stop_instances(procs: list[subprocess.Popen], grace: float = 10.0) -> list[int]:
-    """End the process groups this invocation spawned (SIGTERM, then SIGKILL after ``grace`` s) and reap them.
-    A group counts as gone only when no process is left in it: a worker that ignores SIGTERM after its leader
-    exited still gets SIGKILL. Returns the group ids that could not be confirmed gone. Never touches a process
-    it was not handed."""
+def _stop_instances(procs: list[subprocess.Popen], grace: float = 10.0, leader_wait: float | None = None) -> list[int]:
+    """End the process groups this invocation spawned and reap them. The main server process (each group's leader)
+    gets SIGTERM and is then waited for as long as it takes to shut down: it is never SIGKILLed (a server that is still
+    writing out, or draining, must finish; ``leader_wait`` bounds the wait, None waits for ever, and a leader still
+    alive after it is reported, not killed). Once a leader has exited, whatever is left in its group (workers that
+    ignored SIGTERM) gets ``grace`` more seconds and then SIGKILL. A group counts as gone only when no process is left
+    in it. Returns the group ids that could not be confirmed gone. Never touches a process it was not handed."""
     import signal
     import time
 
@@ -2179,6 +2254,20 @@ def _stop_instances(procs: list[subprocess.Popen], grace: float = 10.0) -> list[
 
     for proc in procs:
         send(proc, signal.SIGTERM)
+    # the main processes: wait for them to exit by themselves, never SIGKILL one
+    start = time.monotonic()
+    told = False
+    running = [p for p in procs if p.poll() is None]
+    while running:
+        if leader_wait is not None and time.monotonic() - start >= leader_wait:
+            return [p.pid for p in running]  # still shutting down: reported to the caller, left alone
+        if not told and time.monotonic() - start >= grace:
+            told = True
+            print(f"merlin: server process(es) {', '.join(str(p.pid) for p in running)} still shutting down after SIGTERM; "
+                  "waiting for them to exit (they are not killed)", file=sys.stderr)
+        time.sleep(0.2)
+        running = [p for p in running if p.poll() is None]
+    # every main process has exited: SIGKILL only what is left of its group
     left = wait_gone(list(procs), time.monotonic() + grace)
     for proc in left:
         send(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
@@ -2204,46 +2293,414 @@ def _health_ok(host: str, port: int, scheme: str = "http") -> bool:
         return False
 
 
-def launch_instances(plans: list[Plan], log_dir: Path, wait_ready: float = 0.0) -> int:
-    """Own the instances in the foreground, from spawn through shutdown.
-    All ports are checked before spawning. Startup/readiness failure, an instance
-    exit, Ctrl+C or SIGTERM stops and reaps this invocation's process groups.
-    """
+SERVE_GROUPS_FILE = "serve-groups.json"
+SERVE_GROUPS_LOCK = "serve-groups.lock"
+
+
+def _plan_ports_safe(plan: Plan) -> list[tuple[str, int]]:
+    """Like ``_plan_ports`` but tolerates minimal test stubs whose ``vllm`` is None."""
+    if getattr(plan, "vllm", None) is not None:
+        return _plan_ports(plan)
+    out: list[tuple[str, int]] = []
+    for label, key in (("HTTP port", "PORT"), ("MASTER_PORT", "MASTER_PORT"), ("VLLM_PORT", "VLLM_PORT")):
+        v = plan.env.get(key)
+        if v and str(v).isdigit():
+            out.append((label, int(v)))
+    return out
+
+
+def _plans_repo(plans: list[Plan]) -> Path:
+    if plans and getattr(plans[0], "vllm", None) is not None:
+        repo = getattr(plans[0].vllm, "repo", None)
+        if repo is not None:
+            return Path(repo)
+    return REPO
+
+
+def _serve_groups_dir(plans: list[Plan], state_dir: Path | None = None) -> Path:
+    return state_dir if state_dir is not None else _plans_repo(plans) / ".merlin"
+
+
+def _proc_boot_id() -> str | None:
+    try:
+        text = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        return text or None
+    except OSError:
+        return None
+
+
+def _proc_start_ticks(pid: int) -> int | None:
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat_text[rparen + 2 :].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def _managed_group_alive(entry: Mapping[str, Any]) -> bool:
+    """True when a recorded managed process group still has live processes on this boot.
+    Prunes stale records after a reboot (boot_id changed) or leader PID reuse (starttime changed).
+    A start reservation (no group yet, ``state`` "starting") is live while the supervisor that made it is."""
+    if entry.get("pgid") is None and entry.get("state") == "starting":
+        return _reservation_alive(entry)
+    pgid = entry.get("pgid")
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
+        return False
+    boot_id = _proc_boot_id()
+    rec_boot = entry.get("boot_id")
+    if boot_id and rec_boot and rec_boot != boot_id:
+        return False
+    if not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    rec_ticks = entry.get("leader_start_ticks")
+    if isinstance(rec_ticks, int) and not isinstance(rec_ticks, bool):
+        cur_ticks = _proc_start_ticks(pgid)
+        if cur_ticks is not None and cur_ticks != rec_ticks:
+            return False
+    return True
+
+
+def _reservation_alive(entry: Mapping[str, Any]) -> bool:
+    """A reservation lives as long as the supervisor process that wrote it (same boot, same PID, same start time)."""
+    boot_id = _proc_boot_id()
+    rec_boot = entry.get("boot_id")
+    if boot_id and rec_boot and rec_boot != boot_id:
+        return False
+    pid = entry.get("supervisor_pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    rec_ticks = entry.get("supervisor_start_ticks")
+    if isinstance(rec_ticks, int) and not isinstance(rec_ticks, bool):
+        cur_ticks = _proc_start_ticks(pid)
+        if cur_ticks is not None and cur_ticks != rec_ticks:
+            return False
+    return True
+
+
+class _ServeGroupsLock:
+    """Short advisory lock around ``.merlin/serve-groups.json``; skips creating ``.merlin`` on read-only probes."""
+
+    def __init__(self, state_dir: Path, *, create: bool) -> None:
+        self.state_dir = state_dir
+        self.create = create
+        self._fd: int | None = None
+
+    def __enter__(self) -> bool:
+        if not self.create and not (self.state_dir / SERVE_GROUPS_FILE).is_file():
+            return False
+        try:
+            self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._fd = os.open(self.state_dir / SERVE_GROUPS_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return self.create or (self.state_dir / SERVE_GROUPS_FILE).is_file()
+        try:
+            import fcntl
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            pass
+        return True
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+
+def _read_managed_groups(state_dir: Path) -> list[dict[str, Any]]:
+    path = state_dir / SERVE_GROUPS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return []
+    return [dict(g) for g in groups if isinstance(g, dict)]
+
+
+def _write_managed_groups(state_dir: Path, groups: list[dict[str, Any]]) -> None:
+    path = state_dir / SERVE_GROUPS_FILE
+    if not groups:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    try:
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".serve-groups.", dir=state_dir)
+    except OSError:
+        return
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "groups": groups}, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _make_group_entry(plan: Plan, proc: subprocess.Popen, *, state: str = "running") -> dict[str, Any]:
+    """Non-secret metadata for one supervisor-owned worker process group."""
+    cards = sorted({int(c) for c in (getattr(plan, "cards", None) or ())})
+    ports = sorted({int(port) for _, port in _plan_ports_safe(plan)})
+    return {
+        "pgid": int(proc.pid),
+        "pid": int(proc.pid),
+        "profile_id": str(getattr(plan, "profile_id", "") or ""),
+        "cards": cards,
+        "ports": ports,
+        "boot_id": _proc_boot_id(),
+        "leader_start_ticks": _proc_start_ticks(int(proc.pid)),
+        "state": state,
+    }
+
+
+def _group_overlaps(entry: Mapping[str, Any], want_cards: set[int], want_ports: set[int]) -> bool:
+    cards = {int(c) for c in entry.get("cards", ()) if isinstance(c, int) and not isinstance(c, bool)}
+    ports = {int(p) for p in entry.get("ports", ()) if isinstance(p, int) and not isinstance(p, bool)}
+    if (cards and want_cards and (cards & want_cards)) or (ports and want_ports and (ports & want_ports)):
+        return True
+    return (not cards and not ports) or (not want_cards and not want_ports)
+
+
+def _active_group_conflicts(plans: list[Plan], state_dir: Path) -> list[dict[str, Any]]:
+    """Prune exited/stale managed-group records and return any still-live groups overlapping ``plans``."""
+    want_cards = {int(c) for p in plans for c in (getattr(p, "cards", None) or ())}
+    want_ports = {int(port) for p in plans for _, port in _plan_ports_safe(p)}
+    with _ServeGroupsLock(state_dir, create=False) as locked:
+        if not locked:
+            return []
+        entries = _read_managed_groups(state_dir)
+        live = [e for e in entries if _managed_group_alive(e)]
+        if len(live) != len(entries):
+            _write_managed_groups(state_dir, live)
+        return [e for e in live if _group_overlaps(e, want_cards, want_ports)]
+
+
+def _reserve_managed_groups(plans: list[Plan], state_dir: Path, tokens: list[str]) -> list[dict[str, Any]]:
+    """Check for overlapping live groups AND record this start's claim on its GPUs and ports in one critical section.
+    Two starts that overlap cannot both pass: the second sees the first's reservation (or group) and is refused. The
+    claim is written before anything is spawned and replaced by the real group entry once the server is spawned. Returns
+    the conflicting live entries (nothing reserved) or [] (reserved, one entry per plan, keyed by ``tokens``)."""
+    own = {
+        "pgid": None, "state": "starting", "boot_id": _proc_boot_id(), "supervisor_pid": os.getpid(),
+        "supervisor_start_ticks": _proc_start_ticks(os.getpid()),
+    }
+    want_cards = {int(c) for p in plans for c in (getattr(p, "cards", None) or ())}
+    want_ports = {int(port) for p in plans for _, port in _plan_ports_safe(p)}
+    with _ServeGroupsLock(state_dir, create=True) as locked:
+        if not locked:
+            return []
+        entries = _read_managed_groups(state_dir)
+        live = [e for e in entries if _managed_group_alive(e)]
+        conflicts = [e for e in live if _group_overlaps(e, want_cards, want_ports)]
+        if conflicts:
+            if len(live) != len(entries):
+                _write_managed_groups(state_dir, live)
+            return conflicts
+        for plan, token in zip(plans, tokens):
+            live.append({
+                **own, "token": token, "profile_id": str(getattr(plan, "profile_id", "") or ""),
+                "cards": sorted({int(c) for c in (getattr(plan, "cards", None) or ())}),
+                "ports": sorted({int(port) for _, port in _plan_ports_safe(plan)}),
+            })
+        _write_managed_groups(state_dir, live)
+    return []
+
+
+def _register_managed_group(state_dir: Path, entry: dict[str, Any], token: str | None = None) -> None:
+    """Record a spawned group; it replaces the start reservation ``token`` that covered it."""
+    with _ServeGroupsLock(state_dir, create=True) as locked:
+        if not locked:
+            return
+        entries = [e for e in _read_managed_groups(state_dir)
+                   if e.get("pgid") != entry["pgid"] and not (token and e.get("token") == token) and _managed_group_alive(e)]
+        entries.append(entry)
+        _write_managed_groups(state_dir, entries)
+
+
+def _finish_managed_groups(state_dir: Path, owned_pgids: set[int], survivors: set[int], tokens: tuple[str, ...] = ()) -> None:
+    if not owned_pgids and not tokens:
+        return
+    with _ServeGroupsLock(state_dir, create=False) as locked:
+        if not locked:
+            return
+        updated: list[dict[str, Any]] = []
+        for e in _read_managed_groups(state_dir):
+            pgid = e.get("pgid")
+            if pgid is None and e.get("token") in tokens:
+                continue  # this start's own reservation: the spawn it covered failed or is finished
+            if pgid in owned_pgids:
+                if pgid in survivors:
+                    e["state"] = "surviving"
+                    updated.append(e)
+                continue
+            if _managed_group_alive(e):
+                updated.append(e)
+        _write_managed_groups(state_dir, updated)
+
+
+def _format_group_conflicts(conflicts: list[dict[str, Any]]) -> str:
+    parts = []
+    for e in conflicts:
+        pgid = e.get("pgid")
+        state = e.get("state") or "running"
+        detail = []
+        if e.get("cards"):
+            detail.append("GPUs " + ",".join(map(str, e["cards"])))
+        if e.get("ports"):
+            detail.append("ports " + ",".join(map(str, e["ports"])))
+        suffix = f" ({', '.join(detail)})" if detail else ""
+        parts.append(f"pgid {pgid} [{state}]{suffix}")
+    return (
+        "merlin: previous managed server process group(s) are still running: "
+        + "; ".join(parts)
+        + "; wait for them to exit or stop them first; nothing started"
+    )
+
+
+def _failure_exit_code(rc: int | None) -> int:
+    """The supervisor's exit status for a server that exited before it was ready: its own code, 128 + N for a death by signal
+    N, and 1 for a clean exit (a server that stops before it answers has failed)."""
+    if rc is None or rc == 0:
+        return 1
+    return 128 + (-rc) if rc < 0 else rc
+
+
+def _group_still_alive(proc: subprocess.Popen) -> bool:
+    """True when ``proc``'s leader or any member of its process group is still alive."""
+    if proc.poll() is None:
+        return True
+    if not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _supervise_plans(
+    plans: list[Plan],
+    *,
+    single: bool,
+    log_dir: Path | None = None,
+    wait_ready: float = 0.0,
+    state_dir: Path | None = None,
+    grace: float | None = None,
+) -> int:
+    """Common foreground supervisor for single-instance ``merlin serve`` and ``--instances``.
+    Refuses overlapping live managed groups before spawning, owns each child's process group, and
+    reaps owned groups on startup/readiness failure, exit with lingering workers, or interrupt."""
     import signal
     import time
 
-    hosts = [L.effective_host_port(p.vllm.args, p.vllm.extra)[0] for p in plans]  # type: ignore[union-attr]
-    seqs = [[*p.vllm.args, *p.vllm.extra] for p in plans]  # type: ignore[union-attr]
+    resolved_state_dir = _serve_groups_dir(plans, state_dir)
+    conflicts = _active_group_conflicts(plans, resolved_state_dir)
+    if conflicts:
+        print(_format_group_conflicts(conflicts), file=sys.stderr)
+        return 1
+    hosts: list[str] = []
+    seqs: list[list[str]] = []
+    for p in plans:
+        if getattr(p, "vllm", None) is not None:
+            hosts.append(L.effective_host_port(p.vllm.args, p.vllm.extra)[0])  # type: ignore[union-attr]
+            seqs.append([*p.vllm.args, *p.vllm.extra])  # type: ignore[union-attr]
+        else:
+            hosts.append(p.env.get("HOST") or "127.0.0.1")
+            seqs.append([])
     schemes = [L._ready_scheme(seq) for seq in seqs]
-    try:
-        for i, (plan, host) in enumerate(zip(plans, hosts)):
-            for label, port in _plan_ports(plan):
-                if not L.port_free(host, port):
-                    hint = f" (PORT={port + len(plans)} moves the whole block)" if label == "HTTP port" else ""
-                    print(f"merlin: instance {i}: {label} {port} on {host} is busy; nothing started{hint}", file=sys.stderr)
-                    return 2
-    except L.LaunchError as e:
-        print(f"merlin: {e}; nothing started", file=sys.stderr)
-        return e.code
+    if not single:
+        try:
+            for i, (plan, host) in enumerate(zip(plans, hosts)):
+                for label, port in _plan_ports(plan):
+                    if not L.port_free(host, port):
+                        hint = f" (PORT={port + len(plans)} moves the whole block)" if label == "HTTP port" else ""
+                        print(f"merlin: instance {i}: {label} {port} on {host} is busy; nothing started{hint}", file=sys.stderr)
+                        return 2
+        except L.LaunchError as e:
+            print(f"merlin: {e}; nothing started", file=sys.stderr)
+            return e.code
     if wait_ready > 0:
         for i, seq in enumerate(seqs):
             reason = L._no_ready_probe(seq)
             if reason:
-                print(f"merlin: instance {i}: --wait-ready cannot ask /health: {reason}; nothing started", file=sys.stderr)
+                prefix = "merlin: " if single else f"merlin: instance {i}: "
+                print(f"{prefix}--wait-ready cannot ask /health: {reason}; nothing started", file=sys.stderr)
                 return 2
-    # After every refusal above (ports, --wait-ready probe): a refused start takes no lock and creates no lock file.
-    # The serve lock goes to every instance with pass_fds (Popen closes other descriptors): each one holds it from
-    # its spawn, so a killed parent cannot release it while instances, in their own sessions, still run. Its number goes
-    # in MERLIN_SERVE_LOCK_FD: the instance's launcher adopts it, so its ready watcher closes the one copy there is.
+    # After every refusal above (overlapping live groups, ports, --wait-ready probe): a refused start takes no lock
+    # and creates no lock file. The serve lock goes to every child with pass_fds (Popen closes other descriptors):
+    # each one holds it from its spawn, so a killed supervisor cannot release it while children, in their own sessions,
+    # still run. Its number goes in MERLIN_SERVE_LOCK_FD: the launcher adopts it, so its ready watcher closes the one copy.
+    took_lock = L._SERVE_LOCK_FD is None
     try:
-        lock_fd = L.hold_serve_lock(getattr(plans[0].vllm, "repo", None) or REPO)
+        lock_fd = L.hold_serve_lock(_plans_repo(plans))
     except L.LaunchError as e:
         print(f"merlin: {e}; nothing started", file=sys.stderr)
         return e.code
     pass_fds = (lock_fd,) if lock_fd is not None else ()
-    spawned: list[tuple[int, Plan, int, subprocess.Popen, Path]] = []
+    # Claim the GPUs and ports before anything spawns, in the same critical section as the overlap check: two starts that
+    # overlap on GPUs but not on ports (or a port and not GPUs) both saw an empty table when the check and the
+    # registration were separate steps. The serve lock does not serialize them (every start holds it shared).
+    tokens = [f"{os.getpid()}-{os.urandom(4).hex()}-{i}" for i in range(len(plans))]
+    conflicts = _reserve_managed_groups(plans, resolved_state_dir, tokens)
+    if conflicts:
+        print(_format_group_conflicts(conflicts), file=sys.stderr)
+        if took_lock and lock_fd is not None:
+            L.release_serve_lock()
+        return 1
+    if single:
+        plan = plans[0]
+        checkpoint = getattr(plan, "checkpoint", None) or plan.profile_id
+        launcher = getattr(plan, "launcher", None) or LAUNCHER
+        print(f"merlin: {checkpoint} -> {plan.profile_id} [{plan_label(plan)}] on GPUs {','.join(map(str, plan.cards))} -> {launcher}", file=sys.stderr)
+        for n in getattr(plan, "notes", ()):
+            print(f"merlin: NOTE {n}", file=sys.stderr)
+        for w in getattr(plan, "warnings", ()):
+            print(f"merlin: WARN {w}", file=sys.stderr)
+    spawned: list[tuple[int, Plan, int, subprocess.Popen, Path | None]] = []
+    log_starts: dict[Path, int] = {}  # --instances logs: bytes already in each log before this start
+    single_log = OH.stdio_log() if single else None  # the file a single server's stdio goes to, when it is one
     interrupted = 0
+    stop_requested = False
+    exit_code = 0
     previous_handlers = {}
+    watched_sigs = tuple(
+        getattr(signal, name)
+        for name in ("SIGINT", "SIGTERM", "SIGHUP")
+        if hasattr(signal, name)
+    )
 
     def request_stop(signum, _frame):
         # Defer interruption until Popen has returned and its child is recorded.
@@ -2256,93 +2713,248 @@ def launch_instances(plans: list[Plan], log_dir: Path, wait_ready: float = 0.0) 
             raise KeyboardInterrupt
 
     try:
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # SIGHUP: an ssh drop; each instance has its own session and never gets it
+        for sig in watched_sigs:  # SIGHUP: an ssh drop; each child has its own session and never gets it
+            if sig == getattr(signal, "SIGHUP", None) and signal.getsignal(sig) == signal.SIG_IGN:
+                continue  # `nohup merlin serve &`: the hangup is ignored on purpose; keep it ignored (the child inherits that)
             previous_handlers[sig] = signal.signal(sig, request_stop)
         try:
             for i, plan in enumerate(plans):
                 check_interrupted()
                 env = {**os.environ, **plan.env}
+                env[L.SUPERVISOR_PID_ENV] = str(os.getpid())
                 env.pop(L.SERVE_LOCK_FD_ENV, None)
                 if lock_fd is not None:  # the child's launcher adopts this descriptor rather than opening its own
                     env[L.SERVE_LOCK_FD_ENV] = str(lock_fd)
-                port = _plan_ports(plan)[0][1]
-                log = log_dir / f"merlin-{plan.profile_id}-{port}.log"
-                with open(log, "ab") as fh:
-                    proc = subprocess.Popen(plan.argv, env=env, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
-                                            pass_fds=pass_fds)
+                ports = _plan_ports_safe(plan)
+                port = ports[0][1] if ports else 0
+                if single:
+                    proc = subprocess.Popen(plan.argv, env=env, start_new_session=True, pass_fds=pass_fds)
+                    log: Path | None = None
                     spawned.append((i, plan, port, proc, log))
-                check_interrupted()
-                print(f"merlin: instance {i}: {plan.profile_id} [{plan_label(plan)}] GPUs {','.join(map(str, plan.cards))} -> {schemes[i]}://{_url_host(hosts[i])}:{port} pid {proc.pid} (own process group) log {log}", file=sys.stderr)
-                for n in plan.notes:
-                    print(f"merlin: NOTE {n}", file=sys.stderr)
-        except (OSError, ValueError, subprocess.SubprocessError) as e:
-            print(f"merlin: instance {len(spawned)} failed to start ({e}); stopping this command's instances",
-                  file=sys.stderr)
-            return 1
-        if wait_ready > 0:
-            deadline = time.monotonic() + wait_ready
-            pending = list(spawned)
-            answered: set[int] = set()
-            failure = ""
-            while not failure:
-                check_interrupted()
-                for i, _plan, port, proc, log in spawned:  # every instance, also the ones that already answered
-                    if proc.poll() is not None:
-                        when = ("after it answered /health, while others were still loading" if i in answered
-                                else "before it was ready")
-                        failure = f"instance {i} (pid {proc.pid}) exited with code {proc.returncode} {when}; see {log}"
-                        break
-                if failure:
-                    break
-                for item in list(pending):
-                    check_interrupted()
-                    if _health_ok(hosts[item[0]], item[2], schemes[item[0]]):
-                        pending.remove(item)
-                        answered.add(item[0])
-                if not pending:
-                    # ready only when every instance answers in one pass and every process is still running after it
-                    pending = [s for s in spawned if not _health_ok(hosts[s[0]], s[2], schemes[s[0]])]
-                    if any(s[3].poll() is not None for s in spawned):
-                        continue  # the exit is reported at the top of the loop
-                    if not pending:
-                        break
-                if time.monotonic() >= deadline:
-                    failure = f"instance(s) {', '.join(str(x[0]) for x in pending)} not ready after {wait_ready:g}s"
                 else:
-                    time.sleep(1.0)
-            if failure:
-                print(f"merlin: {failure}; stopping this command's instances", file=sys.stderr)
-                return 1
-            check_interrupted()
-            print("merlin: ready: " + " ".join(f"{schemes[i]}://{_url_host(hosts[i])}:{port}" for i, _, port, _, _ in spawned), file=sys.stderr)
-        else:
-            print("merlin: spawned (not yet ready; poll /health, load takes minutes): " + " ".join(f"{schemes[i]}://{_url_host(hosts[i])}:{port}" for i, _, port, _, _ in spawned), file=sys.stderr)
-        print("merlin: running in foreground; Ctrl+C stops all instances", file=sys.stderr)
-        while spawned:
-            check_interrupted()
-            for i, _plan, port, proc, log in spawned:
-                if proc.poll() is not None:
-                    print(f"merlin: instance {i} (pid {proc.pid}) exited with code {proc.returncode}; "
-                          f"stopping this command's instances; see {log}", file=sys.stderr)
-                    return 1
-            time.sleep(0.2)
-        return 0
-    except KeyboardInterrupt:
-        signum = interrupted or signal.SIGINT
-        print(f"merlin: received {signal.Signals(signum).name}; stopping this command's instances", file=sys.stderr)
-        return 128 + signum
-    finally:
-        try:
-            survivors = _stop_instances([s[3] for s in spawned])
-            if survivors:
-                print(f"merlin: could NOT confirm process group(s) {survivors} gone, stop them by hand",
-                      file=sys.stderr)
+                    assert log_dir is not None
+                    log = log_dir / f"merlin-{plan.profile_id}-{port}.log"
+                    log_starts[log] = log.stat().st_size if log.exists() else 0
+                    with open(log, "ab") as fh:
+                        proc = subprocess.Popen(plan.argv, env=env, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True,
+                                                pass_fds=pass_fds)
+                        spawned.append((i, plan, port, proc, log))
+                _register_managed_group(resolved_state_dir, _make_group_entry(plan, proc), tokens[i])
+                check_interrupted()
+                if not single:
+                    print(f"merlin: instance {i}: {plan.profile_id} [{plan_label(plan)}] GPUs {','.join(map(str, plan.cards))} -> {schemes[i]}://{_url_host(hosts[i])}:{port} pid {proc.pid} (own process group) log {log}", file=sys.stderr)
+                    for n in plan.notes:
+                        print(f"merlin: NOTE {n}", file=sys.stderr)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            if single:
+                print(f"merlin: server failed to start ({e}); nothing started", file=sys.stderr)
             else:
-                print(f"merlin: stopped the {len(spawned)} instance(s) this command had spawned. "
-                      "Nothing is left running by this command.", file=sys.stderr)
+                print(f"merlin: instance {len(spawned)} failed to start ({e}); stopping this command's instances",
+                      file=sys.stderr)
+            exit_code = 1
+        else:
+            if wait_ready > 0:
+                deadline = time.monotonic() + wait_ready
+                pending = list(spawned)
+                answered: set[int] = set()
+                failure = ""
+                failure_rc = 1
+                while not failure:
+                    check_interrupted()
+                    for i, _plan, port, proc, log in spawned:  # every instance, also the ones that already answered
+                        if proc.poll() is not None:
+                            when = ("after it answered /health, while others were still loading" if i in answered
+                                    else "before it was ready")
+                            if single:
+                                failure = f"server (pid {proc.pid}) exited with code {proc.returncode} {when}"
+                            else:
+                                failure = f"instance {i} (pid {proc.pid}) exited with code {proc.returncode} {when}; see {log}"
+                            failure_rc = _failure_exit_code(proc.returncode)  # a refusal (78) stays 78
+                            break
+                    if failure:
+                        break
+                    for item in list(pending):
+                        check_interrupted()
+                        if _health_ok(hosts[item[0]], item[2], schemes[item[0]]):
+                            pending.remove(item)
+                            answered.add(item[0])
+                    if not pending:
+                        # ready only when every instance answers in one pass and every process is still running after it
+                        pending = [s for s in spawned if not _health_ok(hosts[s[0]], s[2], schemes[s[0]])]
+                        if any(s[3].poll() is not None for s in spawned):
+                            continue  # the exit is reported at the top of the loop
+                        if not pending:
+                            break
+                    if time.monotonic() >= deadline:
+                        if single:
+                            failure = f"server not ready after {wait_ready:g}s"
+                        else:
+                            failure = f"instance(s) {', '.join(str(x[0]) for x in pending)} not ready after {wait_ready:g}s"
+                    else:
+                        time.sleep(1.0)
+                if failure:
+                    suffix = "stopping server process group" if single else "stopping this command's instances"
+                    print(f"merlin: {failure}; {suffix}", file=sys.stderr)
+                    exit_code = failure_rc
+                else:
+                    check_interrupted()
+                    print("merlin: ready: " + " ".join(f"{schemes[i]}://{_url_host(hosts[i])}:{port}" for i, _, port, _, _ in spawned), file=sys.stderr)
+            elif not single:
+                print("merlin: spawned (not yet ready; poll /health, load takes minutes): " + " ".join(f"{schemes[i]}://{_url_host(hosts[i])}:{port}" for i, _, port, _, _ in spawned), file=sys.stderr)
+            if exit_code == 0:
+                if not single:
+                    print("merlin: running in foreground; Ctrl+C stops all instances", file=sys.stderr)
+                while spawned:
+                    check_interrupted()
+                    exited = False
+                    for i, _plan, port, proc, log in spawned:
+                        rc = proc.poll()
+                        if rc is not None:
+                            if single:
+                                # The server stopped on its own, with no stop asked of merlin (a stop lands in the
+                                # KeyboardInterrupt branch). vLLM's API server returns 0 after EngineDeadError, which a
+                                # service manager reads as a clean stop: report it as a failure (non-zero codes and 128+N
+                                # for a signal death are kept).
+                                exit_code = _failure_exit_code(rc)
+                                if rc == 0:
+                                    print("merlin: the server stopped on its own (exit code 0); exiting 1 so a service "
+                                          "manager restarts it", file=sys.stderr)
+                            else:
+                                print(f"merlin: instance {i} (pid {proc.pid}) exited with code {proc.returncode}; "
+                                      f"stopping this command's instances; see {log}", file=sys.stderr)
+                                exit_code = 1
+                            exited = True
+                            break
+                    if exited:
+                        break
+                    time.sleep(0.2)
+    except KeyboardInterrupt:
+        stop_requested = True
+        signum = interrupted or signal.SIGINT
+        suffix = "stopping server process group" if single else "stopping this command's instances"
+        print(f"merlin: received {signal.Signals(signum).name}; {suffix}", file=sys.stderr)
+        exit_code = 128 + signum
+    finally:
+        procs = [s[3] for s in spawned]
+        owned_pgids = {p.pid for p in procs}
+        survivors: list[int] = []
+        try:
+            had_live_group = any(_group_still_alive(p) for p in procs)
+            if not single:
+                survivors = _stop_instances(procs) if grace is None else _stop_instances(procs, grace=grace)
+                if survivors:
+                    print(f"merlin: could NOT confirm process group(s) {survivors} gone, stop them by hand",
+                          file=sys.stderr)
+                    if exit_code == 0:
+                        exit_code = 1
+                else:
+                    print(f"merlin: stopped the {len(spawned)} instance(s) this command had spawned. "
+                          "Nothing is left running by this command.", file=sys.stderr)
+            elif procs and (stop_requested or had_live_group):
+                survivors = _stop_instances(procs) if grace is None else _stop_instances(procs, grace=grace)
+                if survivors:
+                    print(f"merlin: could NOT confirm process group(s) {survivors} gone, stop them by hand",
+                          file=sys.stderr)
+                    if exit_code == 0:
+                        exit_code = 1
+                else:
+                    print(f"merlin: stopped server process group {procs[0].pid}. "
+                          "Nothing is left running by this command.", file=sys.stderr)
         finally:
+            _finish_managed_groups(resolved_state_dir, owned_pgids, set(survivors), tuple(tokens))
+            if took_lock and lock_fd is not None:
+                L.release_serve_lock()
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
+    if exit_code != 0 and not interrupted and not stop_requested:
+        _print_oom_reports(spawned, single_log, log_starts)
+    return exit_code
+
+
+def _oom_cmd(plan: Plan, profile_id: str, env: dict[str, str] | None = None, profiles: list[dict[str, Any]] | None = None) -> str:
+    """The command that starts the suggested rung the way the failed one ran: its drafter when that is not the rung's own
+    default, and --swarm."""
+    vp = plan.vllm
+    port = (_plan_ports_safe(plan) or [("", 0)])[0][1]
+    cmd = _hint_cmd(plan.checkpoint, str(getattr(vp, "ckpt", PLACEHOLDER)), list(plan.cards), port, profile=profile_id)
+    profile = getattr(vp, "profile", None)
+    if env is not None and isinstance(profile, dict):
+        spec, swarm = OH.run_mode(profile, env)
+        rung = next((q for q in (profiles or ()) if q.get("id") == profile_id), {})
+        if spec != ((rung.get("serve") or {}).get("default_spec") or "mtp"):
+            cmd = f"SPEC={spec} {cmd}"
+        if swarm:
+            cmd += " --swarm"
+    return cmd
+
+
+def _launched_kv_bytes(vp: Any) -> str | None:
+    """The ``--kv-cache-memory-bytes`` value the failed start's server command carried (the last one wins), or None."""
+    argv = [str(a) for a in [*(getattr(vp, "args", None) or ()), *(getattr(vp, "extra", None) or ())]]
+    val = None
+    for i, a in enumerate(argv):
+        if a == "--kv-cache-memory-bytes" and i + 1 < len(argv):
+            val = argv[i + 1]
+        elif a.startswith("--kv-cache-memory-bytes="):
+            val = a.split("=", 1)[1]
+    return val
+
+
+def _print_oom_reports(spawned: list[Any], single_log: tuple[Path, int] | None, log_starts: dict[Path, int]) -> None:
+    """Item 1: after a failed start whose server log confirms an out-of-memory error, print the
+    row's capacity summary and the next qualified lower rung from the registry. Print only: nothing is retried,
+    restarted or changed. A single server's stdio is inherited, so it can be read back only when it is a file;
+    ``--instances`` servers always log to files. Never raises: a hint must not change the launch's exit status."""
+    for _i, plan, _port, _proc, log in spawned:
+        try:
+            if log is not None:
+                text = OH.read_tail(log, log_starts.get(log, 0))
+            elif single_log is not None:
+                text = OH.read_tail(single_log[0], single_log[1])
+            else:
+                continue
+            profile = getattr(getattr(plan, "vllm", None), "profile", None)
+            if not isinstance(profile, dict):
+                continue
+            profiles = _profiles_for(plan.checkpoint, _load(plan.checkpoint))
+            env = {**(plan.vllm.env or {}), **plan.env}
+            kv = _launched_kv_bytes(plan.vllm)
+            if kv is not None:  # the pin the server was actually started with (swarm, preflight's, the caller's)
+                env["KV_BYTES"] = kv
+            lines = OH.report_lines(profile, profiles, list(plan.cards), env, text, _mem_available_mib(),
+                                    lambda pid, plan=plan, env=env, profiles=profiles: _oom_cmd(plan, pid, env, profiles))
+            if lines:
+                print("\n".join(lines), file=sys.stderr)
+        except Exception as e:  # noqa: BLE001
+            print(f"merlin: could not build the out-of-memory summary ({type(e).__name__}: {e})", file=sys.stderr)
+
+
+def launch_single(
+    plan: Plan,
+    *,
+    wait_ready: float = 0.0,
+    state_dir: Path | None = None,
+    grace: float | None = None,
+) -> int:
+    """Own a single ``merlin serve`` server in the foreground, from spawn through shutdown.
+    Inherits stdio, preserves exit status, refuses overlapping live managed groups, and reaps the
+    whole owned process group on startup/readiness failure, lingering workers, or interrupt."""
+    return _supervise_plans([plan], single=True, wait_ready=wait_ready, state_dir=state_dir, grace=grace)
+
+
+def launch_instances(
+    plans: list[Plan],
+    log_dir: Path,
+    wait_ready: float = 0.0,
+    *,
+    state_dir: Path | None = None,
+    grace: float | None = None,
+) -> int:
+    """Own the instances in the foreground, from spawn through shutdown.
+    Overlapping live groups and all ports are checked before spawning. Startup/readiness failure,
+    an instance exit, Ctrl+C or SIGTERM stops and reaps this invocation's process groups.
+    """
+    return _supervise_plans(plans, single=False, log_dir=log_dir, wait_ready=wait_ready, state_dir=state_dir, grace=grace)
 
 
 # merlin doctor --report: one redacted file for bug reports. Secrets never leave the host: the API key, Hugging
@@ -2467,7 +3079,7 @@ def doctor_report(rest: list[str], out: Any) -> int:
     rep = reg = inv = None
     with contextlib.redirect_stderr(err), contextlib.redirect_stdout(buf):
         try:
-            args = pf.build_parser().parse_args(fwd)
+            args = pf.parse_args(fwd)
             nonplanning = [
                 flag for flag, enabled in (
                     ("--list", args.list), ("--emit", args.emit is not None),
@@ -2477,10 +3089,10 @@ def doctor_report(rest: list[str], out: Any) -> int:
             if nonplanning:
                 raise ValueError("not a report planning mode: " + ", ".join(nonplanning)
                                  + "; run preflight separately for this operation")
-            reg = R.with_kv_dtype(R.load_registry(args.model), os.environ.get("KV_DTYPE"))
+            reg = R.with_kv_dtype(pf.load_for(args), os.environ.get("KV_DTYPE"))
             gpus = pf.selected_gpus(args)
             inv = pf.inventory_from_args(args)
-            rep = pf.evaluate_args(args, reg, inv, gpus)
+            args, reg, inv, rep = pf.check_host(args, reg, inv, gpus)
             buf.write(json.dumps(pf.report_dict(rep), indent=1) + "\n" if args.json else pf.render_text(rep, reg))
             rc = rep.exit_code
         except SystemExit as e:
@@ -2497,7 +3109,7 @@ def doctor_report(rest: list[str], out: Any) -> int:
                 rc = rc or 2
             else:
                 prof = R.get_profile(reg, rep.profile_id)
-                name = prof.get("checkpoint") or pf.CHECKPOINT_NAMES[args.model]
+                name = prof.get("checkpoint") or args.checkpoint or pf.CHECKPOINT_NAMES[args.model]
                 # The report's evaluated selectors win over ambient serve selectors.
                 # Copy the environment; never mutate it or probe hardware again.
                 env = dict(os.environ)
@@ -2589,7 +3201,7 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
                    "slower; see docs/how-to-serve.md). Other storage warns and runs")
     s.add_argument("--spec", choices=SPEC_CHOICES, help="the drafter: mtp (default; dflash2 on every Qwen4-35B-A3B row) or dflash2 (Flash-Next family, rows "
                    f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}, the default on every one of its rows, where --spec mtp selects the MTP head)")
-    s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental; with --spec dflash2 only on a Qwen 4 row qualified for it or on fn-quad-3090, at the qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini and Hy4 Flash: a host-RAM cache for prefix KV blocks the GPU pool evicts "
+    s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental; with --spec dflash2 only on a Qwen 4 row qualified for it or on fn-quad-3090, at the qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini, Hy4 Flash and NemoChonk (experimental; nemochonk-pp2tp2-3090 with DCP=2 only, being checked at 32g): a host-RAM cache for prefix KV blocks the GPU pool evicts "
                    "(restored instead of recomputed; adds no context and does not change the session cap (--swarm does); host RAM; an optional NVMe level can sit under it (--kv-disk-cache); ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = host RAM per "
                    f"server (24g, 24gib or 24 = GiB; 0 = off), split over its TP x PP ranks into {KV_HOST_TIER_ENV} (rounded down to whole GiB per rank)")
     KD.add_flags(s)  # (KVD-5)

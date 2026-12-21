@@ -28,7 +28,7 @@ Sends, tok/s: 4,046 on 195.9, 177.6, 175.8; 130,386 on 178.1, 196.5, 197.2; 4,10
 and a median event interval of 17.19 against 17.59 ms; at 131K thinking on the first send read 178.1 and the other two
 196.5 and 197.2.
 
-![Qwen3.8-Flash-Next · Merlin 3.0.2.3 over context depth, 4 × 24 GB: cold prefill, single-stream decode and decode step time](../../models/flash-next/benchmarks/merlin-3.0.2.3/flashnext-merlin-3.0.2.3-ctx-pp-tg-itl.png)
+![Qwen3.8-Flash-Next · Merlin 3.0.2.3 over context depth, 4 × 24 GB: cold prefill, single-stream decode and decode step time](flashnext-merlin-3.0.2.3-ctx-pp-tg-itl.png)
 
 ### 4 x 20 GB (emulated)
 

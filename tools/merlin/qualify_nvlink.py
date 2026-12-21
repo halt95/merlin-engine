@@ -149,7 +149,7 @@ ROW_SPECS: dict[str, RowSpec] = {
         reasoning_effort="medium",
         max_model_len=262144,
         max_num_seqs=8,
-        kv_cache_memory_bytes=4_100_000_000,
+        kv_cache_memory_bytes=4_095_737_856,
         stock_p2p_env={
             "VLLM_SKIP_P2P_CHECK": "1",
             "NCCL_P2P_LEVEL": "SYS",
@@ -168,7 +168,7 @@ ROW_SPECS: dict[str, RowSpec] = {
         reasoning_effort="medium",
         max_model_len=262144,
         max_num_seqs=8,
-        kv_cache_memory_bytes=1_600_000_000,
+        kv_cache_memory_bytes=1_599_842_304,
         stock_p2p_env={
             "VLLM_SKIP_P2P_CHECK": "1",
             "NCCL_P2P_LEVEL": "SYS",
@@ -187,7 +187,7 @@ ROW_SPECS: dict[str, RowSpec] = {
         reasoning_effort="medium",
         max_model_len=1_048_576,
         max_num_seqs=8,
-        kv_cache_memory_bytes=12_100_000_000,
+        kv_cache_memory_bytes=12_099_977_216,
         stock_p2p_env={
             "VLLM_SKIP_P2P_CHECK": "1",
             "NCCL_P2P_LEVEL": "SYS",
@@ -206,7 +206,7 @@ ROW_SPECS: dict[str, RowSpec] = {
         reasoning_effort="medium",
         max_model_len=1_048_576,
         max_num_seqs=8,
-        kv_cache_memory_bytes=16_000_000_000,
+        kv_cache_memory_bytes=15_999_959_040,
         stock_p2p_env={
             "VLLM_SKIP_P2P_CHECK": "1",
             "NCCL_P2P_LEVEL": "SYS",
