@@ -33,7 +33,7 @@ Thinking on, 4K prompt; tokens per decode step (the target token plus the accept
 | layout | load | tok/s | per stream |
 |---|---|---|---|
 | 4 × RTX 3090 (TP2 × PP2 + EP) | 8 streams | 632.4 | 79.1 |
-| 4 × RTX 3090 (TP2 × PP2 + EP) | 16 streams | 781.5 | 43.4 |
+| 4 × RTX 3090 (TP2 × PP2 + EP) | 16 streams | 781.5 | 48.8 |
 | 4 × RTX 3090 (TP2 × PP2 + EP) | 8 coding agents, SUM | 691.1 | 86.4 |
 | 4 × RTX 3090 (TP2 × PP2 + EP) | 10 coding agents, SUM | 870.9 | 87.1 |
 | 4 × RTX 3090 (TP2 × PP2 + EP) | 2 streams at 32K, SUM | 238.6 | 119.3 |
