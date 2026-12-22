@@ -2508,6 +2508,428 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   if (emitted != static_cast<uint32_t>(TopK)) __trap();
 }
 
+// ============================================================================
+// High-occupancy single-CTA-per-row prefill path (num_rows >= 64)
+//
+// Avoids buffering full rows in 99 KiB shared memory (occupancy=1, inter-CTA
+// barriers). Instead runs a streaming 2048-bin FP16 coarse histogram (Pass 1),
+// collects ascending gt_idx + eq_idx/eq_ord in Pass 2 with zero smem atomics,
+// refines eq_idx strictly in shared memory (falling back to exact 4+4 radix
+// when eq_bin_cnt > kPrefillEqCap), and merges ascending into output.
+// ============================================================================
+constexpr int kPrefillThreads = 512;
+constexpr int kPrefillBins = 2048;
+constexpr uint32_t kPrefillEqCap = 2560u;
+
+template <int TopK>
+struct PrefillSmem {
+  using BlockScanU32 = cub::BlockScan<uint32_t, kPrefillThreads>;
+  union {
+    struct {
+      uint32_t hist[kPrefillBins];
+      typename BlockScanU32::TempStorage scan;
+    } p1;
+    struct {
+      int32_t gt_idx[TopK];
+      int32_t eq_idx[kPrefillEqCap];
+      uint32_t eq_ord[kPrefillEqCap];
+      uint32_t refine_hist[RADIX];
+      typename BlockScanU32::TempStorage scan;
+    } p2;
+  } u;
+  uint32_t threshold_bin;
+  uint32_t above_cnt;
+  uint32_t eq_bin_cnt;
+  uint32_t prefix_s;
+  uint32_t need_s;
+  uint32_t total_piv_eq;
+};
+
+template <int TopK>
+__device__ __noinline__ void prefill_exact_fallback(
+    const float* __restrict__ scores, uint32_t len,
+    int32_t* __restrict__ out, bool tie_recent, PrefillSmem<TopK>& smem) {
+  using BlockScanU32 = typename PrefillSmem<TopK>::BlockScanU32;
+  const uint32_t tx = threadIdx.x;
+  uint32_t* histogram = smem.u.p2.refine_hist;
+
+  const auto key = [&](uint32_t i) { return convert_to_uint32_v2(scores[i]); };
+  const auto radix_round = [&](auto match, auto value, uint32_t shift,
+                               bool from_top) {
+    for (uint32_t b = tx; b < RADIX; b += kPrefillThreads) histogram[b] = 0u;
+    __syncthreads();
+    for (uint32_t i = tx; i < len; i += kPrefillThreads) {
+      if (match(i)) atomicAdd(&histogram[(value(i) >> shift) & 0xFFu], 1u);
+    }
+    __syncthreads();
+    if (tx == 0u) {
+      uint32_t beyond = 0u;
+      for (int n = 0; n < RADIX; ++n) {
+        const int b = from_top ? RADIX - 1 - n : n;
+        if (beyond + histogram[b] >= smem.need_s) {
+          smem.need_s -= beyond;
+          smem.prefix_s |= static_cast<uint32_t>(b) << shift;
+          break;
+        }
+        beyond += histogram[b];
+      }
+    }
+    __syncthreads();
+  };
+  const auto high_mask = [](uint32_t shift) {
+    return static_cast<uint32_t>(~0ull << (shift + 8u));
+  };
+
+  if (tx == 0u) {
+    smem.prefix_s = 0u;
+    smem.need_s = static_cast<uint32_t>(TopK);
+  }
+  __syncthreads();
+  for (uint32_t round = 0u; round < 4u; ++round) {
+    const uint32_t shift = 24u - 8u * round;
+    const uint32_t prefix = smem.prefix_s, mask = high_mask(shift);
+    radix_round([&](uint32_t i) { return (key(i) & mask) == prefix; }, key,
+                shift, true);
+  }
+  const uint32_t pivot = smem.prefix_s;
+  __syncthreads();
+  if (tx == 0u) smem.prefix_s = 0u;
+  __syncthreads();
+  for (uint32_t round = 0u; round < 4u; ++round) {
+    const uint32_t shift = 24u - 8u * round;
+    const uint32_t prefix = smem.prefix_s, mask = high_mask(shift);
+    radix_round(
+        [&](uint32_t i) { return (i & mask) == prefix && key(i) == pivot; },
+        [](uint32_t i) { return i; }, shift, tie_recent);
+  }
+  const uint32_t tie_cut = smem.prefix_s;
+
+  uint32_t emitted = 0u;
+  for (uint32_t base = 0u; base < len; base += kPrefillThreads) {
+    const uint32_t i = base + tx;
+    uint32_t keep = 0u;
+    if (i < len) {
+      const uint32_t k = key(i);
+      keep = (k > pivot ||
+              (k == pivot && (tie_recent ? i >= tie_cut : i <= tie_cut)))
+                 ? 1u
+                 : 0u;
+    }
+    uint32_t rank = 0u, total = 0u;
+    BlockScanU32(smem.u.p2.scan).ExclusiveSum(keep, rank, total);
+    if (keep != 0u && emitted + rank < static_cast<uint32_t>(TopK)) {
+      out[emitted + rank] = static_cast<int32_t>(i);
+    }
+    emitted += total;
+    __syncthreads();
+  }
+  if (emitted != static_cast<uint32_t>(TopK)) __trap();
+}
+
+__device__ __forceinline__ uint32_t prefill_lower_bound(const int32_t* arr,
+                                                        uint32_t n,
+                                                        int32_t target) {
+  uint32_t lo = 0u;
+  uint32_t hi = n;
+  while (lo < hi) {
+    const uint32_t mid = (lo + hi) >> 1;
+    if (arr[mid] < target) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+template <int TopK>
+__global__ void __launch_bounds__(kPrefillThreads, 2)
+    prefill_hist_topk_kernel(const float* __restrict__ input,
+                             const int32_t* __restrict__ lengths,
+                             int32_t* __restrict__ output, uint32_t stride,
+                             uint32_t row_bound, bool tie_recent) {
+  static_assert(sizeof(PrefillSmem<TopK>) <= 32768,
+                "PrefillSmem must fit <= 32 KiB for high occupancy");
+  using BlockScanU32 = typename PrefillSmem<TopK>::BlockScanU32;
+  __shared__ PrefillSmem<TopK> smem;
+
+  const uint32_t tx = threadIdx.x;
+  const float* scores = input + static_cast<size_t>(blockIdx.x) * stride;
+  int32_t* out = output + static_cast<size_t>(blockIdx.x) * TopK;
+
+  const int32_t raw_len = lengths[blockIdx.x];
+  const uint32_t non_negative_len =
+      raw_len > 0 ? static_cast<uint32_t>(raw_len) : 0u;
+  const uint32_t len = non_negative_len < row_bound ? non_negative_len : row_bound;
+  if (len <= static_cast<uint32_t>(TopK)) {
+    for (uint32_t i = tx; i < static_cast<uint32_t>(TopK);
+         i += kPrefillThreads) {
+      out[i] = (i < len) ? static_cast<int32_t>(i) : -1;
+    }
+    return;
+  }
+
+  // ---- Pass 1: streaming 2048-bin FP16 coarse histogram --------------------
+  for (uint32_t i = tx; i < kPrefillBins; i += kPrefillThreads) {
+    smem.u.p1.hist[i] = 0u;
+  }
+  __syncthreads();
+
+  const bool row_aligned =
+      ((reinterpret_cast<uintptr_t>(scores) & 15u) == 0u);
+  if (row_aligned) {
+    const uint32_t n_vec = len >> 2;
+    for (uint32_t i = tx; i < n_vec; i += kPrefillThreads) {
+      float v0, v1, v2, v3;
+      load_float4(scores + (i << 2), v0, v1, v2, v3);
+      atomicAdd(&smem.u.p1.hist[decode_bin(v0)], 1u);
+      atomicAdd(&smem.u.p1.hist[decode_bin(v1)], 1u);
+      atomicAdd(&smem.u.p1.hist[decode_bin(v2)], 1u);
+      atomicAdd(&smem.u.p1.hist[decode_bin(v3)], 1u);
+    }
+    for (uint32_t i = (n_vec << 2) + tx; i < len; i += kPrefillThreads) {
+      atomicAdd(&smem.u.p1.hist[decode_bin(scores[i])], 1u);
+    }
+  } else {
+    for (uint32_t i = tx; i < len; i += kPrefillThreads) {
+      atomicAdd(&smem.u.p1.hist[decode_bin(scores[i])], 1u);
+    }
+  }
+  __syncthreads();
+
+  // One BlockScan over 512 x 4 bins to locate threshold_bin, above_cnt, eq_bin_cnt.
+  const uint32_t b0 = tx * 4u;
+  const uint32_t h0 = smem.u.p1.hist[b0];
+  const uint32_t h1 = smem.u.p1.hist[b0 + 1u];
+  const uint32_t h2 = smem.u.p1.hist[b0 + 2u];
+  const uint32_t h3 = smem.u.p1.hist[b0 + 3u];
+  const uint32_t sum4 = h0 + h1 + h2 + h3;
+
+  uint32_t prefix4 = 0u, total_all = 0u;
+  BlockScanU32(smem.u.p1.scan).ExclusiveSum(sum4, prefix4, total_all);
+  const uint32_t suf0 = total_all - prefix4;
+  const uint32_t suf1 = suf0 - h0;
+  const uint32_t suf2 = suf1 - h1;
+  const uint32_t suf3 = suf2 - h2;
+  const uint32_t suf4 = suf3 - h3;
+  if (suf0 >= static_cast<uint32_t>(TopK) &&
+      suf1 < static_cast<uint32_t>(TopK)) {
+    smem.threshold_bin = b0;
+    smem.above_cnt = suf1;
+    smem.eq_bin_cnt = h0;
+  } else if (suf1 >= static_cast<uint32_t>(TopK) &&
+             suf2 < static_cast<uint32_t>(TopK)) {
+    smem.threshold_bin = b0 + 1u;
+    smem.above_cnt = suf2;
+    smem.eq_bin_cnt = h1;
+  } else if (suf2 >= static_cast<uint32_t>(TopK) &&
+             suf3 < static_cast<uint32_t>(TopK)) {
+    smem.threshold_bin = b0 + 2u;
+    smem.above_cnt = suf3;
+    smem.eq_bin_cnt = h2;
+  } else if (suf3 >= static_cast<uint32_t>(TopK) &&
+             suf4 < static_cast<uint32_t>(TopK)) {
+    smem.threshold_bin = b0 + 3u;
+    smem.above_cnt = suf4;
+    smem.eq_bin_cnt = h3;
+  }
+  __syncthreads();
+
+  const uint32_t thr = smem.threshold_bin;
+  const uint32_t above_cnt = smem.above_cnt;
+  const uint32_t eq_bin_cnt = smem.eq_bin_cnt;
+  const uint32_t need_eq = static_cast<uint32_t>(TopK) - above_cnt;
+  __syncthreads();  // before aliasing smem.u.p2
+
+  if (need_eq > 0u && eq_bin_cnt > kPrefillEqCap) {
+    prefill_exact_fallback<TopK>(scores, len, out, tie_recent, smem);
+    return;
+  }
+
+  // ---- Pass 2: streaming ascending collection (zero smem atomics) ----------
+  uint32_t gt_base = 0u;
+  uint32_t eq_base = 0u;
+  constexpr uint32_t kTileElems = kPrefillThreads * 4u;
+  for (uint32_t tile = 0u; tile < len; tile += kTileElems) {
+    const uint32_t idx0 = tile + tx * 4u;
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+    uint32_t gt_mask = 0u;
+    uint32_t eq_mask = 0u;
+
+    if (row_aligned && idx0 + 3u < len) {
+      load_float4(scores + idx0, v[0], v[1], v[2], v[3]);
+#pragma unroll
+      for (int sub = 0; sub < 4; ++sub) {
+        const uint32_t b = decode_bin(v[sub]);
+        if (b > thr) {
+          gt_mask |= (1u << sub);
+        } else if (need_eq > 0u && b == thr) {
+          eq_mask |= (1u << sub);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int sub = 0; sub < 4; ++sub) {
+        const uint32_t idx = idx0 + static_cast<uint32_t>(sub);
+        if (idx < len) {
+          const float val = scores[idx];
+          v[sub] = val;
+          const uint32_t b = decode_bin(val);
+          if (b > thr) {
+            gt_mask |= (1u << sub);
+          } else if (need_eq > 0u && b == thr) {
+            eq_mask |= (1u << sub);
+          }
+        }
+      }
+    }
+
+    const uint32_t packed =
+        (static_cast<uint32_t>(__popc(gt_mask)) << 16) |
+        static_cast<uint32_t>(__popc(eq_mask));
+    if (!__syncthreads_or(packed != 0u)) {
+      continue;
+    }
+
+    uint32_t pfx = 0u, tot = 0u;
+    BlockScanU32(smem.u.p2.scan).ExclusiveSum(packed, pfx, tot);
+    uint32_t g_pos = gt_base + (pfx >> 16);
+    uint32_t e_pos = eq_base + (pfx & 0xFFFFu);
+#pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+      if ((gt_mask >> sub) & 1u) {
+        smem.u.p2.gt_idx[g_pos++] =
+            static_cast<int32_t>(idx0 + static_cast<uint32_t>(sub));
+      } else if ((eq_mask >> sub) & 1u) {
+        smem.u.p2.eq_idx[e_pos] =
+            static_cast<int32_t>(idx0 + static_cast<uint32_t>(sub));
+        smem.u.p2.eq_ord[e_pos] = convert_to_uint32_v2(v[sub]);
+        e_pos++;
+      }
+    }
+    gt_base += (tot >> 16);
+    eq_base += (tot & 0xFFFFu);
+    __syncthreads();
+    if (gt_base == above_cnt && (need_eq == 0u || eq_base == eq_bin_cnt)) {
+      break;
+    }
+  }
+
+  // Fast Case 0: coarse histogram already separated the exact TopK winners.
+  if (need_eq == 0u) {
+    for (uint32_t i = tx; i < static_cast<uint32_t>(TopK);
+         i += kPrefillThreads) {
+      out[i] = smem.u.p2.gt_idx[i];
+    }
+    return;
+  }
+
+  // ---- Phase 3: in-smem refinement on eq_bin_cnt <= kPrefillEqCap ----------
+  const uint32_t m = eq_bin_cnt;
+  const int32_t* kept_eq_idx = smem.u.p2.eq_idx;
+  if (m > need_eq) {
+    if (tx == 0u) {
+      smem.prefix_s = 0u;
+      smem.need_s = need_eq;
+      smem.total_piv_eq = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t round = 0u; round < 4u; ++round) {
+      const uint32_t shift = 24u - 8u * round;
+      const uint32_t prefix = smem.prefix_s;
+      const uint32_t mask = static_cast<uint32_t>(~0ull << (shift + 8u));
+      for (uint32_t b = tx; b < RADIX; b += kPrefillThreads) {
+        smem.u.p2.refine_hist[b] = 0u;
+      }
+      __syncthreads();
+      for (uint32_t i = tx; i < m; i += kPrefillThreads) {
+        const uint32_t ord = smem.u.p2.eq_ord[i];
+        if ((ord & mask) == prefix) {
+          atomicAdd(&smem.u.p2.refine_hist[(ord >> shift) & 0xFFu], 1u);
+        }
+      }
+      __syncthreads();
+      if (tx == 0u) {
+        uint32_t beyond = 0u;
+        for (int b = RADIX - 1; b >= 0; --b) {
+          const uint32_t cnt = smem.u.p2.refine_hist[b];
+          if (beyond + cnt >= smem.need_s) {
+            smem.need_s -= beyond;
+            smem.prefix_s |= static_cast<uint32_t>(b) << shift;
+            break;
+          }
+          beyond += cnt;
+        }
+      }
+      __syncthreads();
+    }
+
+    const uint32_t pivot = smem.prefix_s;
+    const uint32_t equal_needed = smem.need_s;
+
+    uint32_t my_peq = 0u;
+    for (uint32_t i = tx; i < m; i += kPrefillThreads) {
+      if (smem.u.p2.eq_ord[i] == pivot) my_peq++;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      my_peq += __shfl_down_sync(0xffffffffu, my_peq, off);
+    }
+    if ((tx & 31u) == 0u && my_peq > 0u) {
+      atomicAdd(&smem.total_piv_eq, my_peq);
+    }
+    __syncthreads();
+
+    const uint32_t total_piv_eq = smem.total_piv_eq;
+    const uint32_t keep_eq_lo =
+        tie_recent ? (total_piv_eq - equal_needed) : 0u;
+    const uint32_t keep_eq_hi = tie_recent ? total_piv_eq : equal_needed;
+
+    int32_t* kept_buf = reinterpret_cast<int32_t*>(smem.u.p2.eq_ord);
+    uint32_t peq_base = 0u;
+    uint32_t kept_base = 0u;
+    for (uint32_t base = 0u; base < m; base += kPrefillThreads) {
+      const uint32_t i = base + tx;
+      const bool valid = (i < m);
+      const uint32_t ord = valid ? smem.u.p2.eq_ord[i] : 0u;
+      const int32_t eidx = valid ? smem.u.p2.eq_idx[i] : -1;
+      const bool is_peq = valid && (ord == pivot);
+
+      uint32_t pr = 0u, pt = 0u;
+      BlockScanU32(smem.u.p2.scan).ExclusiveSum(is_peq ? 1u : 0u, pr, pt);
+      const uint32_t peq_rank = peq_base + pr;
+      peq_base += pt;
+      __syncthreads();  // all reads of eq_ord[base..] done & scan free
+
+      const bool keep = valid && ((ord > pivot) ||
+                                  (is_peq && peq_rank >= keep_eq_lo &&
+                                   peq_rank < keep_eq_hi));
+      uint32_t kr = 0u, kt = 0u;
+      BlockScanU32(smem.u.p2.scan).ExclusiveSum(keep ? 1u : 0u, kr, kt);
+      if (keep) {
+        kept_buf[kept_base + kr] = eidx;
+      }
+      kept_base += kt;
+      __syncthreads();
+    }
+    if (kept_base != need_eq) __trap();
+    kept_eq_idx = kept_buf;
+  }
+
+  // ---- Phase 4: parallel merge of disjoint ascending gt_idx & kept_eq_idx --
+  const int32_t* A = smem.u.p2.gt_idx;
+  const int32_t* B = kept_eq_idx;
+  for (uint32_t i = tx; i < above_cnt; i += kPrefillThreads) {
+    const int32_t val = A[i];
+    out[i + prefill_lower_bound(B, need_eq, val)] = val;
+  }
+  for (uint32_t j = tx; j < need_eq; j += kPrefillThreads) {
+    const int32_t val = B[j];
+    out[j + prefill_lower_bound(A, above_cnt, val)] = val;
+  }
+}
+
 }  // namespace persistent
 
 // ============================================================================

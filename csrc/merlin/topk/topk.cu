@@ -357,6 +357,26 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     STD_TORCH_CHECK(status == cudaSuccess,
                     "FilteredTopK failed: ", cudaGetErrorString(status));
     sorted_emit_fallback_rows();
+  } else if (num_rows >= 64) {
+    report_tie_policy_once();
+    const int device_index = static_cast<int>(logits.get_device_index());
+    if (!stream_is_capturing(stream)) {
+      ensure_exact_counters(device_index, stream);
+    }
+    const uint32_t row_bound = std::min(static_cast<uint32_t>(stride),
+                                        static_cast<uint32_t>(max_seq_len));
+    P::prefill_hist_topk_kernel<TopK>
+        <<<static_cast<unsigned>(num_rows), P::kPrefillThreads, 0, stream>>>(
+            logits.const_data_ptr<float>(),
+            lengths.const_data_ptr<int32_t>(),
+            output.mutable_data_ptr<int32_t>(),
+            static_cast<uint32_t>(stride),
+            row_bound,
+            P::effective_tie_recent(det_ties_enabled(), tie_recent_enabled()));
+    const cudaError_t pf_err = cudaGetLastError();
+    STD_TORCH_CHECK(pf_err == cudaSuccess, "prefill_hist_topk failed: ",
+                    cudaGetErrorString(pf_err));
+    return;
   } else {
     STD_TORCH_CHECK(workspace.is_cuda(), "workspace must be CUDA tensor");
     STD_TORCH_CHECK(
