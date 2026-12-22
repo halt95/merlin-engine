@@ -132,17 +132,16 @@ _LAYOUT_LEVERS = (
     ),
     (
         "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD",
-        "the four-card draft head splits the head over exactly 2 TP ranks of "
+        "the split draft head splits the head over 2 or 4 TP ranks of "
         "stage 1 and stage 0 of a 2-stage pipeline",
-        lambda tp, pp, ep: (tp, pp, ep) == (2, 2, True),
-        "TP2 x PP2 + EP",
+        lambda tp, pp, ep: (tp, pp, ep) in ((2, 2, True), (4, 2, True)),
+        "TP2 x PP2 + EP or TP4 x PP2 + EP",
     ),
     (
         "MERLIN_NEMOCHONK_C1_HEAD",
-        "the c1 split head is the TP2 x PP2 four-card head (stage 0 and 1, two "
-        "TP ranks)",
-        lambda tp, pp, ep: (tp, pp, ep) == (2, 2, True),
-        "TP2 x PP2 + EP",
+        "the c1 split head is the PP2 split head (stages 0 and 1, TP2 or TP4)",
+        lambda tp, pp, ep: (tp, pp, ep) in ((2, 2, True), (4, 2, True)),
+        "TP2 x PP2 + EP or TP4 x PP2 + EP",
     ),
 )
 

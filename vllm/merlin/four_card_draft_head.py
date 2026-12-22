@@ -152,9 +152,13 @@ def check_config(vllm_config) -> tuple[int, ...]:
     spec = vllm_config.speculative_config
     mc = vllm_config.model_config
     topk_cfg = _dflash_topk_config(spec)
+    ml5 = _is_ml5(vllm_config)
+    allowed_tp = (2, 4) if ml5 else (2,)
     reasons = []
-    if pc.tensor_parallel_size != 2:
-        reasons.append("tensor parallel 2")
+    if pc.tensor_parallel_size not in allowed_tp:
+        reasons.append(
+            "tensor parallel 2 or 4" if ml5 else "tensor parallel 2"
+        )
     if getattr(vllm_config, "lora_config", None) is not None:
         reasons.append("no LoRA head adapters")
     # No reduced-draft-vocab path exists in this tree (it is never a lever),
@@ -163,7 +167,6 @@ def check_config(vllm_config) -> tuple[int, ...]:
         reasons.append(f"pipeline parallel 2 (got {pc.pipeline_parallel_size})")
     if pc.data_parallel_size != 1:
         reasons.append(f"data parallel 1 (got {pc.data_parallel_size})")
-    ml5 = _is_ml5(vllm_config)
     allowed_dcp = (1, 2) if ml5 else (1,)
     if (
         pc.prefill_context_parallel_size != 1
@@ -225,7 +228,7 @@ def check_config(vllm_config) -> tuple[int, ...]:
         reasons.append("no FULL graphs for mixed batches")
     if reasons:
         raise ValueError(f"{KNOB}=1 needs " + "; ".join(reasons) + ".")
-    vocab_split(vocab, pc.tensor_parallel_size, 0)
+    vocab_split(vocab, pc.tensor_parallel_size, 0, allowed_tp=allowed_tp)
     if topk_cfg is not None:
         return ()
     if ml5:
@@ -290,7 +293,10 @@ class FourCardDraftHead:
         self.dtype = mc.dtype
         tp = get_tp_group()
         self.split: VocabSplit = vocab_split(
-            self.vocab_size, tp.world_size, tp.rank_in_group
+            self.vocab_size,
+            tp.world_size,
+            tp.rank_in_group,
+            allowed_tp=(2, 4) if _is_ml5(vllm_config) else (2,),
         )
         pp = get_pp_group()
         self.is_last = pp.is_last_rank

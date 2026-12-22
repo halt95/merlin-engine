@@ -172,10 +172,18 @@ class VocabSplit:
     peer_global_end: int
 
 
-def vocab_split(vocab_size: int, tp_size: int, tp_rank: int) -> VocabSplit:
+def vocab_split(
+    vocab_size: int,
+    tp_size: int,
+    tp_rank: int,
+    allowed_tp: tuple[int, ...] = (2,),
+) -> VocabSplit:
     """Quarter ranges for an unpadded vocabulary sharded over ``tp_size``."""
-    if tp_size != 2 or tp_rank not in (0, 1):
-        raise ValueError(f"{KNOB}=1 requires TP2 with ranks 0 and 1.")
+    if tp_size not in allowed_tp or not (0 <= tp_rank < tp_size):
+        allowed = ", ".join(str(t) for t in allowed_tp)
+        raise ValueError(
+            f"{KNOB}=1 requires TP in ({allowed}) with rank in [0, tp_size)."
+        )
     if vocab_size % tp_size:
         raise ValueError(
             f"{KNOB}=1 needs the vocabulary ({vocab_size}) to shard evenly over "
