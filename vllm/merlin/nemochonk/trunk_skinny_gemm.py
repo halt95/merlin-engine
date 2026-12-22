@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Candidate SM86 BF16 GEMM plans for four-row NemoChonk trunk activations."""
+"""Measured SM86 BF16 CuTe DSL skinny GEMM plans for NemoChonk trunk linears."""
 
 from collections import Counter
 
@@ -22,34 +22,189 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
-_VERIFY_ROWS = 4
-
-# Local (N, K) on TP2, from nemochonk_params.json and the packed projections.
-# Start with the GA102 static-K heuristic, including the 54 MiB GDP projection.
-# Retain a plan only after it beats stock on the RTX 3090.
+# Local (N, K) across TP1/TP2/TP4, swept cold-L2 inside CUDA graphs on sm_86.
+# Each entry maps row count M -> measured winning SkinnyGemmConfig.
 TRUNK_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
-    (9216, 3072): {4: SkinnyGemmConfig(4, 64, 1, static_k=3072)},  # GDP QKVG
-    (48, 3072): {4: SkinnyGemmConfig(4, 192, 1, static_k=3072)},  # GDP decay/beta
-    (3072, 768): {
-        4: SkinnyGemmConfig(4, 64, 1, vector_width=4, static_k=768),
-    },  # GDP output, MoE latent up
-    (2560, 3072): {4: SkinnyGemmConfig(4, 64, 1, static_k=3072)},  # DSA QKV
-    (3072, 2048): {4: SkinnyGemmConfig(4, 64, 1, static_k=2048)},  # DSA/shared output
-    (512, 3072): {4: SkinnyGemmConfig(4, 128, 1, static_k=3072)},  # DSA indexer Q
-    (132, 3072): {4: SkinnyGemmConfig(4, 192, 1, static_k=3072)},  # DSA indexer K/w
-    (2048, 3072): {4: SkinnyGemmConfig(4, 64, 1, static_k=3072)},  # Shared FFN up
-    (6144, 3072): {4: SkinnyGemmConfig(4, 64, 1, static_k=3072)},  # Dense FFN up
-    (3072, 6144): {4: SkinnyGemmConfig(4, 64, 1, static_k=6144)},  # Dense FFN down
-    (768, 3072): {4: SkinnyGemmConfig(4, 128, 1, static_k=3072)},  # MoE latent down
+    (18432, 3072): {  # gdp.wqkv_gate TP1
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (9216, 3072): {  # gdp.wqkv_gate TP2
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (4608, 3072): {  # gdp.wqkv_gate TP4 / dsa.qkv TP1
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (96, 3072): {  # gdp.w_decay_beta TP1
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 256, 2, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 256, 2, k_unroll=1, vector_width=4, static_k=3072),
+        6: SkinnyGemmConfig(6, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (48, 3072): {  # gdp.w_decay_beta TP2
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        6: SkinnyGemmConfig(6, 192, 2, k_unroll=1, vector_width=8, static_k=3072),
+        8: SkinnyGemmConfig(8, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        12: SkinnyGemmConfig(12, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (24, 3072): {  # gdp.w_decay_beta TP4
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        6: SkinnyGemmConfig(6, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        12: SkinnyGemmConfig(12, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        16: SkinnyGemmConfig(16, 192, 1, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (3072, 1536): {  # mtp.eagle TP4
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=1536),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=1536),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=1536),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=1536),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=2, static_k=1536),
+        8: SkinnyGemmConfig(8, 64, 2, k_unroll=1, vector_width=2, static_k=1536),
+    },
+    (3072, 768): {  # gdp.o_proj TP2 / moe.up
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+    },
+    (3072, 384): {  # gdp.o_proj TP4
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=2, static_k=384),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=2, static_k=384),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=2, static_k=384),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=1, vector_width=4, static_k=384),
+        6: SkinnyGemmConfig(6, 32, 1, k_unroll=1, vector_width=4, static_k=384),
+    },
+    (2560, 3072): {  # dsa.qkv TP2
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (1536, 3072): {  # dsa.qkv TP4
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (3072, 4096): {  # dsa.o_proj TP1 / shared.w2 TP1
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=4096),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=4096),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=4096),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=2, static_k=4096),
+    },
+    (3072, 2048): {  # dsa.o_proj TP2 / shared.w2 TP2
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=2, static_k=2048),
+    },
+    (3072, 1024): {  # dsa.o_proj TP4 / shared.w2 TP4
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=1024),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=1024),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=1024),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=1024),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=8, static_k=1024),
+    },
+    (512, 3072): {  # indexer.wq
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (132, 3072): {  # indexer.wk_weights_proj
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        6: SkinnyGemmConfig(6, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 192, 2, k_unroll=1, vector_width=8, static_k=3072),
+        12: SkinnyGemmConfig(12, 256, 2, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (768, 3072): {  # moe.down
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (4096, 3072): {  # shared.w1 TP1
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (2048, 3072): {  # shared.w1 TP2
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (1024, 3072): {  # shared.w1 TP4
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (12288, 3072): {  # dense.w1 TP1
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (6144, 3072): {  # dense.w1 TP2
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (3072, 3072): {  # dense.w1/w2 TP4 / mtp.eagle TP2
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (3072, 12288): {  # dense.w2 TP1
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=12288),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=8, static_k=12288),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=12288),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=8, static_k=12288),
+    },
+    (3072, 6144): {  # dense.w2 TP2 / mtp.eagle TP1
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=6144),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=8, static_k=6144),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=6144),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=6144),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=8, static_k=6144),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=4, static_k=6144),
+    },
 }
 
 
-# Self-contained on purpose: nothing here imports mtp_skinny_gemm, so the draft
-# module (the fix: no graph change while NEMOCHONK_MTP_SKINNY_GEMM is off)
-# is untouched and the two lanes cannot break each other. The trunk switch is
+# Self-contained on purpose: nothing here imports mtp_skinny_gemm, so the two
+# lanes cannot create circular imports. The trunk switch is
 # MERLIN_SM86_SKINNY_GEMM, a registered env var that is part of the AOT compile
-# key, so the enabled trunk graph never shares a cache entry with the stock one
-# and needs no model subclass (unlike the draft's unregistered switch).
+# key, so the enabled trunk graph never shares a cache entry with the stock one.
 def _trunk_skinny_linear(
     x: torch.Tensor, weight: torch.Tensor, use_stock_skinny: bool
 ) -> torch.Tensor:
@@ -112,14 +267,10 @@ class _TrunkUnquantizedLinearMethod(UnquantizedLinearMethod):
 
 
 def install_trunk_skinny_gemm(layers: torch.nn.Module, config: VllmConfig) -> None:
-    """Install on PP-local trunk linears in the SM86 TP2 MTP K=3 lane."""
-    spec = config.speculative_config
+    """Install on PP-local BF16 trunk linears across TP1/TP2/TP4 on SM86."""
+    del config
     if (
-        spec is None
-        or spec.method != "mtp"
-        or spec.num_speculative_tokens != _VERIFY_ROWS - 1
-        or config.parallel_config.tensor_parallel_size != 2
-        or not current_platform.is_cuda()
+        not current_platform.is_cuda()
         or not current_platform.is_device_capability((8, 6))
         or envs.VLLM_BATCH_INVARIANT
         or not sm86_skinny_enabled()
@@ -147,12 +298,21 @@ def install_trunk_skinny_gemm(layers: torch.nn.Module, config: VllmConfig) -> No
         shapes[n, k] += 1
 
     if shapes:
+        # Warm EVERY winning M config for every installed (N, K) so no
+        # post-ready CuTe DSL compilation ever runs while serving.
+        warmup_configs = list(
+            dict.fromkeys(
+                cfg
+                for shape in shapes
+                for cfg in TRUNK_PLANS[shape].values()
+            )
+        )
         shape_dynamic_skinny_gemm.request_warmup_configs(
-            torch.bfloat16, [TRUNK_PLANS[shape][_VERIFY_ROWS] for shape in shapes]
+            torch.bfloat16, warmup_configs
         )
         logger.info(
-            "NemoChonk trunk SM86 skinny GEMM at M=%d on %d linears by (N, K): %s",
-            _VERIFY_ROWS,
+            "NemoChonk trunk SM86 skinny GEMM installed on %d linears (%d warmup cfgs) by (N, K): %s",
             sum(shapes.values()),
+            len(warmup_configs),
             dict(sorted(shapes.items())),
         )
