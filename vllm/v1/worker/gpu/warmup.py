@@ -813,6 +813,9 @@ def _warmup_kernels(
         # Per-request state carried across the decode steps.
         req_computed = [prompt_len] * num_reqs
         req_blocks = [list(prefill_block_counts) for _ in range(num_reqs)]
+        req1_init_blocks = (
+            tuple(bids for bids in new_reqs[1].block_ids) if num_reqs >= 2 else None
+        )
 
         def _run_decode_step(
             indices: list[int],
@@ -892,6 +895,71 @@ def _warmup_kernels(
 
         for step_indices, step_spec_flags in decode_steps:
             _run_decode_step(step_indices, step_spec_flags)
+        # Warm the mixed prefill+spec-decode path on NemoChonk so fallback
+        # kernels (`_causal_conv1d_update_kernel` varlen+spec and non-fused
+        # `_gdp_recoverssm_verify_kernel`) compile before READY even when
+        # `NEMOCHONK_GDP_FUSED_VERIFY=1` serves pure-decode steps.
+        from vllm.merlin.nemochonk.scope import is_nemochonk
+
+        if (
+            use_spec_decode
+            and num_reqs >= 2
+            and req1_init_blocks is not None
+            and is_nemochonk(model_runner.model_config)
+        ):
+            mixed_finish = SchedulerOutput.make_empty()
+            mixed_finish.finished_req_ids = {req_ids[1]}
+            worker_execute_model(mixed_finish)
+
+            mixed_prefill_id = "_warmup_mixed_"
+            mixed_new = NewRequestData.from_request(
+                Request(
+                    mixed_prefill_id,
+                    prompt_token_ids,
+                    sampling_params,
+                    pooling_params,
+                    mm_features=warmup_mm_features,
+                ),
+                block_ids=req1_init_blocks,
+                prefill_token_ids=prompt_token_ids,
+            )
+            after0 = req_computed[0] + decode_query_len
+            deltas0 = [
+                block_count(after0, spec) - held
+                for spec, held in zip(kv_cache_groups, req_blocks[0])
+            ]
+            mixed_cached = CachedRequestData.make_empty()
+            mixed_cached.req_ids = [req_ids[0]]
+            mixed_cached.num_computed_tokens = [req_computed[0]]
+            mixed_cached.num_output_tokens = [1]
+            mixed_cached.new_block_ids = [
+                tuple(_alloc_blocks(n) for n in deltas0) if any(deltas0) else None
+            ]
+            req_blocks[0] = [
+                held + delta for held, delta in zip(req_blocks[0], deltas0)
+            ]
+            mixed_out = SchedulerOutput.make_empty()
+            mixed_out.num_spec_tokens_to_schedule = num_spec_steps
+            mixed_out.scheduled_new_reqs = [mixed_new]
+            mixed_out.scheduled_cached_reqs = mixed_cached
+            mixed_out.num_scheduled_tokens = {
+                req_ids[0]: decode_query_len,
+                mixed_prefill_id: prompt_len,
+            }
+            mixed_out.scheduled_spec_decode_tokens = {
+                req_ids[0]: [0] * num_spec_steps
+            }
+            mixed_out.total_num_scheduled_tokens = decode_query_len + prompt_len
+            with startup_warmup_phase(
+                model_runner.vllm_config,
+                "scheduler_mixed",
+                "nemochonk prefill+spec",
+            ):
+                worker_execute_model(mixed_out)
+                worker_sample_tokens(None)
+            req_computed[0] = after0
+            req_ids.append(mixed_prefill_id)
+            req_ids.remove(req_ids[1])
         # Warm the suffix lookup kernels and
         # the point-mass verify: one suffix propose, then the step verifying it
         # (config-keyed, so every rank runs the same steps).

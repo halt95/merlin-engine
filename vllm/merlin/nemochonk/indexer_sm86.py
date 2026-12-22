@@ -218,7 +218,7 @@ _INTERP_BLOCK_M = 16
 _STACK_BLOCK_M = 16  # box 12-18: 6.0x rows1 at 128K/1M, 8.4x at 8K; 32 no better
 
 
-@triton.jit(do_not_specialize=["num_rows", "max_len", "rows_key", "len_key"])
+@triton.jit(do_not_specialize=["out_stride", "num_rows", "max_len", "rows_key", "len_key"])
 def _ragged_logits_tiled_kernel(
     q_ptr,
     w_ptr,

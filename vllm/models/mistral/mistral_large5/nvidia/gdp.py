@@ -771,6 +771,15 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self.prefills_in_cudnn = (
             _HAS_CUDNN_GDP and current_platform.is_device_capability_family(100)
         )
+        if not self.prefills_in_cudnn and current_platform.is_cuda():
+            from vllm.third_party.flash_linear_attention.ops.l2norm import (
+                l2norm_fwd_block,
+            )
+
+            l2norm_fwd_block.register_warmup(
+                dtype=vllm_config.model_config.dtype,
+                dim=self.head_k_dim,
+            )
         # Merlin: sm_8x decodes on the fused GDP step (float32 state,
         # one store per token); MERLIN_NEMOCHONK_GDP_FLA=1 keeps upstream's
         # FLA Householder expansion.
