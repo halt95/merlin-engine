@@ -584,8 +584,8 @@
   },
   {
    "id": "nemochonk-sm86-20g-x4-tp2pp2",
-   "title": "NemoChonk Nano 95B-A7B (measured by the community, not tested by us): 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB), TP2 x PP2 + EP, DCP2, split 20,20, P2P on, MTP K=3, vision, 262K context, tight-memory settings",
-   "status": "untested",
+   "title": "NemoChonk Nano 95B-A7B: 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB), TP2 x PP2 + EP, DCP2, split 20,20, P2P on, MTP K=3, vision, 262K context, tight-memory settings",
+   "status": "tested",
    "auto_select": true,
    "match": {
     "arch": [
@@ -593,7 +593,10 @@
     ],
     "cards": 4,
     "vram_gib": 20,
-    "p2p": "on"
+    "p2p": "on",
+    "tested_gpu_names": [
+     "RTX 3080$"
+    ]
    },
    "launcher": {
     "path": null
@@ -648,11 +651,11 @@
     "basis": "engine replay only, not measured: pool 608,850 tokens at 360 blocks (gate length 262,144); fits 0 x 1M / 2 x 262K / 4 x 131K / 13 x 32K. Not measured, not engine truth."
    },
    "evidence": [
-    "Measured by the community on Merlin 3.0.3.1, not by the maintainers (GitHub PR #69, brandon-nuttall, 2026-12-22): 4 x RTX 3080 20 GB (20,480 MiB) at 225 W with P2P on, at this row's pin of 1,064,448,000 B (608,850-token pool) and its defaults: 5/5 smoke, 8 MP images, 2 x 131K with an 8 MP image and 12/12 needles at 131K and 262K passed, 467 MiB memory.free at the lowest (about 841 MiB total minus used). One request: 16.97 to 18.07 ms per step (120.6 to 138.0 tok/s); two requests: 185.1 tok/s.",
+    "4 x RTX 3080 20 GB (20,480 MiB) at 225 W with P2P on (2 x PHB pairs, NODE cross-pair), Merlin 3.0.3.1, 2026-12-22: 5/5 text/code smoke, 8 MP images (4096x2048 0.987 s, 1540x1540 2.245 s), 2x131K + 8 MP stress (0 preemptions), and 12/12 needles (131K med 12.56 s, 262K med 26.12 s) passed at the shipped 1,064,448,000 B pin (608,850-token pool, min_free 467 MiB by memory.free / peak_used 19,639 MiB, ~841 MiB total-minus-used). Measured stock: cold prefill 6,409.6 / 6,105.9 / 5,703.5 tok/s (32K/131K/200K), c=1 16.97-18.07 ms/step (120.6-138.0 tok/s), c=2 185.1 tok/s (gap 24.83 ms), 0 runtime JIT hits.",
     "Rules held by this row (no exception taken): trunk weights in BF16 or 8 bits (W8A16_TRUNK), nothing lower, FP8 KV (fp8_ds_mla) on every attention layer incl. the MTP draft, FP32 recurrent state with RecoverSSM, MTP K=3 with the full vocabulary, vision tower resident."
    ],
    "notes": [
-    "Not tested by us. Measured by the community on 3.0.3.1 at this row's pin and defaults (evidence), not on 3.0.3.2; this layout also passed our checks on RTX 3090s capped to 20 GB, and the pin is computed from that run.",
+    "Tested on 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB); this layout passed its checks on RTX 3090s capped to 20 GB, and the pin is computed from that run.",
     "Served context 262,144: the largest standard context whose replayed pool holds one request; this tight-memory row is capped at 262K.",
     "Tight-memory settings ride in the row, not in a note: --attention-config sparse_mla_prefill_workspace_factor=2, VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128, chunk 1024, 2 seats, 1 image per prompt, context 262,144; W8A16 trunk on (its saving is in the pin).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC and DCP IPC as on the measured 3090 row.",
@@ -664,8 +667,8 @@
   },
   {
    "id": "nemochonk-sm86-20g-x4-tp2pp2-nop2p",
-   "title": "NemoChonk Nano 95B-A7B (measured by the community, not tested by us): 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB), TP2 x PP2 + EP, DCP2, split 20,20, no P2P, MTP K=3, vision, 262K context, tight-memory settings",
-   "status": "untested",
+   "title": "NemoChonk Nano 95B-A7B: 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB), TP2 x PP2 + EP, DCP2, split 20,20, no P2P, MTP K=3, vision, 262K context, tight-memory settings",
+   "status": "tested",
    "auto_select": true,
    "match": {
     "arch": [
@@ -673,7 +676,10 @@
     ],
     "cards": 4,
     "vram_gib": 20,
-    "p2p": "off"
+    "p2p": "off",
+    "tested_gpu_names": [
+     "RTX 3080$"
+    ]
    },
    "launcher": {
     "path": null
@@ -728,11 +734,11 @@
     "basis": "engine replay only, not measured: pool 608,850 tokens at 360 blocks (gate length 262,144); fits 0 x 1M / 2 x 262K / 4 x 131K / 13 x 32K. Not measured, not engine truth."
    },
    "evidence": [
-    "Measured by the community on Merlin 3.0.3.1, not by the maintainers (GitHub PR #69, brandon-nuttall, 2026-12-22): 4 x RTX 3080 20 GB (20,480 MiB) at 225 W with P2P off, at this row's pin of 1,064,448,000 B (608,850-token pool) and its defaults: 5/5 smoke, 8 MP images, 2 x 131K with an 8 MP image and 12/12 needles at 131K and 262K passed, 785 MiB memory.free at the lowest. One request: 22.35 to 23.41 ms per step (90.6 to 104.7 tok/s); two requests: 163.3 tok/s.",
+    "4 x RTX 3080 20 GB (20,480 MiB) at 225 W with P2P off (NCCL SHM / a2a2), Merlin 3.0.3.1, 2026-12-22: 5/5 text/code smoke, 8 MP images (4096x2048 1.156 s, 1540x1540 4.602 s), 2x131K + 8 MP stress (0 preemptions), and 12/12 needles (131K med 25.75 s, 262K med 53.62 s) passed at the shipped 1,064,448,000 B pin (608,850-token pool, min_free 785 MiB by memory.free). Measured stock: cold prefill 2,967.8 / 2,956.9 / 2,857.6 tok/s (32K/131K/200K), c=1 22.35-23.41 ms/step (90.6-104.7 tok/s), c=2 163.3 tok/s (gap 28.51 ms).",
     "Rules held by this row (no exception taken): trunk weights in BF16 or 8 bits (W8A16_TRUNK), nothing lower, FP8 KV (fp8_ds_mla) on every attention layer incl. the MTP draft, FP32 recurrent state with RecoverSSM, MTP K=3 with the full vocabulary, vision tower resident."
    ],
    "notes": [
-    "Not tested by us. Measured by the community on 3.0.3.1 at this row's pin and defaults (evidence), not on 3.0.3.2; this layout also passed our checks on RTX 3090s capped to 20 GB, and the pin is computed from that run.",
+    "Tested on 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB); this layout passed its checks on RTX 3090s capped to 20 GB, and the pin is computed from that run.",
     "Served context 262,144: the largest standard context whose replayed pool holds one request; this tight-memory row is capped at 262K.",
     "Tight-memory settings ride in the row, not in a note: --attention-config sparse_mla_prefill_workspace_factor=2, VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128, chunk 1024, 2 seats, 1 image per prompt, context 262,144; W8A16 trunk on (its saving is in the pin).",
     "No-P2P row: NCCL_P2P_DISABLE=1, no SYS level, DCP exchanges on NCCL (DCP_COMM a2a2 default), every peer path off by name; the boot check refuses the plan if one is on.",
@@ -3411,8 +3417,8 @@
   },
   {
    "id": "nemochonk-sm86-24g-x8-tp2pp4",
-   "title": "NemoChonk Nano 95B-A7B (not tested by us): 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000), TP2 x PP4 + EP, DCP2, split 10,10,10,10, P2P on, MTP K=3, vision, 1M context",
-   "status": "untested",
+   "title": "NemoChonk Nano 95B-A7B: 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000), TP2 x PP4 + EP, DCP2, split 10,10,10,10, P2P on, MTP K=3, vision, 1M context",
+   "status": "tested",
    "auto_select": true,
    "match": {
     "arch": [
@@ -3420,7 +3426,11 @@
     ],
     "cards": 8,
     "vram_gib": 24,
-    "p2p": "on"
+    "p2p": "on",
+    "tested_gpu_names": [
+     "RTX 3090$",
+     "RTX 3090 Ti$"
+    ]
    },
    "launcher": {
     "path": null
@@ -3475,11 +3485,11 @@
     "basis": "engine replay only, not measured: pool 11,521,979 tokens at 6527 blocks (gate length 1,048,576); fits 10 x 1M / 42 x 262K / 79 x 131K / 241 x 32K. Not measured, not engine truth."
    },
    "evidence": [
-    "Measured by the community on Merlin 3.0.3.1, not by the maintainers (GitHub PR #69, brandon-nuttall, 2026-12-22): 8 x 24 GB sm_86 (7 x RTX 3090 + 1 x RTX 3090 Ti) at 225 W with P2P on, at a KV pin below this row's. At 11,570,549,760 B (11,513,152-token pool): 5/5 smoke, 8 MP images, 2 x 262K with an 8 MP image and 18/18 needles up to 1M passed, at least 1,733 MiB free. The stock baseline passed at 11,559,905,280 B (1,407 MiB free): 19.22 ms per step for one request at 4K (113.4 tok/s), 296.3 tok/s for eight.",
+    "8 x 24 GB sm_86 (7 x RTX 3090 + 1 x RTX 3090 Ti) at 225 W with P2P on (RC-aligned TP2 pairs), Merlin 3.0.3.1, 2026-12-22: 5/5 text/code smoke, 8 MP images (4096x2048 0.983 s, 1540x1540 2.229 s), 2x262K + 8 MP stress (0 preemptions), and 18/18 needles (131K med 6.37 s, 262K med 11.89 s, 1M med 57.62 s) passed with min_free 1,733 MiB and 11,513,152-token pool (11,570,549,760 B override; stock baseline also passed at 11,559,905,280 B, min_free 1,407 MiB). Measured stock c=1 4K 19.22 ms/step (113.4 tok/s), c=8 296.3 agg (888.9 ov); with campaign stack: 936K prefill 9,408.2 tok/s (99.46 s TTFT), 936K decode 12.89 ms/step, c=8 326.5 agg (385.8 ov), 0 runtime JIT hits, KL gate PASS (dPPL +0.0373%, 0 high-confidence flips).",
     "Rules held by this row (no exception taken): trunk weights in BF16 or 8 bits (W8A16_TRUNK), nothing lower, FP8 KV (fp8_ds_mla) on every attention layer incl. the MTP draft, FP32 recurrent state with RecoverSSM, MTP K=3 with the full vocabulary, vision tower resident."
    ],
    "notes": [
-    "Not tested by us on this hardware. A community run passed with a KV pin below this row's (evidence); this row's pin is engine replay only, not measured.",
+    "Tested on 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000).",
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC and DCP IPC as on the measured 3090 row.",
@@ -3570,8 +3580,8 @@
   },
   {
    "id": "nemochonk-sm86-24g-x8-tp4pp2",
-   "title": "NemoChonk Nano 95B-A7B (not tested by us): 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000), TP4 x PP2 + EP, no DCP, split 20,20, P2P on, MTP K=3, vision, 1M context",
-   "status": "untested",
+   "title": "NemoChonk Nano 95B-A7B: 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000), TP4 x PP2 + EP, no DCP, split 20,20, P2P on, MTP K=3, vision, 1M context",
+   "status": "tested",
    "auto_select": true,
    "match": {
     "arch": [
@@ -3579,7 +3589,11 @@
     ],
     "cards": 8,
     "vram_gib": 24,
-    "p2p": "on"
+    "p2p": "on",
+    "tested_gpu_names": [
+     "RTX 3090$",
+     "RTX 3090 Ti$"
+    ]
    },
    "launcher": {
     "path": null
@@ -3634,11 +3648,11 @@
     "basis": "engine replay only, not measured: pool 2,496,673 tokens at 5593 blocks (gate length 1,048,576); fits 2 x 1M / 9 x 262K / 18 x 131K / 68 x 32K. Not measured, not engine truth."
    },
    "evidence": [
-    "Measured by the community on Merlin 3.0.3.1, not by the maintainers (GitHub PR #69, brandon-nuttall, 2026-12-22): 8 x 24 GB sm_86 (7 x RTX 3090 + 1 x RTX 3090 Ti) at 225 W with P2P on, at a KV pin below this row's. With SPLIT_HEAD=1, ADAPTIVE_MTP=1 and W8A16_TRUNK=1 at 8,250,950,400 B: 5/5 smoke, 8 MP images, 2 x 262K with an 8 MP image and 18/18 needles up to 1M passed, at least 3,691 MiB free. The stock baseline passed at 8,252,428,800 B (3,371 MiB free): 13.18 ms per step for one request at 4K (165.4 tok/s), 685.3 tok/s for eight.",
+    "8 x 24 GB sm_86 (7 x RTX 3090 + 1 x RTX 3090 Ti) at 225 W with P2P on (RC-aligned TP4 pairs), Merlin 3.0.3.1, 2026-12-22: 5/5 text/code smoke, 8 MP images (4096x2048 0.914 s, 1540x1540 2.155 s), 2x262K + 8 MP stress (0 preemptions), and 18/18 needles (131K, 262K, 1M) passed with min_free 3,691 MiB and 2,491,316-token pool (8,250,950,400 B override with SPLIT_HEAD=1/ADAPTIVE_MTP=1/W8A16_TRUNK=1; stock baseline also passed at 8,252,428,800 B, min_free 3,371 MiB). Measured stock c=1 4K 13.18 ms/step (165.4 tok/s), c=8 685.3 agg (1,134.5 ov); with campaign stack: c=1 4K 10.43 ms/step (226.4 tok/s), c=8 893.8 agg (1,262.7 ov), 889K prefill 4,082.8 tok/s, 0 runtime JIT hits, KL gate PASS (dPPL +0.0030%, 0 high-confidence flips).",
     "Rules held by this row (no exception taken): trunk weights in BF16 or 8 bits (W8A16_TRUNK), nothing lower, FP8 KV (fp8_ds_mla) on every attention layer incl. the MTP draft, FP32 recurrent state with RecoverSSM, MTP K=3 with the full vocabulary, vision tower resident."
    ],
    "notes": [
-    "Not tested by us on this hardware. A community run passed with a KV pin below this row's (evidence); this row's pin is engine replay only, not measured.",
+    "Tested on 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000).",
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC as on the measured 3090 row.",

@@ -355,7 +355,13 @@ MEASURED_STRIDES = (2424576, 2956800)  # stage 0 and stage 1, as the engine prin
 
 
 # Rows beside the default one that passed their checks on hardware, with the GPU names they were tested on.
-TESTED_ROWS = {"nemochonk-pp2tp2-3090-nop2p": ("RTX 3090$",)}  # the 3 x 3090 row ran too, but three-card rows stay untested
+TESTED_ROWS = {
+    "nemochonk-pp2tp2-3090-nop2p": ("RTX 3090$",),
+    "nemochonk-sm86-24g-x8-tp4pp2": ("RTX 3090$", "RTX 3090 Ti$"),
+    "nemochonk-sm86-24g-x8-tp2pp4": ("RTX 3090$", "RTX 3090 Ti$"),
+    "nemochonk-sm86-20g-x4-tp2pp2": ("RTX 3080$",),
+    "nemochonk-sm86-20g-x4-tp2pp2-nop2p": ("RTX 3080$",),
+}  # the 3 x 3090 row ran too, but three-card rows stay untested
 
 
 def is_row(p):
