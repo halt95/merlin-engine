@@ -374,11 +374,6 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
       effective_max_smem = max_smem_per_block;
     }
 
-    size_t available_for_ordered =
-        static_cast<size_t>(effective_max_smem) - P::kFixedSmemLarge;
-    uint32_t max_chunk_elements =
-        static_cast<uint32_t>(available_for_ordered / sizeof(uint32_t));
-
     // Views like x[:, 1:] keep the stride but shift the base.
     const auto base =
         reinterpret_cast<uintptr_t>(logits.const_data_ptr<float>());
@@ -388,75 +383,102 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     else if (stride % 2 == 0 && base % 8 == 0)
       vec_size = 2;
 
-    max_chunk_elements = (max_chunk_elements / vec_size) * vec_size;
-    uint32_t min_chunk = vec_size * P::kThreadsPerBlock;
-    if (max_chunk_elements < min_chunk) max_chunk_elements = min_chunk;
-
-    uint32_t ctas_per_group =
-        (static_cast<uint32_t>(stride) + max_chunk_elements - 1) /
-        max_chunk_elements;
-    uint32_t chunk_size =
-        (static_cast<uint32_t>(stride) + ctas_per_group - 1) / ctas_per_group;
-    chunk_size = ((chunk_size + vec_size - 1) / vec_size) * vec_size;
-    if (chunk_size > max_chunk_elements) chunk_size = max_chunk_elements;
-
-    size_t smem_size = P::kFixedSmemLarge + chunk_size * sizeof(uint32_t);
-    if (smem_size < P::kSmemMedium) smem_size = P::kSmemMedium;
-
-    // Query occupancy for the instantiation that will actually launch;
-    // overestimating it deadlocks the cooperative barrier.
-    int occupancy = 1;
-    cudaError_t occ_err = cudaSuccess;
-    if (vec_size == 4) {
-      occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &occupancy, P::persistent_topk_kernel<TopK, 4>, P::kThreadsPerBlock,
-          smem_size);
-    } else if (vec_size == 2) {
-      occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &occupancy, P::persistent_topk_kernel<TopK, 2>, P::kThreadsPerBlock,
-          smem_size);
-    } else {
-      occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &occupancy, P::persistent_topk_kernel<TopK, 1>, P::kThreadsPerBlock,
-          smem_size);
-    }
-    STD_TORCH_CHECK(occ_err == cudaSuccess,
-                    "persistent_topk occupancy query failed: ",
-                    cudaGetErrorString(occ_err));
-    if (occupancy < 1) occupancy = 1;
-
     // The cooperative spin-wait barrier only runs when at least one row hits
     // the radix path (seq_len > RADIX_THRESHOLD). Below that, non-CTA-0 CTAs
     // early-exit, so oversubscription can't deadlock and headroom is wasted.
     const bool needs_cooperative =
         static_cast<uint32_t>(max_seq_len) > P::RADIX_THRESHOLD;
 
-    const uint32_t hw_resident_cap =
-        static_cast<uint32_t>(num_sms) * static_cast<uint32_t>(occupancy);
-    uint32_t max_resident_ctas = hw_resident_cap;
-    if (needs_cooperative) {
-      // Reserve one CTA per SM when occupancy allows; fall back to a single
-      // CTA when occupancy == 1 (the most deadlock-prone case -- any straggler
-      // kernel that takes the only slot on one SM hangs the barrier). Never
-      // drop below one full group's worth.
-      uint32_t headroom = (occupancy > 1) ? static_cast<uint32_t>(num_sms) : 1u;
-      if (max_resident_ctas >= headroom + ctas_per_group) {
-        max_resident_ctas -= headroom;
+    uint32_t ctas_per_group = 1;
+    uint32_t chunk_size = 0;
+    size_t smem_size = P::kSmemMedium;
+    int occupancy = 1;
+    uint32_t hw_resident_cap = 0;
+    uint32_t num_groups = 1;
+    uint32_t total_ctas = 1;
+    bool overflows_residency = false;
+    bool det_large_fits = false;
+
+    const auto compute_geometry = [&](int smem_budget) {
+      size_t available_for_ordered =
+          static_cast<size_t>(smem_budget) - P::kFixedSmemLarge;
+      uint32_t max_chunk_elements =
+          static_cast<uint32_t>(available_for_ordered / sizeof(uint32_t));
+      max_chunk_elements = (max_chunk_elements / vec_size) * vec_size;
+      uint32_t min_chunk = vec_size * P::kThreadsPerBlock;
+      if (max_chunk_elements < min_chunk) max_chunk_elements = min_chunk;
+
+      ctas_per_group =
+          (static_cast<uint32_t>(stride) + max_chunk_elements - 1) /
+          max_chunk_elements;
+      chunk_size =
+          (static_cast<uint32_t>(stride) + ctas_per_group - 1) / ctas_per_group;
+      chunk_size = ((chunk_size + vec_size - 1) / vec_size) * vec_size;
+      if (chunk_size > max_chunk_elements) chunk_size = max_chunk_elements;
+
+      smem_size = P::kFixedSmemLarge + chunk_size * sizeof(uint32_t);
+      if (smem_size < P::kSmemMedium) smem_size = P::kSmemMedium;
+
+      // Query occupancy for the instantiation that will actually launch;
+      // overestimating it deadlocks the cooperative barrier.
+      occupancy = 1;
+      cudaError_t occ_err = cudaSuccess;
+      if (vec_size == 4) {
+        occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occupancy, P::persistent_topk_kernel<TopK, 4>, P::kThreadsPerBlock,
+            smem_size);
+      } else if (vec_size == 2) {
+        occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occupancy, P::persistent_topk_kernel<TopK, 2>, P::kThreadsPerBlock,
+            smem_size);
+      } else {
+        occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occupancy, P::persistent_topk_kernel<TopK, 1>, P::kThreadsPerBlock,
+            smem_size);
       }
+      STD_TORCH_CHECK(occ_err == cudaSuccess,
+                      "persistent_topk occupancy query failed: ",
+                      cudaGetErrorString(occ_err));
+      if (occupancy < 1) occupancy = 1;
+
+      hw_resident_cap =
+          static_cast<uint32_t>(num_sms) * static_cast<uint32_t>(occupancy);
+      uint32_t max_resident_ctas = hw_resident_cap;
+      if (needs_cooperative) {
+        // Reserve one CTA per SM when occupancy allows; fall back to a single
+        // CTA when occupancy == 1 (the most deadlock-prone case -- any straggler
+        // kernel that takes the only slot on one SM hangs the barrier). Never
+        // drop below one full group's worth.
+        uint32_t headroom =
+            (occupancy > 1) ? static_cast<uint32_t>(num_sms) : 1u;
+        if (max_resident_ctas >= headroom + ctas_per_group) {
+          max_resident_ctas -= headroom;
+        }
+      }
+      num_groups = std::min(max_resident_ctas / ctas_per_group,
+                            static_cast<uint32_t>(num_rows));
+      if (num_groups == 0) num_groups = 1;
+      total_ctas = num_groups * ctas_per_group;
+      overflows_residency = total_ctas > hw_resident_cap;
+      det_large_fits =
+          4u * ctas_per_group <= static_cast<uint32_t>(P::RADIX);
+    };
+
+    compute_geometry(effective_max_smem);
+    // Long-context small-batch decode (e.g. 1M DCP=1, num_rows <= 8) can
+    // overflow the capped medium smem budget and fall back to 1-CTA-per-row
+    // exact_rows_topk_kernel. Escalate to the full opt-in smem budget before
+    // falling back so the multi-CTA cooperative persistent kernel stays active.
+    if (needs_cooperative && (overflows_residency || !det_large_fits) &&
+        effective_max_smem < max_smem_per_block) {
+      compute_geometry(max_smem_per_block);
     }
-    uint32_t num_groups = std::min(max_resident_ctas / ctas_per_group,
-                                   static_cast<uint32_t>(num_rows));
-    if (num_groups == 0) num_groups = 1;
-    uint32_t total_ctas = num_groups * ctas_per_group;
 
     // Under det ties, a launch whose cooperative group would not be co-resident,
     // or whose groups overflow the det_large staging row (4 * ctas_per_group
     // <= RADIX, see params.det_large), takes the exact one-CTA-per-row kernel.
     // Both conditions are checked at run time; ordinary long-context shapes
     // need only a few CTAs per group, so this is a safety net.
-    const bool overflows_residency = total_ctas > hw_resident_cap;
-    const bool det_large_fits =
-        4u * ctas_per_group <= static_cast<uint32_t>(P::RADIX);
     if (!allow_atomic_fallbacks && needs_cooperative &&
         (overflows_residency || !det_large_fits)) {
       report_tie_policy_once();
