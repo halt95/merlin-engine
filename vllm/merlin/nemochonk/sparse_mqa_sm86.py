@@ -146,7 +146,7 @@ def _online_softmax_update(qk, mask_h, mask_kv, e_max, e_sum):
     return p, re_scale, n_e_max, e_sum
 
 
-@triton.jit(do_not_specialize=["seq_kv", "h_q", "index_topk", "sm_scale_log2"])
+@triton.jit(do_not_specialize=["topk_length_ptr", "seq_kv", "h_q", "index_topk", "sm_scale_log2"])
 def _sparse_mqa_sm86_kernel(
     q_ptr,
     kv_ptr,
