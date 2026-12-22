@@ -66,8 +66,8 @@ class NemoDraftHead(FourCardDraftHead):
     # False on steps where no request samples a token it needs (mid-prefill).
     step_samples = True
 
-    def __init__(self, vllm_config, device):
-        super().__init__(vllm_config, device)
+    def __init__(self, vllm_config, device, cpu_group=None):
+        super().__init__(vllm_config, device, cpu_group=cpu_group)
         import vllm.envs as envs
 
         self.c1 = bool(envs.MERLIN_NEMOCHONK_C1_HEAD)  # strict 0/1, default off

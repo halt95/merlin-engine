@@ -3304,7 +3304,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if getattr(head, "c1", False):
                 rows = head.verify_rows(input_batch)
                 if rows and not getattr(head, "target_w8a16", False):
-                    head.serve(rows, 1)
+                    with torch.cuda.stream(self.pp_handler.broadcast_stream):
+                        self.pp_handler.broadcast_stream.wait_stream(self.main_stream)
+                        head.serve(rows, 1)
             before_drafts = None
             if (
                 getattr(self, "four_card_head", None) is not None

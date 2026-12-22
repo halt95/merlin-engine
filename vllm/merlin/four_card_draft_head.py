@@ -163,7 +163,16 @@ def check_config(vllm_config) -> tuple[int, ...]:
         reasons.append("no LoRA head adapters")
     # No reduced-draft-vocab path exists in this tree (it is never a lever),
     # so the draft head always sees the full vocabulary.
-    if pc.pipeline_parallel_size != 2:
+    if ml5:
+        if (pc.tensor_parallel_size, pc.pipeline_parallel_size) not in (
+            (2, 2),
+            (4, 2),
+            (2, 4),
+        ):
+            reasons.append(
+                f"TP2xPP2, TP4xPP2, or TP2xPP4 (got TP{pc.tensor_parallel_size}xPP{pc.pipeline_parallel_size})"
+            )
+    elif pc.pipeline_parallel_size != 2:
         reasons.append(f"pipeline parallel 2 (got {pc.pipeline_parallel_size})")
     if pc.data_parallel_size != 1:
         reasons.append(f"data parallel 1 (got {pc.data_parallel_size})")
@@ -280,7 +289,7 @@ class FourCardDraftHead:
     serving_topk_plan: TopKStepPlan | None = None
     _topk_pass_idx: int = 0
 
-    def __init__(self, vllm_config, device: torch.device):
+    def __init__(self, vllm_config, device: torch.device, cpu_group=None):
         from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 
         self.ladder = check_config(vllm_config)
@@ -303,7 +312,12 @@ class FourCardDraftHead:
         self.vllm_config = vllm_config
 
         free_before = _gpu_mib(device)
-        self.comm = self._pair_comm(pp, device)
+        if cpu_group is None:
+            self.comm = self._pair_comm(pp, device)
+        else:
+            from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+            self.comm = PyNcclCommunicator(cpu_group, device=device)
         if self.comm.disabled:
             raise RuntimeError(f"{KNOB}: pair NCCL communicator is unavailable.")
         self.stream = None if self.is_last else torch.cuda.Stream(device)
@@ -784,15 +798,42 @@ def _read_head_rows(model_dir: str, start: int, end: int) -> torch.Tensor:
         return f.get_slice(name)[start:end]
 
 
+def _make_pair_cpu_group(pp):
+    """Collective over the world: create a gloo pair group between stage 0
+    and the last stage of each PP chain. Middle PP stages return None."""
+    cpu_group = None
+    for ranks in pp.group_ranks:
+        pair = [ranks[0], ranks[-1]]
+        group = torch.distributed.new_group(pair, backend="gloo")
+        if pp.rank in pair:
+            cpu_group = group
+    return cpu_group
+
+
 def build(vllm_config, device: torch.device) -> FourCardDraftHead | None:
-    """Every rank, at runner init: the head state when the switch is on."""
+    """Every rank, at runner init: the head state when the switch is on.
+    On PP > 2 (e.g. NemoChonk TP2xPP4), middle stages get None and skip all
+    weights, communicators, and per-step hooks."""
     if not is_enabled():
+        return None
+    check_config(vllm_config)
+    from vllm.distributed.parallel_state import get_pp_group
+
+    pp = get_pp_group()
+    cpu_group = _make_pair_cpu_group(pp)
+    if cpu_group is None:
+        logger.info(
+            "%s: middle PP rank %d/%d skips split draft head",
+            KNOB,
+            pp.rank_in_group,
+            pp.world_size,
+        )
         return None
     if _is_ml5(vllm_config):
         from vllm.merlin.nemochonk.split_head import NemoDraftHead
 
-        return NemoDraftHead(vllm_config, device)
-    return FourCardDraftHead(vllm_config, device)
+        return NemoDraftHead(vllm_config, device, cpu_group=cpu_group)
+    return FourCardDraftHead(vllm_config, device, cpu_group=cpu_group)
 
 
 def load_rows(head: FourCardDraftHead, load_format: str) -> None:
