@@ -403,7 +403,7 @@ def sparse_mqa_fwd_sm86(
     out: torch.Tensor | None = None,
     num_splits: int | None = None,
     *,
-    block_n: int = DEFAULT_BLOCK_N,
+    block_n: int | None = None,
     num_stages: int = DEFAULT_NUM_STAGES,
     sm_count: int = 82,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -442,6 +442,8 @@ def sparse_mqa_fwd_sm86(
     if s_q == 0:
         return out, max_logits, lse
     block_h = _block_h_for(h_q)
+    if block_n is None:
+        block_n = 64 if (is_fp8 and block_h == 64) else DEFAULT_BLOCK_N
     num_head_groups = triton.cdiv(h_q, block_h)
     index_topk = indices.shape[2]
     if num_splits is None or num_splits <= 0:
