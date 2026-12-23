@@ -32,6 +32,8 @@ pub enum RendererSelection {
     KimiK3,
     /// Force the native GLM-5.3 / GLM-5.3-Flash renderer.
     Glm5Next,
+    /// Force the native Mistral v15 (Tekken) renderer.
+    Mistral,
 }
 
 impl RendererSelection {
@@ -49,6 +51,7 @@ impl RendererSelection {
     pub const KIMI_K3_LITERAL: &str = "kimi_k3";
     pub const KIMI_K31_MODEL_TYPE: &str = "kimi_k31";
     pub const GLM5_NEXT_LITERAL: &str = "glm5_next";
+    pub const MISTRAL_LITERAL: &str = "mistral";
 
     /// Resolve the renderer selection using the given model type string, if
     /// it's `Auto`.
@@ -93,6 +96,8 @@ impl FromStr for RendererSelection {
             Ok(Self::KimiK3)
         } else if value.eq_ignore_ascii_case(Self::GLM5_NEXT_LITERAL) {
             Ok(Self::Glm5Next)
+        } else if value.eq_ignore_ascii_case(Self::MISTRAL_LITERAL) {
+            Ok(Self::Mistral)
         } else {
             Err(format!(
                 "unknown renderer `{value}` (expected one of: {})",
@@ -114,6 +119,7 @@ impl fmt::Display for RendererSelection {
             Self::Inkling => f.write_str(Self::INKLING_LITERAL),
             Self::KimiK3 => f.write_str(Self::KIMI_K3_LITERAL),
             Self::Glm5Next => f.write_str(Self::GLM5_NEXT_LITERAL),
+            Self::Mistral => f.write_str(Self::MISTRAL_LITERAL),
         }
     }
 }
@@ -162,7 +168,7 @@ mod tests {
     fn renderer_selection_expected_error_message() {
         let err = RendererSelection::from_str("unknown").unwrap_err();
         expect_test::expect![
-            "unknown renderer `unknown` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next)"
+            "unknown renderer `unknown` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next, mistral)"
         ]
         .assert_eq(&err);
     }

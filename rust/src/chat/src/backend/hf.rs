@@ -6,8 +6,8 @@ use std::sync::Arc;
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
 use vllm_text::backend::hf::{
-    HfTextBackend, ModelFileSources, ModelSource, ResolvedModelFiles, load_model_config,
-    load_tokenizer_config,
+    HfTextBackend, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource,
+    load_model_config_with_fallback, load_tokenizer_config,
 };
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{DynTextBackend, TextBackend as _};
@@ -28,7 +28,7 @@ use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::{
     DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
     Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer,
-    KimiK3Variant,
+    KimiK3Variant, MistralChatRenderer,
 };
 use crate::request::ChatRequest;
 use crate::{DynChatOutputProcessor, RendererSelection};
@@ -56,12 +56,19 @@ impl HfChatBackend {
         options: LoadModelBackendsOptions,
         tokenizer: DynTokenizer,
     ) -> Result<Self> {
-        let model_config = load_model_config(files.config_path.as_deref())?;
+        let model_config = load_model_config_with_fallback(
+            files.config_path.as_deref(),
+            files.params_path.as_deref(),
+        )?;
         let model_type = model_config.model_type().unwrap_or_default();
+        let tekken_path_buf = match &files.tokenizer {
+            Some(TokenizerSource::Tekken(path)) => Some(path.as_path()),
+            _ => None,
+        };
         let multimodal_model_info = if options.language_model_only {
             None
         } else {
-            MultimodalModelInfo::from_paths(
+            MultimodalModelInfo::from_paths_with_mistral_fallbacks(
                 model_id.clone(),
                 (!model_type.is_empty()).then_some(model_type.to_string()),
                 MultimodalConfigFiles {
@@ -70,6 +77,8 @@ impl HfChatBackend {
                     video_preprocessor_config: files.video_preprocessor_config_path.as_deref(),
                     processor_config: files.processor_config_path.as_deref(),
                 },
+                files.params_path.as_deref(),
+                tekken_path_buf,
                 tokenizer.clone(),
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
@@ -97,7 +106,24 @@ impl HfChatBackend {
             )?)
         };
 
-        let renderer = options.renderer.resolve(model_type);
+        let mut renderer = options.renderer.resolve(model_type);
+        // Tekken-only checkpoints without a Jinja chat template (such as
+        // Mistral v15 NemoChonk) render natively with `MistralChatRenderer`,
+        // matching `smg-project/smg` PR #12973.
+        let tekken_path = match &files.tokenizer {
+            Some(TokenizerSource::Tekken(path)) => Some(path.as_path()),
+            _ => None,
+        };
+        if renderer == RendererSelection::Hf
+            && matches!(options.renderer, RendererSelection::Auto)
+            && tekken_path.is_some()
+            && files.chat_template_path.is_none()
+            && load_tokenizer_config(files.tokenizer_config_path.as_deref())?
+                .chat_template
+                .is_none()
+        {
+            renderer = RendererSelection::Mistral;
+        }
         // Only the HF renderer renders Jinja templates.
         if renderer != RendererSelection::Hf && options.chat_template.is_some() {
             return Err(Error::UnsupportedChatTemplateOption { renderer });
@@ -155,6 +181,18 @@ impl HfChatBackend {
                     .with_multimodal(model_type == "glm5_next")
                     .with_tokenizer(tokenizer.clone())?,
             ),
+            RendererSelection::Mistral => {
+                let tekken_path = tekken_path.ok_or_else(|| {
+                    Error::ChatTemplate(
+                        "the `mistral` renderer requires a tekken.json tokenizer".to_string(),
+                    )
+                })?;
+                Arc::new(MistralChatRenderer::from_tekken_file(
+                    tekken_path,
+                    tokenizer.clone(),
+                    options.default_chat_template_kwargs,
+                )?)
+            }
         };
 
         info!(

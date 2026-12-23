@@ -20,6 +20,7 @@ pub mod harmony;
 pub mod hf;
 mod inkling;
 mod kimi_k3;
+pub mod mistral;
 mod prompt_writer;
 mod selection;
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub use glm5_next::Glm5NextChatRenderer;
 pub use harmony::HarmonyChatRenderer;
 pub use inkling::InklingChatRenderer;
 pub use kimi_k3::{KimiK3ChatRenderer, KimiK3Variant};
+pub use mistral::MistralChatRenderer;
 pub use selection::RendererSelection;
 
 /// Location of one multimodal content part in the source chat request.
