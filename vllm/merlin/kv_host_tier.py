@@ -104,6 +104,12 @@ NEMOCHONK_TIER_SPEC_K = 3
 # groups) and the ship split 21,19 (G = 5, the stage-group planner's per-stage
 # split: vllm/merlin/kv_stage_groups.py). Any other split stays refused.
 NEMOCHONK_TIER_PARTITIONS = ("20,20", "21,19")
+# Admitted NemoChonk host-RAM tier layouts: (tp, pp, dcp) -> allowed PP partitions.
+NEMOCHONK_TIER_LAYOUTS: dict[tuple[int, int, int], tuple[str, ...]] = {
+    (2, 2, 2): ("", "20,20", "21,19"),  # TP2 x PP2 + EP + DCP2 (4x 24G / 20G)
+    (4, 2, 1): ("", "20,20"),           # TP4 x PP2 + EP (8x 24G, DCP=1)
+    (2, 4, 2): ("", "10,10,10,10"),     # TP2 x PP4 + EP + DCP2 (8x 24G)
+}
 NEMOCHONK_DISK_REFUSAL = (
     "the NVMe KV disk cache is refused on NemoChonk (it has the RAM "
     "tier only). Set MERLIN_KV_DISK_TIER_GIB=0 or drop "
@@ -137,12 +143,14 @@ def nemochonk_tier_refusal(vllm_config: "VllmConfig") -> str | None:
     tp = par.tensor_parallel_size
     pp = par.pipeline_parallel_size
     dcp = par.decode_context_parallel_size
-    if (tp, pp) != (NEMOCHONK_TIER_TP, NEMOCHONK_TIER_PP):
-        why.append(f"needs PP2 x TP2 (got TP{tp} x PP{pp})")
-    if dcp != NEMOCHONK_TIER_DCP:
+    layout_key = (tp, pp, dcp)
+    allowed_parts = NEMOCHONK_TIER_LAYOUTS.get(layout_key)
+    if allowed_parts is None:
+        supported = ", ".join(
+            f"TP{t}xPP{p}(DCP={d})" for t, p, d in sorted(NEMOCHONK_TIER_LAYOUTS)
+        )
         why.append(
-            f"needs decode context parallel 2 (got DCP={dcp}); DCP off with the "
-            "tier is refused"
+            f"needs one of {supported} (got TP{tp} x PP{pp}, DCP={dcp})"
         )
     if getattr(par, "cp_kv_cache_interleave_size", 1) != 1:
         why.append(
@@ -155,17 +163,15 @@ def nemochonk_tier_refusal(vllm_config: "VllmConfig") -> str | None:
         why.append("needs data parallel 1")
     if not getattr(par, "enable_expert_parallel", False):
         why.append("needs expert parallel (--enable-expert-parallel)")
-    # The cache is qualified on the 20,20 and 21,19 stage splits (G = 4 and
-    # G = 5 GDP groups; the stage-group planner sizes each stage's groups).
-    # Unset = the engine's even split of the 40 decoder layers, 20,20.
     import vllm.envs as envs
 
     part = (envs.VLLM_PP_LAYER_PARTITION or "").replace(" ", "")
-    if part not in ("", *NEMOCHONK_TIER_PARTITIONS):
+    if allowed_parts is not None and part not in allowed_parts:
+        shown = " or ".join(p for p in allowed_parts if p)
         why.append(
-            "needs VLLM_PP_LAYER_PARTITION "
-            f"{' or '.join(NEMOCHONK_TIER_PARTITIONS)} or unset (got {part!r}; "
-            "no other stage split is qualified with the cache)"
+            f"needs VLLM_PP_LAYER_PARTITION {shown} or unset for "
+            f"TP{tp} x PP{pp} (got {part!r}; no other stage split is qualified "
+            "with the cache)"
         )
     spec = getattr(vllm_config, "speculative_config", None)
     if spec is None:
@@ -188,10 +194,10 @@ def nemochonk_tier_refusal(vllm_config: "VllmConfig") -> str | None:
             )
         draft_dcp = getattr(spec, "draft_decode_context_parallel_size", None)
         draft_dcp = dcp if draft_dcp is None else draft_dcp
-        if draft_dcp != NEMOCHONK_TIER_DCP:
+        if draft_dcp != dcp:
             why.append(
-                f"needs the MTP drafter at DCP 2 like the target (got draft "
-                f"DCP={draft_dcp}: an unsharded draft cache is a different "
+                f"needs the MTP drafter at DCP {dcp} like the target (got draft "
+                f"DCP={draft_dcp}: a mismatched draft cache is a different "
                 "grouping)"
             )
     if not vllm_config.cache_config.use_replayssm:
@@ -214,8 +220,8 @@ def nemochonk_tier_refusal(vllm_config: "VllmConfig") -> str | None:
     if not why:
         return None
     return (
-        f"{KNOB} on NemoChonk is qualified only on the nemochonk-pp2tp2-3090 "
-        "geometry: " + "; ".join(why)
+        f"{KNOB} on NemoChonk is not admitted for this configuration: "
+        + "; ".join(why)
     )
 
 
@@ -233,10 +239,14 @@ def ends_units_on_whole_pages(vllm_config: "VllmConfig") -> bool:
 def tiny_counts_rank_pages(vllm_config: "VllmConfig") -> bool:
     """the too-small-to-copy
     predicate counts one rank's FA pages (896 tokens) instead of DCP-sharded
-    rows (1,792) on the qualified NemoChonk geometry only, so its one-row
+    rows (1,792) on the qualified DCP>1 NemoChonk geometries only, so its one-row
     units are written back. Every other lane (DCP2 Hy4 Flash included) keeps
     its row-based threshold; changing one is its own card."""
-    return _is_nemochonk(vllm_config) and nemochonk_tier_refusal(vllm_config) is None
+    return (
+        _is_nemochonk(vllm_config)
+        and nemochonk_tier_refusal(vllm_config) is None
+        and vllm_config.parallel_config.decode_context_parallel_size > 1
+    )
 
 
 def check_nemochonk(vllm_config: "VllmConfig") -> None:
