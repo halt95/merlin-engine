@@ -688,6 +688,20 @@ def _opt_binary_knob(L, original, name, default="0"):
     return raw
 
 
+def _rust_frontend_active(original, repo):
+    """True when vllm-rs is selected explicitly or via the auto-on default (PR #64)."""
+    raw = (original.get("VLLM_USE_RUST_FRONTEND") or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    explicit_path = (original.get("VLLM_RUST_FRONTEND_PATH") or "").strip()
+    if explicit_path and explicit_path.lower() != "auto":
+        return os.path.isfile(explicit_path) and os.access(explicit_path, os.X_OK)
+    pkg = os.path.join(repo.as_posix(), "vllm", "vllm-rs")
+    return os.path.isfile(pkg) and os.access(pkg, os.X_OK)
+
+
 def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     original = dict(env)
     s, lane, lay = p["serve"], reg["launch"], p["layout"]
@@ -734,11 +748,23 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     if dcp == "2":
         notes.append("note: DCP=2: the single KV head's tokens split over each TP2 pair")
     # --swarm and PP_DECODE_BALANCE with it: GitHub #71 (brandon-nuttall); SWARM=1 on a row without the block is refused
-    # before this builder runs (launch._swarm_prepare).
+    # before this builder runs (launch._swarm_prepare). Also auto-enabled with vllm-rs on PP>1.
     swarm = L.swarm_gate(p) if L.swarm_requested(original) else None
-    pp_balance_said = env.get("PP_DECODE_BALANCE") or ""
-    pp_balance_auto = not pp_balance_said and bool(swarm) and pp > 1
-    pp_balance = pp_balance_said.strip() if pp_balance_said else ("1" if pp_balance_auto else "0")
+    pp_balance_said = (original.get("PP_DECODE_BALANCE") or "").strip()
+    pp_balance_reason = ""
+    if pp_balance_said == "":
+        if pp > 1 and _rust_frontend_active(original, repo):
+            pp_balance = "1"
+            pp_balance_reason = "vllm-rs"
+        elif bool(swarm) and pp > 1:
+            pp_balance = "1"
+            pp_balance_reason = "--swarm"
+        else:
+            pp_balance = "0"
+        pp_balance_auto = pp_balance == "1"
+    else:
+        pp_balance = pp_balance_said
+        pp_balance_auto = False
     if pp_balance not in ("0", "1"):
         raise L.ConfigRefusal("PP_DECODE_BALANCE must be 0 (default, off) or 1 (balanced PP decode microbatches)")
     pp_trace = (env.get("PP_DECODE_TRACE") or "0").strip()
@@ -1120,8 +1146,11 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     if pp_balance == "1":
         env[PP_BALANCE_ENV] = "1"
         if pp_balance_auto:
-            notes.append(f"note: PP_DECODE_BALANCE=1 (on with --swarm; PP_DECODE_BALANCE=0 turns it off): a step schedules "
-                         f"at most ceil(decoding / {pp}) decode rows so the decode microbatches stay even")
+            notes.append(
+                f"note: PP_DECODE_BALANCE=1 (auto-enabled with {pp_balance_reason} on PP>1; set PP_DECODE_BALANCE=0 to opt out): "
+                "caps each step at ceil(decoding / pp) decode rows so decode microbatches stay balanced "
+                "([4,4]/[8,8]) instead of skewed ([1,7]/[0,12])"
+            )
         else:
             notes.append("note: PP_DECODE_BALANCE=1: a step schedules at most ceil(decoding / 2) decode rows so the PP2 decode "
                          "microbatches stay [4, 4]; scheduling-exact, but the batch split changes kernel shapes: A/B "
