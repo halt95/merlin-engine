@@ -19,17 +19,28 @@ use super::MmModality;
 
 mod hy_v4_vl;
 mod inkling2;
+pub(super) mod mistral_pixtral;
 mod muse_spark;
 mod step3_vl;
 
 /// Specs for models that `llm-multimodal` does not have yet, one model per
 /// submodule.
 static SPECS: &[&dyn ModelProcessorSpec] = &[
-    &step3_vl::Step3VLVisionSpec, // Step3-VL, Step5-VL
-    &muse_spark::MuseSparkSpec,   // MuseSpark (image + video + audio)
-    &hy_v4_vl::Hy4VLSpec,         // HY4-VL (image + video)
-    &inkling2::Inkling2Spec,      // Inkling2 (image)
+    &step3_vl::Step3VLVisionSpec,          // Step3-VL, Step5-VL
+    &muse_spark::MuseSparkSpec,            // MuseSpark (image + video + audio)
+    &hy_v4_vl::Hy4VLSpec,                  // HY4-VL (image + video)
+    &inkling2::Inkling2Spec,               // Inkling2 (image)
+    &mistral_pixtral::MistralPixtralSpec,  // Tekken-only Pixtral (NemoChonk)
 ];
+
+/// Whether images in a multi-image request must be preprocessed one at a time
+/// rather than padded into one batch (upstream vLLM PR #76862).
+pub(super) fn preprocesses_images_separately(metadata: &ModelMetadata<'_>) -> bool {
+    matches!(
+        metadata.config_model_type(),
+        Some("mistral3" | "llava" | "pixtral")
+    )
+}
 
 /// `(model_type, target model_type)` pairs for checkpoints that reuse another
 /// family's `llm-multimodal` spec unchanged. The target spec still sees this

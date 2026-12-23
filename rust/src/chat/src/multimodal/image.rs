@@ -48,6 +48,24 @@ impl MultimodalModelInfo {
             mm_cache,
             async |misses| {
                 let (frames, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                if support.spec.separate_items && frames.len() > 1 {
+                    let mut all_replacements = Vec::with_capacity(frames.len());
+                    let mut all_items = Vec::with_capacity(frames.len());
+                    for (frame, hash) in frames.into_iter().zip(hashes) {
+                        let preprocessed = self
+                            .preprocess_images(support, &[frame], preprocessing_context)
+                            .await?;
+                        let (mut reps, mut items) = support.spec.build_batch(
+                            &self.context,
+                            preprocessed,
+                            vec![hash],
+                            model_dtype,
+                        )?;
+                        all_replacements.append(&mut reps);
+                        all_items.append(&mut items);
+                    }
+                    return Ok((all_replacements, all_items));
+                }
                 let preprocessed =
                     self.preprocess_images(support, &frames, preprocessing_context).await?;
                 support.spec.build_batch(&self.context, preprocessed, hashes, model_dtype)

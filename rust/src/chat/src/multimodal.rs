@@ -193,6 +193,9 @@ struct ResolvedMultimodalSpec {
     /// differs from the per-modality default (e.g. `"patches"` for
     /// DeepSeek-V4.1 images).
     encoder_input_key: Option<String>,
+    /// Whether each item is preprocessed individually rather than padded into
+    /// one batch (upstream vLLM PR #76862 for Pixtral/Mistral3/LLaVA).
+    separate_items: bool,
 }
 
 impl ResolvedMultimodalSpec {
@@ -203,6 +206,7 @@ impl ResolvedMultimodalSpec {
             field_layouts: raw.encoder_field_layouts_for(modality),
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
+            separate_items: false,
         }
     }
 
@@ -579,7 +583,32 @@ impl MultimodalModelInfo {
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
     ) -> Result<Option<Self>> {
-        let config = match files.config {
+        Self::from_paths_with_mistral_fallbacks(
+            model_id,
+            model_type,
+            files,
+            None,
+            None,
+            tokenizer,
+            limit_mm_per_prompt,
+            mm_processor_kwargs,
+        )
+    }
+
+    /// Like [`Self::from_paths`], additionally deriving Pixtral model and
+    /// preprocessor configs from `tekken.json` / `params.json` when HF
+    /// `config.json` is absent (matching `smg-project/smg` PR #12996).
+    pub fn from_paths_with_mistral_fallbacks(
+        model_id: String,
+        mut model_type: Option<String>,
+        files: MultimodalConfigFiles<'_>,
+        params_path: Option<&Path>,
+        tekken_path: Option<&Path>,
+        tokenizer: DynTokenizer,
+        limit_mm_per_prompt: MmLimitPerPrompt,
+        mm_processor_kwargs: &HashMap<String, serde_json::Value>,
+    ) -> Result<Option<Self>> {
+        let mut config = match files.config {
             Some(path) => {
                 let text = fs::read_to_string(path)
                     .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
@@ -588,12 +617,32 @@ impl MultimodalModelInfo {
             }
             None => serde_json::Value::Object(Default::default()),
         };
-        let image_config = load_preprocessor_config(
+        let mut image_config = load_preprocessor_config(
             files.preprocessor_config,
             "preprocessor_config.json",
             files.processor_config,
             "image_processor",
         )?;
+        if files.config.is_none()
+            && image_config.is_none()
+            && (tekken_path.is_some() || params_path.is_some())
+            && let Some((derived_config, derived_pp)) =
+                models::mistral_pixtral::mistral_pixtral_config_from_tekken_and_params(
+                    tekken_path,
+                    params_path,
+                )
+                .map_err(|error| multimodal!("failed to derive Pixtral config: {error}"))?
+        {
+            model_type = derived_config
+                .get("model_type")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            config = derived_config;
+            image_config = Some(CheckpointProcessorConfig {
+                source: "tekken.json/params.json".to_owned(),
+                config: derived_pp,
+            });
+        }
         let video_config = load_preprocessor_config(
             files.video_preprocessor_config,
             "video_preprocessor_config.json",
@@ -817,7 +866,10 @@ impl MultimodalModelInfo {
             context
                 .resolve_vision_processor(raw_spec, &preprocessor_config, Modality::Image)?
                 .map(|processor| VisionModalitySupport {
-                    spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Image),
+                    spec: ResolvedMultimodalSpec {
+                        separate_items: models::preprocesses_images_separately(&context.metadata()),
+                        ..ResolvedMultimodalSpec::new(raw_spec, Modality::Image)
+                    },
                     placeholder,
                     processor,
                     config: preprocessor_config,
@@ -2185,6 +2237,110 @@ mod tests {
                 (false, 259, 302, vec![1200, 3 * 16 * 16]),
             ]
         );
+    }
+
+    /// Tekken-only Mistral Pixtral keeps differently sized images unpadded as
+    /// separate engine items under wire key `"images"` and expands `[IMG]` /
+    /// `[IMG_BREAK]` / `[IMG_END]` placeholders to exact grid counts.
+    #[tokio::test]
+    async fn mistral_pixtral_images_of_different_sizes_are_unpadded_under_images_key() {
+        use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tekken_path = dir.path().join("tekken.json");
+        std::fs::write(
+            &tekken_path,
+            r#"{
+                "config": {"version": "v15"},
+                "image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2},
+                "special_tokens": [
+                    {"rank": 10, "token_str": "[IMG]", "is_control": true},
+                    {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": true},
+                    {"rank": 13, "token_str": "[IMG_END]", "is_control": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let tokenizer: DynTokenizer = Arc::new(
+            TestTokenizer::new()
+                .with_special_token("[IMG]", 266)
+                .with_special_token("[IMG_BREAK]", 268)
+                .with_special_token("[IMG_END]", 269),
+        );
+        let info = MultimodalModelInfo::from_paths_with_mistral_fallbacks(
+            "nemochonk".to_string(),
+            None,
+            MultimodalConfigFiles {
+                config: None,
+                preprocessor_config: None,
+                processor_config: None,
+                video_preprocessor_config: None,
+            },
+            None,
+            Some(&tekken_path),
+            tokenizer,
+            HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap()
+        .expect("pixtral multimodal info");
+
+        // 1x1 PNG snaps to one 28x28 merged patch cell (1x1 grid).
+        let tiny = MediaContentPart::ImageUrl {
+            url: ONE_PIXEL_PNG.to_string().into(),
+            detail: None,
+            uuid: Some("tiny".to_string()),
+            max_long_side_pixel: None,
+        };
+
+        // Rendered prompt marker token ID is 266 in TestTokenizer; replacement
+        // tokens come from tekken.json's image_token_index (10, 12, 13).
+        let mut tokens = vec![266, 11, 266];
+        let features = info
+            .prepare_multimodal(
+                vec![tiny, png_640x480()],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(features.len(), 2);
+        let mut shapes = Vec::new();
+        for feature in &features {
+            let data = feature.data.as_ref().unwrap();
+            assert!(
+                data.contains_key("images"),
+                "expected wire key 'images', got {:?}",
+                data.keys().collect::<Vec<_>>()
+            );
+            assert!(!data.contains_key("pixel_values"));
+            let Some(MmKwargValue::Tensor(tensor)) = data["images"].data.as_ref() else {
+                panic!("images should be a tensor");
+            };
+            shapes.push((
+                feature.mm_position.offset,
+                feature.mm_position.length,
+                tensor.shape.clone(),
+            ));
+        }
+
+        // 28x28 -> 1x1 merged patch grid: [IMG], [IMG_END] (len 2).
+        // 640x480 -> snapped to 504x644 (18x23 merged patches): 18 * (23 + 1) = 432 tokens.
+        assert_eq!(
+            shapes,
+            vec![
+                (0, 2, vec![3, 28, 28]),
+                (3, 432, vec![3, 504, 644]),
+            ]
+        );
+        assert_eq!(&tokens[..3], &[10, 13, 11]);
+        assert_eq!(tokens[3..].iter().filter(|&&t| t == 10).count(), 18 * 23);
+        assert_eq!(tokens[3..].iter().filter(|&&t| t == 12).count(), 17);
+        assert_eq!(tokens.last(), Some(&13));
     }
 
     /// The template's `<video>` text becomes the video placeholder token
