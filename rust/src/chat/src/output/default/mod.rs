@@ -747,4 +747,71 @@ mod tests {
         let non_strict = format!("{:?}", build(Some(false), ToolStrictLevel::Auto, Some(32)));
         assert!(!non_strict.contains("max_whitespace_cnt: Some(32)"), "{non_strict}");
     }
+
+    #[test]
+    fn mistral_output_processor_builds_token_grammar_with_strict_ws_cap() {
+        let tokenizer: DynTokenizer = Arc::new(
+            TestTokenizer::new()
+                .with_special_token("[TOOL_CALLS]", 256)
+                .with_special_token("[ARGS]", 257)
+                .with_special_token("[THINK]", 258)
+                .with_special_token("[/THINK]", 259),
+        );
+        let tool = ChatTool {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }),
+            strict: Some(true),
+            defer_loading: None,
+        };
+        let mut request = ChatRequest::for_test();
+        request.tool_context = ResolvedToolContext {
+            initial_tools: vec![tool.clone()],
+            effective_tools: vec![tool],
+            tool_choice: ChatToolChoice::Auto,
+            parallel_tool_calls: true,
+        };
+        let parsers = ResolvedParsers::with_response_template(
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            tokenizer,
+            &Err(HfTemplateError::Missing),
+            &ParserSelection::Explicit("mistral".to_string()),
+            &ParserSelection::Explicit("mistral".to_string()),
+        )
+        .unwrap();
+        let mut processor = DefaultChatOutputProcessor::new_with_options(
+            &mut request,
+            &parsers,
+            Some(ToolStrictLevel::Auto),
+            Some(16),
+            false,
+        )
+        .unwrap();
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
+        processor.initialize(&[]).unwrap();
+
+        let grammar = processor.build_output_grammar().unwrap().unwrap();
+        let json_val = serde_json::to_value(&grammar.format).unwrap();
+        assert_eq!(json_val["type"], "sequence");
+        assert_eq!(json_val["elements"][0]["type"], "optional");
+        assert_eq!(
+            json_val["elements"][0]["content"]["elements"][0],
+            serde_json::json!({"type": "token", "token": 258})
+        );
+        assert_eq!(
+            json_val["elements"][0]["content"]["elements"][2],
+            serde_json::json!({"type": "token", "token": 259})
+        );
+        let dispatch = &json_val["elements"][1];
+        assert_eq!(dispatch["type"], "token_dispatch");
+        assert_eq!(dispatch["rules"][0][0], 256);
+        assert_eq!(
+            dispatch["rules"][0][1]["elements"][0]["elements"][2]["max_whitespace_cnt"],
+            16
+        );
+    }
 }

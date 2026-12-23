@@ -8,7 +8,11 @@ use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::alt;
 use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
+use xgrammar_structural_tag::builders::StructuralTagBuilder;
 
+mod structural_tag;
+
+use self::structural_tag::MistralStructuralTagBuilder;
 use super::json::MistralJsonArrayToolParser;
 use super::utils::{
     Attributed, AttributedExt, JsonObjectScanState, Marker, MarkerScanState, MarkerStream, Scan,
@@ -27,7 +31,9 @@ type MistralInput<'i> = Attributed<'i, MistralMarkers>;
 #[derive(Debug)]
 struct MistralMarkers {
     tool_calls: Marker,
+    tool_calls_id: u32,
     args: Marker,
+    args_id: u32,
     /// Separates the name from a call ID; only the v11 encoder writes one.
     call_id: Option<Marker>,
 }
@@ -41,9 +47,13 @@ impl MistralMarkers {
                 id,
             })
         };
+        let tool_calls_tok = special(TOOL_CALLS)?;
+        let args_tok = special(ARGS)?;
         Some(Self {
-            tool_calls: Marker::special(&special(TOOL_CALLS)?),
-            args: Marker::special(&special(ARGS)?),
+            tool_calls_id: tool_calls_tok.id,
+            tool_calls: Marker::special(&tool_calls_tok),
+            args_id: args_tok.id,
+            args: Marker::special(&args_tok),
             call_id: special(CALL_ID).map(|token| Marker::special(&token)),
         })
     }
@@ -106,17 +116,21 @@ pub struct MistralToolParser {
     emitted_tool_count: usize,
     call_ids: BTreeMap<usize, String>,
     markers: MistralMarkers,
+    structural_tag_builder: MistralStructuralTagBuilder,
 }
 
 impl MistralToolParser {
     /// Create a parser for the v11+ markers.
     fn new(markers: MistralMarkers) -> Self {
+        let structural_tag_builder =
+            MistralStructuralTagBuilder::new(markers.tool_calls_id, markers.args_id);
         Self {
             buffer: DecodedText::default(),
             mode: MistralMode::Text,
             emitted_tool_count: 0,
             call_ids: BTreeMap::new(),
             markers,
+            structural_tag_builder,
         }
     }
 
@@ -184,6 +198,10 @@ impl ToolParser for MistralToolParser {
 
     fn preserve_special_tokens(&self) -> bool {
         true
+    }
+
+    fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
+        Some(&self.structural_tag_builder)
     }
 
     fn tool_call_id(&self, tool_index: usize) -> Option<&str> {

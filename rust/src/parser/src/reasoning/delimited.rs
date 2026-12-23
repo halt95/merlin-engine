@@ -173,6 +173,11 @@ impl DelimitedReasoningParser {
         self.current_in_reasoning
     }
 
+    /// Return whether the prompt ended with a closed reasoning delimiter.
+    pub(crate) fn prompt_closed_reasoning(&self) -> bool {
+        self.prompt_closed_reasoning
+    }
+
     /// The end delimiter, guarded by its token.
     pub(crate) fn end_marker(&self) -> &Marker {
         &self.end

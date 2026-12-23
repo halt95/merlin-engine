@@ -802,4 +802,78 @@ mod tests {
         assert_eq!(composed.coverage, GrammarCoverage::FinalOutputOnly);
         assert!(matches!(composed.format, Format::Or(_)));
     }
+
+    #[test]
+    fn mistral_combined_grammar_covers_reasoning_states_and_answer_schema() {
+        use crate::reasoning::MistralReasoningParser;
+        use crate::tool::MistralToolParser;
+
+        let tok = Arc::new(
+            TestTokenizer::new()
+                .with_special_token("[TOOL_CALLS]", 256)
+                .with_special_token("[ARGS]", 257)
+                .with_special_token("[THINK]", 258)
+                .with_special_token("[/THINK]", 259),
+        );
+        let mut tools = test_tools();
+        tools[0].strict = Some(true);
+        let auto = ToolChoice::auto();
+        let answer = Format::json_schema(serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        }));
+
+        // Outside reasoning (prompt ends with [/INST]): optional [THINK]..[/THINK] prefix.
+        let mut parser = CombinedParser::new(
+            Some(MistralReasoningParser::create(tok.clone()).unwrap()),
+            Some(MistralToolParser::create(&tools, tok.clone()).unwrap()),
+        );
+        parser.initialize(&[]).unwrap();
+        let outside = parser
+            .build_output_grammar(&grammar_ctx(&tools, &auto, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(outside.coverage, GrammarCoverage::FromTokenZero);
+        let outside_json = serde_json::to_value(&outside.format).unwrap();
+        assert_eq!(outside_json["type"], "sequence");
+        assert_eq!(outside_json["elements"][0]["type"], "optional");
+        assert_eq!(
+            outside_json["elements"][0]["content"]["elements"][0],
+            serde_json::json!({"type": "token", "token": 258})
+        );
+        assert_eq!(
+            outside_json["elements"][0]["content"]["elements"][2],
+            serde_json::json!({"type": "token", "token": 259})
+        );
+        assert_eq!(outside_json["elements"][1]["type"], "token_dispatch");
+
+        // Inside reasoning (prompt ends with [THINK]): mandatory any_tokens..[/THINK] then visible.
+        parser.initialize(&[258]).unwrap();
+        let inside = parser
+            .build_output_grammar(&grammar_ctx(&tools, &auto, None))
+            .unwrap()
+            .unwrap();
+        let inside_json = serde_json::to_value(&inside.format).unwrap();
+        assert_eq!(inside_json["type"], "sequence");
+        assert_eq!(inside_json["elements"].as_array().unwrap().len(), 3);
+        assert_eq!(inside_json["elements"][0]["type"], "any_tokens");
+        assert_eq!(
+            inside_json["elements"][1],
+            serde_json::json!({"type": "token", "token": 259})
+        );
+        assert_eq!(inside_json["elements"][2]["type"], "token_dispatch");
+
+        // Prompt-closed reasoning (prompt ends with [/THINK]): visible only, composed with answer schema.
+        parser.initialize(&[259]).unwrap();
+        let closed = parser
+            .build_output_grammar(&grammar_ctx(&tools, &auto, Some(&answer)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.coverage, GrammarCoverage::FromTokenZero);
+        let closed_json = serde_json::to_value(&closed.format).unwrap();
+        assert_eq!(closed_json["type"], "or");
+        assert_eq!(closed_json["elements"][0]["type"], "plus");
+        assert_eq!(closed_json["elements"][1], serde_json::to_value(&answer).unwrap());
+    }
 }
