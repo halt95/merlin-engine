@@ -90,6 +90,8 @@ pub struct ResolvedModelFiles {
     pub processor_config_path: Option<PathBuf>,
     pub chat_template_path: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
+    /// Mistral `params.json`, resolved only when `config.json` is absent.
+    pub params_path: Option<PathBuf>,
     /// Keep a patched config alive across clones and backend ownership.
     config_temp_path: Option<Arc<tempfile::TempPath>>,
 }
@@ -172,11 +174,17 @@ impl ResolvedModelFiles {
         let config_files = config_files.as_ref().unwrap_or(&model_files);
 
         let config_path = config_files.get("config.json").await?;
+        let params_path = if config_path.is_none() {
+            config_files.get("params.json").await?
+        } else {
+            None
+        };
         if config_path.is_none()
+            && params_path.is_none()
             && let Some(source) = hf_config
         {
             return Err(Error::Tokenizer(format!(
-                "config source '{}' at revision '{}' does not contain config.json",
+                "config source '{}' at revision '{}' does not contain config.json or params.json",
                 source.id,
                 source.revision.as_deref().unwrap_or("main"),
             )));
@@ -193,6 +201,7 @@ impl ResolvedModelFiles {
             processor_config_path: model_files.get("processor_config.json").await?,
             chat_template_path,
             config_path,
+            params_path,
             config_temp_path: None,
         })
     }
@@ -317,7 +326,10 @@ impl SourceFiles {
     async fn contains(&self, required: RequiredFile) -> Result<bool> {
         Ok(match required {
             RequiredFile::Tokenizer => self.tokenizer_file().await?.is_some(),
-            RequiredFile::Config => self.get("config.json").await?.is_some(),
+            RequiredFile::Config => {
+                self.get("config.json").await?.is_some()
+                    || self.get("params.json").await?.is_some()
+            }
             RequiredFile::Nothing => true,
         })
     }

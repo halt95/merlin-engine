@@ -19,7 +19,8 @@ use vllm_tokenizer::{
 use self::config::{GenerationConfig, load_generation_config, parse_sampling_defaults};
 pub use self::config::{
     HfChatTemplate, HfNamedChatTemplate, HfSpecialTokens, HfTokenizerConfig, ModelConfig,
-    NamedSpecialToken, load_model_config, load_tokenizer_config,
+    NamedSpecialToken, load_model_config, load_model_config_with_fallback, load_tokenizer_config,
+    synthesize_config_from_params,
 };
 pub use self::model_files::{
     HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource,
@@ -60,19 +61,28 @@ impl HfTextBackend {
         override_generation_config: &Map<String, Value>,
     ) -> Result<Self> {
         let tokenizer_config = load_tokenizer_config(files.tokenizer_config_path.as_deref())?;
-        let model_config = load_model_config(files.config_path.as_deref())?;
+        let model_config = load_model_config_with_fallback(
+            files.config_path.as_deref(),
+            files.params_path.as_deref(),
+        )?;
         let model_vocab_size = model_config.vocab_size()? as usize;
         let tokenizer = match &files.tokenizer {
             Some(tokenizer) => load_tokenizer(tokenizer)?,
             None => Arc::new(UnavailableTokenizer::new(model_vocab_size)),
         };
         let generation_config = load_generation_config(files.generation_config_path.as_deref())?;
-        let (primary_eos_token_id, extra_eos_token_ids) = resolve_eos_token_ids(
+        let is_tekken = matches!(files.tokenizer, Some(TokenizerSource::Tekken(_)));
+        let (mut primary_eos_token_id, extra_eos_token_ids) = resolve_eos_token_ids(
             &tokenizer_config,
             &model_config,
             &generation_config,
             tokenizer.as_ref(),
         );
+        if primary_eos_token_id.is_none() && is_tekken {
+            // Tekken-only checkpoints ship no tokenizer_config.json or EOS id in
+            // params.json; fall back to Tekken's `</s>` control token.
+            primary_eos_token_id = tokenizer.token_to_id("</s>");
+        }
         let sampling_hints = build_sampling_hints(
             generation_config_mode,
             generation_config.sampling,
