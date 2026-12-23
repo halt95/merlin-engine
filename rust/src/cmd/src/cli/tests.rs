@@ -2444,7 +2444,7 @@ fn serve_args_reject_unknown_renderer_value() {
     .unwrap_err();
 
     expect![[r#"
-        error: invalid value 'definitely_missing' for '--tokenizer-mode <RENDERER>': unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next)
+        error: invalid value 'definitely_missing' for '--tokenizer-mode <RENDERER>': unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next, mistral)
 
         For more information, try '--help'.
     "#]]
@@ -3073,6 +3073,60 @@ fn frontend_args_json_accepts_supported_non_default_fields() {
     assert!(args.runtime.language_model_only);
     assert_eq!(args.runtime.max_logprobs, Some(-1));
     assert_eq!(args.runtime.shutdown_timeout, 3);
+}
+
+#[test]
+fn frontend_args_json_accepts_nemochonk_mistral_config() {
+    let args_json = serde_json::json!({
+        "model_tag": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "served_model_name": ["nemochonk-nano"],
+        "tokenizer_mode": "mistral",
+        "config_format": "mistral",
+        "load_format": "mistral",
+        "reasoning_parser": "mistral",
+        "tool_call_parser": "mistral",
+        "enable_auto_tool_choice": true,
+        "kv_cache_dtype": "fp8_ds_mla",
+        "use_replayssm": true,
+        "speculative_config": {"method": "mtp", "num_speculative_tokens": 3},
+        "max_model_len": 262144,
+        "limit_mm_per_prompt": {"image": 4}
+    })
+    .to_string();
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--validate-only",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "999999",
+        "--output-listener-fd",
+        "999998",
+        "--args-json",
+        &args_json,
+    ])
+    .unwrap();
+
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    assert!(args.validate_only);
+    assert_eq!(args.runtime.renderer, RendererSelection::Mistral);
+    assert_eq!(
+        args.runtime.reasoning_parser,
+        ParserSelection::Explicit("mistral".to_string())
+    );
+    assert_eq!(
+        args.runtime.tool_call_parser,
+        ParserSelection::Explicit("mistral".to_string())
+    );
+    assert_eq!(
+        args.runtime.limit_mm_per_prompt[&MmModality::Image].count(),
+        Some(4)
+    );
+    args.into_config().validate().unwrap();
 }
 
 #[test]
