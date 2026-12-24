@@ -43,12 +43,9 @@ GEN2_THRESHOLD = 1000
 
 
 def gc_freeze_on() -> bool:
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered(GC_FREEZE_ENV))
-    except Exception:
-        return False
+    return switch_on(GC_FREEZE_ENV)
 
 
 class TierGcFreeze:

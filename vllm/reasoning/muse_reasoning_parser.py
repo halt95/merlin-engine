@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Reasoning-content parser for Muse.
 Port of the `reasoning_content` rule from the HuggingFace Muse
 `MUSE_GLIMMER_RESPONSE_SCHEMA` (synced with internal master). Muse emits
@@ -70,11 +71,30 @@ _OPEN_REASONING_RE = re.compile(
     re.DOTALL,
 )
 # Markers whose PREFIX could appear at the tail of an OPEN (still-streaming) body.
-_HOLDBACK_MARKERS = (_EOM, _EOT, "<|start|>", "<|message|>")
+_HOLDBACK_MARKERS = (_EOM, _EOT, _ASSISTANT_TURN_OPEN, "<|message|>")
 # A trailing fragment that could still grow into a channel header (" t", " to",
 # " to=", " to=skill"). Without this the recipient name leaks into reasoning and
 # then has to be un-emitted once ``<|message|>`` arrives.
 _OPEN_TAIL_HEADER_RE = re.compile(r"[\s](?:t|to|to=[^\s<]*)$")
+# The opening of the next message at the end of a body that was left without <|eom|>: framing, not text.
+_TAIL_TURN_OPEN_RE = re.compile(r"<\|start\|>assistant\s*$")
+
+
+def _answer_without_recipient(text: str) -> str | None:
+    """The answer of a turn that names no recipient, after closed reasoning or alone: ``<|message|>630338<|eot|>``.
+    None when there is none, or when it holds framing or tool markup. Plain string steps: linear in the text."""
+    before, closed, last = text.rpartition(_EOM + _ASSISTANT_TURN_OPEN)
+    if closed and not before.lstrip().startswith(_REASONING_OPEN):
+        return None
+    body = last.strip().removesuffix(_EOT).removeprefix("<|message|>")
+    for mark in ("<atem:", "</atem:"):  # a tool block cut off in the middle of its first tag
+        for k in range(len(mark) - 1, 1, -1):
+            body = body.removesuffix(mark[:k])
+    if not body.strip() or any(m in body for m in ("<|", "<atem:", "</atem:")):
+        return None
+    if re.fullmatch(r"t(?:o(?:=\S*)?)?", body.strip()):  # the start of a header
+        return None
+    return body
 
 
 _MUSE_HEADER_RE = re.compile(
@@ -141,6 +161,7 @@ def _trim_open_body(body: str) -> str:
         header_tail = _OPEN_TAIL_HEADER_RE.search(trimmed)
         if header_tail is not None:
             trimmed = trimmed[: header_tail.start()]
+        trimmed = _TAIL_TURN_OPEN_RE.sub("", trimmed)
         if trimmed == body:
             return body
         body = trimmed
@@ -294,6 +315,8 @@ class MuseReasoningParser(ReasoningParser):
             body = text[body_start:body_end]
             if not terminators:
                 body = _trim_open_body(body)
+            elif next_header is not None and body_end == next_header.start():
+                body = _TAIL_TURN_OPEN_RE.sub("", body)
             if recipient == "self":
                 reasoning_parts.append(body)
             elif (
@@ -321,6 +344,9 @@ class MuseReasoningParser(ReasoningParser):
         """
         _, content_body = self._classify_bodies(previous_text)
         remainder = content_body[len(self._emitted_content) :]
+        if not remainder and self._glimmer_compat and not (self._emitted_content or self._tool_handoff_done):
+            # No channel claims an answer without a recipient.
+            return _answer_without_recipient(previous_text)
         return remainder or None
 
     def extract_reasoning(
@@ -368,7 +394,7 @@ class MuseReasoningParser(ReasoningParser):
         # absorbed into the reasoning field.
         open_match = _OPEN_REASONING_RE.search(model_output)
         if open_match and open_match.group(1):
-            partial = open_match.group(1)
+            partial = _TAIL_TURN_OPEN_RE.sub("", open_match.group(1))
             reasoning = f"{reasoning}\n{partial}" if reasoning else partial
         # Content is everything that is not a reasoning block. In a
         # reasoning+tool-call turn there is no to=user answer, but the tool
@@ -382,7 +408,7 @@ class MuseReasoningParser(ReasoningParser):
         if content_match:
             content = content_match.group(1) or None
         elif _REASONING_OPEN in model_output:
-            content = None
+            content = _answer_without_recipient(model_output) if self._glimmer_compat else None
         else:
             content = model_output or None
             reasoning = None

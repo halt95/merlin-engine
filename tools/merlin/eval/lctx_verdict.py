@@ -37,7 +37,7 @@ Ship gate per gating class (32k, 131k; pre-registered):
                      by running expand_81 and merging with screen_72 via `lctx_verdict.py merge`.
   - Statistical note: the two-look sequential design (72 rows screen, then 153 rows
     confirm on INCONCLUSIVE), each evaluated at one-sided 5%, has a ~8% overall false-PASS rate at
-    the -0.20 pt / 1.05x boundary. This is the ruled design (no alpha-spending adjustment). At 153
+    the -0.20 pt / 1.05x boundary. This is the chosen design (no alpha-spending adjustment). At 153
     rows, every gating class is re-evaluated on all 153 rows and any class not meeting PASS becomes
     FAIL (including a class that had passed at 72).
   - Overall KLD verdict: PASS if all gating classes PASS and bound sentinel PASS; FAIL if any

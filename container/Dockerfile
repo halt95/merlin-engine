@@ -1,14 +1,14 @@
-# Merlin 3.0.3.1: build this checkout on vLLM 0.35.0.
+# Merlin 3.0.3.2: build this checkout on vLLM 0.35.0.
 # Community-qualified on 8 x RTX 3090 at P2P=off (octo, TP4xPP2), on the 3.0.1 image; not qualified on a
-# 3.0.2, 3.0.2.1, 3.0.2.2, 3.0.2.3, 3.0.2.4, 3.0.2.5, 3.0.3.0 or 3.0.3.1 image build. See container/README.md.
+# 3.0.2, 3.0.2.1, 3.0.2.2, 3.0.2.3, 3.0.2.4, 3.0.2.5, 3.0.3.0, 3.0.3.1 or 3.0.3.2 image build. See container/README.md.
 # Build from the repository root, using the source ref as the image tag:
-#   SOURCE_REF=merlin-v3.0.3.1
+#   SOURCE_REF=merlin-v3.0.3.2
 #   docker build -f container/Dockerfile --build-arg SOURCE_REF="$SOURCE_REF" -t "merlin-engine:$SOURCE_REF" .
 # Base index digest: Docker Hub library/python, 3.13-slim-trixie, read 2026-10-15.
 FROM python:3.13-slim-trixie@sha256:70729b46c69b4f1e97c4822c1af3df53a1476cf5ddc6c087c0c10bc3a5678c2f
 ARG UV_VERSION=0.12.13
 ARG SOURCE_URL=https://github.com/halt95/merlin-engine.git
-ARG SOURCE_REF=merlin-v3.0.3.1
+ARG SOURCE_REF=merlin-v3.0.3.2
 ARG MAX_JOBS=4
 ARG TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9"
 # Optional: install the release wheel instead of compiling (the installer checks it against release/merlin-wheel.sha256).
@@ -22,9 +22,10 @@ ARG CUDA_STUB_SHA256=25b8071951baba827be1580b841d363464f6ee6c39f48d33a81646f90cc
 ENV DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1 UV_PYTHON_DOWNLOADS=never \
     CC=gcc-14 CXX=g++-14 CUDAHOSTCXX=g++-14 \
     CUDA_HOME=/opt/venv/lib/python3.13/site-packages/nvidia/cu13
+# ffmpeg: the shared libraries TorchCodec loads to decode video input.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates tar gzip procps build-essential gcc-14 g++-14 ninja-build \
-      cmake pkg-config libnuma-dev libssl-dev patch util-linux xz-utils \
+      cmake pkg-config libnuma-dev libssl-dev patch util-linux xz-utils ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 # uv comes over HTTPS from Astral's release host; the installer script is not checksum-pinned (setup.sh pins uv 0.11.29).
 RUN curl --proto '=https' --tlsv1.2 -fsSL \

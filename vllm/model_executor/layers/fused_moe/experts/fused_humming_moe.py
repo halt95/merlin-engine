@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Fused MoE utilities for Humming."""
 
 import json
@@ -130,12 +131,113 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
         else:
             gemm_type = env_gemm_type
     elif moe_config is not None and moe_config.moe_parallel_config.use_ep:
-        gemm_type = "grouped_contiguous"
+        # Avoid EP grouped_contiguous BF16
+        # scatter/unpermute overhead unless BatchedExperts format requires it.
+        is_batched = (
+            getattr(moe_config, "activation_format", None)
+            == mk.FusedMoEActivationFormat.BatchedExperts
+        )
+        if envs.MERLIN_HUMMING_EP_INDEXED and not is_batched:
+            gemm_type = "indexed"
+        else:
+            gemm_type = "grouped_contiguous"
     else:
         gemm_type = "indexed"
 
     logger.info_once(f"Using {gemm_type} gemm for humming moe")  # noqa
     return gemm_type
+
+
+# Fail-closed sm_80/sm_86 tile guards.
+def validate_humming_tuning_config(
+    tuning_config: list[Any],
+    full_k: bool,
+    sublayer_name: str,
+    compute_capability: int | None = None,
+) -> None:
+    """Fail-closed sm_80/sm_86 tile guards for Humming MoE.
+
+    1. Rejects empty configs, malformed entries, missing/malformed block_shape,
+       and unknown compute_capability on CUDA.
+    2. Bans block_n < 64 on sm_80/sm_86 (upstream humming#217 silent NaN /
+       SMEM+GMEM corruption).
+    3. When full_k=True (MERLIN_HUMMING_FULL_K or VLLM_BATCH_INVARIANT),
+       requires valid warp_shape with warp_k == block_k (humming#194) and
+       unconditionally sets use_stream_k=False.
+    """
+    if not isinstance(tuning_config, (list, tuple)) or len(tuning_config) == 0:
+        raise ValueError(
+            f"Humming {sublayer_name} tuning_config must be a non-empty "
+            f"sequence, got {type(tuning_config).__name__} (len="
+            f"{len(tuning_config) if isinstance(tuning_config, (list, tuple)) else 'n/a'})"
+        )
+    if compute_capability is None and current_platform.is_cuda():
+        cc = current_platform.get_device_capability()
+        if cc is None:
+            raise ValueError(
+                f"Humming {sublayer_name}: unable to determine CUDA compute "
+                "capability; refusing to bypass sm_80/sm_86 tile guards"
+            )
+        compute_capability = cc.to_int()
+    for idx, entry in enumerate(tuning_config):
+        if not isinstance(entry, (tuple, list)) or len(entry) != 3:
+            raise ValueError(
+                f"Humming {sublayer_name} tuning entry {idx} must be a 3-tuple "
+                f"(min_m, max_m, cfg), got {entry!r}"
+            )
+        min_m, max_m, cfg = entry[0], entry[1], entry[2]
+        if not isinstance(cfg, dict):
+            raise ValueError(
+                f"Humming {sublayer_name} tile [{min_m}, {max_m}] config must "
+                f"be a dict, got {type(cfg).__name__}"
+            )
+        block_shape = cfg.get("block_shape")
+        if (
+            not isinstance(block_shape, (list, tuple))
+            or len(block_shape) != 3
+            or not all(
+                isinstance(v, int) and not isinstance(v, bool) and v > 0
+                for v in block_shape
+            )
+        ):
+            raise ValueError(
+                f"Humming {sublayer_name} tile [{min_m}, {max_m}] has missing "
+                f"or malformed block_shape={block_shape!r} (expected 3 positive ints)"
+            )
+        block_n, block_k = block_shape[1], block_shape[2]
+        if compute_capability in (80, 86) and block_n < 64:
+            raise ValueError(
+                f"Humming {sublayer_name} tile [{min_m}, {max_m}] has "
+                f"block_n={block_n} < 64 on sm_{compute_capability}, "
+                "banned due to upstream humming#217 silent NaN/corruption"
+            )
+        if full_k:
+            warp_shape = cfg.get("warp_shape")
+            if (
+                not isinstance(warp_shape, (list, tuple))
+                or len(warp_shape) != 3
+                or not all(
+                    isinstance(v, int) and not isinstance(v, bool) and v > 0
+                    for v in warp_shape
+                )
+            ):
+                raise ValueError(
+                    f"Humming {sublayer_name} tile [{min_m}, {max_m}] has "
+                    f"missing or malformed warp_shape={warp_shape!r} under "
+                    "MERLIN_HUMMING_FULL_K=1"
+                )
+            if warp_shape[2] != block_k:
+                raise ValueError(
+                    f"Humming {sublayer_name} tile [{min_m}, {max_m}] has "
+                    f"warp_k={warp_shape[2]} != block_k={block_k} under "
+                    "MERLIN_HUMMING_FULL_K=1"
+                )
+            if cfg.get("use_stream_k", False):
+                logger.info_once(
+                    "MERLIN_HUMMING_FULL_K=1: overriding use_stream_k=False for %s",
+                    sublayer_name,
+                )
+            cfg["use_stream_k"] = False
 
 
 def _humming_fp8_weight_schema(
@@ -246,22 +348,32 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
         self._init_buffer_layout()
 
+        # Deterministic non-Stream-K scoped to
+        # Humming only; never sets global VLLM_BATCH_INVARIANT (#42960).
+        full_k = bool(envs.VLLM_BATCH_INVARIANT or envs.MERLIN_HUMMING_FULL_K)
         self.compute_config = {
-            "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
+            "use_batch_invariant": full_k,
             "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
             "gemm_type": self.humming_gemm_type().value,
         }
         self.w13_tuning_config = get_heuristics_config(
             layer_config=self.humming_configs["w13"],
             use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
-            use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+            use_batch_invariant=full_k,
             gemm_type=self.humming_gemm_type(),
         )
         self.w2_tuning_config = get_heuristics_config(
             layer_config=self.humming_configs["w2"],
             use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
-            use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+            use_batch_invariant=full_k,
             gemm_type=self.humming_gemm_type(),
+        )
+        # Fail-closed sm_80/sm_86 tile guards.
+        validate_humming_tuning_config(
+            self.w13_tuning_config, full_k=full_k, sublayer_name="w13"
+        )
+        validate_humming_tuning_config(
+            self.w2_tuning_config, full_k=full_k, sublayer_name="w2"
         )
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)

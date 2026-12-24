@@ -215,6 +215,9 @@ class AdmissionOutcome:
     restore_completed: bool | None = None
     miss_cause: str | None = None  # one of MISS_CAUSES_V3 when adopted < reusable
     first_turn: bool = False
+    # The request comes back after a preemption: its first admission was
+    # already recorded, so the sink counts this one apart (``readmit_*``).
+    readmission: bool = False
     # Diagnostics (no effect on E): the census union at admission and the
     # plan's gpu boundary, for the split_lost / T* reports.
     union_tokens: int | None = None

@@ -36,10 +36,13 @@ Failure rules (the same as the serial path's, stricter in one place):
     unfinished).
   * a result is reported only when the op is QUIESCENT (no read in flight, no
     H2D handle pending), so the host rows and GPU blocks can be freed or reused
-    at once. Cancellation and timeout therefore take as long as the chunks
-    already in flight.
+    at once. The one exception: at a cancel or the timeout the reads still in
+    flight are given up (``DiskRowStore.cancel``). A row inside a read that the
+    disk does not answer is then a failed key with the reason ``ROW_BUSY``: its
+    host row stays in use until the store's ``take_late`` names it. No GPU block
+    waits for such a row, as nothing unverified is uploaded.
 
-Imports only stdlib and the store module's key type (no torch, no CUDA).
+Imports only stdlib (no torch, no CUDA).
 """
 
 from __future__ import annotations
@@ -52,6 +55,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 RowKey = tuple[int, bytes]
+ROW_BUSY = "busy"  # the store module's (importing it here would import vllm, and torch with it)
 
 FUSED_ENV = "MERLIN_KV_DISK_TIER__FUSED"
 CHUNK_ROWS_ENV = "MERLIN_KV_DISK_TIER__FUSED_CHUNK_ROWS"
@@ -182,6 +186,8 @@ class H2DHandle(Protocol):
 
 
 class RowReader(Protocol):
+    """``cancel(kind, txn)`` as in ``DiskRowStore`` is optional: a reader without it is waited for."""
+
     def submit_read(self, txn: int, items: Sequence[tuple[RowKey, list[memoryview]]]) -> None: ...
     def poll(self) -> list[Any]: ...
 
@@ -223,6 +229,7 @@ class FusedRestoreRunner:
         self._ops: dict[int, _Op] = {}
         self._order: deque[int] = deque()
         self._chunk_owner: dict[int, tuple[int, int]] = {}  # private txn -> (op txn, chunk idx)
+        self._busy_owner: dict[int, int] = {}  # private txn with ROW_BUSY rows -> op txn
         self._next_txn = int(txn_base)
         self._done: list[FusedResult] = []
         self.counters = {"ops": 0, "ok": 0, "failed": 0, "cancelled": 0, "timeout": 0, "chunks_read": 0,
@@ -256,7 +263,12 @@ class FusedRestoreRunner:
         if st is None:
             return False
         self._abort(st, "cancelled", reason)
+        self._give_up_reads(st)
         return True
+
+    def late_owner(self, ptxn: int) -> int | None:
+        """The op whose chunk read ``ptxn`` had ROW_BUSY rows, for the store's ``take_late``."""
+        return self._busy_owner.get(ptxn)
 
     def pending(self) -> list[int]:
         return list(self._order)
@@ -277,6 +289,8 @@ class FusedRestoreRunner:
             st.res.bytes_read += r.bytes
             self.counters["chunks_read"] += 1
             if r.failed_keys:
+                if ROW_BUSY in r.failed_keys.values():
+                    self._busy_owner[r.txn] = otxn
                 st.failed_keys.update(r.failed_keys)
                 self._abort(st, "failed", "read " + ",".join(sorted(set(r.failed_keys.values()))))
             else:
@@ -293,8 +307,9 @@ class FusedRestoreRunner:
                     if h.done() and h.failed():
                         self._abort(st, "failed", "h2d failed")
                         break
-            if st.abort is None and now - st.t0 > self.cfg.timeout_s:
+            if now - st.t0 > self.cfg.timeout_s:
                 self._abort(st, "timeout", f"fused restore exceeded {self.cfg.timeout_s:g} s")
+                self._give_up_reads(st)
             if st.abort is None:
                 self._fill_window(st)
             self._maybe_finish(st, now)
@@ -355,6 +370,13 @@ class FusedRestoreRunner:
     def _abort(self, st: _Op, status: str, reason: str) -> None:
         if st.abort is None:
             st.abort, st.reason = status, reason
+
+    def _give_up_reads(self, st: _Op) -> None:
+        """An aborted op does not wait for the disk: its reads end with the next ``poll()``."""
+        cancel = getattr(self.store, "cancel", None)
+        if cancel is not None:
+            for ptxn in st.inflight.values():
+                cancel("read", ptxn)
 
     def _maybe_finish(self, st: _Op, now: float) -> None:
         if st.inflight or any(not h.done() for h in st.handles):

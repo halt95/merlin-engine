@@ -4,6 +4,7 @@ Every Merlin release, newest first. Figures are as published for each release.
 
 | Release | Date | Engine | Models |
 |---|---|---|---|
+| [3.0.3.2](#merlin-3032) | 2026-12-24 | vLLM 0.35.0 | Muse Glimmer 1.5 30B (new); NemoChonk, KV cache, launcher and parser fixes; script guard off by default |
 | [3.0.3.1](#merlin-3031) | 2026-12-21 | vLLM 0.35.0 | NemoChonk Nano 95B-A7B (new); ThinkingCap-Qwen4-35B-A3B (new); Swift1.5 and Swift1.5-Huihui on the Flash-Next profiles; Qwen4-35B-A3B and Inkling 2 Mini updates |
 | [3.0.3.0](#merlin-3030) | 2026-12-15 | vLLM 0.35.0 | Qwen4-35B-A3B (new MTP head, DFlash2 on every row, 24 / 32 seats, whole-block KV pins; the abliterated lane ships with the Huihui rotated pack); Flash-Next quad swarm option; script guard on by default; Inkling 2 Mini fix |
 | [3.0.2.5](#merlin-3025) | 2026-12-07 | vLLM 0.33.0 | Qwen4-35B-A3B on DFlash2, Hy4 Flash sparse kernels |
@@ -21,6 +22,159 @@ Every Merlin release, newest first. Figures are as published for each release.
 | [2.0.1](#v201) | 2026-09-18 | vLLM pre-0.30 | Flash-Next |
 | [2](#v2) | 2026-09-17 | vLLM pre-0.30 | Flash-Next |
 | [1](#v1) | 2026-09 | vLLM 0.28.0 + patches | Flash-Next |
+
+## Merlin 3.0.3.2
+
+Released 2026-12-24. Engine: vLLM 0.35.0. Tag `merlin-v3.0.3.2`. Wheel and sha256: [`release/merlin-wheel.sha256`](../release/merlin-wheel.sha256).
+
+Bench cards: [3.0.3.2](../benchmarks/2026-12-24/README.md).
+Model pages: [Muse Glimmer 1.5 30B](../models/muse-glimmer/README.md).
+
+### 3.0.3.2 highlights
+
+- **Muse Glimmer 1.5 30B (new):** two or four RTX 3090 with vision, DFlash2 and a 1M context.
+- **Script guard off by default.**
+- **A tool call that is only mentioned while thinking no longer runs** (Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap 27B, Ornith 1.5, Qwen4-35B-A3B and its abliterated and ThinkingCap packs).
+- **The NVMe KV cache survives a full or failing disk,** and one server at a time writes to a cache folder.
+- **NemoChonk:** a larger KV pool and faster long prompts on four RTX 3090; it starts on RTX 40 and A100 cards and no longer stops at the context limit.
+
+### 3.0.3.2 new
+
+- **Muse Glimmer 1.5 installs with setup:** `./setup.sh --model muse-glimmer` downloads the [pack](https://huggingface.co/halt95/Muse-Glimmer-1.5-30B-W4A16-Merlin) and the DFlash2 drafter, checks every file and starts the server. `merlin pull`, `merlin verify`, `merlin serve` and `merlin doctor` know the model.
+- **Video on Muse Glimmer:** one clip per request, read as up to 16 pictures spread evenly over its length, without sound. `VIDEOS_PER_PROMPT=0` turns it off. See the [Muse Glimmer page](../models/muse-glimmer/README.md#images).
+- **NemoChonk `ADAPTIVE_MTP=1` works with two pipeline stages,** the default profile included. It stays off by default: we measured no clear gain. It is refused with more than two stages and with the KV RAM cache.
+- **Server health in the log:** when no engine step has finished for more than 30 s with requests in flight and the engine does not answer, the statistics log warns once.
+- **A switch that is set but cannot run now says so,** once, with the reason, on Hy4 Flash and for several KV cache, Qwen4, Inkling, lookup, vision and draft switches.
+
+#### 3.0.3.2 new flags and environment variables
+
+| Name | Where | Default | What it does |
+|---|---|---|---|
+| `IDX_LOCAL_WIDTH` | launcher (NemoChonk) | **on** for the four RTX 3090 rows | Faster long prompts at the same output; `0` turns it off. |
+| `GDP_PREFILL` | launcher (NemoChonk) | **on** for the four RTX 3090 rows | New prompts start a little sooner; `0` turns it off. |
+| `MERLIN_NEMOCHONK_RESIDUAL_BLOCKS` | engine, launcher (NemoChonk) | **on** | One set of buffers for prompts of every length; `0` turns it off. |
+| `VLLM_MERLIN_PREFILL_RUNS_AGE` | engine | `0` (**off**) | `N` lets a long prompt that has waited behind short ones take a turn. |
+| `MERLIN_KV_PROMPT_TAIL_TOKENS` | engine, launcher | `0`; `512` on Muse Glimmer | Keeps a second prefix-cache end point so that a follow-up on the same text is found. |
+| `MUSE_INT8_ACT` | launcher (Muse Glimmer) | `all` | INT8 activations in the MLP, attention and output head; `mlp`: in the MLP only; `off` runs 16-bit ones. |
+| `VIDEOS_PER_PROMPT`, `VIDEO_MAX_FRAMES` | launcher (Muse Glimmer) | `1`, `32` | Video clips per request and frames read from a clip (32 frames make 16 pictures); `VIDEOS_PER_PROMPT=0` turns video off. More than 32 frames need a smaller KV pool of your own (`KV_BYTES`). |
+| `MERLIN_KV_DISK_TIER__KEY_TIMEOUT_S` | engine | `30` | Seconds the NVMe KV cache may take to read the model's files at start; after that the cache is off for that start. `0`: no limit. |
+| `MERLIN_MUSE_ADAPTIVE_W`, `_SHORT_DRAFT`, `_ROWS_32`, `_UNIFORM_VERIFY`, `_SPARSE_VERIFY`, `_DRAFT_WINDOW`, `_SPLIT_FC`, `_ROPE_ONCE`, `_FUSE_SILU_ROT` | engine, launcher (Muse Glimmer) | **on** for two and four RTX 3090 | Speed switches (on two cards also `_STEP_MS`), explained on the [Muse Glimmer page](../models/muse-glimmer/README.md#settings). |
+| `MERLIN_VIDEO_DECODE_TIMEOUT` | engine, launcher | `0` (no limit); `300` on Muse Glimmer | Seconds one pass over a video clip may take with the default reader (OpenCV). |
+| `MERLIN_HUMMING_FULL_K`, `MERLIN_HUMMING_EP_INDEXED` | engine | **on** | Kernel settings for mixture-of-experts models started with `--moe-backend humming`; no profile uses it by default. |
+
+### 3.0.3.2 new lane
+
+- **Muse Glimmer 1.5 30B (`muse-glimmer`), new.** Meta's 30B multimodal model in Merlin's own 4-bit pack (rotated GPTQ), with the DFlash2 drafter, images, video, the embedding table in host RAM and a native 1,048,576-token context. On RTX 3090: 303.3 tok/s for one request on two cards and 314.4 on four; KV pools of 2,360,018 and 7,860,528 tokens. Muse Glimmer is tested on 2× and 4× (TP2×PP2) RTX 3090; TP4 untested; other cards calculated. See the [Muse Glimmer page](../models/muse-glimmer/README.md).
+- **Muse Glimmer KV RAM cache** (`--kv-ram-cache 32g` on two RTX 3090, `96g` on four; experimental): a returning prompt is restored from host RAM instead of computed again; in our test on two cards the first token of a 64K document came after 0.91 s instead of 19.91 s. On four cards with `96g`, one request at a time, the first token of a 64K text came after 0.63 s instead of 11.16 s (32K: 0.22 s / 5.32 s, 16K: 0.13 s / 2.83 s). See the [Muse Glimmer page](../models/muse-glimmer/README.md). `--swarm` is not offered on Muse Glimmer yet.
+
+### 3.0.3.2 changed defaults and behaviour
+
+- **The script guard is off by default on every model.** 3.0.3.0 and 3.0.3.1 had it on. If replies come back with stray Chinese characters, set `MERLIN_SCRIPT_GUARD=latin`, or `"vllm_xargs": {"merlin_script": "latin"}` for one request. When on, it also masks tool calls, and `merlin_script_scope: content` is refused.
+- **NVMe KV cache folders start empty once.** The cache key now includes the config overrides and the model revision. The old folder is left untouched and named in a warning; `--kv-disk-cache-prune` deletes it. **The prune cannot see a running server of 3.0.3.1 or older:** stop those first.
+- **One server at a time writes to a cache folder.** A second one with the same model and folder runs on its RAM cache alone and says so.
+- **A tool call that is only mentioned while thinking no longer runs** on Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap 27B and Ornith 1.5. Calls after the end of thinking are unchanged. A call cut off by the length limit inside thinking no longer runs, and after a tool block that is only quoted, nothing later in the same thinking runs.
+- **Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated and ThinkingCap-Qwen4-35B-A3B:** the same rule. Only calls after the end of thinking count, as in Qwen's own parser; a call written without ending the thinking comes back as reasoning text. `MERLIN_QWEN4_CALLS_AFTER_THINK=0` restores the old behaviour.
+- **Card-to-card access is checked** when a Flash-Next start takes P2P from the profile's default. Missing or partial access gives a warning and the server starts. It refuses only where the driver reports a peer but BAR1 is under 1 GiB.
+- **NemoChonk on four RTX 3090 has a larger KV pool:** 3,393,797 tokens (was 3,166,840), with P2P.
+- **Flash-Next without P2P on four RTX 3090 keeps restore points:** after an edit to an earlier turn, with about 121K tokens of history, the first token came after 2.30 s instead of 20.28 s.
+- **New start-up refusals:** XPress with probabilistic draft sampling; step-keyed sampling with a drafter that does not support it; the `fly` and `synthetic` acceptance rules in `merlin serve`; the Qwen4 long-prompt split together with `VLLM_BATCH_INVARIANT=1`; flags that replace the config of a rotated pack; a BF16 PLE table with a missing or repeated shard.
+- **Exit status:** a server whose workers or engine fail while shutting down now exits 1.
+- **ThinkingCap-Qwen4-35B-A3B:** its rows for two and four RTX 3090 (TP2×PP2) are marked tested, so setup and `merlin serve` recommend them first, also on machines with three or eight cards.
+
+### 3.0.3.2 fixes
+
+#### NVMe KV cache
+
+- **Replaced weights:** the cache folder now depends on the exact weights files. Replacing them in the same folder no longer brings back the old model's cache, which could give wrong answers. A copied or touched pack starts with an empty cache. Weights replaced while the server is loading are noticed too: the disk cache is then off for that start.
+- The first request after a restart now finds its cache; it was computed again although it was on disk.
+- A broken extra file in the model folder or a hanging disk no longer stops the start: the disk cache is off for that start.
+- A full, failing or read-only cache disk no longer stops the engine: the write is given up and tried again later.
+- A save that timed out could store other content under the old session, so that a later request got another prompt's KV. The queued writes are now dropped first.
+- Servers that differed only in config overrides, such as a longer context, shared a folder and could give wrong replies.
+- A failed or timed-out restore no longer deletes healthy sessions, and a session saved again just after being dropped is no longer lost.
+- An unexpected read or write error no longer ends the disk thread without a log line, and a disk read that never returns no longer holds up the cache or the shutdown.
+- `--kv-disk-cache-prune` deletes only cache folders, and leaves those of running servers alone. Old caches are now pruned before the space check.
+
+#### KV RAM cache
+
+- With the KV RAM cache full, the engine could stop at an internal check (Qwen4 and other models). We found this in simulation; no user has reported it. No data was lost. 3.0.3.1 has the fault too.
+- A request that is preempted and comes back is counted once; the new `readmit_*` counters show the rest. The meaning of several counters changed: see [features](features.md#kv-ram-cache).
+- The restore-stall warning also covers a cache that never restored anything, and a restore whose source vanished before the copy now logs a warning.
+
+#### Server start and shutdown
+
+- Ctrl-C or SIGTERM to the whole process group now ends cleanly with code 0, without a fatal traceback.
+- The Qwen4 MTP drafter no longer loads its own copy of the embedding table and output head.
+- `--engram-config` with `cpu_offload` is accepted again outside the Flash-Next family, and a leftover `VLLM_PLE_CPU_OFFLOAD` no longer stops other models with such a table.
+
+#### Launcher and setup
+
+- **Flash-Next and Swift1.5 accept `--context 917504` again** on four cards. On four RTX 3090 a single request is accepted up to 970,752 tokens (589,824 with DFlash2); tested with a 910,000-token prompt. Answer quality at these lengths was not tested again.
+- The start banner names the extra flags that replace a tested value, and names the session count given after `--`.
+- An unrecognised Qwen 4 checkpoint served with its own template gets a warning about the parsers.
+- The `merlin` command checks all the checkout files it runs before it trusts them.
+- Setup's model menu has shorter titles.
+- **Setup's printed start command always uses the API key:** it finds the key from any folder and doesn't start the server when the key can't be read. Before, run from another folder with network access on, it started the server without a key.
+- Ctrl-D at a question leaves setup, as Ctrl-C does. It had counted as Enter, also at the question before the download.
+- Setup explains a wrong card selection, a wrong `--simulate` value, a full disk or a folder name that is too long in one line instead of ending in a Python error.
+- `./setup.sh --dry-run` works without internet when `uv` isn't installed.
+- `merlin serve` on 8x RTX 3090 keeps peer-to-peer on inside each card pair when only cards of different pipeline stages lack it (`P2P=ipc`); before, it was off for all cards. Calculated, not run on such a machine; `P2P=off` starts as before.
+- Setup asks for about 40 GiB of host RAM for the Qwen4-35B-A3B models with the FP8 table instead of 69, and for 59 GiB with the BF16 table (calculated). It had used Flash-Next's minimum.
+
+#### Replies, tool calls and the API
+
+- A `<tool_call>` mentioned while thinking no longer holds up the reasoning stream.
+- `/tokenize` uses the same thinking switches and `reasoning_effort` values as chat.
+- **Strict tools with a maximum text length are fast again:** near the limit a mask took up to 104 ms, now 0.024 ms (CPU, Flash-Next tokenizer).
+- Grammar-constrained output with a drafter now has the same distribution as without one when drafts are trimmed.
+
+#### Speculative drafting and sampling
+
+- With `--enable-batch-sharded-sampling`, a draft whose stored probabilities were lost is rejected instead of being checked against the wrong numbers.
+- The check that repairs the recurrent state after drafting is faster for short rows (one RTX 3090, kernel only: 40.9 % less time for one-token rows on average).
+- Nemotron Super VL uses faster settings for that check on RTX 30 cards (kernel only: 14.3 to 11.3 us at one request).
+
+#### NemoChonk
+
+- First token of a new long prompt on four RTX 3090: 1.04M tokens 205.8 s instead of 255.6 s, 262K 30.6 s instead of 32.9 s.
+- **A100 80 GB:** the four-card pool is about 36.0M tokens (calculated) instead of 38.7M, which could run out of memory; the profiles for 1, 2, 3 and 8 cards use 2 GiB less per card. On four cards with P2P, `W8A16_TRUNK`, `C1_L5`, `PAIR_REDUCE`, `SPLIT_HEAD` and a prefill chunk of 8192 are on by default. The settings come from one user's readings; we have not run them.
+- Four rows now state speeds and KV pools that a user measured on 3.0.3.1 (4 × RTX 3080 20 GB, 8 × 24 GB cards); they stay marked untested by us. Thanks to brandon-nuttall (GitHub #69).
+
+- **NemoChonk starts on RTX 40, A100 and the other sm_80 and sm_89 cards** (A30, CMP 170HX, L40S, RTX 6000 Ada), and so does Ornith 1.5 on its 4 x 48 GB sm_89 profile. Start-up failed there with `persisted autotuning requires qualified CUDA sm_86`. RTX 30, RTX A6000 and A40 cards were not affected. We have not tested these profiles on their own hardware.
+- **NemoChonk no longer stops when a reply reaches the context limit.** One request that wrote up to the limit could end the server with an `AssertionError` in `pp_utils.py`. Affected: the default 4 x RTX 3090 profile, and other TP2 x PP2 profiles started with `SPLIT_HEAD=1`.
+- **NemoChonk leaves memory free on each card while it serves.** PyTorch gave unused memory back only when an allocation failed, so after prompts of mixed lengths a card could be left with only a few MiB free. It now frees its unused blocks while 200 MiB per card are still free; where that would leave requests too little room, the limit is not set and start-up says so. `MERLIN_NEMOCHONK_MEMORY_CAP=0` turns it off.
+
+#### Container
+
+- **The container image starts every model `merlin serve` knows,** Qwen4-35B-A3B and NemoChonk included (`MERLIN_MODEL=<name>`, see the [container README](../container/README.md)). The newer models have not been run in a built image. A build from a checkout newer than the release tag needs `SOURCE_REF=<that commit's full SHA>`.
+
+#### Hy4 Flash and Qwen4
+
+- On eight RTX 3090 the KV pin is 8.20 GB per card instead of 10.8, which ran out of memory for a user. We have no eight-card machine to test it on. Thanks to brandon-nuttall (GitHub #47).
+- Hy4 Flash with the separate index memory pool could wait for ever on a request that cannot fit, or stop the engine.
+- The Qwen4 tail graphs, which were off and unfinished, are removed; `MERLIN_QWEN4_TAIL_GRAPH` is named and ignored.
+
+### 3.0.3.2 before you upgrade
+
+- Stop the server and run `git pull && ./setup.sh`. The wheel is new, so setup downloads it again (136 MB). No compiled code changed since 3.0.3.0, only the Python part.
+- The first start of an NVMe KV cache begins empty (see above).
+- Set `MERLIN_SCRIPT_GUARD=latin` if you rely on the script guard.
+- `merlin serve` no longer takes shortened spellings of `--speculative-config` (such as `--speculative-conf`), because it didn't check them. Write the flag in full.
+
+### 3.0.3.2 known limits
+
+- **Muse Glimmer:** tested on 2× and 4× (TP2×PP2) RTX 3090; TP4 untested; other cards calculated; images are scaled to about 3.2 megapixels; video is read as at most 16 pictures per clip, without sound, one clip per request; the KV RAM cache is not offered on the TP4 profile or on other cards; `--swarm` is not offered on Muse Glimmer yet; the KV disk cache is not available. A follow-up that changes text far before the end of the earlier prompt is read again in full.
+- **Inkling 2 Mini with 24 agents still pauses;** that work is not in this release.
+- `--ple-store disk`, `--kv-ram-cache`, `--kv-disk-cache` and `--swarm` stay experimental and off by default.
+- **`--kv-disk-cache` after a restart:** a prompt is restored from disk only if it repeats or continues an earlier prompt; another question about the same text is computed again.
+- **`--kv-disk-cache` with a disk limit smaller than the RAM cache:** the engine can keep writing after the last request and shut down late. Give the disk more room than the RAM cache. 3.0.3.1 has the same limit.
+- Moved to a later release: the NVMe KV cache's fused restore and compaction, and the quantised GDN packs for Qwen4.
+
+### 3.0.3.2 credits
+
+- [Meta](https://huggingface.co/meta-models): Muse Glimmer 1.5 30B and its DFlash2 drafter (Apache-2.0).
+- Muse Glimmer: The switches for uniform verify, adaptive width, suffix drafts and the chunked prefill all-reduce follow [brandon-nuttall](https://github.com/brandon-nuttall)'s GitHub #66.
+- vLLM upstream: ported fixes, including vLLM #72846 (Apache-2.0, attribution in the source files).
 
 ## Merlin 3.0.3.1
 
@@ -129,7 +283,7 @@ Model pages: [NemoChonk Nano 95B-A7B](../models/nemochonk/README.md) · [Thinkin
 - [Mistral AI](https://huggingface.co/mistralai): NemoChonk Nano 95B-A7B Preview (Mistral 5 Ecosystem Open-Weight License, a modified MIT licence).
 - [BottleCap AI](https://huggingface.co/bottlecapai): ThinkingCap-Qwen4-35B-A3B (Apache-2.0).
 - [forlayo](https://github.com/forlayo): GitHub #18 (small-M W8A16 GDN GEMM kernel, shipped off by default).
-- vLLM upstream: ported fixes including vLLM #70473 (Apache-2.0, attribution in each commit).
+- vLLM upstream: ported fixes including vLLM #70473 (Apache-2.0, attribution in the source files).
 
 ## Merlin 3.0.3.0
 
@@ -253,7 +407,7 @@ Qwen4 switches, with defaults and measurements: [Qwen4 options](https://github.c
 
 - [brandon-nuttall](https://github.com/brandon-nuttall): GitHub #29, #20, #26, #27, #34, #35, #40, #50, #49 and #51. [mwpastore](https://github.com/mwpastore): the Qwen4 2 x RTX 3090 boot report and fix.
 - [privat](https://github.com/privat): GitHub #56, the 2 x A30 `numactl` measurement. [alan-hatch](https://github.com/alan-hatch): GitHub #58, the exit-78 code, cold-expert offload and the 20 GB DFlash2 geometry.
-- [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2): the DFlash2 drafter. [huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated): the abliterated checkpoint. vLLM upstream: the ported changes (Apache-2.0, attribution in each commit).
+- [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2): the DFlash2 drafter. [huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated): the abliterated checkpoint. vLLM upstream: the ported changes (Apache-2.0, attribution in the source files).
 
 ## Merlin 3.0.2.5
 

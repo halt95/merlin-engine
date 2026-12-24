@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 from typing import Literal
 
 import torch
@@ -56,6 +57,23 @@ def share_target_lm_head(
         # The drafter built its own lm_head with this quantization.
         return None
     draft_lm_head = getattr(draft_model, "lm_head", None)
+
+    if (
+        quantization is None
+        and target_lm_head is not None
+        and getattr(draft_model, "has_own_lm_head", False)
+        and getattr(
+            target_lm_head, "_nemochonk_bf16_draft_lm_head_weight", None
+        )
+        is not None
+    ):
+        from vllm.merlin.nemochonk.w8a16_trunk import (
+            install_preserved_bf16_draft_lm_head,
+        )
+
+        return install_preserved_bf16_draft_lm_head(
+            draft_model, target_lm_head
+        )
     if not (
         can_share
         and target_lm_head is not None
@@ -147,6 +165,24 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
         get_target_lm_head(target_model, target_language_model),
         speculative_config.draft_lm_head_quantization,
     )
+
+    from vllm.merlin.nemochonk.w8a16_trunk import (
+        check_w8a16_speculative_rules,
+        drafter_needs_own_bf16_head,
+        is_w8a16_linear_module,
+    )
+
+    target_lm_head = get_target_lm_head(target_model, target_language_model)
+    # Also when the target head was not converted: the drafter's own head would
+    # then stay an uninitialized placeholder.
+    if is_w8a16_linear_module(target_lm_head) or drafter_needs_own_bf16_head(
+        speculative_config
+    ):
+        check_w8a16_speculative_rules(
+            speculative_config,
+            draft_model=eagle_model,
+            target_lm_head=target_lm_head,
+        )
     if draft_head is not None:
         # MTP layers route logits through layer.shared_head.head, not
         # eagle_model.lm_head, so the per-layer copies need fixing up too.

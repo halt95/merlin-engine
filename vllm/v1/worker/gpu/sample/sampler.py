@@ -82,6 +82,9 @@ class Sampler:
         ]
 
         self.logprob_token_ids_state = LogprobTokenIdsState(max_num_reqs, device)
+        # Beside a request with its own
+        # logprob_token_ids the others' top-k is at least this wide (0: as asked).
+        self.min_topk_beside_token_ids = 0
         self.thinking_budget_state = ThinkingBudgetState(
             req_states, vllm_config.reasoning_config
         )
@@ -95,8 +98,6 @@ class Sampler:
         # Rows a logits stage (bias, penalties,
         # bad words, script guard, thinking budget, custom) may rewrite.
         self.logits_stage_rows = np.zeros(max_num_reqs, dtype=bool)
-        # Rows any processor ahead of script guard edits.
-        self._pre_guard_stage = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -110,22 +111,12 @@ class Sampler:
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
         may_mask = self.sampling_states.masks_logits(req_idx)
-        stage_mask = self.thinking_budget_state.add_request(
-            req_idx, sampling_params
-        )
-        pre_guard = False
-        seen_guard = False
+
+        stage_mask = self.thinking_budget_state.add_request(req_idx, sampling_params)
         for processor in self.logits_processors:
 
-            used = processor.add_request(req_idx, sampling_params)
-            stage_mask |= used
-            if processor is self.script_guard_state:
-                seen_guard = True
-            elif not seen_guard:
-                pre_guard |= used
-        self._pre_guard_stage[req_idx] = bool(pre_guard)
+            stage_mask |= processor.add_request(req_idx, sampling_params)
         may_mask |= stage_mask
-
         self.logits_stage_rows[req_idx] = bool(stage_mask)
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
@@ -151,6 +142,8 @@ class Sampler:
         if max_num_logprobs == NO_LOGPROBS and max_token_ids == 0:
             return None
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
+        if num_logprobs > 0 and max_token_ids > 0:
+            num_logprobs = max(num_logprobs, self.min_topk_beside_token_ids)
         return num_logprobs, max_token_ids
 
     def __call__(
@@ -259,19 +252,12 @@ class Sampler:
         *,
         sampled_verify: bool = False,
     ) -> torch.Tensor:
-
-        guard_capture_only = False
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
-            # A captured sampler must still record the
-            # guard's device-predicated path (a cold capture has no guarded row on
-            # the host yet). Never true unless prepare_for_capture ran, so
-            # default-off returns here.
-            if not self.script_guard_state.capture_pass(logits):
-                return logits
-            guard_capture_only = True
+            return logits
 
-        # Build ctx before the FP32 copy so the
-        # guard fast path can fuse the copy and mask when no prior stage runs.
+        # Copy logits to a new FP32 tensor.
+        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,
             idx_mapping=idx_mapping,
@@ -282,43 +268,8 @@ class Sampler:
             seq_lens_upper_bound_np=seq_lens_upper_bound_np,
         )
 
-
-        guard_fused = False
-        if (
-            self.script_guard_state in self.logits_processors
-            and (
-                guard_capture_only
-                or not np.any(self._pre_guard_stage[idx_mapping_np])
-            )
-            and self.script_guard_state.can_fuse_copy(
-                logits, ctx, capturing=guard_capture_only
-            )
-        ):
-            out_logits = torch.empty(
-                logits.shape, dtype=torch.float32, device=logits.device
-            )
-            logits = self.script_guard_state.apply_fused_copy(
-                logits, out_logits, ctx
-            )
-            guard_fused = True
-            if guard_capture_only:
-                return logits
-        else:
-            # Copy logits to a new FP32 tensor.
-            logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
-
-
-        if guard_capture_only:
-            return self.script_guard_state.apply(logits, ctx)
-
         # Apply logits processors (native + any custom).
-
-        if guard_fused:
-            guard_pos = self.logits_processors.index(self.script_guard_state)
-            processors = self.logits_processors[guard_pos + 1 :]
-        else:
-            processors = self.logits_processors
-        for processor in processors:
+        for processor in self.logits_processors:
             logits = processor.apply(logits, ctx)
 
         # Forcing runs last so no stage can overwrite the forced end marker

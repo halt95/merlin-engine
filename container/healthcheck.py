@@ -23,6 +23,9 @@ def request(path, payload=None):
         return json.load(response)
 
 
+# The Mistral tokenizer (NemoChonk) refuses chat_template_kwargs.
+template = {} if os.environ.get("MERLIN_MODEL") == "nemochonk" else {"chat_template_kwargs": {"enable_thinking": False}}
+
 try:
     model = request("/v1/models")["data"][0]["id"]
     result = request(
@@ -31,7 +34,7 @@ try:
             "model": model,
             "messages": [{"role": "user", "content": "ok"}],
             "max_tokens": 1,
-            "chat_template_kwargs": {"enable_thinking": False},
+            **template,
         },
     )
     if not result.get("choices"):

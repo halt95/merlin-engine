@@ -220,8 +220,9 @@ def serve_argv(a: Any, repo: Path, tier_total: int) -> list[str]:
 
 def serve_words(a: Any, repo: Path, tier_total: int) -> list[str]:
     """The serve command's shell words (environment first; the key is read from its file, never printed)."""
-    pre = [f"HOST={a.host}", f"PORT={a.port}"] + (['VLLM_API_KEY="$(cat .merlin/api-key)"'] if a.api_key else [])
-    return pre + [shlex.quote(x) for x in serve_argv(a, repo, tier_total)]
+    import setup_cli as sc
+
+    return sc.with_key(a, repo, [f"HOST={shlex.quote(str(a.host))}", f"PORT={a.port}", *(shlex.quote(x) for x in serve_argv(a, repo, tier_total))])
 
 
 def serve_environ(sc: Any, a: Any, repo: Path, env: dict[str, str]) -> dict[str, str]:

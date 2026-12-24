@@ -231,6 +231,10 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         # Upstream #68770/#69780: the native SM90+ iHC boundary op (None when the
         # op is not built, as on sm_86; HYV4Model.uses_fused_ihc reads it).
         self.init_ihc_boundaries()
+        # A requested fusion that cannot run warns here.
+        from vllm.merlin.hy4_ihc_fuse import report_refusal
+
+        report_refusal(self, config.hc_mult, config.hidden_size)
 
     # MERLIN_HY4_FUSE_IHC=1: the fused iHC boundaries
     # (vllm/merlin/hy4_ihc_fuse.py, bit-identical); anything they do not cover

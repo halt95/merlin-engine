@@ -60,8 +60,13 @@ share that give no decoder round per window or one too large to count.
 
 One long prefill holds the runs: the first in ``running`` order (after a
 preemption another running long prefill may take over). A steady stream of
-short prefills keeps it waiting, by the short-first rule. Run and window
-counters belong to the scheduler, not to a request: a new holder continues
+short prefills keeps it waiting, by the short-first rule, without a bound
+unless ``AGE`` (N, default 0 = off) is set: every step a long prefill waits
+only because of short ones counts one, every chunk it still gets takes N off,
+and at N x P the long prefill takes one run ahead of the short ones (they
+wait; decoders ride and windows open as in any run). While blocks are free a
+long prefill of C chunks therefore waits at most N x (C + P) steps behind
+short ones, not counting the decode windows between runs. Run, window and age counters belong to the scheduler, not to a request: a new holder continues
 the current run. Long membership covers one prefill: it ends when that
 prefill's tokens are computed, whatever the request's status.
 
@@ -117,6 +122,7 @@ class RunsConfig:
     prefill_tick_ms: float
     decode_round_ms: float
     fill_ticks: float
+    age: int = 0  # N: run lengths a long prefill waits behind short ones (0: no bound)
 
     @property
     def long_tokens(self) -> int:
@@ -157,6 +163,7 @@ def config_from_env() -> RunsConfig:
         prefill_tick_ms=prefill_tick,
         decode_round_ms=decode_round,
         fill_ticks=fill,
+        age=envs.VLLM_MERLIN_PREFILL_RUNS_AGE,
     )
 
 
@@ -315,6 +322,7 @@ class RunsStats:
     long_chunks: int = 0  # full chunks given to the long prefill in runs
     long_deferred: int = 0  # steps the holding long prefill waited
     short_first: int = 0  # of those, steps a short prefill went first
+    aged_runs: int = 0  # runs an aged long prefill took ahead of short ones
     _logged: tuple[int, ...] = ()
     _next_log_step: int = 0
 
@@ -349,6 +357,10 @@ class RunsStep:
         self.decode_rows = decode_rows
         self.balance_caps = balance_caps
         self.balance_admit_cap = balance_admit_cap
+        # The aging bound (cfg.age): the short prefills yield this step / a long
+        # prefill waited this step only because of short ones.
+        self.aged = False
+        self.long_behind_short = False
 
     @property
     def prefill_budget(self) -> int:
@@ -407,6 +419,8 @@ class PrefillRuns:
     run_done: int = 0  # full chunks in the current run
     window_rows: int = 0  # decode rows scheduled in the current window
     window_target: int = 0  # rounds of the current window
+    behind_short: int = 0  # steps a long prefill waited behind short ones (see AGE)
+    aged_left: int = 0  # chunks left in the run an aged long prefill takes
     # Waiting short candidates that went first and were not admitted, each
     # keyed by its status and readiness (see _key): they do not hold the long
     # prefill again until the candidate set or any member's state changes.
@@ -501,6 +515,7 @@ class PrefillRuns:
         ):
             self.in_window = False
             self.run_done = 0
+            self.behind_short = self.aged_left = 0
             if not num_decoders and self.balancer is not None:
                 self.balancer.apply(sched, cfg, step)
             return step
@@ -527,6 +542,10 @@ class PrefillRuns:
             ),
             None,
         )
+        if self.aged_left and not step.window:
+            # No short candidate is looked at, so none is recorded as a miss.
+            step.aged = True
+            return step
         step.short_running = any(
             r.is_prefill_chunk and r.request_id not in self.long_ids
             for r in sched.running
@@ -566,7 +585,7 @@ class PrefillRuns:
             step._req_cap = cap
             return False
         if not step.active or request.request_id not in self.long_ids:
-            return False
+            return step.aged
         holder = request.request_id == step.holder
         if (
             step.window
@@ -578,6 +597,7 @@ class PrefillRuns:
             if holder:
                 self.stats.long_deferred += 1
                 self.stats.short_first += step.short_first and not step.window
+                step.long_behind_short |= step.short_first and not step.window
             return True
         return False
 
@@ -612,10 +632,12 @@ class PrefillRuns:
         if step.prefill_budget <= 0:
             # The step's prefill is spent; the scan goes on so async KV
             # loads (no compute this step) still start.
+            if left > self.cfg.long_tokens or request.request_id in self.long_ids:
+                self._note_behind_short(step, request.request_id)
             return True
         rid = request.request_id
         if left <= self.cfg.long_tokens and rid not in self.long_ids:
-            return False
+            return step.aged
         self.long_ids.setdefault(rid, request.num_tokens)
         if (
             step.window
@@ -626,9 +648,36 @@ class PrefillRuns:
             or bool(step.short_waiting - {rid})
             or min(step.prefill_budget, token_avail) < min(self.cfg.chunk, left)
         ):
+            self._note_behind_short(step, rid)
             return True
         step.holder = rid
         return False
+
+    @staticmethod
+    def _note_behind_short(step: RunsStep, rid: str) -> None:
+        """A waiting long prefill stays out; only short ones keep it there."""
+        if step.holder is None and not step.window:
+            step.long_behind_short |= step.short_running or bool(
+                step.short_waiting - {rid}
+            )
+
+    def _end_age(self, step: RunsStep) -> None:
+        """Count this step towards the aging bound, or through an aged run."""
+        limit = self.cfg.age * self.cfg.run_chunks
+        if not limit or step.window:
+            return
+        if step.aged:
+            # A long prefill that could not use its step (no free blocks, it
+            # finished) gives the rest of the run back to the short ones.
+            self.aged_left = self.aged_left - 1 if step.long_scheduled else 0
+        elif step.long_scheduled:
+            self.behind_short = max(0, self.behind_short - self.cfg.age)
+        elif step.long_behind_short:
+            self.behind_short += 1
+            if self.behind_short >= limit:
+                self.behind_short = 0
+                self.aged_left = self.cfg.run_chunks
+                self.stats.aged_runs += 1
 
     def end_step(self, sched: Scheduler, step: RunsStep) -> None:
         # Whether or not a candidate went first this step, a member of an
@@ -660,6 +709,7 @@ class PrefillRuns:
         if step.long_scheduled and not step.window:
             self.run_done += 1
             self.stats.long_chunks += 1
+        self._end_age(step)
         if step.window:
             self.window_rows += step.decode_rows
             if step.decode_rows == 0 and not any(
@@ -675,11 +725,19 @@ class PrefillRuns:
 
     def _maybe_log(self, sched: Scheduler) -> None:
         s = self.stats
-        now = (s.runs, s.windows_cut, s.long_chunks, s.long_deferred, s.short_first)
+        now = (
+            s.runs,
+            s.windows_cut,
+            s.long_chunks,
+            s.long_deferred,
+            s.short_first,
+            s.aged_runs,
+        )
         if now != s._logged and sched.current_step >= s._next_log_step:
             logger.info(
                 "Prefill runs: %d windows (%d cut short), %d long chunks in "
-                "runs, long prefill held %d steps (%d behind a short prefill)",
+                "runs, long prefill held %d steps (%d behind a short prefill), "
+                "%d aged runs",
                 *now,
             )
             s._logged = now

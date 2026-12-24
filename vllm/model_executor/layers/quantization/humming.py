@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 from collections.abc import Callable
 from math import gcd
 from typing import TYPE_CHECKING, Any
@@ -9,6 +10,7 @@ import torch
 
 import vllm.utils.humming as _hm
 from vllm import envs
+from vllm.merlin.humming_tables import note_layer
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
     FusedMoEMethodBase,
@@ -594,6 +596,8 @@ class HummingLinearMethod(LinearMethodBase):
         replace_layer_parameters(layer, tensors, list(layer._parameters))
 
         self.compute_config = get_humming_linear_compute_config()
+
+        note_layer(self.layer_config, self.compute_config)
         self.locks = _hm.create_humming_locks(layer.weight.device)
 
     def apply(

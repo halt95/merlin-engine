@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 # ruff: noqa: B007, B023, E501, SIM102
 # Copyright (c) 2025 FlyDSL Project Contributors
 

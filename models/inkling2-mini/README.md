@@ -34,7 +34,7 @@ Config: BF16 activations, FP8 E4M3 KV, host embeddings, full-vocabulary DSpark d
 |---|---|
 | `--tp N`, `GPUS=` | Narrow the layout |
 | `--profile ID` | Name any row |
-| `MAXLEN=262144` | Put in front of the serve command to serve 262,144 tokens instead of the 1M default on the two- and four-card rows (optional override; the 262K pool is the same size) |
+| `MAXLEN=262144` | Put directly before `HOST=` in the serve command to serve 262,144 tokens instead of the 1M default on the two- and four-card rows (optional override; the 262K pool is the same size) |
 | `--swarm` | Experimental, off by default (8 sessions). Accepted on the two- and four-card 3090 rows only, 24 sessions, needs the KV host cache at 12 GiB per rank. On two cards 24 agents now run to the end, with pauses: in our test on 2026-12-19 39 of 2,676 steps took 1 second or longer, 424 took half a second or longer, and the longest took 1.64 s. Refused on every other row |
 | `MERLIN_INKLING2_PCIE_IPC_AR=0` | Opt out of the PCIe all-reduce (on by default on the two multi-card 3090 rows); four-card greedy output is not bit-identical to NCCL, so set it when that must match |
 | `KV_SCALES=<sidecar.json>` | Calibrated per-layer FP8 KV scales from `tools/inkling2_kv_calibrate.py` (untested on hardware) |
@@ -44,6 +44,7 @@ Config: BF16 activations, FP8 E4M3 KV, host embeddings, full-vocabulary DSpark d
 
 - No quality, residency or host-tier qualification claim; the embedding table stays in host RAM and its RAM need is unmeasured.
 - Every 48 GB Ada figure is an estimate; no Ada card has run the model.
+- Another question about a text that was just read is usually answered from the prefix cache. Sometimes it isn't, and the whole text is computed again. The answer is right, only slower. 3.0.3.1 does the same.
 - Known limits by release: [CHANGELOG](../../docs/CHANGELOG.md). Other cards: [hardware](../../docs/merlin/hardware-matrix.md).
 
 ## Licence

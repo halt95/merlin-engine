@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Concrete adapter classes for each registered parser engine.
 
 These are created via `make_adapters` and exposed as module-level

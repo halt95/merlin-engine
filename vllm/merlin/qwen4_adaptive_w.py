@@ -47,6 +47,19 @@ proposals keep their width when requests leave the batch, so every 1..10 x W
 shape is covered. The full-width graphs, the capture list, the mixed/prefill
 graphs and the c1-c2 dispatch are untouched.
 
+Muse Glimmer 1.5 (``MERLIN_MUSE_ADAPTIVE_W``, strict 0/1, default off) runs the
+same controller with its own ``Lane``: K = 15, one narrow width, so a FULL graph
+per request count is added, not two. The public pull request 66 of halt95/merlin-engine
+offers four narrow widths for this model and keeps them off for their memory.
+``MERLIN_MUSE_ROWS_32`` adds, per request count, the width that fills 32 verify
+rows (10, 8, 6, 5, 4, 4 at 3..8 requests): the step jumps behind 32 rows.
+Graphs exist for the count itself and one request fewer (a
+request that ends leaves its step's width behind); any other shape runs on the
+mixed graphs. ``MERLIN_MUSE_STEP_MS`` ("rows:ms,rows:ms,...") replaces the
+calculated step costs with measured ones of the served pack, and
+``MERLIN_MUSE_WIDTH_SWEEP`` measures them: it cycles through the widths and logs
+the median step time and the tokens per request by request count and width.
+
 Cost model (2x RTX 3090 TP2, Qwen4-35B-A3B, DFlash2 K=7): the steady c10 step
 is ~28 ms at M = 80 rows; MTP c8 (M = 32) runs ~23.7 ms with a ~2 ms costlier
 drafter, and fixed K = 5 at c10 (M = 60) implies ~25.3 ms. That gives
@@ -55,9 +68,14 @@ drafter, and fixed K = 5 at c10 (M = 60) implies ~25.3 ms. That gives
 
 from __future__ import annotations
 
+import time
+from bisect import bisect_left
+from dataclasses import dataclass, field
+from statistics import median
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -86,7 +104,46 @@ PRIOR_SURVIVAL = (0.735, 0.525, 0.375, 0.270, 0.201, 0.145, 0.110)
 #: Log the width histogram every this many adaptive picks.
 LOG_EVERY = 500
 
+
+
+@dataclass(frozen=True)
+class Lane:
+    """What differs between the models that use the adaptive width. The step
+    model is ``fixed_ms + req_ms * B + row_ms * B * W``; ``req_ms`` is the part
+    of the drafter that grows with the drafting requests at any width."""
+
+    switch: str
+    narrow: tuple[int, ...]
+    fixed_ms: float
+    row_ms: float
+    req_ms: float
+    prior: tuple[float, ...]
+    #: Verify rows a request count's extra width fills; 0 = no extra width.
+    fill_rows: int = 0
+    #: Measured (rows, ms) points; they replace the three costs above.
+    step_ms: tuple[tuple[int, float], ...] = field(default=())
+
+
+QWEN4 = Lane(SWITCH, NARROW_WIDTHS, STEP_FIXED_MS, ROW_MS, 0.0, PRIOR_SURVIVAL)
+
+MUSE_SWITCH = "MERLIN_MUSE_ADAPTIVE_W"
+#: Muse Glimmer 1.5 (DFlash2 K = 15). One narrow width: each width adds a FULL
+#: graph per request count. The step costs are CALCULATED for RTX 3090 cards at
+#: 220 W, by tensor-parallel size (and TP2xPP2 28/24 two-stage split), not
+#: measured; refit them from the first run with MERLIN_MUSE_WIDTH_SWEEP.
+MUSE_NARROW_WIDTHS = (6,)
+MUSE_STEP_MS = {2: (16.2, 0.44, 0.73), 4: (13.1, 0.30, 0.52)}
+#: Two-stage TP2xPP2 (28, 24) step cost per pipeline half-batch step: stage 1
+#: holds 24 layers + head + full 5-layer drafter, stage 0 holds 28 layers
+#: (slower stage paces the step: ~28/52 * 0.44 = 0.24 ms/row, ~12.6 ms fixed,
+#: ~0.73 ms/req for the drafter on stage 1).
+MUSE_STEP_MS_PP2 = {2: (12.6, 0.24, 0.73)}
+#: Conditional acceptance 0.78 at every position: between the 0.71 and 0.86 that
+#: the tokens per step of public pull request 66 give for its two reasoning efforts.
+MUSE_PRIOR = tuple(0.78**i for i in range(1, 16))
+
 _ATTR = "_merlin_qwen4_adaptive_w"
+_LANE_ATTR = "_merlin_adaptive_w_lane"
 _REQ_ATTR = "_merlin_aw_cond"
 
 
@@ -96,51 +153,120 @@ def switch_on() -> bool:
     return bool(envs.MERLIN_QWEN4_DFLASH_ADAPTIVE_W)
 
 
-def widths_for(k: int) -> tuple[int, ...]:
+def muse_switch_on() -> bool:
+    import vllm.envs as envs
+
+    return bool(envs.MERLIN_MUSE_ADAPTIVE_W)
+
+
+def muse_lane(tp: int, pp: int = 1) -> Lane:
+    import vllm.envs as envs
+
+    table = MUSE_STEP_MS_PP2 if pp == 2 else MUSE_STEP_MS
+    fixed, row, req = table.get(tp, table[2])
+    return Lane(
+        MUSE_SWITCH,
+        MUSE_NARROW_WIDTHS,
+        fixed,
+        row,
+        req,
+        MUSE_PRIOR,
+        fill_rows=32 if envs.MERLIN_MUSE_ROWS_32 else 0,
+        step_ms=parse_step_ms(envs.MERLIN_MUSE_STEP_MS),
+    )
+
+
+def parse_step_ms(text: str) -> tuple[tuple[int, float], ...]:
+    """"16:20.5,32:24" -> ((16, 20.5), (32, 24.0)); at least two rising row counts."""
+    if not text:
+        return ()
+    try:
+        points = tuple((int(r), float(ms)) for r, ms in (p.split(":") for p in text.split(",")))
+    except ValueError as error:
+        raise ValueError(f"MERLIN_MUSE_STEP_MS={text!r}: expected rows:ms,rows:ms,...") from error
+    rows = [r for r, _ in points]
+    if len(points) < 2 or rows != sorted(set(rows)) or rows[0] < 1 or min(ms for _, ms in points) <= 0:
+        raise ValueError(f"MERLIN_MUSE_STEP_MS={text!r}: at least two points, rows rising, times above 0")
+    return points
+
+
+def fill_width(b: int, lane: Lane, k: int) -> int | None:
+    """The width that fills ``lane.fill_rows`` rows at ``b`` requests."""
+    if not lane.fill_rows or b <= FULL_WIDTH_MAX_RUNNING:
+        return None
+    w = min(lane.fill_rows // b, k + 1)
+    return w if w >= 2 else None
+
+
+def _graph_shape(b: int, w: int, lane: Lane, k: int) -> bool:
+    """Whether ``b`` requests can verify ``w`` rows each often enough for a graph."""
+    return w in lane.narrow or w in (fill_width(b, lane, k), fill_width(b + 1, lane, k))
+
+
+def max_reqs(vllm_config: Any, w: int) -> int:
+    """The most requests a pass of width ``w`` runs at."""
+    seats = int(vllm_config.scheduler_config.max_num_seqs)
+    spec = vllm_config.speculative_config
+    lane, k = getattr(spec, _LANE_ATTR), int(spec.num_speculative_tokens)
+    if w in lane.narrow or w == k + 1:
+        return seats
+    return max(b for b in range(1, seats + 1) if fill_width(b, lane, k) == w)
+
+
+def widths_for(k: int, narrow: tuple[int, ...] = NARROW_WIDTHS) -> tuple[int, ...]:
     """Sorted verify widths for DFlash2 K: the narrow widths within [2, K]
     plus the full K + 1."""
-    return tuple(sorted({w for w in NARROW_WIDTHS if 2 <= w <= k} | {k + 1}))
+    return tuple(sorted({w for w in narrow if 2 <= w <= k} | {k + 1}))
 
 
-def configure(vllm_config: VllmConfig, k: int) -> None:
+def configure(vllm_config: VllmConfig, k: int, lane: Lane = QWEN4) -> None:
     """called by qwen4_suffix_draft's
     apply_engine_width once the hybrid is active in its default width. Records
     the width set on the speculative config (read by the scheduler gate and
     the worker's graph manager)."""
-    if not switch_on():
+    if lane is QWEN4 and not switch_on():
         return
     spec = vllm_config.speculative_config
     if getattr(spec, "num_speculative_tokens_per_batch_size", None) is not None:
         raise ValueError(
-            f"{SWITCH}=1 cannot be combined with a per-batch-size K schedule "
+            f"{lane.switch}=1 cannot be combined with a per-batch-size K schedule "
             "(num_speculative_tokens_per_batch_size, the dynamic-K schedule)"
         )
-    if int(vllm_config.parallel_config.pipeline_parallel_size) != 1:
+    pp = int(vllm_config.parallel_config.pipeline_parallel_size)
+    max_pp = 2 if lane.switch == MUSE_SWITCH else 1
+    if not 1 <= pp <= max_pp:
         logger.info_once(
-            "%s=1 is inert here: pipeline parallel rows keep the full verify "
-            "width (measured on the PP1 2x3090 row only)",
-            SWITCH,
+            "%s=1 is inert here: pipeline parallel size %d keeps the full verify "
+            "width (supported up to PP%d)",
+            lane.switch,
+            pp,
+            max_pp,
         )
         return
-    widths = widths_for(k)
+    seats = int(vllm_config.scheduler_config.max_num_seqs)
+    fill = {fill_width(b, lane, k) for b in range(1, seats + 1)} - {None}
+    widths = widths_for(k, (*lane.narrow, *fill))
     if len(widths) < 2:
         logger.info_once(
             "%s=1 is inert here: DFlash2 K=%d leaves no narrower verify width",
-            SWITCH,
+            lane.switch,
             k,
         )
         return
     object.__setattr__(spec, _ATTR, widths)
+    object.__setattr__(spec, _LANE_ATTR, lane)
+    pp_note = f" (PP{pp})" if pp > 1 else ""
     logger.info(
-        "%s active: DFlash2 drafts K=%d; at > %d running requests each step "
+        "%s active%s: DFlash2 drafts K=%d; at > %d running requests each step "
         "verifies one width from %s (lagged acceptance x step-cost model "
         "%.1f + %.2f ms/row)",
-        SWITCH,
+        lane.switch,
+        pp_note,
         k,
         FULL_WIDTH_MAX_RUNNING,
         list(widths),
-        STEP_FIXED_MS,
-        ROW_MS,
+        lane.fixed_ms,
+        lane.row_ms,
     )
 
 
@@ -150,8 +276,10 @@ def widths(vllm_config: Any) -> tuple[int, ...] | None:
     return getattr(spec, _ATTR, None) if spec is not None else None
 
 
-def _prior_conditional(k: int) -> list[float]:
-    surv = list(PRIOR_SURVIVAL[:k])
+def _prior_conditional(
+    k: int, prior: tuple[float, ...] = PRIOR_SURVIVAL
+) -> list[float]:
+    surv = list(prior[:k])
     while len(surv) < k:  # K above the prior's length: extend geometrically
         surv.append(surv[-1] * (surv[-1] / surv[-2] if len(surv) > 1 else 0.7))
     cond, prev = [], 1.0
@@ -172,16 +300,44 @@ class WidthController:
         *,
         fixed_ms: float = STEP_FIXED_MS,
         row_ms: float = ROW_MS,
+        req_ms: float = 0.0,
+        prior: tuple[float, ...] = PRIOR_SURVIVAL,
+        switch: str = SWITCH,
+        lane: Lane | None = None,
+        sweep: bool = False,
+        pp_size: int = 1,
     ) -> None:
         assert widths and max(widths) == k + 1 and min(widths) >= 2
         self.k = k
         self.widths = tuple(sorted(widths))
         self.fixed_ms = fixed_ms
         self.row_ms = row_ms
-        self.global_cond = _prior_conditional(k)
-        self.last_width = k + 1
+        self.req_ms = req_ms
+        self.switch = switch
+        self.pp_size = max(int(pp_size), 1)
+        self.global_cond = _prior_conditional(k, prior)
+        self._last_widths = [k + 1] * self.pp_size
+        self._pp_slot = 0
         self.counts: dict[int, int] = {w: 0 for w in self.widths}
         self._picks = 0
+        self.lane = lane if lane is not None and lane.fill_rows else None
+        self.step_ms = lane.step_ms if lane is not None else ()
+        self.sweep = _Sweep(self) if sweep else None
+
+    @property
+    def last_width(self) -> int:
+        return self._last_widths[self._pp_slot]
+
+    @last_width.setter
+    def last_width(self, value: int) -> None:
+        self._last_widths = [int(value)] * self.pp_size
+
+    def options(self, b: int) -> tuple[int, ...]:
+        """The widths ``b`` drafting requests choose from."""
+        if self.lane is None:
+            return self.widths
+        extra = fill_width(b, self.lane, self.k)
+        return tuple(w for w in self.widths if w == self.k + 1 or w in self.lane.narrow or w == extra)
 
     # -- update_from_output
     def _cond(self, request: Any) -> list[float]:
@@ -197,6 +353,8 @@ class WidthController:
         if n <= 0:
             return
         a = max(0, min(int(accepted), n))
+        if self.sweep is not None:
+            self.sweep.accepted(n + 1, a + 1)
         cond = self._cond(request)
         g = self.global_cond
         # Positions 0..a-1 accepted; position a rejected if it was verified.
@@ -218,7 +376,11 @@ class WidthController:
         return sums
 
     def rate(self, sums: list[float], b: int, w: int) -> float:
-        return (b + sum(sums[: w - 1])) / (self.fixed_ms + self.row_ms * b * w)
+        if self.step_ms:
+            step_ms = interpolate(self.step_ms, b * w)
+        else:
+            step_ms = self.fixed_ms + self.req_ms * b + self.row_ms * b * w
+        return (b + sum(sums[: w - 1])) / step_ms
 
     def choose(self, drafting: list[Any]) -> int:
         """The verify width for the drafts proposed this step."""
@@ -226,20 +388,25 @@ class WidthController:
         full = self.k + 1
         if b == 0:
             return full
+        options = self.options(b)
+        if self.sweep is not None:
+            return self.sweep.next(b, options)
         sums = self.expected_tokens(drafting)
-        rates = {w: self.rate(sums, b, w) for w in self.widths}
-        best = max(self.widths, key=lambda w: (rates[w], w))
-        prev = self.last_width
+        rates = {w: self.rate(sums, b, w) for w in options}
+        best = max(options, key=lambda w: (rates[w], w))
+        slot = self._pp_slot
+        prev = self._last_widths[slot]
         if prev in rates and rates[prev] >= rates[best] * (1.0 - HYSTERESIS):
             best = prev
-        self.last_width = best
+        self._last_widths[slot] = best
+        self._pp_slot = (slot + 1) % self.pp_size
         self.counts[best] += 1
         self._picks += 1
         if self._picks % LOG_EVERY == 0:
             logger.info(
                 "%s: verify widths over the last %d adaptive steps %s "
                 "(engine-wide survival %s)",
-                SWITCH,
+                self.switch,
                 LOG_EVERY,
                 dict(self.counts),
                 [round(x, 3) for x in self._global_survival()],
@@ -255,9 +422,77 @@ class WidthController:
         return out
 
 
+def interpolate(points: tuple[tuple[int, float], ...], rows: int) -> float:
+    """Straight lines between the points, the outer ones extended."""
+    i = min(max(bisect_left(points, (rows, 0.0)), 1), len(points) - 1)
+    (r0, m0), (r1, m1) = points[i - 1], points[i]
+    return max(m0 + (m1 - m0) * (rows - r0) / (r1 - r0), 0.1)
+
+
+class _Sweep:
+    """MERLIN_MUSE_WIDTH_SWEEP: each width for ``DWELL`` steps in turn (per PP half-batch on
+    PP2, so unequal halves do not reset each other). Two steps are in flight, so the first steps
+    after a change are not timed. Medians: a prefill between two steps is no step."""
+
+    DWELL, SKIP = 40, 6
+
+    def __init__(self, controller: WidthController) -> None:
+        self.controller, self.now = controller, time.perf_counter
+        self.pp = controller.pp_size
+        self.ms: dict[tuple[int, int], list[float]] = {}
+        self.tokens: dict[int, list[int]] = {}
+        self.count, self.last = 0, None
+        self._run = [0] * self.pp
+        self._key: list[tuple[int, int] | None] = [None] * self.pp
+
+    def accepted(self, width: int, tokens: int) -> None:
+        t = self.tokens.setdefault(width, [0, 0])
+        t[0] += tokens
+        t[1] += 1
+
+    def next(self, b: int, options: tuple[int, ...]) -> int:
+        slot = self.count % self.pp
+        step_in_slot = self.count // self.pp
+        now, w = self.now(), options[step_in_slot // self.DWELL % len(options)]
+        prev = (slot - 1) % self.pp
+        if self._run[prev] > self.SKIP and self.last is not None and self._key[prev] is not None:
+            self.ms.setdefault(self._key[prev], []).append((now - self.last) * 1e3)
+        self._run[slot] = self._run[slot] + 1 if (b, w) == self._key[slot] else 0
+        self._key[slot], self.last = (b, w), now
+        self.count += 1
+        if self.count % (self.DWELL * self.pp * len(options) * 2) == 0:
+            logger.info(
+                "%s sweep, median step ms by requests x width: %s; tokens per request and step by width: %s",
+                self.controller.switch,
+                ", ".join(f"{r}x{v}={median(ms):.2f} ({len(ms)})" for (r, v), ms in sorted(self.ms.items())),
+                ", ".join(f"{v}={t / n:.3f} ({n})" for v, (t, n) in sorted(self.tokens.items())),
+            )
+        return w
+
+
 def make_controller(vllm_config: Any, k: int) -> WidthController | None:
     w = widths(vllm_config)
-    return WidthController(k, w) if w else None
+    if not w:
+        return None
+    lane = getattr(vllm_config.speculative_config, _LANE_ATTR, QWEN4)
+    pp_size = int(getattr(getattr(vllm_config, "parallel_config", None), "pipeline_parallel_size", 1))
+    sweep = False
+    if lane.switch == MUSE_SWITCH:
+        import vllm.envs as envs
+
+        sweep = bool(envs.MERLIN_MUSE_WIDTH_SWEEP)
+    return WidthController(
+        k,
+        w,
+        fixed_ms=lane.fixed_ms,
+        row_ms=lane.row_ms,
+        req_ms=lane.req_ms,
+        prior=lane.prior,
+        switch=lane.switch,
+        lane=lane,
+        sweep=sweep,
+        pp_size=pp_size,
+    )
 
 
 # ------------------------------------------------------------------ worker
@@ -272,6 +507,8 @@ def extend_decode_graphs(manager: Any) -> int:
     w_set = widths(manager.vllm_config)
     if not w_set:
         return 0
+    lane = getattr(manager.vllm_config.speculative_config, _LANE_ATTR, QWEN4)
+    switch = lane.switch
     from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
@@ -283,10 +520,11 @@ def extend_decode_graphs(manager: Any) -> int:
         or not mode.separate_routine()
         or mode.decode_mode() != CUDAGraphMode.FULL
     ):
-        logger.info_once(
-            "%s: no FULL uniform-decode routine here; narrow verifies run on "
-            "the mixed graphs",
-            SWITCH,
+        stand_down(
+            logger,
+            switch,
+            "there are no full decode graphs to add narrow widths to",
+            "narrow verify steps on the mixed graphs",
         )
         return 0
     max_cap = manager.compilation_config.max_cudagraph_capture_size or 0
@@ -297,7 +535,7 @@ def extend_decode_graphs(manager: Any) -> int:
             continue
         for b in range(1, manager.max_num_reqs + 1):
             tokens = b * w
-            if tokens > max_cap:
+            if tokens > max_cap or not _graph_shape(b, w, lane, manager.decode_query_len - 1):
                 continue
             for loras in manager.lora_capture_cases:
                 desc = BatchExecutionDescriptor(
@@ -317,9 +555,17 @@ def extend_decode_graphs(manager: Any) -> int:
     manager._max_candidate_tokens = max(
         (key[0] for key in manager._candidates), default=0
     )
+    if not added and any(w != manager.decode_query_len for w in w_set):
+        stand_down(
+            logger,
+            switch,
+            "max_cudagraph_capture_size leaves no room for a narrow graph",
+            "narrow verify steps on the mixed graphs",
+            detail=f"max_cudagraph_capture_size={max_cap}",
+        )
     logger.info(
-        "%s: added %d FULL uniform-decode graphs (widths %s x 1..%d requests)",
-        SWITCH,
+        "%s: added %d FULL uniform-decode graphs (widths %s, 1..%d requests)",
+        switch,
         added,
         [w for w in w_set if w != manager.decode_query_len],
         manager.max_num_reqs,

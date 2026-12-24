@@ -31,6 +31,7 @@ One server runs one model. Setup keeps its answers per model, so switching back 
 | [Swift1.5](../models/swift1.5/README.md) | `./setup.sh --model swift1.5` | `flash-next-v2` | 8000 |
 | [Swift1.5-Huihui](../models/swift1.5-huihui/README.md) | `./setup.sh --model swift1.5-huihui` | `flash-next-swift-huihui` | 8000 |
 | [Qwen4-35B-A3B](../models/qwen4-35b-a3b/README.md) | `./setup.sh --model qwen4-35b-a3b` | `qwen4-35b-a3b` (alias `qwen4`) | 8000 |
+| [Muse Glimmer 1.5](../models/muse-glimmer/README.md) | `./setup.sh --model muse-glimmer` | `muse-glimmer` | 8000 |
 | [Qwen4-35B-A3B-abliterated](../models/qwen4-35b-a3b-abliterated/README.md) | `./setup.sh --model qwen4-35b-a3b-abliterated` | `qwen4-35b-a3b-abliterated` (alias `qwen4-abliterated`) | 8000 |
 | [ThinkingCap-Qwen4-35B-A3B](../models/qwen4-35b-a3b-thinkingcap/README.md) | `./setup.sh --model qwen4-35b-a3b-thinkingcap` | `qwen4-35b-a3b-thinkingcap` (alias `qwen4-thinkingcap`) | 8000 |
 | [Qwen3.8-27B](../models/qwen38-27b/README.md) | `./setup.sh --model 27b` | `qwen38-27b` | 8100 |
@@ -96,7 +97,7 @@ Set with `VAR=value merlin serve ...`. An exported value wins over the profile's
 | `CHAT_TEMPLATE`, `USE_CKPT_TEMPLATE` | the recipe's template | `CHAT_TEMPLATE=<file>` serves another chat template; `USE_CKPT_TEMPLATE=1` uses the checkpoint's own template and sampling, `0` the recipe's |
 | `QWEN4_ROUTE` | by checkpoint name | `27b` or `flash-next`: which recipe serves a Qwen 4 checkpoint whose class name is not recognised (untested route; calibrate with `SCALES=`, size with `KV_BYTES=auto`) |
 | `MERLIN_READY_BANNER` | on | `0` turns off the `Ready` line |
-| `MERLIN_SCRIPT_GUARD` | `latin` | masks CJK, Hiragana, Katakana and Hangul tokens; `off` turns it off ([below](#script-guard)) |
+| `MERLIN_SCRIPT_GUARD` | `off` | `latin` keeps Chinese, Japanese and Korean characters out of the replies ([below](#script-guard)) |
 | `MERLIN_NUMA_INTERLEAVE` | auto | `0` never wraps the engine in `numactl`; `1` forces it ([below](#hosts-with-more-than-one-numa-node)) |
 | `AUTO_TOPO` | off | `1` orders a multi-GPU group by PCIe topology; `strict` refuses to start instead of guessing |
 | `VLLM_MERLIN_HEALTH_STALL_S` | `120` | `/health` returns 503 after this many seconds without an engine step while requests wait; `0` turns it off |
@@ -111,7 +112,7 @@ Set with `VAR=value merlin serve ...`. An exported value wins over the profile's
 | `VLLM_E2_SCHED_COHERENT_YIELD` | `1` | under the same load, free blocks from whole sessions instead of one pin at a time; `0` is stock behaviour |
 | `MERLIN_KV_DISK_TIER_GIB`, `MERLIN_KV_DISK_TIER_DIR` | off | what `--kv-disk-cache` and `--kv-disk-dir` set; the rest are in [features](features.md#nvme-kv-cache-experimental) |
 
-The Qwen4 kernel switches that are off by default (`MERLIN_QWEN4_QSA_INDEXER_FUSED_TOPK`, `MERLIN_QWEN4_HC_SM8X_DOWN`, `MERLIN_QWEN4_HC_SM8X_SMALL_M`, `MERLIN_QWEN4_TAIL_GRAPH`, `MERLIN_QWEN4_GDN_W8_SMALLM`) are not for normal use: they are slower, unfinished or for later releases.
+The Qwen4 kernel switches that are off by default (`MERLIN_QWEN4_QSA_INDEXER_FUSED_TOPK`, `MERLIN_QWEN4_HC_SM8X_DOWN`, `MERLIN_QWEN4_HC_SM8X_SMALL_M`, `MERLIN_QWEN4_GDN_W8_SMALLM`) are not for normal use: they are slower, unfinished or for later releases.
 
 ### Hosts with more than one NUMA node
 
@@ -137,7 +138,7 @@ venv/bin/merlin serve ~/models/flash-next -- --max-model-len 393216 --hf-overrid
 | 393K | 1.5 | 393216 | 393216 | MTP and DFlash2 |
 | 524K | 2.0 | 524288 | 524288 | MTP |
 
-The drafter keeps its native RoPE, so acceptance can drop past 262K. A context above the profile's KV pool is refused.
+The drafter keeps its native RoPE, so acceptance can drop past 262K. A context that one request cannot hold in the profile's KV pool is refused, and the message names the largest that fits. On the Flash-Next, Swift1.5 and Huihui quad profiles that can be more than the printed pool (970,752 tokens on `fn-quad-3090`, one such request at a time).
 
 ## Talk to it
 
@@ -172,7 +173,7 @@ Coding agents and chat clients: [clients.md](clients.md).
 
 ### Script guard
 
-On by default on every model: it masks CJK, Hiragana, Katakana and Hangul tokens in thinking and answers, so an English prompt does not come back with stray Chinese. Cost on Qwen4, 2x RTX 3090: -0.2 % at one stream, -0.8 % at eight. A server that must answer in those scripts needs it off: `MERLIN_SCRIPT_GUARD=off` for the server, or `"vllm_xargs": {"merlin_script": "off"}` for one request. `"merlin_script_scope": "content"` masks only the answer.
+Off by default. If replies in English or another European language come back with stray Chinese characters, start the server with `MERLIN_SCRIPT_GUARD=latin`: it masks Chinese, Japanese and Korean characters in thinking, answers and tool calls. It stays off for a request whose own output format asks for such characters. One request can turn it on or off for itself with `"vllm_xargs": {"merlin_script": "latin"}` or `"off"`.
 
 ## Serve on your network
 
@@ -201,8 +202,7 @@ How `merlin serve` picks:
 - **Cards.** `GPUS=` / `CUDA_VISIBLE_DEVICES=` always win. Otherwise idle cards are taken (a card holding more than 1 GiB is skipped), tested cards first, never across card classes.
 - **Host memory.** A Flash-Next start is refused when the host memory available now is below the layout's resident floor (about 69 GiB at four workers, plus about 2 GiB per worker above four). The reclaimable page cache (`inactive_file`) is not counted as used.
 - **Reduced pools.** A card under its row's VRAM class (A10, A10G and L4 report 22.5 GiB) gets a KV pin lowered by the shortfall, in whole blocks, shown as `reduced pool`; rows that keep a smaller class's pin (`serve.pin_vram_gib`) lose nothing on a larger card.
-- `merlin
-list [checkpoint] [--arch sm_80|sm_86|sm_89] [--cards N] [--vram GB]` prints every profile with its status and hardware.
+- `merlin list [checkpoint] [--arch sm_80|sm_86|sm_89] [--cards N] [--vram GB]` prints every profile with its status and hardware.
 
 ## Running under systemd
 

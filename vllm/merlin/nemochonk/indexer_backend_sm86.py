@@ -55,8 +55,11 @@ import threading
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.merlin.nemochonk import memory_cap
+from vllm.merlin.nemochonk.dcp_topk_sm86 import replan_query_slices
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
     KimiK3IndexerMetadataBuilder,
@@ -320,6 +323,41 @@ class NemoChonkSm8xIndexerMetadataBuilder(KimiK3IndexerMetadataBuilder):
             self.accepts_mixed_decode_widths,
         )
 
+    def _split_indexer_prefill_chunks(  # type: ignore[override]
+        self,
+        compressed_seq_lens_cpu,
+        prefill_query_lens_cpu,
+        workspace_size: int,
+        max_logits_bytes: int,
+        request_offset: int = 0,
+        fused_mqa_topk_eligible: bool = False,
+    ) -> list[tuple[slice, slice]]:
+        """Upstream's chunks; under DCP with MERLIN_NEMOCHONK_IDX_LOCAL_WIDTH=1
+        a long request's query rows are cut for the narrower logits rows the
+        op will allocate."""
+        specs = super()._split_indexer_prefill_chunks(
+            compressed_seq_lens_cpu,
+            prefill_query_lens_cpu,
+            workspace_size,
+            max_logits_bytes,
+            request_offset=request_offset,
+            fused_mqa_topk_eligible=fused_mqa_topk_eligible,
+        )
+        if (
+            self.dcp_world_size <= 1
+            or fused_mqa_topk_eligible
+            or not envs.MERLIN_NEMOCHONK_IDX_LOCAL_WIDTH
+        ):
+            return specs
+        return replan_query_slices(
+            specs,
+            compressed_seq_lens_cpu,
+            request_offset,
+            max_logits_bytes,
+            self.dcp_world_size,
+            self.compressed_cp_interleave_size,
+        )
+
     def build(
         self,
         common_prefix_len: int,
@@ -327,6 +365,8 @@ class NemoChonkSm8xIndexerMetadataBuilder(KimiK3IndexerMetadataBuilder):
         fast_build: bool = False,
     ):
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if metadata.num_prefills > 0:
+            memory_cap.refresh()
         if self.custom_rows:
             self._count_prefill_path_decode_rows(metadata, common_attn_metadata)
         return metadata

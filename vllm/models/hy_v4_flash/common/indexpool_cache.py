@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Engine-owned pool pages and speculative tail rings for Flash IndexPool."""
 
 from dataclasses import dataclass, replace

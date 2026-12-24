@@ -37,12 +37,14 @@ The on-disk format, integrity checks, unit index and budget are KVD-1
   returns "wait") while the unit's rows are read into reserved host rows.
   On the all-rank fill ack the rows are keyed and the unit is published as
   an ordinary host unit (``UnitTable.adopt_unit`` + ``publish_unit``); the
-  unchanged restore path then restores it. A failed or verify-failed fill
-  drops the disk unit and the request proceeds cold/RAM; a fill past
-  ``FILL_TIMEOUT_S`` lets the request proceed (the fill still lands). At boot
+  unchanged restore path then restores it. After a failed fill the request
+  proceeds cold/RAM; a row that is missing or wrong on disk drops its units; a fill past
+  ``FILL_TIMEOUT_S`` lets the request proceed (the fill still lands). A fill that has
+  not landed after ``SPILL_TIMEOUT_MIN_S`` is given up: its host rows are free again,
+  except a row that a read has not come back from (the kernel may still write to it). At boot
   every rank scans its tree and the scheduler rebuilds the index from the
   manifests whose rows every rank holds; a changed namespace (model, pack,
-  KV scales, drafter, engine, layout, salt) is a new directory.
+  weights, KV scales, drafter, engine, layout, salt) is a new directory.
 """
 
 from __future__ import annotations
@@ -78,9 +80,16 @@ TINY_FA_PAGES = 2
 TIER_LOG_INTERVAL_S = 60.0
 # Spill candidates are re-planned at most this often (a plan walks the units).
 SPILL_INTERVAL_S = 0.25
-# A spill with no ack from every rank by then is failed and freed (a hung write thread
-# or O_DIRECT stall must not pin host rows and the spill window for the rest of the boot).
+# A spill or fill that is not through by then is given up (a hung thread or O_DIRECT stall must
+# not pin host rows and the spill window for the rest of the boot). A row that a disk call has
+# not come back from stays reserved: the write would store, the read overwrite, its next content.
 SPILL_TIMEOUT_MIN_S = 300.0
+# After a failed write (a full, read-only or failing disk) nothing is spilled for this long;
+# each further failure doubles the pause up to the maximum, one good write ends it.
+WRITE_RETRY_MIN_S = 5.0
+WRITE_RETRY_MAX_S = 600.0
+# After a prune: the drive may report the freed space a little later (xfs frees in the background).
+PRUNE_SETTLE_S = 10.0
 # Flags: bit 0 = recurrent endpoint.
 FLAG_ENDPOINT = 1
 META_VERSION = 1
@@ -88,6 +97,13 @@ BOOT_PROBE_MAX_BYTES = GIB
 # A staged fused fill whose owner never produced a load transfer is read
 # serially after this long (seconds), once the owner has no restore left.
 FUSED_DISPATCH_GRACE_S = 2.0
+# What the folder key reads of the weights (``_weights_identity``). Another value here is another key.
+WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
+WEIGHT_SAMPLE_BYTES = 4096
+WEIGHT_SAMPLE_EVERY = 16 * MIB
+WEIGHT_ALIKE_MAX = 16
+WEIGHT_READ_THREADS = 16
+WEIGHT_HEADER_MAX = 100_000_000  # the safetensors format's own limit
 
 
 def _now() -> float:
@@ -114,6 +130,8 @@ class DiskTierConfig:
     read_threads: int = 2
     write_threads: int = 1
     fill_timeout_s: float = 30.0
+    # At start: how long reading the model's files for the folder key may take (0: as long as it takes).
+    key_timeout_s: float = 30.0
     allow_buffered: bool = False
     # KVD-6 (fused restore) and KVD-7 (GDN endpoint compaction) sub-switches,
     # both default off (nothing here changes with them off).
@@ -148,6 +166,7 @@ class DiskTierConfig:
             read_threads=int(r("MERLIN_KV_DISK_TIER__READ_THREADS")),
             write_threads=int(r("MERLIN_KV_DISK_TIER__WRITE_THREADS")),
             fill_timeout_s=float(r("MERLIN_KV_DISK_TIER__FILL_TIMEOUT_S")),
+            key_timeout_s=float(r("MERLIN_KV_DISK_TIER__KEY_TIMEOUT_S")),
             allow_buffered=bool(r("MERLIN_KV_DISK_TIER__ALLOW_BUFFERED")),
             fused=bool(r("MERLIN_KV_DISK_TIER__FUSED")),
             fused_chunk_rows=int(r("MERLIN_KV_DISK_TIER__FUSED_CHUNK_ROWS")),
@@ -195,21 +214,94 @@ class DiskTierConfig:
 # --------------------------------------------------------------------------- namespace
 
 
+def _within(seconds: float, fn: Callable[[], Any]) -> Any:
+    """``fn()``, or TimeoutError when it takes longer (0: no limit). It runs in a daemon thread: a read
+    that never comes back cannot be stopped, and it must hold neither the start nor the exit."""
+    done: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            done["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 - raised again below, in the caller's thread
+            done["error"] = e
+
+    t = threading.Thread(target=run, name="kv-disk-key", daemon=True)
+    t.start()
+    t.join(seconds or None)
+    if "error" in done:
+        raise done["error"]
+    if "value" not in done:
+        raise TimeoutError(f"reading the model's files took longer than {seconds:g} s "
+                           "(MERLIN_KV_DISK_TIER__KEY_TIMEOUT_S)")
+    return done["value"]
+
+
+def _map_threads(fn: Callable[[Any], bytes], parts: Sequence[Any], threads: int) -> list[bytes]:
+    """``fn`` of every part, in order. Daemon threads, unlike those of an executor, which the exit of the
+    process waits for."""
+    out: list[Any] = [None] * len(parts)
+    errors: list[Exception] = []
+    todo = iter(range(len(parts)))
+    lock = threading.Lock()
+
+    def run() -> None:
+        while not errors:
+            with lock:
+                i = next(todo, None)
+            if i is None:
+                return
+            try:
+                out[i] = fn(parts[i])
+            except Exception as e:  # noqa: BLE001 - raised again below
+                errors.append(e)
+
+    pool = [threading.Thread(target=run, name="kv-disk-key", daemon=True) for _ in range(min(threads, len(parts)))]
+    for t in pool:
+        t.start()
+    for t in pool:
+        t.join()
+    if errors:
+        raise errors[0]
+    return out
+
+
 def _sha256_file(path: str) -> str | None:
+    """None: there is no such file. One that is there and cannot be read raises: see ``maybe_create``."""
     try:
         h = hashlib.sha256()
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
-    except OSError:
+    except FileNotFoundError:
         return None
 
 
+def _stable(obj: Any) -> Any:
+    """``json.dumps`` default: the same configuration is the same text at every start. The text of a
+    set changes from start to start, and so does the memory address in an object's ``str``."""
+    if isinstance(obj, (set, frozenset)):
+        return sorted(json.dumps(x, sort_keys=True, default=_stable) for x in obj)
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    text = str(obj)
+    if not re.search(r"\bat 0x[0-9a-fA-F]+", text):
+        return text
+    state = getattr(obj, "__dict__", None)
+    if state is not None and not callable(obj):
+        return {"class": f"{type(obj).__module__}.{type(obj).__qualname__}", "state": dict(state)}
+    # Two of these can differ without a sign of it: a cache too many is safe, a shared one is not.
+    logger.warning("KV disk tier: %s in the model's configuration has no stable description; every start "
+                   "gets a new cache folder", text)
+    return text
+
+
 def _sha256_json(obj: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode()
-    ).hexdigest()
+    try:
+        text = json.dumps(obj, sort_keys=True, default=_stable, separators=(",", ":"))
+    except (ValueError, RecursionError):  # an object that contains itself
+        text = json.dumps(obj, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _sha256_files(paths: Iterable[str]) -> str | None:
@@ -224,8 +316,8 @@ def _sha256_files(paths: Iterable[str]) -> str | None:
     return h.hexdigest() if n else None
 
 
-def _model_identity(model: str | None, hf_obj: Any) -> tuple[str, str]:
-    """(config sha, weights index sha) of a model dir, else of its HF config."""
+def _model_identity(model: str | None, hf_obj: Any, revision: Any = None) -> tuple[str, str]:
+    """(config sha, weights index sha) of a model dir, else of its HF config and the revision of the repo."""
     if model and os.path.isdir(model):
         cfg = _sha256_file(os.path.join(model, "config.json"))
         idx = _sha256_file(os.path.join(model, "model.safetensors.index.json"))
@@ -238,8 +330,217 @@ def _model_identity(model: str | None, hf_obj: Any) -> tuple[str, str]:
         if cfg is not None:
             return cfg, idx
     to_dict = getattr(hf_obj, "to_dict", None)
-    body = to_dict() if callable(to_dict) else repr(hf_obj)
-    return "hf:" + _sha256_json(body), "id:" + _sha256_json(str(model))
+    body = to_dict() if callable(to_dict) else hf_obj
+    # The commit the config came from: "main" moves, and another revision may differ in the weights only.
+    rev = [str(r) for r in (revision, getattr(hf_obj, "_commit_hash", None)) if r]
+    return "hf:" + _sha256_json(body), "id:" + _sha256_json([str(model), *rev] if rev else str(model))
+
+
+_NUMBER_RE = re.compile(r"(?<=\.)\d+(?=\.|$)")
+
+
+def _tensor_kind(name: str) -> str:
+    """The name without its numbers after the first one, which is the layer: the experts of a layer are alike."""
+    first = _NUMBER_RE.search(name)
+    return name if first is None else name[:first.end()] + _NUMBER_RE.sub("#", name[first.end():])
+
+
+def _read_at(fd: int, n: int, at: int, path: str) -> bytes:
+    out = b""
+    while len(out) < n:
+        part = os.pread(fd, n - len(out), at + len(out))
+        if not part:
+            raise OSError(f"{path} is truncated")
+        out += part
+    return out
+
+
+def _weight_samples(fd: int, size: int, path: str) -> tuple[bytes, list[tuple[int, int]]]:
+    """The header of a weights file and the (offset, length) of each sample that the key reads."""
+    head, spans = b"", [(0, size)]
+    if path.endswith(".safetensors"):
+        n = int.from_bytes(_read_at(fd, 8, 0, path), "little")
+        start = 8 + n
+        if start > size or n > WEIGHT_HEADER_MAX:
+            raise OSError(f"{path} is truncated or not a safetensors file")
+        head = _read_at(fd, n, 8, path)
+        kinds: dict[str, list[tuple[int, int]]] = {}
+        try:
+            for name, t in json.loads(head).items():
+                if name != "__metadata__":
+                    lo, hi = t["data_offsets"]
+                    if not (isinstance(lo, int) and isinstance(hi, int) and 0 <= lo <= hi):
+                        raise ValueError(name)
+                    kinds.setdefault(_tensor_kind(name), []).append((start + lo, start + hi))
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise OSError(f"{path} has no valid safetensors header") from e
+        spans = []
+        for alike in kinds.values():
+            alike.sort()
+            if alike[-1][1] > size:
+                raise OSError(f"{path} is truncated")
+            k = min(len(alike), WEIGHT_ALIKE_MAX)
+            spans += [alike[i * len(alike) // k] for i in range(k)]
+    samples = []
+    for lo, hi in sorted(spans):
+        parts = -(-(hi - lo) // WEIGHT_SAMPLE_EVERY)
+        for i in range(parts):
+            a, b = lo + (hi - lo) * i // parts, lo + (hi - lo) * (i + 1) // parts
+            n = min(b - a, WEIGHT_SAMPLE_BYTES)
+            samples.append((a + (b - a - n) // 2, n))
+    return head, samples
+
+
+def _weights_identity(model: str | None) -> str:
+    """The weights in a model folder: a pack that is built again in its folder can have the same config, the same
+    index and the same file sizes.
+
+    Of every weights file: name, size, time of its last change (of the file itself behind a link) and safetensors
+    header, and of each tensor the middle 4 KiB of every 16 MiB (a tensor up to 4 KiB whole). Of more than 16 tensors
+    of one kind in a layer (the experts) 16 are read, evenly spread: 200 GB take some 10,000 small reads.
+
+    The time makes a copied or touched pack start with an empty cache, which costs a prefill; a pack taken for another
+    one costs wrong replies. The samples are for tools that set the time back (cp -p, rsync -a, tar). What neither can
+    see: a change that keeps time, names and shapes and touches no sample, such as a few rows of an embedding or one
+    expert that is not among the 16. A change while the server loads the model is ``_check_files_unchanged``'s.
+
+    Links are followed (a Hugging Face snapshot, a table shared by several packs). "none" for a repo name: its
+    revision is in the key. Raises OSError for a file that cannot be read or is cut short."""
+    if not model or not os.path.isdir(model):
+        return "none"
+    t0 = time.monotonic()
+    present = {n for n in os.listdir(model)
+               if n.endswith(WEIGHT_SUFFIXES) and not os.path.isdir(os.path.join(model, n))}
+    names = set(present)
+    try:
+        with open(os.path.join(model, "model.safetensors.index.json"), "rb") as f:
+            names.update(map(str, json.load(f)["weight_map"].values()))
+    except FileNotFoundError:
+        pass
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise OSError(f"{model}: model.safetensors.index.json is not a valid index") from e
+    if not names:
+        return "none"
+    h = hashlib.sha256()
+    count = nbytes = 0
+    for name in sorted(names):
+        path = os.path.join(model, name)
+        if name not in present and not os.path.lexists(path):  # only the index names it: nobody loaded it
+            h.update(_sha256_json([name, "missing"]).encode())
+            continue
+        with open(path, "rb", buffering=0) as f:
+            fd = f.fileno()
+            st = os.fstat(fd)
+            size = st.st_size
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)  # no read-ahead around each sample
+            head, samples = _weight_samples(fd, size, path)
+            h.update(_sha256_json([name, size, st.st_mtime_ns, hashlib.sha256(head).hexdigest(),
+                                   len(samples)]).encode())
+
+            def digest(part: list[tuple[int, int]], fd: int = fd, path: str = path) -> bytes:
+                d = hashlib.sha256()
+                for at, n in part:
+                    d.update(_read_at(fd, n, at, path))
+                return d.digest()
+
+            parts = [samples[i:i + 32] for i in range(0, len(samples), 32)]
+            for d in _map_threads(digest, parts, WEIGHT_READ_THREADS):
+                h.update(d)
+        count += len(samples)
+        nbytes += len(head) + sum(n for _, n in samples)
+    logger.info("KV disk tier: the weights in %s are part of the cache folder's key: %d files with their times, "
+                "%d samples, %.1f MiB read in %.2f s. A pack that is copied, touched or built again starts with "
+                "an empty cache", model, len(names), count, nbytes / MIB, time.monotonic() - t0)
+    return h.hexdigest()
+
+
+# Model folder -> ``_files_state`` before the workers loaded it, or the error that reading it gave.
+_before_load: dict[str, dict[str, tuple[int, int, int] | None] | Exception] = {}
+
+
+def _files_state(model: str) -> dict[str, tuple[int, int, int] | None]:
+    """Size, time of the last change of the content and of the last change at all of each weights and JSON
+    file (None: only the index names it), without hidden ones such as merlin's own check mark. The last one can't be set back, as cp -p and tar do with the other."""
+    names = {n for n in os.listdir(model) if n.endswith((*WEIGHT_SUFFIXES, ".json")) and not n.startswith(".")}
+    try:
+        with open(os.path.join(model, "model.safetensors.index.json"), "rb") as f:
+            names.update(map(str, json.load(f)["weight_map"].values()))
+    except FileNotFoundError:
+        pass
+    out: dict[str, tuple[int, int, int] | None] = {}
+    for name in sorted(names):
+        try:
+            st = os.stat(os.path.join(model, name))
+            out[name] = (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        except FileNotFoundError:
+            out[name] = None
+    return out
+
+
+def _model_folders(vllm_config: Any) -> list[str]:
+    """The folders that the engine reads the model and the drafter from (none for a repo name)."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    configs = (vllm_config.model_config, getattr(spec, "draft_model_config", None))
+    models = [getattr(c, "model", None) for c in configs]
+    return sorted({m for m in models if isinstance(m, str) and os.path.isdir(m)})
+
+
+def note_files_before_load(vllm_config: Any) -> None:
+    """Called before the workers load the model. ``_check_files_unchanged`` compares: the key describes the
+    files that are there after the load, and the workers may have read others. Never raises."""
+    from vllm.merlin.envs import read_registered
+
+    _before_load.clear()
+
+    def note() -> dict[str, Any]:
+        found: dict[str, Any] = {}
+        for model in _model_folders(vllm_config):
+            try:
+                found[model] = _files_state(model)
+            except Exception as e:  # noqa: BLE001 - said when the key is made
+                found[model] = e
+        return found
+
+    try:
+        _before_load.update(_within(float(read_registered("MERLIN_KV_DISK_TIER__KEY_TIMEOUT_S")), note))
+    except Exception as e:  # noqa: BLE001
+        _before_load[""] = e
+
+
+def _check_files_unchanged() -> None:
+    """Raises OSError when a file of the model or the drafter is another one than before the load, or when
+    nobody can tell. Nothing noted: nothing to compare (an engine that was not started by EngineCore)."""
+    noted = dict(_before_load)
+    _before_load.clear()
+    for model, before in noted.items():
+        if isinstance(before, Exception):
+            raise OSError(f"the files of {model or 'the model'} could not be read before the load: {before}")
+        now = _files_state(model)
+        changed = sorted(n for n in before.keys() | now.keys() if before.get(n) != now.get(n))
+        if changed:
+            raise OSError(f"{model}: {', '.join(changed[:3])}{' and more' if len(changed) > 3 else ''} changed while "
+                          "the server was loading the model, so nobody knows which weights it runs")
+
+
+def _config_overrides_identity(model_config: Any) -> str:
+    """What makes the served config differ from the ``config.json`` the key hashes: ``hf_overrides``
+    (with the launcher's ``--context`` YaRN recipe) and ``hf_config_path``. "none" without either.
+    The same prompt has other KV under another rope, so each set of overrides is its own cache.
+
+    The field is always present, also as "none": a folder written before it existed does not say
+    whether its server had overrides, so no server may read it."""
+    over = getattr(model_config, "hf_overrides", None)
+    path = getattr(model_config, "hf_config_path", None)
+    if path == getattr(model_config, "model", None):
+        path = None
+    if not over and not path:
+        return "none"
+    hf = getattr(model_config, "hf_config", None)
+    return _sha256_json({
+        # What a function changed shows only in the config it returned.
+        "overrides": _model_identity(None, hf)[0] if callable(over) and hf is not None else over or {},
+        "config_path": _model_identity(path, hf)[0] if path else "none",
+    })
 
 
 _SCALES_RE = re.compile(r"(kv_scales|kv_cache_scales|qsa_kv).*\.json$")
@@ -253,7 +554,7 @@ def _kv_scales_identity(model: str | None) -> str:
 
 
 def _qsa_scales_identity(environ: Mapping[str, str]) -> dict[str, str]:
-    """The KV scales the engine APPLIES beyond the checkpoint's own scale files (finding 13):
+    """The KV scales the engine APPLIES beyond the checkpoint's own scale files:
     the sidecar named by ``VLLM_QSA_KV_SCALES`` (the launcher's ``SCALES=``; unset: every QSA
     layer runs at 1.0) and the ``MERLIN_QWEN4_QSA_V_HEADROOM`` switch (default on) that
     multiplies selected layers' V scale by 2 or 4 after it loads. The tier stores raw fp8
@@ -352,15 +653,18 @@ def collect_ns_fields(vllm_config: Any, kv_cache_config: Any, hash_block_size: i
     sc = getattr(vllm_config, "speculative_config", None)
     model = getattr(mc, "model", None)
     hf = getattr(mc, "hf_config", None)
-    cfg_sha, idx_sha = _model_identity(model, hf)
+    cfg_sha, idx_sha = _model_identity(model, hf, getattr(mc, "revision", None))
+    weights = drafter_weights = _weights_identity(model)
     if sc is not None and getattr(sc, "method", None):
-        dm = getattr(getattr(sc, "draft_model_config", None), "model", None)
-        dcfg, didx = _model_identity(dm, getattr(getattr(sc, "draft_model_config", None),
-                                                 "hf_config", None))
+        dmc = getattr(sc, "draft_model_config", None)
+        dcfg, didx = _model_identity(getattr(dmc, "model", None), getattr(dmc, "hf_config", None),
+                                     getattr(dmc, "revision", None))
         drafter = f"{sc.method}:{dcfg}:{didx}"
+        if getattr(dmc, "model", None) != model:
+            drafter_weights = _weights_identity(getattr(dmc, "model", None))
         spec_tokens = int(getattr(sc, "num_speculative_tokens", 0) or 0)
     else:
-        drafter, spec_tokens = "none", 0
+        drafter, spec_tokens, drafter_weights = "none", 0, "none"
     try:
         from vllm.platforms import current_platform
 
@@ -373,7 +677,11 @@ def collect_ns_fields(vllm_config: Any, kv_cache_config: Any, hash_block_size: i
         "engine_version": str(getattr(vllm, "__version__", "unknown")),
         "engine_git_sha": _engine_git_sha(),
         "model_config_sha256": cfg_sha,
+        "config_overrides_sha256": _config_overrides_identity(mc),
         "weights_index_sha256": idx_sha,
+        # Always present, also as "none": a folder written before these two existed does not say whose KV it holds.
+        "weights_sample_sha256": weights,
+        "drafter_weights_sample_sha256": drafter_weights,
         "quant_config_sha256": _quant_identity(model, hf, mc),
         "kv_scales_sha256": _kv_scales_identity(model),
         "drafter_identity": drafter,
@@ -398,6 +706,7 @@ def collect_ns_fields(vllm_config: Any, kv_cache_config: Any, hash_block_size: i
     if nh is not None:
         fields["none_hash_hex"] = nh
     fields.update(_qsa_scales_identity(os.environ if environ is None else environ))
+    _check_files_unchanged()  # last: a change while the key was read counts too
     return kds.with_env_salt(fields, environ)
 
 
@@ -599,6 +908,9 @@ class _Spill:
     deadline: float = float("inf")
     held: int = 0  # write budget held at issue (settled in _spill_done)
     wbytes: dict[int, int] = field(default_factory=dict)  # rank -> bytes it reports written
+    cancelled: bool = False
+    busy: dict[kds.RowKey, set[int]] = field(default_factory=dict)  # as in _Fill
+    busy_blocks: dict[kds.RowKey, list[Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -623,6 +935,11 @@ class _Fill:
     owner: str | None = None
     unit: Any = None
     aliased: list[tuple[bytes, Any]] = field(default_factory=list)
+    deadline: float = float("inf")  # given up then (a fused fill in flight: by its runner)
+    cancelled: bool = False
+    # Rows whose host block a rank's disk read may still write to -> those ranks (kds.ROW_BUSY).
+    busy: dict[kds.RowKey, set[int]] = field(default_factory=dict)
+    busy_blocks: dict[kds.RowKey, list[Any]] = field(default_factory=dict)  # the blocks kept for them
 
 
 @dataclass
@@ -647,18 +964,25 @@ class DiskTierScheduler:
                 "KV disk tier refused: MERLIN_KV_DISK_TIER_GIB needs the host-RAM KV tier "
                 "(MERLIN_KV_HOST_TIER_GIB > 0) on this lane"
             )
-        ns = collect_ns_fields(vllm_config, kv_cache_config, hash_block_size)
+        ns: dict[str, object] = {}
+        off = ""
+        try:
+            ns = _within(cfg.key_timeout_s, lambda: collect_ns_fields(vllm_config, kv_cache_config, hash_block_size))
+        except Exception as e:  # noqa: BLE001 - whatever is wrong with a file in the model's folder
+            # Without the key nobody knows whose KV a folder holds: no folder is opened, the server starts without.
+            what = str(e) if isinstance(e, OSError) else f"{type(e).__name__}: {e}"
+            off = f"cannot tell which weights the cache would belong to: {what}"
         info = collect_compact_info(kv_cache_config) if cfg.compact else None
         if cfg.compact and info is None:
             raise RuntimeError(
                 "KV disk tier refused: MERLIN_KV_DISK_TIER__COMPACT=1 but this lane has no "
                 "recurrent (GDN) group to compact")
         return cls(cfg, manager, ns, vllm_config.parallel_config.world_size, hash_block_size,
-                   compact_info=info)
+                   compact_info=info, off=off)
 
     def __init__(self, cfg: DiskTierConfig, manager: Any, ns_fields: Mapping[str, object],
                  ranks: int, hash_block_size: int, *, clock: Callable[[], float] = _now,
-                 compact_info: Mapping[str, Any] | None = None) -> None:
+                 compact_info: Mapping[str, Any] | None = None, off: str = "") -> None:
         self.cfg = cfg
         self.compact_info = dict(compact_info) if compact_info else None
         # Per-rank row bytes by group (KVD-7: a compacted GDN row is smaller).
@@ -673,7 +997,8 @@ class DiskTierScheduler:
         self._ns_base: dict[str, object] = dict(ns_fields)
         self._ns: tuple[dict[str, object], str, str] | None = None
         self._ns_waits = 0
-        self._resolve_ns()
+        if not off:
+            self._resolve_ns()
         self.ranks = int(ranks)
         self.hbs = int(hash_block_size)
         self.clock = clock
@@ -683,11 +1008,17 @@ class DiskTierScheduler:
         self.row_bytes: list[int] = []
         self._init_sent = False
         self._init: dict[int, dict] = {}
+        self._init_by: float | None = None  # a request waits for the stores to open until then
+        self._locks: dict[str, kds.NamespaceLock | kds.ReaderLock] = {}  # namespace folder -> our claim on it
+        self._open_ranks: set[int] = set()  # refused: ranks whose store is open until they report it closed
+        self._out_close = False  # refused: the workers have still to be told to close their stores
         self._own_dirs: set[str] = set()  # the workers' store folders (compact siblings), from their init reports
         self._txn = 0
         self._spills: dict[int, _Spill] = {}
         self._fills: dict[int, _Fill] = {}
         self._fill_by_unit: dict[str, int] = {}
+        # Given-up transactions with a busy row, by (kind, txn): nothing of that kind is issued meanwhile.
+        self._stuck: dict[tuple[str, int], _Spill | _Fill] = {}
         self._req: dict[str, _ReqState] = {}
         self._spilled: dict[int, str] = {}  # host unit uid -> disk unit id
         self._writing: Counter = Counter()  # rows an in-flight spill writes
@@ -696,11 +1027,14 @@ class DiskTierScheduler:
         self._out_spill: dict[int, list] = {}
         self._out_fill: dict[int, list] = {}
         self._out_delete: list[tuple[int, kds.RowKey]] = []
+        self._out_cancel: list[tuple[str, int]] = []
         self._deferred: set[kds.RowKey] = set()
         self._last_scan = -1e9
         # The last spill scan stopped with victims left that only need time (the in-flight
         # window, the rate bucket, the per-scan cap): has_pending_work() keeps stepping.
         self._spill_backlog = False
+        self._write_retry_s = 0.0  # the current pause after failed writes; 0 = the last write was good
+        self._write_off_until = -1e18
         self.c: Counter = Counter()
         # The bucket holds the whole in-flight window (per-rank window x ranks): a burst of one
         # rank's window would be smaller than a unit that the window itself admits.
@@ -727,6 +1061,9 @@ class DiskTierScheduler:
             "auto" if cfg.write_rate_max_gbps <= 0 else f"{cfg.write_rate_max_gbps:.2f} GB/s",
             cfg.spill_window_gib, cfg.fill_timeout_s,
         )
+        if off:
+            self._init_sent = True  # the workers are never told to open a store
+            self._refuse(off)
 
     # -- namespace (lazy NONE_HASH)
     def _resolve_ns(self) -> bool:
@@ -805,10 +1142,24 @@ class DiskTierScheduler:
             if self._ns_waits:
                 logger.info("KV disk tier: NONE_HASH set after %d step(s); namespace=%s",
                             self._ns_waits, self.ns16)
-            meta.disk_init = self.cfg.worker_init(self.ns_fields, self.compact_info)
             self._init_sent = True
+            # Before any rank opens its store: opening deletes unfinished files (and wipes with persist=off).
+            if self._claim(self.ns_dir):
+                top = os.path.dirname(self.ns_dir)
+                # A warning, not a refusal: a container that runs as root on a user's folder, and
+                # filesystems without modes (exfat, ntfs3), look like this and are fine.
+                if why := kds.folder_exposure(top):
+                    logger.warning(
+                        "KV disk tier: check who can write to %s: %s. Whoever can may delete the cache or "
+                        "put a false one in its place, which gives wrong replies; mode 0700 and the "
+                        "server's own user close it", top, why)
+                meta.disk_init = self.cfg.worker_init(self.ns_fields, self.compact_info)
+        elif self._out_close:
+            self._out_close = False
+            meta.disk_init = {"close": True}
         if self.state == "live":
             self._expire_spills()
+            self._expire_fills()
             self._spill_scan(step)
             self._flush_deferred()
             self.index.budget_tick()
@@ -820,6 +1171,8 @@ class DiskTierScheduler:
             meta.disk_fill, self._out_fill = self._out_fill, {}
         if self._out_delete:
             meta.disk_delete, self._out_delete = self._out_delete, []
+        if self._out_cancel:
+            meta.disk_cancel, self._out_cancel = self._out_cancel, []
         self.maybe_log()
 
     def on_worker_meta(self, reports: Mapping[int, Mapping[str, Any]], step: int) -> None:
@@ -829,6 +1182,10 @@ class DiskTierScheduler:
         for rank, rep in reports.items():
             if "init" in rep:
                 self._init[int(rank)] = rep["init"]
+            if rep.get("closed"):
+                self._open_ranks.discard(int(rank))
+                if self.state == "refused" and not self._open_ranks:
+                    self._unlock()
             if "cstats" in rep:
                 self._cstats[int(rank)] = dict(rep["cstats"])
             if "probe" in rep:
@@ -841,19 +1198,109 @@ class DiskTierScheduler:
                 if sp is not None:
                     sp.acks[int(rank)] = (res[0], res[1])
                     sp.wbytes[int(rank)] = int(res[2])
+                    self._note_busy(sp, int(rank))
                     self.limiter.observe(res[4], max(self.row_bytes or [MIB]))
             for txn, res in rep.get("r", {}).items():
                 f = self._fills.get(txn)
                 if f is not None:
                     f.acks[int(rank)] = (res[0], res[1])
+                    self._note_busy(f, int(rank))
                     if res[3] > 0:
                         self._read_gbps.append(res[2] / res[3] / 1e9)
+            for kind, txn, k, why in rep.get("late", ()):
+                self._row_idle(kind, txn, k, why, int(rank))
         if self.state == "init" and len(self._init) >= self.ranks:
             self._go_live()
         for txn in [t for t, s in self._spills.items() if len(s.acks) >= self.ranks]:
             self._spill_done(self._spills.pop(txn))
         for txn in [t for t, f in self._fills.items() if len(f.acks) >= self.ranks]:
             self._fill_done(self._fills.pop(txn), step)
+
+    @staticmethod
+    def _note_busy(op: _Spill | _Fill, rank: int) -> None:
+        for k, why in (op.acks[rank][1] or {}).items():
+            if why == kds.ROW_BUSY:
+                op.busy.setdefault(k, set()).add(rank)
+
+    def _hung(self, kind: str) -> bool:
+        return any(k == kind for k, _ in self._stuck)
+
+    def _release(self, kind: str, op: _Spill | _Fill, blocks: Iterable[tuple[kds.RowKey, Any]]) -> None:
+        """``op`` has ended: free its host ``blocks`` (row, block), except those that a disk call still
+        uses. They are not handed out again before the call has come back, however long it takes: a
+        read could write to them, and a write would store whatever is in them under the old key."""
+        free = []
+        for k, b in blocks:
+            (op.busy_blocks.setdefault(k, []) if op.busy.get(k) else free).append(b)
+        self.m.cpu_block_pool.free_blocks(free)
+        if op.busy_blocks:
+            self._stuck[(kind, op.txn)] = op
+            self.c[f"{kind}_stuck_rows"] += len(op.busy_blocks)
+            logger.error(
+                "KV disk tier: %d %s(s) at %s have not come back after %.0f s. Their host rows stay "
+                "reserved until they do. The RAM cache serves on; no further %ss are sent to the disk",
+                len(op.busy_blocks), kind, self.cfg.root, self.clock() - op.t0, kind)
+
+    def _row_idle(self, kind: str, txn: int, key: kds.RowKey, why: str, rank: int) -> None:
+        """``rank``'s disk call for a row of a given-up transaction has come back."""
+        op = (self._fills if kind == "read" else self._spills).get(txn) or self._stuck.get((kind, txn))
+        if op is None:
+            return
+        op.busy.get(key, set()).discard(rank)
+        if why in kds.ROW_LOST and self.index is not None:
+            self.index.drop_rows([key])
+            self._take_index_deletes()
+        if (kind, txn) not in self._stuck:
+            return  # another rank has not answered yet: _release settles it
+        if not op.busy.get(key) and key in op.busy_blocks:
+            self.m.cpu_block_pool.free_blocks(op.busy_blocks.pop(key))
+            if kind == "write":
+                self._written(key)
+        if not op.busy_blocks:
+            del self._stuck[(kind, txn)]
+            if not self._hung(kind):
+                logger.info("KV disk tier: the %ss at %s that hung have come back", kind, self.cfg.root)
+
+    # -- one writing server per namespace folder
+    def _claim(self, ns_dir: str) -> bool:
+        """Take the folder's lock (mode ro writes and deletes nothing: it only keeps a prune away). False:
+        another running server has it, or the folder is not writable, and the tier is refused."""
+        if ns_dir in self._locks:
+            return True
+        if self.cfg.mode != "rw":
+            reader = kds.ReaderLock(ns_dir)
+            for _ in range(20):  # a server that prunes looks at every folder for a moment
+                if reader.acquire():
+                    self._locks[ns_dir] = reader
+                    return True
+                time.sleep(0.05)
+            self._refuse(f"another server's --kv-disk-cache-prune is deleting the cache folder {ns_dir}")
+            return False
+        lock = kds.NamespaceLock(ns_dir)
+        try:
+            owner = lock.acquire()
+        except OSError as e:
+            self._refuse(f"cannot create {lock.path}: {e}")
+            return False
+        if owner is not None:
+            self._refuse(
+                f"another running server ({owner}) uses the cache folder {ns_dir}; give each server its "
+                "own --kv-disk-dir, or start this one with --kv-disk-mode ro")
+            return False
+        self._locks[ns_dir] = lock
+        return True
+
+    def close(self) -> None:
+        """The engine shuts down (its workers have closed their stores): save the write budget
+        and free the folder for the next server."""
+        if self.index is not None:
+            self.index.budget_flush()
+        self._unlock()
+
+    def _unlock(self) -> None:
+        for lock in self._locks.values():
+            lock.release()
+        self._locks.clear()
 
     # -- boot (KVD-4 persistence)
     def _go_live(self) -> None:
@@ -865,6 +1312,9 @@ class DiskTierScheduler:
             self._refuse(f"rank {r}: {why or reps[r].get('status', 'no report')}")
             return
         self._own_dirs = {str(n) for rep in reps for n in (rep.get("own_dirs") or ())}
+        # The compact stores' sibling folders: claimed so that another server's prune keeps them.
+        if not all(self._claim(os.path.join(os.path.dirname(self.ns_dir), n)) for n in sorted(self._own_dirs)):
+            return
         self.row_bytes = [int(rep["file_bytes"]) for rep in reps]
         self.gid_bytes = [{int(g): int(b) for g, b in (rep.get("row_bytes_by_gid") or {}).items()}
                           for rep in reps]
@@ -882,13 +1332,30 @@ class DiskTierScheduler:
         # counts the drive's wear, which a model or layout change does not reset. persist=off
         # wipes the cache units but keeps this record (it holds no KV), so a restart cannot
         # get around the wear cap.
-        budget_path = os.path.join(os.path.dirname(self.ns_dir), kds.BUDGET_FILE)
+        top = os.path.dirname(self.ns_dir)
+        budget_path = os.path.join(top, kds.BUDGET_FILE)
+        # Before the space check: after an update the old build's folder may fill the drive.
+        pruned, others = self._prune_other_namespaces()
+        settled = time.monotonic() + (PRUNE_SETTLE_S if pruned else 0.0)
         try:
-            self.index = kds.DiskUnitIndex(
-                self.ns_dir, self.ranks, self.cfg.gib_per_rank * GIB, self.row_bytes,
-                write_gib_per_day=self.cfg.write_gib_per_day, read_only=ro,
-                budget_path=None if ro else budget_path,
-            )
+            while self.index is None:
+                try:
+                    self.index = kds.DiskUnitIndex(
+                        self.ns_dir, self.ranks, self.cfg.gib_per_rank * GIB, self.row_bytes,
+                        write_gib_per_day=self.cfg.write_gib_per_day, read_only=ro,
+                        budget_path=None if ro else budget_path,
+                        own_dirs=[os.path.join(top, n) for n in self._own_dirs],
+                    )
+                except kds.NoSpaceError as e:
+                    if time.monotonic() < settled:
+                        time.sleep(0.1)
+                    elif others and not self.cfg.prune:
+                        raise kds.NoSpaceError(
+                            f"{e}. {others / GIB:.1f} GiB in {top} are caches of other models or engine "
+                            "builds, which this server never reads: start it with --kv-disk-cache-prune "
+                            "to delete those that no running server uses") from None
+                    else:
+                        raise
             rr = self.index.rebuild([set(map(tuple, rep.get("present", ()))) for rep in reps])
         except Exception as e:  # noqa: BLE001 - every refusal is reported, never silent
             self._refuse(str(e))
@@ -902,7 +1369,6 @@ class DiskTierScheduler:
                 ev = self.index.evict_to_fit(0)
                 for r, keys in enumerate(ev.rows_to_delete):
                     self._out_delete.extend((r, k) for k in keys)
-        self._prune_other_namespaces()
         status = "accepted" if all(rep.get("status") == "accepted" for rep in reps) else "new"
         st = self.index.stats()
         self.state = "live"
@@ -929,27 +1395,73 @@ class DiskTierScheduler:
             "KV disk tier: namespace=%s refused(%s) -- the NVMe tier is OFF for this boot; "
             "the host-RAM tier serves alone", self.ns16, why,
         )
+        # The folder is free for another server, once no rank has it open any more (a rank's close
+        # still deletes there with persist=off).
+        self._open_ranks = {r for r, rep in self._init.items() if rep.get("status") in ("accepted", "new")}
+        self._out_close = bool(self._open_ranks)
+        if not self._open_ranks:
+            self._unlock()
 
-    def _prune_other_namespaces(self) -> None:
+    def _prune_other_namespaces(self) -> tuple[int, int]:
+        """Delete (``prune``) or name the cache folders of other models and builds. Returns the bytes
+        deleted and the bytes that a prune could still delete, as far as this server can tell."""
+        pruned = left = 0
         top = os.path.dirname(self.ns_dir)
         # The compact stores' own namespace folders are siblings of the plain one: theirs, not foreign.
         mine = {os.path.basename(self.ns_dir), *self._own_dirs}
+        if self.cfg.boot_probe:  # rank 0 is writing there now
+            mine.add(os.path.basename(kds.namespace_dir(
+                self.cfg.root, {**self.ns_fields, "ns_salt": kds.BOOT_PROBE_SALT})))
         try:
             names = sorted(os.listdir(top))
         except OSError:
-            return
+            return pruned, left
         for name in names:
             path = os.path.join(top, name)
             if name in mine or not os.path.isdir(path):
                 continue
             size = kds.dir_used_bytes(path)
-            if self.cfg.prune and self.cfg.mode == "rw":
-                kds._rmtree(path)
-                logger.info("KV disk tier: pruned namespace %s (%.2f GiB)", name, size / GIB)
+            guard = kds.guarding_dir(path)
+            if guard is None:
+                logger.warning(
+                    "KV disk tier: %s (%.2f GiB) is not a finished cache folder of this engine; it is "
+                    "never read and never deleted", path, size / GIB)
+            elif self.cfg.prune and self.cfg.mode == "rw":
+                # The guard first: a server that is starting holds it before it opens its other folders,
+                # and must not find one of those locked by us.
+                locks = [kds.NamespaceLock(d) for d in dict.fromkeys((guard, path)) if d not in self._locks]
+                readers = [kds.ReaderLock(d) for d in dict.fromkeys((guard, path))]
+                owner, gone = None, False
+                try:
+                    for lock in locks:
+                        owner = lock.acquire()
+                        if owner is not None:
+                            break
+                    else:
+                        if all(r.acquire(exclusive=True) for r in readers):
+                            gone = kds.remove_namespace(path)
+                        else:
+                            owner = "read-only"
+                except OSError as e:
+                    owner = str(e)
+                finally:
+                    for lock in (*readers, *locks):
+                        lock.release()
+                if owner is not None:
+                    logger.warning("KV disk tier: namespace %s (%.2f GiB) not pruned: another running "
+                                   "server uses it (%s)", name, size / GIB, owner)
+                elif gone:
+                    pruned += size
+                    logger.info("KV disk tier: pruned namespace %s (%.2f GiB)", name, size / GIB)
+                else:
+                    logger.warning("KV disk tier: namespace %s could not be deleted completely, %.2f GiB "
+                                   "are left", name, kds.dir_used_bytes(path) / GIB)
             else:
+                left += size
                 logger.warning(
                     "KV disk tier: other namespace %s holds %.2f GiB (never read; "
                     "--kv-disk-cache-prune deletes it)", name, size / GIB)
+        return pruned, left
 
     # -- deletes
     def _queue_delete(self, rank: int, keys: Iterable[kds.RowKey]) -> None:
@@ -984,6 +1496,12 @@ class DiskTierScheduler:
         if now - self._last_scan < SPILL_INTERVAL_S:
             return
         self._last_scan = now
+        if now < self._write_off_until:
+            self._spill_backlog = False  # no reason to keep an idle engine stepping
+            return
+        if self._hung("write"):
+            self._spill_backlog = False
+            return
         window = self.cfg.spill_window_gib * GIB * self.ranks
         inflight = sum(s.nbytes for s in self._spills.values())
         self._spill_backlog = False
@@ -1001,6 +1519,8 @@ class DiskTierScheduler:
             if issued >= 4:
                 self._spill_backlog = True
                 break
+            if now < self._write_off_until:
+                break  # a publish of this scan failed
             if uid in spilling:
                 continue
             duid = self._spilled.get(uid)
@@ -1037,7 +1557,12 @@ class DiskTierScheduler:
                 self.c["spill_kept_rate"] += 1
                 self._spill_backlog = True
                 break
-            if nbytes and not index.disk_free_ok(nbytes):
+            try:
+                room = not nbytes or index.disk_free_ok(nbytes)
+            except OSError as e:
+                self._write_failed(f"free space unreadable: {e}")
+                break
+            if not room:
                 self.c["spill_skip_space"] += 1
                 break
             need = [(self._new_rows + len(missing)) * rb for rb in self.row_bytes]
@@ -1070,7 +1595,7 @@ class DiskTierScheduler:
         after the last request (box RS 12-10: the 900 s drain moved nothing). Budget, space
         and capacity stops are not pending work: they do not clear by stepping."""
         if self.state != "live":
-            return False
+            return self._out_close
         return bool(self._spills or self._fills or self._spill_backlog)
 
     def _rely(self, rows: Iterable[kds.RowKey]) -> None:
@@ -1091,7 +1616,7 @@ class DiskTierScheduler:
         unit = self._units().units.get(uid)
         now = self.clock()
         sp = _Spill(txn, uid, desc, list(missing), nbytes, now, int(unit.boundary),
-                    deadline=now + max(SPILL_TIMEOUT_MIN_S, 10.0 * self.cfg.fill_timeout_s),
+                    deadline=now + self._io_limit_s(),
                     held=int(held))
         self._spills[txn] = sp
         if not relied:
@@ -1110,28 +1635,43 @@ class DiskTierScheduler:
         self._out_spill[txn] = [(desc.blocks[pos[k]].block_id, k) for k in missing]
 
     def _expire_spills(self) -> None:
-        """A spill not acked by every rank by its deadline fails like a write error:
-        the host rows are released, the rows it wrote are deleted, and a late ack
-        is ignored (its txn is gone)."""
+        """A spill not acked by every rank by its deadline is given up. The workers drop the rows they
+        have not started and answer at once; it then ends like a write error. Its host rows are not
+        free before that answer: a write still in the queue would store their next content."""
         now = self.clock()
-        for txn in [t for t, sp in self._spills.items() if now > sp.deadline]:
-            sp = self._spills.pop(txn)
-            self._out_spill.pop(txn, None)
+        for txn, sp in self._spills.items():
+            if sp.cancelled or now <= sp.deadline:
+                continue
+            sp.cancelled = True
+            self._out_cancel.append(("write", txn))
             self.c["spill_timeout"] += 1
             logger.error("KV disk tier: spill txn=%d unit=%d timed out after %.0f s with %d/%d "
-                         "rank ack(s); its rows are released and deleted", txn, sp.uid,
+                         "rank ack(s); it is given up and what it wrote is deleted", txn, sp.uid,
                          now - sp.t0, len(sp.acks), self.ranks)
-            why = {k: "spill timeout" for k in sp.written}
-            sp.acks = {r: ([], why) for r in range(self.ranks)}
-            self._spill_done(sp)
+
+    def _expire_fills(self) -> None:
+        """A fill that has not landed long after its request went on is given up: the workers drop
+        the rows they have not started and answer at once, also when the disk never does."""
+        now = self.clock()
+        for txn, f in self._fills.items():
+            if f.fused is None and not f.cancelled and now > f.deadline:
+                f.cancelled = True
+                self._out_cancel.append(("read", txn))
+
+    def _io_limit_s(self) -> float:
+        return max(SPILL_TIMEOUT_MIN_S, 10.0 * self.cfg.fill_timeout_s)
+
+    def _written(self, k: kds.RowKey) -> None:
+        self._writing[k] -= 1
+        if not self._writing[k]:
+            del self._writing[k]
 
     def _spill_done(self, sp: _Spill) -> None:
-        self.m.cpu_block_pool.free_blocks(sp.desc.blocks)
+        self._release("write", sp, zip(sp.desc.rows, sp.desc.blocks))
         self._unrely(sp.desc.rows)
         for k in sp.written:
-            self._writing[k] -= 1
-            if not self._writing[k]:
-                del self._writing[k]
+            if k not in sp.busy_blocks:  # else the delete below waits for it, too
+                self._written(k)
         self._new_rows -= len(sp.written)
         failed = {k: why for _, (_, f) in sp.acks.items() for k, why in (f or {}).items()}
         index = self.index
@@ -1141,21 +1681,50 @@ class DiskTierScheduler:
             index.budget_settle(sp.held, sum(sp.wbytes.values()))
         if index is None or self.state != "live":
             return
-        if failed:
-            self.c["spill_fail"] += 1
+        why = f"{len(failed)} row(s), {next(iter(failed.values()))}" if failed else ""
+        if not failed:
+            d = sp.desc
+            try:
+                duid = index.publish(sp.boundary, d.boundary_key, d.rows, d.endpoints, meta=d.meta())
+            except Exception as e:  # noqa: BLE001 - runs on the scheduler step: a cache write never stops the engine
+                why = f"unit manifest, {type(e).__name__}: {e}"
+        if why:
             self._queue_delete(-1, [k for k in sp.written if not index.row_in_use(k)])
+            self._write_failed(why)
             return
-        d = sp.desc
-        duid = index.publish(sp.boundary, d.boundary_key, d.rows, d.endpoints, meta=d.meta())
+        if self._write_retry_s and self.clock() >= self._write_off_until:
+            self._write_retry_s = 0.0
+            logger.info("KV disk tier: writes to %s work again; spilling resumed", self.cfg.root)
         self._spilled[sp.uid] = duid
         self.c["spill_ok"] += 1
         self.c["bytes_w"] += sp.nbytes
         self.c["rows_w"] += len(sp.written)
 
+    def _write_failed(self, why: str) -> None:
+        """One spill could not be written. The unit is still in RAM and nothing was published, so no
+        request is affected. Count it and pause the spills: without the pause the same unit is written
+        again every scan, against a disk that is full or failing. One ERROR per pause, not per step."""
+        self.c["spill_fail"] += 1
+        now = self.clock()
+        if now < self._write_off_until:
+            return  # issued before the pause began: already reported
+        self._write_retry_s = min(WRITE_RETRY_MAX_S, max(WRITE_RETRY_MIN_S, 2.0 * self._write_retry_s))
+        self._write_off_until = now + self._write_retry_s
+        logger.error(
+            "KV disk tier: a write to %s failed (%s). Requests are not affected: the RAM cache serves on "
+            "and what is on disk is still read. Nothing is written for %.0f s, then it is tried again "
+            "(failed spills so far: %d)", self.cfg.root, why, self._write_retry_s, self.c["spill_fail"])
+
     # -- promote (KVD-4)
     def hold(self, request: Request, step: int) -> bool:
         """True: keep ``request`` waiting this step (a disk fill for it is in
         flight). Called by ``TierPlans.admit`` before the plan resolves."""
+        if self.state == "init" and self._resolve_ns():
+            # The workers open their stores with the first step's metadata, and that is the step that
+            # would admit the first request: it waits for them, or it never sees what is on disk.
+            if self._init_by is None:
+                self._init_by = self.clock() + self.cfg.fill_timeout_s
+            return self.clock() < self._init_by
         if self.state != "live":
             return False
         rid = request.request_id
@@ -1214,6 +1783,9 @@ class DiskTierScheduler:
         index, units = self.index, self._units()
         if index is None or units is None or self._fa_gid is None or not self.hbs:
             return None
+        if self._hung("read"):
+            self.c["lookup_skip_stuck"] += 1
+            return None  # the disk does not answer: another fill would hang and hold rows too
         n = min(len(request.block_hashes), (request.num_tokens - 1) // self.hbs)
         if n <= 0:
             return None
@@ -1270,7 +1842,7 @@ class DiskTierScheduler:
                 return None
         txn = self._next_txn()
         f = _Fill(txn, m, keys, toks, need, got, present, int(getattr(self.m, "cache_epoch", 0)),
-                  self.clock())
+                  self.clock(), deadline=self.clock() + self._io_limit_s())
         self.index.pin(m.unit_id)
         for k in rows:
             self._relied[k] += 1
@@ -1306,20 +1878,27 @@ class DiskTierScheduler:
             index.unpin(m.unit_id)
         failed: dict[kds.RowKey, str] = {}
         for _, (_, fk) in f.acks.items():
-            failed.update(fk or {})
+            for k, why in (fk or {}).items():
+                if failed.get(k) not in kds.ROW_LOST:  # one rank's lost row outweighs the others' reasons
+                    failed[k] = why
         held = [b for _, b in f.present]
         if failed or index is None or units is None or self.state != "live":
             if f.unit is not None:
                 self._unstage(f)  # KVD-6: keyed early, so the keys go before the rows are freed
-            pool.free_blocks(f.got + held)  # never keyed: undefined bytes stay unseen
+            # never keyed: undefined bytes stay unseen
+            self._release("read", f, ((rows[i], f.got[j]) for j, i in enumerate(f.need)))
+            pool.free_blocks(held)
             if failed and index is not None:
                 reasons = Counter(failed.values())
                 self.c["verify_fail"] += reasons.get("verify", 0)
                 self.c["fill_fail"] += 1
-                index.drop_rows(failed.keys())
+                # Only a lost row takes its units with it (several can share it). After a timeout or a
+                # failed upload the files are as good as before, and the next request reads them.
+                n = len(index.drop_rows(k for k, why in failed.items() if why in kds.ROW_LOST))
                 self._take_index_deletes()
-                logger.warning("KV disk tier: fill of unit %s failed (%s); dropped, the request "
-                               "proceeds from GPU/RAM or cold", m.unit_id[:16], dict(reasons))
+                logger.warning("KV disk tier: fill of unit %s failed (%s); %s, the request proceeds "
+                               "from GPU/RAM or cold", m.unit_id[:16], dict(reasons),
+                               f"{n} unit(s) with a lost row dropped" if n else "the unit stays on disk")
             self._notify(f, False, None)
             return
         if int(getattr(self.m, "cache_epoch", 0)) != f.epoch:
@@ -1554,7 +2133,7 @@ class DiskTierScheduler:
             if hit is None:
                 if not self._owner_busy(f.owner) and now - f.t0 > FUSED_DISPATCH_GRACE_S:
                     # The staged unit stays hidden; the serial ack publishes it.
-                    f.fused = None
+                    f.fused, f.deadline = None, now + self._io_limit_s()
                     self._out_fill[txn] = self._fill_items(f)
                     self.c["fused_unclaimed"] += 1
                 continue
@@ -1649,6 +2228,9 @@ class DiskTierScheduler:
 # --------------------------------------------------------------------------- worker side
 
 
+_KEPT_ARENAS: list[list[Any]] = []  # host arenas that a hung disk call still uses (DiskTierWorker.close)
+
+
 class DiskTierWorker:
     """Worker half (KVD-2): one ``DiskRowStore`` per rank over the host
     arena. Opens on the first ``disk_init`` metadata; never touches CUDA."""
@@ -1671,6 +2253,8 @@ class DiskTierWorker:
         self._fused_keys: dict[int, list[kds.RowKey]] = {}
         self._fused_loads: list[tuple[int, bool]] = []  # (load event, ok), taken by the connector
         self._pumped: dict[str, dict[int, tuple]] = {"w": {}, "r": {}}  # results taken by a pump
+        self._late: list[tuple[str, int, kds.RowKey, str]] = []  # kds.DiskRowStore.take_late, for report()
+        self._closed = False  # a refused tier's close is done, for report()
         self._cstats_sent: dict[str, float] = {}
         self._fs: dict[str, float] = {}  # fused op counters (cumulative), sent with the compact ones
 
@@ -1754,7 +2338,7 @@ class DiskTierWorker:
         try:
             row = min(self.layout.payload_bytes, 64 * MIB)
             n = max(1, min(64, BOOT_PROBE_MAX_BYTES // max(row, 1)))
-            ns = dict(init["ns_fields"], ns_salt="bootprobe")
+            ns = dict(init["ns_fields"], ns_salt=kds.BOOT_PROBE_SALT)
             st = kds.DiskRowStore(init["root"], ns, 0, kds.RowLayout((("p", "int8", (row,), row),)),
                                   allow_buffered=bool(init["allow_buffered"]), persist=False)
             st.open()
@@ -1778,20 +2362,19 @@ class DiskTierWorker:
             logger.warning("KV disk tier: boot probe failed: %s", e)
 
     def _delete_loop(self) -> None:
-        while True:
-            keys = self._dq.get()
-            if keys is None:
-                return
+        while self._dq.get() is not None:
             store = self.store
             if store is not None:
                 try:
-                    store.delete(keys)
+                    store.run_deletes()
                 except Exception as e:  # noqa: BLE001
                     logger.warning("KV disk tier: delete failed: %s", e)
 
     def bind(self, meta: Any) -> None:
         init = getattr(meta, "disk_init", None)
-        if init is not None and self._init_report is None:
+        if init is not None and init.get("close"):  # the scheduler refused the tier: it frees the folder next
+            self._closed = self.close()
+        elif init is not None and self._init_report is None:
             self._open(init)
         store = self.store
         deletes = [k for r, k in getattr(meta, "disk_delete", ()) if r in (-1, self.rank)]
@@ -1800,7 +2383,11 @@ class DiskTierWorker:
                 self._dthread = threading.Thread(target=self._delete_loop, daemon=True,
                                                  name="kvdisk-delete")
                 self._dthread.start()
-            self._dq.put(deletes)
+            store.queue_delete(deletes)  # here, before this step's spills are submitted
+            self._dq.put(True)
+        for kind, txn in getattr(meta, "disk_cancel", ()):
+            if store is not None:
+                store.cancel(kind, txn)
         for txn, entry in (getattr(meta, "disk_fused", None) or {}).items():
             self._bind_fused(int(txn), entry)
         for kind, items_by_txn in (("w", getattr(meta, "disk_spill", {})),
@@ -1883,12 +2470,17 @@ class DiskTierWorker:
         for res in self._pump():
             rec = (res.ok_keys, res.failed_keys, res.bytes, res.seconds, res.row_ms)
             self._pumped["w" if res.kind == "write" else "r"][res.txn] = rec
+        for kind, txn, k, why in self.store.take_late():
+            owner = self.fused.runner.late_owner(txn) if self.fused is not None and kind == "read" else None
+            self._late.append((kind, txn if owner is None else owner, k, why))
 
     def report(self) -> dict[str, Any] | None:
         out: dict[str, Any] = {}
         if self._init_report is not None and not self._init_report.get("_sent"):
             out["init"] = {k: v for k, v in self._init_report.items() if k != "_sent"}
             self._init_report["_sent"] = True
+        if self._closed:
+            out["closed"], self._closed = True, False
         if self._probe is not None:
             out["probe"], self._probe = self._probe, None
         w: dict[int, tuple] = dict(self._closed_txns["w"])
@@ -1905,6 +2497,8 @@ class DiskTierWorker:
             out["w"] = w
         if r:
             out["r"] = r
+        if self._late:
+            out["late"], self._late = self._late, []
         return out or None
 
     def _compact_stats(self) -> dict[str, float] | None:
@@ -1921,7 +2515,9 @@ class DiskTierWorker:
         self._cstats_sent = dict(st)
         return st
 
-    def close(self) -> None:
+    def close(self) -> bool:
+        """False: a disk call has not come back, and may still change the folder."""
+        done = True
         if self.fused is not None:
             try:
                 for res in self.fused.shutdown():
@@ -1930,12 +2526,16 @@ class DiskTierWorker:
             except Exception as e:  # noqa: BLE001 - teardown goes on
                 logger.warning("KV disk tier: fused shutdown failed: %s", e)
             self.fused = None
-        if self._dthread is not None:
-            self._dq.put(None)
-            self._dthread.join(timeout=30)
         if self.store is not None:
-            self.store.close(wipe=not self.persist)
+            if not self.store.close(wipe=not self.persist):
+                # The kernel may still write to a row of this arena: an engine that goes on in this
+                # process must not get the memory back.
+                _KEPT_ARENAS.append(self.tensors)
+                done = False
             self.store = None
+        if self._dthread is not None:
+            self._dq.put(None)  # the store has ended its deletes, or has given up on the one that hangs
+        return done
 
 
 def merge_disk_reports(left: Mapping[int, Mapping[str, Any]],
@@ -1947,6 +2547,8 @@ def merge_disk_reports(left: Mapping[int, Mapping[str, Any]],
         for kind, val in rep.items():
             if kind in ("w", "r") and kind in into:
                 into[kind] = {**into[kind], **val}
+            elif kind == "late" and kind in into:
+                into[kind] = [*into[kind], *val]
             else:
                 into[kind] = val
     return out

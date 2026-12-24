@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """MXFP8 (e4m3 values, ue8m0 scales per 32 elements) activation quantization."""
 
 import math

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Native Inkling chat renderer for the Python frontend.
 
 Mirrors the Rust frontend's native Inkling renderer

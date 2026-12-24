@@ -301,6 +301,8 @@ class Inkling2MarlinExperts(nn.Module):
             read_registered("MERLIN_INKLING2_VERIFY")
             and self.nvfp4 and not self.reference
         )
+        if read_registered("MERLIN_INKLING2_VERIFY"):
+            self._report_verify(self.num_experts * ep_size)
         self._loaded = set()
         self._ready = False
         self.configure_marlin(envs.MERLIN_INKLING2_MARLIN_CFG)
@@ -482,6 +484,28 @@ class Inkling2MarlinExperts(nn.Module):
             x, weight, bias, topk, route_scale, bounds, padding, self.num_experts,
             verify=self._verify,
         )
+
+    def _report_verify(self, experts):
+        """Say at build when the verify routing can serve no step here
+        (``inkling2_route.can_verify`` and ``use_verify``)."""
+        from vllm.logger import init_logger
+        from vllm.merlin.inkling2_route import can_verify
+        from vllm.merlin.stand_down import stand_down
+        from vllm.platforms import current_platform
+
+        capability = current_platform.get_device_capability()
+        reason = None
+        if not self._verify:
+            reason = "it needs the NVFP4 experts on Marlin kernels"
+        elif capability is None or capability.to_int() != 86:
+            reason = "the card is not an sm_86 one (RTX 3090)"
+        elif not can_verify(1, experts, self.topk, self.num_experts):
+            reason = "it needs all 128 experts on one card and top-8 routing"
+        if reason is not None:
+            stand_down(
+                init_logger(__name__), "MERLIN_INKLING2_VERIFY", reason,
+                "the stock routing",
+            )
 
     def _verify_internal(self, x, alignment, reduce):
         from vllm.merlin.inkling2_route import use_verify

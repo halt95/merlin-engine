@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Inkling allocation fast paths (astra-alloc Sunday package).
+"""Inkling allocation fast paths.
 
 Four independent default-off fast paths preserving exact physical block IDs,
 block tables, free-queue ordering, and tier events:
@@ -38,7 +38,6 @@ on any mismatch.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -68,12 +67,9 @@ _FAM_SCONV = 3
 
 
 def _alloc_switch(name: str) -> bool:
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered(name))
-    except Exception:
-        return False
+    return switch_on(name)
 
 
 def sconv_shared_boundaries_on() -> bool:
@@ -93,7 +89,9 @@ def running_family_alloc_on() -> bool:
 
 
 def alloc_parity_init_on() -> bool:
-    return os.environ.get("MERLIN_KV_TIER_STEPCOST_PARITY", "") == "1"
+    from vllm.merlin.stand_down import debug_switch_on
+
+    return debug_switch_on("MERLIN_KV_TIER_STEPCOST_PARITY")
 
 
 # ---------------------------------------------------------------------------

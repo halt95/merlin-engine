@@ -1181,6 +1181,30 @@ def tp_groups(layout: dict[str, Any], cards: list[int]) -> list[list[int]]:
     return [cards[i : i + tp] for i in range(0, len(cards), tp)]
 
 
+def auto_ipc_row(prof: dict[str, Any]) -> bool:
+    """An eight-card row made for P2P that also runs without it and has the ipc mode."""
+    ic = prof.get("interconnect") or {}
+    return (
+        prof["match"]["p2p"] == "any"
+        and prof["match"]["cards"] >= 8
+        and ic.get("default") == "on"
+        and "ipc" in (ic.get("modes") or {})
+    )
+
+
+def auto_ipc(prof: dict[str, Any], cards: list[Gpu]) -> bool:
+    """Whether P2P unset may mean ipc on ``cards``, given that every TP group has peer access.
+
+    Not with an unread BAR1 (an IPC buffer that doesn't fit stops the start, off doesn't),
+    and not on mixed card models: a hang was reported on such a host.
+    """
+    return (
+        auto_ipc_row(prof)
+        and all(g.bar1_mib is not None for g in cards)
+        and len({g.name for g in cards}) == 1
+    )
+
+
 def ipc_gaps(
     inv: Inventory, layout: dict[str, Any], control: str = "--p2p "
 ) -> list[tuple[str, str]]:
@@ -1238,6 +1262,9 @@ def _unknown_p2p_hint(model: str, control: str) -> str:
             "work on this host"
         )
     return "Set P2P=on if peer-to-peer is known to work on this host"
+
+
+PARTIAL_P2P = "P2P works between some GPU pairs only"
 
 
 def effective_p2p(
@@ -1304,7 +1331,7 @@ def effective_p2p(
         report.add(
             "WARN",
             "p2p",
-            "P2P works between some GPU pairs only; treating P2P as off (the TP pairs must all have it)"
+            f"{PARTIAL_P2P}; treating P2P as off (every selected pair must have it)"
             + (f"; no CUDA peer access on {_pairs_text(gaps)}" if gaps else ""),
         )
         return "off"
@@ -1320,13 +1347,13 @@ def effective_p2p(
 
 
 # Families whose rows are qualified per interconnect (a P2P-on row and a P2P-off row): preflight matches P2P exactly.
-STRICT_P2P_MODELS = ("flash-next", "ornith", "inkling2-mini", "nemochonk")
+STRICT_P2P_MODELS = ("flash-next", "ornith", "inkling2-mini", "nemochonk", "muse-glimmer")  # muse-glimmer
 # merlin serve's checkpoint name and the placeholder directory a start line shows, per non-Flash-Next family
 CHECKPOINT_NAMES = {"flash-next": "flash-next", "27b": "27b", "svl": "nemotron-super-vl", "ornith": "ornith1.5",
-                    "inkling2-mini": "inkling2-mini", "hy4flash": "hy4flash", "nemochonk": "nemochonk"}
+                    "inkling2-mini": "inkling2-mini", "hy4flash": "hy4flash", "nemochonk": "nemochonk", "muse-glimmer": "muse-glimmer"}
 CKPT_DIRS = {"27b": "Qwen3.8-27B-checkpoint", "svl": "Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin", "ornith": "Ornith-1.5-122B-A10B-W4A16-Merlin",
              "inkling2-mini": "Inkling-2-Mini", "hy4flash": "Hy4-flash-W4A16-Merlin",
-             "nemochonk": "NemoChonk-Nano-95B-A7B-Preview"}
+             "nemochonk": "NemoChonk-Nano-95B-A7B-Preview", "muse-glimmer": "Muse-Glimmer-1.5-30B"}
 
 
 def _gib(mib: float) -> float:
@@ -1345,7 +1372,8 @@ def explain_qwen4_no_profile(checkpoint: str, n: int, vclass: int | None, p2p: s
 
 
 MODEL_TITLES = {"flash-next": "Flash-Next", "swift1.5": "Swift 1.5", "swift1.5-huihui": "Swift 1.5 Huihui",
-                "nemochonk": "NemoChonk", "inkling2-mini": "Inkling 2 Mini"}
+                "nemochonk": "NemoChonk", "inkling2-mini": "Inkling 2 Mini",
+                "muse-glimmer": "Muse Glimmer 1.5"}
 
 
 def _row_shapes_text(reg: dict[str, Any] | None) -> str:
@@ -1373,6 +1401,10 @@ def _explain_no_profile(
     name: str | None = None, reg: dict[str, Any] | None = None,
 ) -> str:
     title = MODEL_TITLES.get(name or model, MODEL_TITLES.get(model, "Flash-Next"))  # the model asked for, in every refusal
+    if model == "muse-glimmer":  # the sizes its rows start at (tools/merlin/muse_rows.py)
+        return (f"{title} has no row for {n} x {vclass or '?'} GB {arch or 'unknown-arch'} card(s): it needs one card of 32 GB or "
+                "more, or two or more cards of 20 GB or more (RTX 3090 class or newer, or A100). "
+                "merlin list muse-glimmer shows every row.")
     if model in ("nemochonk", "inkling2-mini"):  # no lane text of its own: never Flash-Next's
         return (f"{title} has no row for {n} x {vclass or '?'} GB {arch or 'unknown-arch'} card(s)."
                 f"{_row_shapes_text(reg)} merlin list {CHECKPOINT_NAMES[model]} shows every row and what it needs.")
@@ -1900,6 +1932,43 @@ def evaluate(
                     rep.add("FAIL", code, text)
             else:
                 rep.add("FAIL", "p2p", ipc_refusal(reg, prof))
+        # The driver's view reads every pair of the
+        # selected cards, so one gap between pipeline stages gives off. Where the row has the
+        # ipc mode and each TP group has full peer access, ipc needs no more: with P2P unset
+        # ("auto") it is the mode on the eight-card rows made for P2P (auto_ipc); any other
+        # row, and a caller who set P2P, keeps its value and is only told.
+        elif (
+            p2p not in ("on", "off")
+            and n >= 2
+            and rep.effective_p2p == "off"
+            and inv.p2p == "partial"
+            and "ipc" in prof["interconnect"]["modes"]
+        ):
+            layout = prof.get("layout") or {
+                "tp": prof["serve"]["tensor_parallel"],
+                "pp": 1,
+            }
+            groups = tp_groups(layout, [g.index for g in inv.gpus])
+            if groups and not ipc_gaps(inv, layout, control):
+                why = (
+                    "every tensor-parallel group of "
+                    f"{prof['id']} ({'; '.join(','.join(map(str, g)) for g in groups)}) has peer access; the pairs "
+                    f"without it are between pipeline stages only. {control}ipc keeps the all-reduce on "
+                    "PCIe inside each group and sends everything else through shared memory"
+                )
+                if p2p == "auto" and auto_ipc(prof, inv.gpus):
+                    rep.p2p_mode = "ipc"
+                    # said before the row was known: "treating P2P as off"
+                    rep.findings = [f for f in rep.findings if not f.text.startswith(PARTIAL_P2P)]
+                    gaps = missing_peer_pairs(inv, [g.index for g in inv.gpus]) or []
+                    why = f"{PARTIAL_P2P}, but {why}"
+                    why += (
+                        ", so it is chosen here. This choice is calculated: it has not run on a host with "
+                        f"such a gap. {control}off starts without peer access. No CUDA peer access on {_pairs_text(gaps)}"
+                    )
+                else:
+                    why += " (opt-in)"
+                rep.add("WARN", "p2p", why)
     else:
         rep.p2p_mode = rep.effective_p2p if n >= 2 else None
         if p2p == "ipc":
@@ -2090,8 +2159,12 @@ def evaluate(
         rep.start = "KV_DTYPE=fp8 " + rep.start
     _host_checks(rep, inv, prof)
     _label_finding(rep, prof)
-    if subset and rep.start:  # the checked set is part of a bigger host: the start line must name it
-        rep.start = f"GPUS={','.join(str(g.index) for g in inv.gpus)} {rep.start}"
+    order = ",".join(str(g.index) for g in inv.gpus)
+    if rep.p2p_mode == "ipc" and p2p == "auto" and rep.start:
+        # This order puts the peers into one TP group; the launcher reads no GPUS=
+        rep.start = f"CUDA_VISIBLE_DEVICES={order} {rep.start}"
+    elif subset and rep.start:  # the checked set is part of a bigger host: the start line must name it
+        rep.start = f"GPUS={order} {rep.start}"
     rep.exit_code = 1 if any(f.level == "FAIL" for f in rep.findings) else 0
     return rep
 
@@ -2194,6 +2267,8 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
         if not inv.ple_table_gib:  # --ple-store disk: warn below the floor + the page cache allowance
             warn = floor + PS.CACHE_WARN_GIB
         t = ram_tier_text(n, tier)
+        # Qwen4's floor is Flash-Next's measured one with its own table: a calculation, and said as one
+        calc = " (computed for Qwen4, not measured)" if _ram_label(rep) != "Flash-Next" else ""
         if h.ram_mib is None:
             rep.add(
                 "WARN",
@@ -2208,14 +2283,14 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
                 rep.add(
                     "FAIL",
                     "ram",
-                    f"host RAM {ram:.0f} GiB is below the ~{floor:.0f} GiB resident floor{t}: the model load is "
+                    f"host RAM {ram:.0f} GiB is below the ~{floor:.0f} GiB resident floor{t}{calc}: the model load is "
                     "expected to be OOM-killed",
                 )
             elif ram < warn:
                 rep.add(
                     "WARN",
                     "ram",
-                    f"host RAM {ram:.0f} GiB is below the qualified {warn:.0f} GiB (floor ~{floor:.0f} GiB{t}; "
+                    f"host RAM {ram:.0f} GiB is below the qualified {warn:.0f} GiB (floor ~{floor:.0f} GiB{t}{calc}; "
                     "the boot peak is unmeasured)"
                     if inv.ple_table_gib
                     else f"host RAM {ram:.0f} GiB leaves under {PS.CACHE_WARN_GIB} GiB of page cache for the PLE table above "
@@ -2229,6 +2304,25 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
                 )
     elif rep.model == "hy4flash":
         _hy4_host_checks(rep, inv, prof)
+    elif rep.model == "muse-glimmer" and prof is not None:  # the tables are in host RAM
+        import muse_rows as M
+
+        lay = prof["layout"]
+        ranks, tables = lay["tp"] * lay["pp"], M.host_table_bytes(lay["tp"], lay["pp"], inv.spec != "none") / GIB
+        need = tables + inv.kv_tier_gib * ranks
+        what = (f"Muse Glimmer keeps {tables:.1f} GiB of embedding tables in host RAM"
+                + (f", the KV RAM cache {inv.kv_tier_gib} GiB x {ranks} ranks" if inv.kv_tier_gib else "")
+                + "; the engine's own processes come on top")
+        read = M.HOST_RAM_READ.get((lay["tp"], lay["pp"]))
+        low = read is not None and h.ram_mib is not None and _gib(h.ram_mib) < read + inv.kv_tier_gib * ranks
+        if read is not None:
+            what += f": {read} GiB in all measured on this layout, without clips" + (" and the cache" if inv.kv_tier_gib else "")
+        if h.ram_mib is None:
+            rep.add("WARN", "ram", f"host RAM unknown; {what}")
+        elif _gib(h.ram_mib) < need:
+            rep.add("FAIL", "ram", f"host RAM {_gib(h.ram_mib):.0f} GiB is too small: {what}")
+        else:
+            rep.add("WARN" if low else "INFO", "ram", f"host RAM {_gib(h.ram_mib):.0f} GiB" + (" is probably too little" if low else "") + f"; {what}")
     elif rep.model in ("27b", "ornith", "inkling2-mini") and inv.kv_tier_gib > 0:
         # The 27B and Ornith have no measured resident floor; the KV host tier's arenas (GiB per rank, pinned)
         # come on top of it. Ranks = TP x PP (Ornith: TP2 x PP2 = 4; the 27B is TP only)
@@ -2408,7 +2502,7 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
                 f"  layout    {layout}, max-num-seqs {srv['max_num_seqs']}, KV {srv['kv_cache_dtype']} "
                 f"{srv['kv_cache_memory'] / GIB:.2f} GiB per card, "
                 + (_hy4_dfly_text(rep.inventory.hy4_dfly_k) if rep.model == "hy4flash"
-                   else f"{'DSpark' if rep.model == 'inkling2-mini' else 'MTP'} K={srv['spec_k']}")
+                   else f"{ {'inkling2-mini': 'DSpark', 'muse-glimmer': 'DFlash2'}.get(rep.model, 'MTP') } K={srv['spec_k']}")
             )
         basis = (
             "ESTIMATE, not measured on this hardware"
@@ -2580,7 +2674,7 @@ def write_launchers(reg: dict[str, Any], directory: Path) -> list[Path]:
 # --------------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------------
-FAMILIES = ("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash", "nemochonk")  # the lanes (registries)
+FAMILIES = ("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash", "nemochonk", "muse-glimmer")  # the lanes (registries)
 
 
 def known_models() -> tuple[str, ...]:
@@ -2592,11 +2686,11 @@ def known_models() -> tuple[str, ...]:
 
 
 def setup_models() -> list[str]:
-    """The models setup offers, in its menu order (setup_cli.CHOICES: the Qwen4 packs after Hy4 Flash, NemoChonk last)."""
+    """The models setup offers, in its menu order (setup_cli.CHOICES: the Qwen4 packs after Hy4 Flash, NemoChonk and Muse Glimmer last)."""
     import launch as L
 
     last = [n for n in L.CHECKPOINTS if n in L.QWEN4_CHECKPOINTS]
-    return [n for n in L.CHECKPOINTS if n not in last] + ["hy4flash"] + last + ["nemochonk"]
+    return [n for n in L.CHECKPOINTS if n not in last] + ["hy4flash"] + last + ["nemochonk", "muse-glimmer"]
 
 
 def split_model(name: str) -> tuple[str, str | None]:
@@ -2776,7 +2870,7 @@ def selection_env(live: bool) -> dict[str, str]:
 
 
 def serve_choice(reg: dict[str, Any], model: str, inv: Inventory, profile: str | None,
-                 served: str | None = None) -> list[int] | None:
+                 served: str | None = None, p2p: str = "auto") -> list[int] | None:
     """The cards ``merlin serve`` would pick on this inventory, so doctor reports the same layout; None when serve
     finds nothing (the full-inventory report then explains why)."""
     import serve_cli as S  # imported here: serve_cli imports this module
@@ -2790,7 +2884,7 @@ def serve_choice(reg: dict[str, Any], model: str, inv: Inventory, profile: str |
     try:
         if S._gpu_selection(selection_env(inv.source == "probe")) is not None:  # serve takes exactly the GPUS / CUDA_VISIBLE_DEVICES set
             return None
-        return S.choose(reg, name, inv, profile, None).cards
+        return S.choose(reg, name, inv, profile, None, p2p=p2p).cards
     except (S.CliError, R.ProfileError):
         return None
 
@@ -2854,14 +2948,17 @@ def evaluate_args(
 ) -> Report:
     """Evaluate the parsed planning inputs, including diagnostic checks."""
     picked = None
+    p2p = args.p2p
+    if p2p == "auto" and (os.environ.get("P2P") or "").strip():
+        p2p = "driver"  # merlin serve keeps an exported P2P, so doctor chooses nothing either
     if gpus is None and not args.latency and args.p2p == "auto":
-        picked = serve_choice(reg, args.model, inv, args.profile, args.served)
+        picked = serve_choice(reg, args.model, inv, args.profile, args.served, p2p)
     rep = evaluate(
         inv,
         reg,
         model=args.model,
         want_profile=args.profile,
-        p2p=args.p2p,
+        p2p=p2p,
         gpus=gpus if picked is None else picked,
         prefer_latency=args.latency,
         checkpoint=args.served,

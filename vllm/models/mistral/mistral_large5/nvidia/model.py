@@ -584,6 +584,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         # the kernels and inputs match the single-stream path.
         sm86_overlap = self.sm86_shortcut_overlap
         sm86_prologue_tok: torch.Tensor | None = None
+        sm86_shortcut: torch.Tensor | None = None
         sm86_layer_name: Any = None
         if (
             overlap is None
@@ -596,9 +597,10 @@ class MistralLarge5DecoderLayer(nn.Module):
                 encode_overlap_layer_name,
             )
 
+            sm86_shortcut = block_input[1][0]
             sm86_layer_name = encode_overlap_layer_name(sm86_overlap.name)
             sm86_prologue_tok = torch.ops.vllm.nemochonk_sm86_shortcut_prologue_fork(
-                block_input[1][0], sm86_layer_name
+                sm86_shortcut, sm86_layer_name
             )
 
         if isinstance(self.self_attn, MistralGDPAttention):
@@ -721,30 +723,48 @@ class MistralLarge5DecoderLayer(nn.Module):
                             routed_output, reduced=False
                         )
                 elif sm86_prologue_tok is not None:
-                    # Join Window A; Window B
-                    # forks shared_experts (no all-reduce) while the experts own
-                    # current_workspace_manager() on the main stream; every TP
-                    # collective runs on the main stream after the join.
+                    # Join Window A; pass
+                    # sm86_shortcut and ffn_input through the join ops so the
+                    # compiler preserves their lifetime until the side stream
+                    # finishes reading them. When prologue_only is set, Window B
+                    # stays serial on the main stream. Every TP collective runs
+                    # on the main stream after the join.
                     assert isinstance(ffn_input, torch.Tensor)
+                    assert sm86_shortcut is not None
                     routed_in, router_logits = (
                         torch.ops.vllm.nemochonk_sm86_shortcut_prologue_join(
                             sm86_prologue_tok,
+                            sm86_shortcut,
                             ffn_input,
                             sm86_layer_name,
                             sm86_overlap.latent_size,
                             sm86_overlap.num_experts,
                         )
                     )
-                    shared_tok = torch.ops.vllm.nemochonk_sm86_shared_experts_fork(
-                        ffn_input, sm86_layer_name
-                    )
-                    routed_partial = self.mlp.experts(routed_in, router_logits)
-                    shared_partial = torch.ops.vllm.nemochonk_sm86_shared_experts_join(
-                        shared_tok,
-                        routed_partial,
-                        sm86_layer_name,
-                        self.hidden_size,
-                    )
+                    if sm86_overlap.prologue_only:
+                        routed_partial = self.mlp.experts(routed_in, router_logits)
+                        shared_partial = (
+                            torch.ops.vllm.nemochonk_sm86_shared_experts_serial(
+                                ffn_input,
+                                routed_partial,
+                                sm86_layer_name,
+                                self.hidden_size,
+                            )
+                        )
+                    else:
+                        shared_tok = torch.ops.vllm.nemochonk_sm86_shared_experts_fork(
+                            ffn_input, sm86_layer_name
+                        )
+                        routed_partial = self.mlp.experts(routed_in, router_logits)
+                        shared_partial = (
+                            torch.ops.vllm.nemochonk_sm86_shared_experts_join(
+                                shared_tok,
+                                ffn_input,
+                                routed_partial,
+                                sm86_layer_name,
+                                self.hidden_size,
+                            )
+                        )
                     if self.mlp.pair_reduce_active:
                         # Experts left their reduce to the pair (6a): one
                         # paired TP2 sum reduces both outputs exactly once.
@@ -1370,9 +1390,24 @@ class MistralLarge5ForCausalLM(
             )
         return self.logits_processor(self.lm_head, hidden_states)
 
-
+    # nemochonk-w8a16-head
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        logits = self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+        from vllm.merlin.nemochonk.w8a16_trunk import (
+            compute_w8a16_logits,
+            is_w8a16_linear_module,
+        )
+
+        if is_w8a16_linear_module(self.lm_head):
+            logits = compute_w8a16_logits(
+                self.logits_processor,
+                self.lm_head,
+                hidden_states,
+                skip_gather=True,
+            )
+        else:
+            logits = self.logits_processor(
+                self.lm_head, hidden_states, skip_gather=True
+            )
         assert logits is not None
         return logits
 

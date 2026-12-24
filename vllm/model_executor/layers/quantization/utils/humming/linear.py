@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Prepare and execute Humming linear layers."""
 
 import json
@@ -8,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm import envs
+from vllm.merlin.humming_tables import note_layer
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
@@ -218,6 +220,8 @@ def prepare_humming_linear_layer_config(
         layer.register_buffer("zero_bias", zero_bias)
     replace_layer_parameters(layer, tensors, list(layer._parameters))
 
+
+    note_layer(config, get_humming_linear_compute_config())
     return config
 
 

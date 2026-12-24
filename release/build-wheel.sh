@@ -34,7 +34,7 @@ done < <(compgen -e)
 [ -z "$(git -C "$REPO" status --porcelain --untracked-files=no)" ] \
   || die "commit or discard tracked changes before building the release wheel"
 COMMIT="$(git -C "$REPO" rev-parse --short=10 HEAD)"
-# MERLIN_WHEEL_RELEASE=3.0.3.1 puts the release in the local version: 0.35.0+merlin3.0.3.1.<commit>
+# MERLIN_WHEEL_RELEASE=3.0.3.2 puts the release in the local version: 0.35.0+merlin3.0.3.2.<commit>
 # (release/wheel.py accepts it and the old 0.35.0+merlin.<commit>). Unset keeps the old form.
 REL="${MERLIN_WHEEL_RELEASE:-}"
 [ -z "$REL" ] || [[ "$REL" =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "MERLIN_WHEEL_RELEASE must be dotted digits (e.g. 3.0.2.2), not '$REL'"
@@ -45,6 +45,8 @@ NAME="vllm-$VERSION-cp313-cp313-linux_x86_64.whl"
 # Vendored OpenSSL bakes its install directory into the Rust frontend, so cargo builds at a fixed neutral path.
 CARGO_TARGET=/tmp/merlin-wheel-cargo
 mkdir -m 700 "$CARGO_TARGET" 2>/dev/null || die "$CARGO_TARGET exists (an earlier build, or another user); remove it"
+# Ours from here on: a stop before the full trap below (no scratch directory, for one) must not leave it to block the next build.
+trap 'rm -rf -- "$CARGO_TARGET"' EXIT
 [ -O "$CARGO_TARGET" ] && [ ! -L "$CARGO_TARGET" ] || die "$CARGO_TARGET is not a directory this user owns"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/merlin-wheel.XXXXXX")"
 trap 'rm -rf -- "$WORK" "$CARGO_TARGET"' EXIT

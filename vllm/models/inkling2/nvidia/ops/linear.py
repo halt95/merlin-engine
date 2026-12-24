@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """bf16 linears: small batches on FlashInfer's CuTe DSL low-M kernels, and the
 reference `linear` with fp32 accumulation in ordered 1024-wide K groups."""
 

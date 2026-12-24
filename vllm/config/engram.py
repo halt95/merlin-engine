@@ -33,12 +33,12 @@ _PEER_GROUP_FIELDS = {"engram_layer_ids", "ple_layer_ids"}
 
 
 def _default_cpu_offload() -> bool:
-    # The PLE pull transport owns the table, so the default is False and
-    # a VLLM_PLE_CPU_OFFLOAD value that would enable upstream's UVA backend
-    # fails the boot.
-    from vllm.v1.e2_guards import pull_transport_cpu_offload_default
-
-    return pull_transport_cpu_offload_default()
+    # The PLE pull transport owns the
+    # Flash-Next table, so the default is False. The check of the old
+    # VLLM_PLE_CPU_OFFLOAD name runs where the model is known
+    # (VllmConfig._resolve_and_verify_engram_config): here it failed the start
+    # of every Engram model, also those without the pull transport.
+    return False
 
 
 def model_has_engram_layers(model_config: "ModelConfig | None") -> bool:
@@ -59,8 +59,8 @@ class EngramConfig:
     """Store embedding weights in host memory (pinned CPU memory for UVA lookup;
     NVLink peer groups use local Grace host memory when enabled and HBM when
     disabled). Fork default False, because the PLE pull transport owns the table;
-    an explicit True is refused beside the pull transport (see
-    `vllm.v1.e2_guards.verify_engram_against_pull`)."""
+    an explicit True is refused beside the pull transport, that is for the
+    Flash-Next family only (see `vllm.v1.e2_guards.verify_engram_against_pull`)."""
 
     disk_offload: bool = False
     """Keep Qwen4Exp PLE tables in the checkpoint files and read each step's

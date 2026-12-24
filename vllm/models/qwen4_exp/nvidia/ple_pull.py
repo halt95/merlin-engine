@@ -342,6 +342,9 @@ class Qwen4ExpNGramEmbeddingPull(PleOffloadLayer, Qwen4ExpNGramEmbedding):
         """
         if is_offload_process():
             Qwen4ExpNGramEmbedding.process_weights_after_loading(self)
+            seen = self.__dict__.get("_bf16_shards_seen")
+            if seen is not None:  # None: a dummy load, or no BF16 shard copy
+                self._check_bf16_shards_complete(seen)
 
     # ------------------------------------------------------------- execution
 
@@ -662,6 +665,11 @@ class Qwen4ExpNGramEmbeddingPull(PleOffloadLayer, Qwen4ExpNGramEmbedding):
             method = self.ngram_embedding.embedding_method
             if isinstance(method, Qwen4ExpPLEPackedRowEmbeddingMethod):
                 weights = self._pair_packed_shards(method, weights)
+            elif (
+                isinstance(method, Qwen4ExpPLEUnquantizedEmbeddingMethod)
+                and self.ngram_embedding.weight.dtype == torch.bfloat16
+            ):
+                weights = self._check_bf16_shards(weights)
             return Qwen4ExpNGramEmbedding.load_weights(self, weights)
         retained: set[str] = set()
         fp8 = isinstance(self._offload_quant_method, Qwen4ExpPLEFp8EmbeddingMethod)
@@ -683,6 +691,68 @@ class Qwen4ExpNGramEmbeddingPull(PleOffloadLayer, Qwen4ExpNGramEmbedding):
                 )
                 retained.add(name)
         return retained
+
+    def _check_bf16_shards(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        """Pass a BF16 table's shards through; refuse a converting copy, a second one and an odd name.
+
+        A missing shard leaves its rows uninitialised and nothing downstream sees it
+        (the table's one parameter counts as loaded after the first shard), so the
+        shards are recorded here and checked in ``process_weights_after_loading``. By
+        number, as the loader places them: ``shard_1`` and ``shard_01`` are the same
+        rows, so only the canonical name is taken. -1 is the whole table as one tensor.
+        """
+        shard_prefix = "ngram_embedding.shard_"
+        seen: set[int] = self.__dict__.setdefault("_bf16_shards_seen", set())
+        for name, tensor in weights:
+            if name.startswith("ngram_embedding.") and name.endswith(".weight"):
+                if tensor.dtype == torch.float16:
+                    # The format guard takes FP16 for any unquantized table; into
+                    # BF16 rows it would be rounded.
+                    raise ValueError(
+                        f"BF16 PLE checkpoint: {name} is {tensor.dtype}, the table "
+                        "holds torch.bfloat16 rows; refusing a lossy copy"
+                    )
+                key = name.removeprefix(shard_prefix).removesuffix(".weight")
+                if name == "ngram_embedding.weight":
+                    index = -1
+                elif (
+                    name.startswith(shard_prefix)
+                    and key.isdecimal()
+                    and str(int(key)) == key
+                    and int(key) < self.split_ngram_parts
+                ):
+                    index = int(key)
+                else:
+                    raise ValueError(
+                        f"BF16 PLE checkpoint: {name} is not a canonical shard name of "
+                        f"this {self.split_ngram_parts}-shard table"
+                    )
+                if index in seen:
+                    raise ValueError(f"BF16 PLE checkpoint: {name} loaded twice")
+                seen.add(index)
+            yield name, tensor
+
+    def _check_bf16_shards_complete(self, seen: set[int]) -> None:
+        """Every shard with rows arrived, or the whole table as one tensor (-1)."""
+        rows, parts = self.ngram_embedding.org_vocab_size, self.split_ngram_parts
+        shard_rows = (rows + parts - 1) // parts
+        if seen == {-1}:
+            return
+        odd = sorted(k for k in seen if not 0 <= k < parts)
+        if odd:
+            raise ValueError(
+                "BF16 PLE checkpoint: shards and the whole table (-1), or a shard number "
+                f"outside this {parts}-shard table: {odd}"
+            )
+        want = {k for k in range(parts) if k * shard_rows < rows}
+        missing = sorted(want - seen)
+        if missing:
+            raise ValueError(
+                f"BF16 PLE checkpoint: {len(missing)} of {len(want)} table shards are "
+                f"missing (first: shard_{missing[0]}); their rows would be uninitialised"
+            )
 
     def _pair_packed_shards(
         self,

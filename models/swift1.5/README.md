@@ -1,4 +1,4 @@
-# Swift 1.5 · Merlin 3.0.3.1
+# Swift 1.5 · Merlin 3.0.3.2
 
 W4A16 build of [UkisAI's Swift 1.5](https://huggingface.co/ukisai/Swift1.5-Qwen3.8-Flash-Next) post-train (the Flash-Next Merlin checkpoint with Swift's 300 changed dense tensors transplanted), on the Merlin engine (vLLM 0.35.0). An independent derivative made by halt95, not made, reviewed or endorsed by UkisAI or Qwen.
 

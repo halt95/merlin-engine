@@ -2691,12 +2691,9 @@ class CommittedRowsIndex:
 def _admission_index_on() -> bool:
     """``MERLIN_KV_TIER_ADMISSION_INDEX`` (default off): build the shared-prefix
     admission index (``AdmissionPrefixIndex``) at hub construction."""
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered("MERLIN_KV_TIER_ADMISSION_INDEX"))
-    except Exception:
-        return False
+    return switch_on("MERLIN_KV_TIER_ADMISSION_INDEX")
 
 
 class TierIndexHub:

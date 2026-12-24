@@ -54,7 +54,11 @@ import os
 
 import torch
 
+from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 ENV = "MERLIN_HY4_FUSE_IHC"
 BLOCK = 1024  # the stock iHC _BLOCK_K and _BLOCK_D
@@ -368,23 +372,61 @@ def _rms_ok(norm, x: torch.Tensor) -> bool:
 
 def layer_supported(layer, x3: torch.Tensor) -> bool:
     """Every condition the fused layer needs; else the stock forward runs."""
+    return x3.is_cuda and layer_refusal(layer, x3) is None
+
+
+def layer_refusal(layer, x3: torch.Tensor) -> str | None:
+    """Why this layer keeps the stock forward for states like ``x3`` (its dtype
+    and [tokens, streams, hidden] shape), or None. Fixed for the whole run."""
     from vllm import envs as vllm_envs
 
     a, m = layer.hc_attn_layer, layer.hc_mlp_layer
     if not (getattr(layer, "enable_ihc", False) and a.enable_ihc and m.enable_ihc):
-        return False
-    if vllm_envs.VLLM_BATCH_INVARIANT or not x3.is_cuda or x3.dtype not in (
-            torch.bfloat16, torch.float16):
-        return False
+        return "the model has no iHC boundaries"
+    if vllm_envs.VLLM_BATCH_INVARIANT:
+        return "batch-invariant mode is on"
+    if x3.dtype not in (torch.bfloat16, torch.float16):
+        return "it needs BF16 or FP16 states"
     if any(p.hc_pre.hpc_op is not None or p.hc_post.hpc_op is not None for p in (a, m)):
-        return False
+        return "this card runs the native iHC kernels"
     if not shapes_supported(x3.shape[1], x3.shape[2]):
-        return False
+        return "it does not cover this stream count and hidden size"
     norms = (layer.input_layernorm, layer.post_attention_layernorm,
              attn_out_norm(layer), mlp_out_norm(layer))
     if norms[0] is None or norms[1] is None:
-        return False
-    return all(_rms_ok(n, x3) for n in norms)
+        return "a layer has no input norm"
+    if not all(_rms_ok(n, x3) for n in norms):
+        return "a layer norm has another dtype or shape than the states"
+    return None
+
+
+def report_refusal(layer, hc_mult: int, hidden: int) -> None:
+    """At model build: say so when a requested iHC fusion cannot run here."""
+    from vllm.merlin import hy4_chain_fuse
+
+    words = [
+        word
+        for word, on in (
+            ("MERLIN_HY4_CHAIN_IHC", hy4_chain_fuse.IHC),
+            (ENV, fuse_requested()),
+        )
+        if on
+    ]
+    if not words:
+        return
+    # A layer without an input norm (or a norm without a weight) has no dtype
+    # to read: ``layer_refusal`` names that itself.
+    weight = getattr(getattr(layer, "input_layernorm", None), "weight", None)
+    dtype = getattr(weight, "dtype", torch.bfloat16)
+    states = torch.empty(0, hc_mult, hidden, dtype=dtype, device="meta")
+    reason = layer_refusal(layer, states)
+    for word in words:
+        why = reason
+        if why is None and word == "MERLIN_HY4_CHAIN_IHC" and (
+                states.dtype != torch.bfloat16 or (hc_mult, hidden) != (4, 3072)):
+            why = "it needs four BF16 streams of 3072"
+        if why is not None:
+            stand_down(logger, word, why, "the stock iHC layer")
 
 
 def attn_out_norm(layer):

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Per-tensor precision metadata of Inkling2 checkpoints (hf_quant_config.json).
 
 Only the routed experts are quantized (NVFP4 or MXFP8); they are handled by

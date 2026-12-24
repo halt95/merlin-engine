@@ -602,6 +602,17 @@ class CudaGraphManager:
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
+                        # Count fused vs
+                        # fallback wide-residual AR sites per FULL graph capture.
+                        if envs.MERLIN_NEMOCHONK_FUSED_AR_WIDE:
+                            from vllm.merlin.nemochonk.fused_ar_wide_residual_sm86 import (
+                                begin_dispatch_step,
+                                end_dispatch_step,
+                            )
+
+                            begin_dispatch_step(
+                                capturing=True, num_tokens=desc.num_tokens
+                            )
                         # The PLE copy-geometry observer wraps the capture so its
                         # post-capture checks run after the graph closes.
                         with (
@@ -617,6 +628,8 @@ class CudaGraphManager:
                             # forks copy_stream, but wait_prefetch only happens in
                             # the next forward pass.
                             get_offloader().join_after_forward()
+                        if envs.MERLIN_NEMOCHONK_FUSED_AR_WIDE:
+                            end_dispatch_step()
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]

@@ -244,6 +244,8 @@ def warm_num_accepted_kernels(runner: Any) -> bool:
     warm_inkling2_combine_kernel()
     warm_hy4_prefill_attn_kernels(runner)
     warm_cold_experts_count_kernel()
+    warm_vision_rotary_kernel(runner)
+    warm_short_draft_lane_kernels(runner)
     state = getattr(runner, "model_state", None)
     accepted = getattr(state, "num_accepted_tokens_gpu", None)
     if accepted is None:
@@ -364,6 +366,175 @@ def warm_inkling2_combine_kernel() -> int:
         return 0
     if count:
         logger.info("Warmed %d Inkling 2 combine padding variant(s) at boot.", count)
+    return count
+
+
+def warm_vision_rotary_kernel(runner: Any) -> int:
+    """Muse Glimmer's vision tower: the rotation for patch counts the start never encodes
+    (``MuseGlimmerVisionEncoder.warm_rotary_kernel``). Fail-soft; no-op for every other
+    model, and on pipeline stages behind the first, which never encode an image."""
+    encoder = getattr(getattr(runner, "model", None), "vision_encoder", None)
+    if not hasattr(encoder, "warm_rotary_kernel") or not getattr(runner, "is_first_pp_rank", True):
+        return 0
+    import torch
+
+    try:
+        with torch.inference_mode():
+            count = encoder.warm_rotary_kernel()
+        torch.cuda.synchronize()
+    except Exception as exc:
+        logger.warning(
+            "Vision rotary warm-up failed (%s: %s); the kernel compiles at the "
+            "first image that needs it.", type(exc).__name__, exc,
+        )
+        return 0
+    logger.info("Warmed the vision tower's rotary kernel at boot: %d patch-count class(es).", count)
+    return count
+
+
+def _warm_one_token_slot_mapping(tables: Any, device: Any) -> int:
+    """The slot mapping of a step with one token after another such step: Triton keys on the 1."""
+    import torch
+
+    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+    from vllm.v1.worker import guard_telemetry
+    from vllm.v1.worker.gpu import block_table
+
+    if tables.num_kv_cache_groups == 0:
+        return 0
+    block_table._compute_slot_mappings_kernel.warmup(
+        1,
+        torch.zeros(1, dtype=torch.int64, device=device),
+        torch.zeros(2, dtype=torch.int32, device=device),
+        torch.zeros(1, dtype=torch.int64, device=device),
+        tables.block_table_ptrs,
+        tables.block_table_strides,
+        tables.num_blocks.gpu.stride(0),
+        guard_telemetry.counter(guard_telemetry.SITE_SLOT_MAPPING, device),
+        tables.block_sizes_tensor,
+        tables.slot_mapping_enabled,
+        tables.dcp_sharded,
+        tables.ring,
+        tables.slot_mappings,
+        tables.slot_mappings.stride(0),
+        tables.cp_rank,
+        grid=(tables.num_kv_cache_groups, 2),
+        CP_SIZE=tables.cp_size,
+        CP_INTERLEAVE=tables.cp_interleave,
+        PAD_ID=PAD_SLOT_ID,
+        TRITON_BLOCK_SIZE=1024,
+    )
+    return 1
+
+
+def _topk_beside_token_ids(limit: int) -> int:
+    """How many top tokens a batch reads when one of its requests brings its own token ids and another
+    one asks for top tokens. The kernel that joins them has this number as a constant: always the most
+    that a request may ask for is one constant instead of 20. Each request still gets what it asked for,
+    as in every batch of different numbers."""
+    from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
+
+    return limit if 0 <= limit <= MAX_LOGPROB_TOKEN_IDS else 20
+
+
+def _warm_token_logprobs(model_config: Any, device: Any) -> int:
+    """The log-softmax of ``logprobs`` requests for every number of tokens the server allows, top ones or
+    the request's own ``logprob_token_ids``, on logits in the model's dtype (greedy batches) and in
+    FP32. The warm-up steps ask for 0 and 5."""
+    import torch
+
+    from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
+    from vllm.triton_utils import triton
+    from vllm.v1.worker.gpu.sample import logprob
+
+    vocab, limit = model_config.get_vocab_size(), model_config.max_logprobs
+    widest = max(MAX_LOGPROB_TOKEN_IDS, vocab if limit < 0 else limit)
+    # What Triton keys on: 1, a multiple of 16, or neither, and the block that holds the columns. One
+    # more column than tokens (the sampled one); past two blocks of the largest size nothing new comes.
+    columns = {}
+    for n in range(1, min(widest, 2 * logprob._MAX_TOPK_BLOCK) + 2):
+        block = min(triton.next_power_of_2(n), logprob._MAX_TOPK_BLOCK)
+        columns.setdefault((n == 1, n % 16 == 0, block), n)
+    count = 0
+    for dtype in dict.fromkeys((model_config.dtype, torch.float32)):
+        logits = torch.empty(1, dtype=dtype, device=device)
+        for (_, _, block), n in columns.items():
+            logprob._topk_log_softmax_kernel.warmup(
+                torch.empty(n, dtype=torch.float32, device=device),
+                logits,
+                vocab,
+                torch.empty(n, dtype=torch.int64, device=device),
+                n,
+                n,
+                vocab,
+                grid=(1,),
+                BLOCK_SIZE=1024,
+                TOPK_BLOCK_SIZE=block,
+            )
+            count += 1
+    return count
+
+
+def _warm_own_token_ids(sampler: Any, device: Any) -> int:
+    """The kernel that puts a request's own ``logprob_token_ids`` (up to 256) beside the sampled token,
+    alone and in a batch with top-token requests. No warm-up step has such a request."""
+    import torch
+
+    from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
+    from vllm.triton_utils import triton
+    from vllm.v1.worker.gpu.sample import logprob
+
+    state = sampler.logprob_token_ids_state
+    own, num_own = state.token_ids.gpu, state.num_token_ids.gpu
+    row = torch.empty(1, dtype=torch.int64, device=device)
+    valid = torch.empty(1, dtype=torch.bool, device=device)
+    variants = {}
+    for top in sorted({0, sampler.min_topk_beside_token_ids}):
+        for cols in range(max(top, 1), MAX_LOGPROB_TOKEN_IDS + 1):
+            variants.setdefault((top, triton.next_power_of_2(cols), (cols + 1) % 16 == 0), cols)
+    for (top, padded, _), cols in variants.items():
+        logprob._fill_logprob_token_ids_kernel.warmup(
+            row,
+            cols + 1,
+            valid,
+            cols + 1,
+            row,
+            own,
+            top or own.stride(0),
+            row,
+            num_own,
+            own,
+            own.stride(0),
+            grid=(1,),
+            NUM_TOPK=top,
+            PADDED_COLS=padded,
+        )
+    return len(variants)
+
+
+def warm_short_draft_lane_kernels(runner: Any) -> int:
+    """Muse Glimmer with short drafter passes: the variants of three shared kernels that the warm-up
+    steps do not reach. Compiled only, nothing is launched; ``preload_boot_kernels`` loads them.
+    Fail-soft; no-op for every other lane."""
+    from vllm.merlin import dflash_short_block
+
+    config = getattr(runner, "vllm_config", None)
+    if getattr(config, "speculative_config", None) is None or not dflash_short_block.short_widths(config):
+        return 0
+    if runner.is_last_pp_rank:
+        # Before anything that can fail: every card of the stage needs the same number.
+        runner.sampler.min_topk_beside_token_ids = _topk_beside_token_ids(config.model_config.max_logprobs)
+    count = 0
+    try:
+        count += _warm_one_token_slot_mapping(runner.block_tables, runner.device)
+        if runner.is_last_pp_rank:
+            count += _warm_token_logprobs(config.model_config, runner.device)
+            count += _warm_own_token_ids(runner.sampler, runner.device)
+    except Exception as exc:
+        logger.warning(
+            "Short-draft kernel warm-up failed (%s: %s); the rest compile on first use.",
+            type(exc).__name__, exc,
+        )
     return count
 
 
@@ -869,88 +1040,6 @@ def _hy4_select_warmup_cases(device, budget):
             )
             for begin in (0, 1):  # aligned and misaligned bound slices
                 yield logits, upper[begin:begin + tokens]
-
-
-def _post_update_warmup_cases(runner):
-    """Scratch post_update arguments for this rank's serving signatures.
-
-    Every row has idx_mapping -1, so the kernel returns before any load or
-    store beyond its own index. Non-last PP ranks pass no bin counts and no
-    query_start_loc; their num_rejected is the second row of one [2, n]
-    int32 receive buffer (16-byte aligned only for n % 4 == 0); the token
-    width is 1 without drafts and K + 1 with them; drafts may be absent.
-    The last rank passes its sampler's bin counts and query_start_loc.
-    """
-    import torch
-
-    states = getattr(runner, "req_states", None)
-    handler = getattr(runner, "pp_handler", None)
-    if states is None or handler is None:
-        return  # only pipeline-parallel ranks were seen compiling it while serving
-    device = runner.device
-
-    def like(t):
-        t = getattr(t, "gpu", t)
-        return torch.empty_strided(
-            (1,) * t.dim(), t.stride(), dtype=t.dtype, device=t.device
-        )
-
-    computed = like(states.num_computed_tokens)
-    last = like(states.last_sampled_tokens)
-    tokens = like(states.all_token_ids)
-    total = like(states.total_len)
-    drafts_out = getattr(states, "draft_tokens", None)
-    steps = int(drafts_out.shape[1]) if drafts_out is not None else 0
-    last_rank = handler.is_last_rank
-    sampler = getattr(runner, "sampler", None)
-    bins = None
-    if last_rank and sampler is not None:
-        counts = getattr(getattr(sampler, "penalties_state", None),
-                         "output_bin_counts", None)
-        bins = like(counts) if counts is not None else None
-    for n in (1, 2, 3, 4):
-        idx = torch.full((n,), -1, dtype=torch.int64, device=device)
-        combined = torch.zeros((2, n), dtype=torch.int32, device=device)
-        num_sampled, num_rejected = combined.unbind(0)
-        for width in sorted({1, steps + 1}):
-            sampled = torch.zeros((n, width), dtype=torch.int64, device=device)
-            if last_rank:
-                qsl = torch.zeros(n + 1, dtype=torch.int32, device=device)
-                yield (idx, computed, last, bins, sampled, num_sampled.clone(),
-                       num_rejected.clone(), qsl, tokens, total, None, drafts_out)
-                continue
-            draft_options = [None]
-            if steps and drafts_out is not None:
-                draft_options.append(sampled.new_zeros((n, steps)))
-            for drafts in draft_options:
-                out = (torch.empty((1, steps), dtype=drafts_out.dtype, device=device)
-                       if drafts is not None else drafts_out)
-                yield (idx, computed, last, None, sampled, num_sampled,
-                       num_rejected, None, tokens, total, drafts, out)
-
-
-def warm_post_update_kernel(runner: Any) -> int:
-    """Compile _post_update_kernel's serving variants at boot (fail-soft)."""
-    import torch
-
-    try:
-        from vllm.v1.worker.gpu.input_batch import post_update
-    except Exception:
-        return 0
-    count = 0
-    try:
-        with torch.inference_mode():
-            for args in _post_update_warmup_cases(runner):
-                post_update(*args)
-                count += 1
-        if count:
-            torch.cuda.synchronize(runner.device)
-    except Exception as exc:
-        logger.warning(
-            "post_update warm-up failed (%s: %s); _post_update_kernel compiles "
-            "on first use.", type(exc).__name__, exc,
-        )
-    return count
 
 
 # (GitHub PR #40 by brandon-nuttall)
@@ -1504,6 +1593,11 @@ def install_compile_recorder(knobs: Any = None, *, jit_module: Any = None) -> bo
         runtime.jit_post_compile_hook = _chained
     _recorder_installed = True
     return True
+
+
+def serving_started() -> bool:
+    """Whether the warm-up is over and the kernel-load monitor watches."""
+    return _serving_started
 
 
 def arm_serving_recorder(enabled: bool) -> None:

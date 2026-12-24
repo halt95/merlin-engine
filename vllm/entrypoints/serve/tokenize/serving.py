@@ -130,6 +130,10 @@ class ServingTokenization(BaseServing):
                 default_template_content_format=self.chat_template_content_format,
                 default_template_kwargs=self.default_chat_template_kwargs,
                 tool_dicts=tool_dicts,
+                # The served parser
+                # settles its thinking switches before the prompt is rendered,
+                # as for a chat completion: the same request counts the same
+                parser=self.online_renderer.parser,
                 skip_mm_cache=True,
                 tok_params=tok_params,
             )

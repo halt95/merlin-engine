@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 from io import BytesIO
 
@@ -7,6 +8,7 @@ import numpy as np
 import numpy.typing as npt
 
 from vllm.logger import init_logger
+from vllm.merlin.video_deadline import bounded
 from vllm.utils.import_utils import PlaceholderModule
 
 from .base import (
@@ -76,7 +78,7 @@ class OpenCVVideoBackendMixin:
         cap = cv2.VideoCapture(BytesIO(data), backend, [])
         if not cap.isOpened():
             raise ValueError("Could not open video stream")
-        return cap
+        return bounded(cap)
 
     @classmethod
     def demux_count_frames(cls, data: bytes) -> int:
@@ -87,6 +89,7 @@ class OpenCVVideoBackendMixin:
         demux_cap = cv2.VideoCapture(
             buf, cls.get_cv2_video_api(), [cv2.CAP_PROP_FORMAT, -1]
         )
+        demux_cap = bounded(demux_cap)
         count = 0
         while demux_cap.grab():
             count += 1

@@ -7,7 +7,7 @@ the warmups' ordinary pool ids, handed to every group alike, would alias: ring
 id 5 with 4 slots is slot 1 of pool block 1, a block another group holds, and
 ring ids 1-3 are slots of the null pool block. A packed group's ids are instead
 its pool id x slots, slot 0: the same pool id the other groups received for that
-call, so each ring owns its own pool block (plainserve-1212).
+call, so each ring owns its own pool block.
 """
 
 from __future__ import annotations

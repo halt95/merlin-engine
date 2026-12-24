@@ -151,6 +151,10 @@ class PlanCounters:
     reservation_preemptions: int = 0
     reservation_preempt_tokens: int = 0
     restore_released: int = 0
+    # Restores refused at the hand-off because a leased source had changed or
+    # was gone. The lease pins its sources, so this stays 0; anything else is a
+    # broken pin (a hand-off refused by a full restore cap is not counted here).
+    restore_source_lost: int = 0
 
 
 @dataclass
@@ -992,6 +996,7 @@ class TierPlans:
             restore_completed=None if restore else True,
             miss_cause=cause,
             first_turn=reusable == 0,
+            readmission=request.num_preemptions > 0,
             gpu_boundary=plan.gpu_boundary,
         ))
         self.counters.admission_outcomes += 1
@@ -1085,7 +1090,11 @@ class TierPlans:
         # admission). The census still sees the retry (``lookup_retries``,
         # the attempts counter).
         if not (rewait or req_id in self._looked_up):
-            s.tier_stats.lookups += 1
+            # A preempted request that comes back is neither a lookup nor a
+            # hit: it was counted at its first admission (as in vLLM's own
+            # prompt-token counters).
+            if request.num_preemptions == 0:
+                s.tier_stats.lookups += 1
             self._looked_up.add(req_id)
         level = self.fallback.get(req_id, UNION)
         lease = None
@@ -1331,7 +1340,8 @@ class TierPlans:
         # books it: the source still valid and a restore slot free (the
         # hit, the Prometheus hit tokens and the miss all follow it).
         cap = self._restore_cap()
-        handed = bool(restore) and pending.lease.valid() and (
+        sources_valid = not restore or pending.lease.valid()
+        handed = bool(restore) and sources_valid and (
             cap is None or cap.can_start()
         )
         # What the admission adopts: the whole plan, unless a restore it
@@ -1351,8 +1361,10 @@ class TierPlans:
             self._admitted_at[req_id] = step
             self._touch_units(plan, request, restore=restore)
             reusable = self._reusable(request)
+            # A refused hand-off restores nothing: its outcome is the GPU
+            # pages alone, not a restore that then fails.
             self._record_outcome(
-                request, plan, restore, step,
+                request, plan, restore if handed else (), step,
                 reusable=reusable, cap_fallback=cap_age is not None,
             )
             self._settle_miss(request, adopted, cap_age, reusable)
@@ -1370,6 +1382,7 @@ class TierPlans:
             s.tier_runtime.on_admission(
                 req_id, external, hit_tokens=external if handed else 0,
                 local_tokens=plan.gpu_boundary,
+                readmission=request.num_preemptions > 0,
             )
         self._admissions += 1
         admission = (plan.epoch, req_id, self._admissions)
@@ -1389,6 +1402,15 @@ class TierPlans:
                 TransferMeta,
             )
 
+            if not sources_valid and plan.epoch == self._epoch():
+                # Not a reset (a new cache epoch): the pins did not hold.
+                self.counters.restore_source_lost += 1
+                logger.warning(
+                    "KV host tier: a restore source changed between lookup and "
+                    "hand-off although it was pinned; request %s recomputes %d "
+                    "tokens (restore_source_lost=%d)",
+                    req_id, external, self.counters.restore_source_lost,
+                )
             self._release_tails(tail_blocks)
             self._unpin(pending)
             pending.lease.release()
@@ -1416,8 +1438,9 @@ class TierPlans:
             # Once per admission, from the plan actually handed off
             # (not a wait pass's plan the host lost since,
             # nor a hand-off refused above).
-            s.tier_stats.hit_lookups += 1
-            s.tier_stats.hit_tokens += external
+            if request.num_preemptions == 0:
+                s.tier_stats.hit_lookups += 1
+                s.tier_stats.hit_tokens += external
         finally:
             # Validated at the hand-off with its witnesses held.
             self._unpin(pending)
@@ -1907,6 +1930,8 @@ class TierPlans:
         union benefit (B, G, B - G), backing provenance and transactions."""
         s = self.sched
         out = {f.name: getattr(self.counters, f.name) for f in fields(PlanCounters)}
+        if not self.counters.restore_source_lost:
+            del out["restore_source_lost"]  # on the line only once a pin broke
         for cause in self.MISS_CAUSES:
             out[f"miss_{cause}"] = self.miss_causes.get(cause, 0)
         out["lookup_evict_us"] = int(self.lookup_seconds * 1e6)
@@ -1989,12 +2014,9 @@ class TierPlans:
 
 def _tier_diag_on() -> bool:
     """MERLIN_KV_TIER_DIAG=1 (debug log lines only)."""
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered("MERLIN_KV_TIER_DIAG"))
-    except Exception:  # a debug switch must never break admission
-        return False
+    return switch_on("MERLIN_KV_TIER_DIAG")
 
 
 class RestoreLifecycle:

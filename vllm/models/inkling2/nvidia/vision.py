@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Inkling2 vision encoder: a PE-Lang-style ViT with a 2x2 merge adapter.
 
 Module names mirror the checkpoint, so `model.visual.<name>` loads into

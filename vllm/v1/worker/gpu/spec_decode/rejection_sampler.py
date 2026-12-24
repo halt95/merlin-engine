@@ -13,7 +13,6 @@ from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.logger import init_logger
 from vllm.merlin import spec_residual_diag
 from vllm.merlin.spec_verify_fast_paths import spec_verify_batch_flags
-from vllm.merlin.qwen4_tail_graph import maybe_verify_tail_graph
 from vllm.merlin.spec_jit_nospec import nospec as _spec_nospec  # (gh26)
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
@@ -349,11 +348,8 @@ class RejectionSampler:
         seq_lens_upper_bound_np: np.ndarray,
         verify_draft_sampled: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Verification reads its own copy of the draft
-        # ids (forbidden drafts set to -1); `apply_sampling_params`, watermarking
-        # and trace replay keep the real ids. 0.35 dropped upstream's grammar
-        # `invalid_drafts` copy (vllm#63219 retains drafts per request instead),
-        # so the copy defaults to the real ids.
+        # Verification reads its own copy of
+        # the draft ids when drop_draft_reqs or invalid_draft_mask masks rows.
         if verify_draft_sampled is None:
             verify_draft_sampled = draft_sampled
         processed_logits = self.sampler.apply_sampling_params(
@@ -367,13 +363,6 @@ class RejectionSampler:
             seq_lens_upper_bound_np,
             **self._verify_mask_kwargs,
         )
-        # (a guard-forbidden draft is never accepted,
-        # even where the empty-support fallback left its row unmasked)
-        guard_state = getattr(self.sampler, "script_guard_state", None)
-        if guard_state is not None:
-            verify_draft_sampled = guard_state.invalidate_forbidden_drafts(
-                verify_draft_sampled, draft_sampled
-            )
         # Processors and grammar run before coupling.
         if self.ink_coupled:
             from vllm.merlin.inkling2_draft_kernels import coupled_verify
@@ -557,9 +546,6 @@ class RejectionSampler:
         # Flat bool mask for padded lookup slots.
         invalid_draft_mask: torch.Tensor | None = None,
     ) -> SamplerOutput:
-        # MERLIN_QWEN4_TAIL_GRAPH=1: replay this call's chain
-        if (tail := maybe_verify_tail_graph(self, logits, input_batch, draft_logits, drop_draft_reqs)) is not None:
-            return tail
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
@@ -592,6 +578,16 @@ class RejectionSampler:
         if invalid_draft_mask is not None:
             base = draft_sampled if verify_draft_sampled is None else verify_draft_sampled
             verify_draft_sampled = base.masked_fill(invalid_draft_mask, -1)
+        # A sampled draft whose cached logits
+        # were overwritten cannot be verified as drawn from them. Reject it and
+        # sample from the target. Greedy rows never read draft logits.
+        if isinstance(draft_logits, DraftLogitsCache):
+            lost = draft_logits.lost_drafts(input_batch, self._temperature_np)
+            if lost is not None:
+                temperature = self.sampler.sampling_states.temperature.gpu
+                lost &= temperature[input_batch.expanded_idx_mapping] != 0.0
+                base = draft_sampled if verify_draft_sampled is None else verify_draft_sampled
+                verify_draft_sampled = base.masked_fill(lost, -1)
 
         logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])

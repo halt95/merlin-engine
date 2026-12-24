@@ -42,6 +42,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 
 logger = init_logger(__name__)
 
@@ -192,11 +193,12 @@ def make(speculator: Any) -> HeadBatch | None:
         return None
     check_supported()
     if speculator.num_query_per_req != WIDTH:
-        logger.info(
-            "%s=1 ignored: the query width is %d, not %d",
+        stand_down(
+            logger,
             WORD,
-            speculator.num_query_per_req,
-            WIDTH,
+            f"it needs K={WIDTH - 1}, this server drafts "
+            f"K={speculator.num_query_per_req - 1}",
+            "one read per draft token",
         )
         return None
     logger.info(

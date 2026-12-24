@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -732,3 +732,140 @@ def clear_sm86_workspaces() -> None:
         if ws is not None:
             ws.close()
     _SM86_WORKSPACES.clear()
+
+
+@dataclass
+class DispatchStats:
+    """Per-capture or per-eager-step fused all-reduce dispatch counts."""
+
+    fused: int = 0
+    fallbacks: dict[str, int] = field(default_factory=dict)
+    capturing: bool = False
+    num_tokens: int | None = None
+
+    def copy(self) -> DispatchStats:
+        return DispatchStats(
+            fused=self.fused,
+            fallbacks=dict(self.fallbacks),
+            capturing=self.capturing,
+            num_tokens=self.num_tokens,
+        )
+
+    @property
+    def fallback_total(self) -> int:
+        return sum(self.fallbacks.values())
+
+
+_CURRENT_DISPATCH = DispatchStats()
+_LAST_DISPATCH: DispatchStats | None = None
+# One entry per captured graph: a later small graph must not hide an earlier one.
+_FINISHED: list[DispatchStats] = []
+_SUMMARY_LOGGED = False
+
+
+def reset_dispatch_counts() -> None:
+    """Clear current/last dispatch counts and allow the summary to log again."""
+    global _CURRENT_DISPATCH, _LAST_DISPATCH, _SUMMARY_LOGGED
+    _CURRENT_DISPATCH = DispatchStats()
+    _LAST_DISPATCH = None
+    _FINISHED.clear()
+    _SUMMARY_LOGGED = False
+
+
+def begin_dispatch_step(
+    *, capturing: bool = False, num_tokens: int | None = None
+) -> None:
+    """Start counting a new capture or eager step, keeping the previous stats."""
+    global _CURRENT_DISPATCH, _LAST_DISPATCH
+    if _CURRENT_DISPATCH.fused or _CURRENT_DISPATCH.fallbacks:
+        _LAST_DISPATCH = _CURRENT_DISPATCH.copy()
+    _CURRENT_DISPATCH = DispatchStats(capturing=capturing, num_tokens=num_tokens)
+
+
+def record_dispatch(fused: bool, reason: str | None = None) -> None:
+    """Record one wide-residual AR site decision during capture or eager run."""
+    if fused:
+        _CURRENT_DISPATCH.fused += 1
+        return
+    key = reason or "unknown"
+    _CURRENT_DISPATCH.fallbacks[key] = _CURRENT_DISPATCH.fallbacks.get(key, 0) + 1
+
+
+def end_dispatch_step() -> DispatchStats:
+    """Snapshot the active dispatch step as the most recently completed step."""
+    global _LAST_DISPATCH
+    _LAST_DISPATCH = _CURRENT_DISPATCH.copy()
+    if _LAST_DISPATCH.capturing and (_LAST_DISPATCH.fused or _LAST_DISPATCH.fallbacks):
+        _FINISHED.append(_LAST_DISPATCH.copy())
+    return _LAST_DISPATCH.copy()
+
+
+def get_dispatch_counts() -> DispatchStats:
+    """Return the active step counts if non-empty, else the last completed step."""
+    if _CURRENT_DISPATCH.fused or _CURRENT_DISPATCH.fallbacks:
+        return _CURRENT_DISPATCH.copy()
+    if _LAST_DISPATCH is not None:
+        return _LAST_DISPATCH.copy()
+    return DispatchStats()
+
+
+def format_dispatch_summary(stats: DispatchStats | None = None) -> str:
+    """Format a single-line fused all-reduce dispatch summary."""
+    s = get_dispatch_counts() if stats is None else stats
+    total_fb = s.fallback_total
+    if total_fb == 0:
+        return f"fused all-reduce: {s.fused} sites fused, 0 fell back"
+    reasons = ", ".join(f"{k}={v}" for k, v in sorted(s.fallbacks.items()))
+    return (
+        f"fused all-reduce: {s.fused} sites fused, "
+        f"{total_fb} fell back ({reasons})"
+    )
+
+
+def format_capture_summary() -> str | None:
+    """One line over every captured graph, or None without captures."""
+    if not _FINISHED:
+        return None
+    groups: dict[tuple[int | None, int, tuple[tuple[str, int], ...]], int] = {}
+    for s in _FINISHED:
+        key = (s.num_tokens, s.fused, tuple(sorted(s.fallbacks.items())))
+        groups[key] = groups.get(key, 0) + 1
+    parts = []
+    for (tokens, fused, fallbacks), n in sorted(
+        groups.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1], kv[0][2])
+    ):
+        why = f" ({', '.join(f'{k}={v}' for k, v in fallbacks)})" if fallbacks else ""
+        parts.append(
+            f"{n}x M={tokens}: {fused} fused, {sum(v for _, v in fallbacks)} fell back{why}"
+        )
+    return "fused all-reduce per captured graph: " + "; ".join(parts)
+
+
+def log_dispatch_summary_once(*, rank: int | None = None) -> str | None:
+    """Log the dispatch summary once per rank when the switch is enabled."""
+    global _SUMMARY_LOGGED
+    if not sm86_fused_ar_wide_enabled() or _SUMMARY_LOGGED:
+        return None
+    # The captured graphs come first: on the last PP stage the MTP draft graphs
+    # are captured after the target's and hold no wide-residual site, so the
+    # last completed step is empty there.
+    msg = format_capture_summary()
+    if msg is None:
+        stats = get_dispatch_counts()
+        if stats.fused == 0 and not stats.fallbacks:
+            return None
+        msg = format_dispatch_summary(stats)
+    _SUMMARY_LOGGED = True
+    if rank is None:
+        from vllm.distributed.parallel_state import (
+            get_world_group,
+            model_parallel_is_initialized,
+        )
+
+        if model_parallel_is_initialized():
+            rank = get_world_group().rank
+    if rank is not None:
+        logger.info("rank %d: %s", rank, msg)
+    else:
+        logger.info("%s", msg)
+    return msg

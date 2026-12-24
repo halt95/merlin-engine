@@ -7,7 +7,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from vllm.v1.qwen35_series import series_active
+from vllm.v1.qwen35_series import report_no_sync_draft, series_active
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -87,6 +87,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 and bool(envs.VLLM_DRAFT_BOUNDED_PLAN)
                 and vllm_config.max_concurrent_batches <= 2
             )
+        # Set but not usable here: say so.
+        report_no_sync_draft(
+            vllm_config, device, self._draft_seq_lens is not None, self._draft_bounded
+        )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(

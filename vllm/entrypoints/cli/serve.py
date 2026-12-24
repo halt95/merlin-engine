@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 import argparse
 import signal
@@ -145,16 +146,22 @@ class ServeSubcommand(CLISubcommand):
             )
             args.api_server_count = 1
 
-        if is_multi_port:
-            run_dp_supervisor(args)
-        elif args.api_server_count < 1:
-            run_headless(args)
-        elif args.api_server_count > 1 or rust_frontend_path:
-            run_multi_api_server(args)
-        else:
-            # Single API server (this process).
-            args.api_server_count = None
-            uvloop.run(run_server(args))
+        # An engine core process that
+        # ended with an error makes `vllm serve` exit 1, also when the stop
+        # itself was requested.
+        from vllm.v1.engine.utils import exit_1_on_engine_failure
+
+        with exit_1_on_engine_failure():
+            if is_multi_port:
+                run_dp_supervisor(args)
+            elif args.api_server_count < 1:
+                run_headless(args)
+            elif args.api_server_count > 1 or rust_frontend_path:
+                run_multi_api_server(args)
+            else:
+                # Single API server (this process).
+                args.api_server_count = None
+                uvloop.run(run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
         validate_parsed_serve_args(args)
@@ -230,7 +237,20 @@ def run_headless(args: argparse.Namespace):
         )
 
         executor = MultiprocExecutor(vllm_config, monitor_workers=False)
-        executor.start_worker_monitor(inline=True)
+        # This process owns the workers,
+        # so it reads their exit codes: stop them here, not at interpreter exit.
+        executor.shutdown_requested = lambda: shutdown_requested
+        try:
+            executor.start_worker_monitor(inline=True)
+        except SystemExit:
+            pass  # signal_handler: a requested stop
+        executor.shutdown()
+        if failures := executor.shutdown_worker_failures:
+            logger.error(
+                "Exiting with code 1: worker process ended with an error: %s",
+                ", ".join(f"{name} ({code})" for name, code in failures),
+            )
+            raise SystemExit(1)
         return
 
     host = parallel_config.data_parallel_master_ip

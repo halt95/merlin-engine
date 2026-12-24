@@ -1398,6 +1398,19 @@ def _humming_wna16_weight_schema(
     if isinstance(quant_config, QuantizationArgs):
         quant_type = getattr(quant_config.type, "value", quant_config.type)
         quant_strategy = getattr(quant_config.strategy, "value", quant_config.strategy)
+        # Forward actorder and fail closed on
+        # runtime group/g_idx activation ordering (silently bypassed upstream).
+        actorder = getattr(quant_config, "actorder", None)
+        actorder_val = getattr(actorder, "value", actorder)
+        if actorder_val is not None:
+            actorder_str = str(actorder_val).lower()
+            if actorder_str not in ("none", "static", "weight"):
+                raise ValueError(
+                    "Humming CT MoE backend does not support runtime "
+                    f"actorder={actorder_val!r} (g_idx permutation)."
+                )
+        else:
+            actorder_str = None
         return {
             "quant_method": "compressed-tensors",
             "format": "pack-quantized",
@@ -1406,6 +1419,7 @@ def _humming_wna16_weight_schema(
             "strategy": str(quant_strategy),
             "group_size": quant_config.group_size,
             "symmetric": quant_config.symmetric,
+            "actorder": actorder_str,
         }
     raise TypeError(
         "Humming WNA16 checkpoint schema requires AutoAWQConfig, "

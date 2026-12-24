@@ -4,6 +4,7 @@
 
 import contextlib
 import os
+import signal
 import threading
 import weakref
 from collections.abc import Callable, Generator, Sequence
@@ -257,6 +258,42 @@ def _exited_cleanly(proc: BaseProcess) -> bool:
     return info is not None and info.si_code == os.CLD_EXITED and info.si_status == 0
 
 
+# Engine core processes of this
+# process that did not end cleanly, as (name, exit code). SIGTERM and SIGKILL
+# are the shutdown's own signals and are not counted.
+_ENGINE_EXIT_FAILURES: list[tuple[str, int]] = []
+_SHUTDOWN_SIGNAL_EXITS = (-signal.SIGTERM, -signal.SIGKILL)
+
+
+def engine_exit_failures() -> list[tuple[str, int]]:
+    """Engine core processes that ended with an error, as (name, exit code).
+
+    Filled when a `CoreEngineProcManager` shuts down. An engine core exits 1
+    after a fatal error, and also when one of its workers ended an orderly
+    shutdown with an error. `vllm serve` exits 1 if this is not empty; code
+    that uses `LLM` directly can read it after the engine is shut down.
+    """
+    return list(_ENGINE_EXIT_FAILURES)
+
+
+@contextlib.contextmanager
+def exit_1_on_engine_failure() -> Generator[None, None, None]:
+    """Turn a clean end of the block into exit code 1 if an engine core process
+    ended with an error. An exception or a non-zero SystemExit from the block
+    already ends the process with an error and passes unchanged."""
+    try:
+        yield
+    except SystemExit as e:
+        if e.code not in (None, 0) or not _ENGINE_EXIT_FAILURES:
+            raise
+    if _ENGINE_EXIT_FAILURES:
+        logger.error(
+            "Exiting with code 1: engine core process ended with an error: %s",
+            ", ".join(f"{name} ({code})" for name, code in _ENGINE_EXIT_FAILURES),
+        )
+        raise SystemExit(1)
+
+
 class CoreEngineProcManager:
     """Utility class to handle creation, readiness, and shutdown
     of background processes used by the AsyncLLM and LLMEngine.
@@ -386,6 +423,16 @@ class CoreEngineProcManager:
                     process_timeout,
                 )
             shutdown(self.processes, timeout=process_timeout)
+            for proc in self.processes:
+                code = proc.exitcode
+                if code not in (None, 0, *_SHUTDOWN_SIGNAL_EXITS):
+                    _ENGINE_EXIT_FAILURES.append((proc.name, code))
+                    logger.error(
+                        "[shutdown] Engine core process %s ended with an "
+                        "error (exit code: %s)",
+                        proc.name,
+                        code,
+                    )
 
     def monitor_engine_liveness(self) -> None:
         """Monitor engine core process liveness."""

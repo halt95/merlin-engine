@@ -24,7 +24,8 @@ batch metadata (zero device-host synchronization):
        ``shared_prefix_boundary`` junction) and the whole block prefix up to
        the prompt-tail boundary, so any later partial hit that CoW-copies a
        keyed block and republishes a lower tail key inherits valid KV from
-       block start.
+       block start. ``MERLIN_KV_PROMPT_TAIL_TOKENS`` adds the blocks of a
+       second kept tail before the prompt's end.
      - Dense retention (``retention_interval is None`` or
        ``alignment_tokens is None``, ``DFlashSlidingWindowManager``):
        every token in any block that is not guaranteed to be unbacked
@@ -48,6 +49,7 @@ from typing import Any
 
 import numpy as np
 
+from vllm.merlin.kv_prompt_tail import prompt_tail_boundary, prompt_tail_tokens
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
@@ -73,6 +75,9 @@ class PrefillWindowConfig:
     alignment_tokens: int | None
     hash_block_size: int | None
     max_hash_lookahead_tokens: int
+    # MERLIN_KV_PROMPT_TAIL_TOKENS: the scheduler keys a second tail this far
+    # before the prompt's end (kv_prompt_tail); 0 = off.
+    prompt_tail_tokens: int = 0
 
 
 def coalesce_intervals(
@@ -195,6 +200,7 @@ def build_prefill_window_config(
         alignment_tokens=alignment_tokens,
         hash_block_size=hash_block_size,
         max_hash_lookahead_tokens=max(1, num_spec),
+        prompt_tail_tokens=prompt_tail_tokens(kv_groups),
     )
 
 
@@ -257,6 +263,13 @@ def _group_keep_token_intervals(
         replay_first_blk = max(0, resend_lo + 1 - reach) // block_size
         replay_end_blk = ((prompt_len // align) * align) // block_size
         add_full_block_run(replay_first_blk, replay_end_blk)
+
+        if cfg.prompt_tail_tokens:
+            kept = prompt_tail_boundary(prompt_len, cfg.prompt_tail_tokens)
+            add_full_block_run(
+                max(0, kept + 1 - reach) // block_size,
+                kept // align * align // block_size,
+            )
 
         # Prompt-tail partial block (_cache_prompt_tail_block when hash_align < B).
         if hash_align < block_size:

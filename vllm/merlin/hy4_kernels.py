@@ -14,9 +14,13 @@ from typing import NamedTuple
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.merlin.hy4_reference import expand_groups, select_groups
+from vllm.merlin.stand_down import stand_down
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
+
+logger = init_logger(__name__)
 
 LOG2E = tl.constexpr(1.4426950408889634)  # constexpr: read inside @triton.jit
 LN2 = tl.constexpr(0.6931471805599453)  # constexpr: read inside @triton.jit
@@ -2132,6 +2136,25 @@ def sparse_mla_prefill(
         or (is_swa and (k != 512 or t < 4))
         or (not is_swa and k > 4096)
     ):
+        if t and k:
+            fixed = (
+                "the KV cache is not packed FP8" if not packed
+                else "the head size is not 512 + 64" if d != 512 or r != 64
+                else "the KV cache holds 2^31 rows or more"
+                if kv.shape[0] >= (1 << 31)
+                else "the sliding window is not 512" if is_swa and k != 512
+                else "more than 4096 selected keys" if not is_swa
+                else None
+            )
+            # The rest depends on the step: short chunks, per-row key counts.
+            stand_down(
+                logger,
+                "MERLIN_HY4_SPARSE_PREFILL",
+                fixed or "a sliding-window step it does not serve",
+                "the stock sparse MLA kernel",
+                detail=f"queries {tuple(q.shape)}, {k} keys",
+                was_asked=None if fixed else False,
+            )
         return sparse_mla(
             q,
             kv,
@@ -2364,6 +2387,13 @@ def paged_mqa_logits(
             return A2.paged_mqa_logits_tiled(
                 q, cache, weights, owners, upper, table, max_groups, out=output
             )
+        stand_down(
+            logger,
+            "MERLIN_HY4_INDEXER_TILED_SCORER",
+            f"an IndexPool page of {cache.shape[1]} groups is not a multiple of "
+            f"{A2.TILED_BN}",
+            "the stock IndexPool scorer",
+        )
     q = q if q.stride(-1) == 1 else q.contiguous()
     weights = weights.contiguous()
     table = table if table.stride(-1) == 1 else table.contiguous()

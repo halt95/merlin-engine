@@ -22,17 +22,34 @@ class Response(io.BytesIO):
 
 
 class HealthcheckTests(unittest.TestCase):
-    def run_check(self, completion, *, status=200, listing_status=200, error=None):
+    def run_check(
+        self, completion, *, status=200, listing_status=200, error=None, recipe=None
+    ):
         replies = [
             Response({"data": [{"id": "test-model"}]}, listing_status),
             error if error else Response(completion, status),
         ]
-        with patch.dict(os.environ, {"VLLM_API_KEY": "test-key"}, clear=True):
+        env = {"VLLM_API_KEY": "test-key"}
+        if recipe:
+            env["MERLIN_MODEL"] = recipe
+        with patch.dict(os.environ, env, clear=True):
             with patch("urllib.request.urlopen", side_effect=replies) as opened:
                 runpy.run_path(str(SCRIPT), run_name="__main__")
                 request = opened.call_args.args[0]
                 self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
                 self.assertEqual(json.loads(request.data)["model"], "test-model")
+                return json.loads(request.data)
+
+    def test_nemochonk_request_has_no_template_arguments(self):
+        # vllm/tokenizers/mistral.py refuses chat_template_kwargs with HTTP 400
+        done = {"choices": [{}], "usage": {"completion_tokens": 1}}
+        sent = self.run_check(done, recipe="nemochonk")
+        self.assertNotIn("chat_template_kwargs", sent)
+        for recipe in (None, "flash-next", "qwen4-35b-a3b"):
+            sent = self.run_check(done, recipe=recipe)
+            self.assertEqual(
+                sent["chat_template_kwargs"], {"enable_thinking": False}
+            )
 
     def test_completed_token_is_ready(self):
         self.run_check({"choices": [{}], "usage": {"completion_tokens": 1}})

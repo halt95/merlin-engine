@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Inkling2 MoE kernels: top-k gate, the tile-padded expert row layout of the
 expert GEMMs (`trtllm_bmm`) with the activations quantized into it, and the
 top-k combine.

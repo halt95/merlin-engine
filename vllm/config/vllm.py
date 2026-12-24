@@ -1686,15 +1686,19 @@ class VllmConfig:
         self.engram_config.verify_parallel_config(self.parallel_config)
         # An explicit cpu_offload=True beside the pull
         # transport is a double offload, refused here before any worker starts.
-        # Hy4 Flash owns its Engram host tables (cpu_offload=True, no PLE pull
-        # transport), so the guard is not for it.
+        # Only the Flash-Next family has
+        # the pull transport. DeepSeek V4.1 and Hy4 Flash own their Engram
+        # tables, so the guard and the old-name check are not for them.
         from vllm.v1.e2_guards import (
             engram_pull_guard_applies,
+            note_upstream_uva_env_without_pull,
             verify_engram_against_pull,
         )
 
         if engram_pull_guard_applies(model_config):
             verify_engram_against_pull(self.engram_config)
+        else:
+            note_upstream_uva_env_without_pull(model_config)
         # The Engram pool guard reads the family
         # table, not literal names (upstream #68684 added the literals).
         if (

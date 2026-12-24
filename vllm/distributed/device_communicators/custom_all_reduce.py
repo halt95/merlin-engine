@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 from contextlib import contextmanager
 from typing import Literal, cast
@@ -522,7 +523,18 @@ class CustomAllreduce:
         # for 4 or more non NVLink-capable GPUs, custom allreduce provides
         # little performance improvement over NCCL.
         if self.world_size == 2 or self.fully_connected:
-            return self.batch_invariant or inp_size < self.max_size
+            # Opt-in chunked TP2 prefill
+            # CustomAllreduce (all_reduce already loops in max_size chunks;
+            # keep CUDA graph capture on the single-chunk path).
+            if self.batch_invariant or inp_size < self.max_size:
+                return True
+            if (
+                self.world_size == 2
+                and not self._IS_CAPTURING
+                and not torch.cuda.is_current_stream_capturing()
+                and envs.MERLIN_CUSTOM_AR_PREFILL_CHUNK
+            ):
+                return True
         return False
 
     def all_reduce(

@@ -32,7 +32,6 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
-    PinnedHostVocabParallelEmbedding,
     VocabParallelEmbedding,
     should_use_host_embed_table,
 )
@@ -270,12 +269,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 "VLLM_HOST_EMBED_TABLE=1 is incompatible with "
                 "tie_word_embeddings=True"
             )
-        embedding_cls = (
-            PinnedHostVocabParallelEmbedding
-            if self.uses_host_embed_table
-            else VocabParallelEmbedding
-        )
-        self.embed_tokens = embedding_cls(self.vocab_size, self.hidden_size)
+        # Port of vllm-project/vllm#72846:
+        # installed from the target by `load_eagle_model`. The target's table is
+        # the host table when that is on; the tied-embedding refusal above
+        # still applies to the drafter.
+        self.embed_tokens: VocabParallelEmbedding | None = None
         draft_vllm_config = _make_draft_vllm_config(
             vllm_config,
             self.mtp_start_layer_idx,
@@ -370,6 +368,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             buffer[:num_rows].copy_(selected)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        assert self.embed_tokens is not None, (
+            "embed_tokens must be shared from the target model before inference"
+        )
         return self.embed_tokens(input_ids)
 
     def forward(
@@ -496,6 +497,9 @@ class Qwen4ExpMTP(
     # compute_logits reads self.lm_head through the LogitsProcessor, so the
     # speculator can swap in a quantized draft-only head.
     supports_draft_lm_head_quant = True
+    # Declared so the target keeps its input embedding on the last PP rank,
+    # where the draft runs (see `spec_decode_needs_target_embed`).
+    has_own_embed_tokens = False
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -523,14 +527,10 @@ class Qwen4ExpMTP(
         )
         assert_compiled_submodule(self.model, vllm_config, role="draft")
 
-        if config.tie_word_embeddings:
-            self.lm_head = self.model.embed_tokens
-        else:
-            self.lm_head = ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-                prefix=maybe_prefix(prefix, "lm_head"),
-            )
+        # Port of vllm-project/vllm#72846:
+        # installed from the target by `load_eagle_model`, so the drafter's
+        # head is the target's BF16 head and no copy of its own is built.
+        self.lm_head: ParallelLMHead | None = None
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
         # Plain attribute: the drafter samples in the target vocabulary.
@@ -565,6 +565,9 @@ class Qwen4ExpMTP(
     def compute_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
     ) -> torch.Tensor | None:
+        assert self.lm_head is not None, (
+            "lm_head must be shared from the target model before inference"
+        )
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -572,6 +575,10 @@ class Qwen4ExpMTP(
             for name, weight in weights:
                 remapped_name = _remap_mtp_weight_name(name)
                 if remapped_name is None:
+                    continue
+                # Both tables come
+                # from the target; their checkpoint tensors are not read here.
+                if remapped_name.startswith(("lm_head.", "model.embed_tokens.")):
                     continue
                 yield remapped_name, weight
 

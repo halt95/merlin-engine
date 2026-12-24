@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 
-from typing import Annotated, Any, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, model_validator
 
@@ -107,7 +108,9 @@ class TokenizeChatRequest(OpenAIBaseModel):
             "Will be accessible by the chat template."
         ),
     )
-    reasoning_effort: ReasoningEffort | None = Field(
+    # The chat request's values:
+    # "off" is Qwen 4 only, the renderer refuses it for every other model
+    reasoning_effort: ReasoningEffort | Literal["off"] | None = Field(
         default=None,
         description=(
             "Reasoning effort used to render the chat template, with the same "
@@ -176,7 +179,8 @@ class TokenizeChatRequest(OpenAIBaseModel):
         # prompt the chat route would generate from.
         user_kwargs = self.chat_template_kwargs or {}
         if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
+            # "off" too, as chat
+            extra_kwargs["enable_thinking"] = reasoning_effort not in ("none", "off")
 
         return ChatParams(
             chat_template=self.chat_template or default_template,

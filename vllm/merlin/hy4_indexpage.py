@@ -376,7 +376,7 @@ def tag_ring_ids(coordinator: KVCacheCoordinator, request_id: str) -> list[int]:
 
 def take_tagged_copies(coordinator: KVCacheCoordinator) -> tuple[list, list]:
     """``KVCacheManager.take_kv_cache_block_copies`` with pool-tagged ids."""
-    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy, owner_pool
 
     cfg = coordinator.kv_cache_config
     offsets = pool_offsets(cfg)
@@ -385,7 +385,7 @@ def take_tagged_copies(coordinator: KVCacheCoordinator) -> tuple[list, list]:
     for manager in coordinator.single_type_managers:
         offset = offsets[cfg.merlin_pool_of_group[manager.kv_cache_group_id]]
         for source, cow in manager.take_pending_cow_copies():
-            assert source.pool is cow.pool is manager.block_pool
+            assert owner_pool(source) is owner_pool(cow) is manager.block_pool
             copies.append(
                 KVCacheBlockCopy(offset + source.block_id, offset + cow.block_id)
             )
@@ -520,6 +520,8 @@ def kv_dead_end(scheduler: Any, request: Any, reserved_blocks: int = 0) -> bool:
 def kv_dead_end_pools(scheduler: Any, request: Any, reserved_blocks: int) -> str | None:
     """Per pool, the stock ``Scheduler._kv_dead_end`` test. Returns the detail
     of the first pool that is a dead end, else None."""
+    from vllm.v1.core.kv_cache_utils import owner_pool
+
     manager = scheduler.kv_cache_manager
     coordinator = manager.coordinator
     shortfalls = getattr(manager, "merlin_pool_shortfalls", None)
@@ -537,11 +539,11 @@ def kv_dead_end_pools(scheduler: Any, request: Any, reserved_blocks: int) -> str
         usable = pool.num_gpu_blocks - 1
         own: set[int] = set()
         for group in coordinator.get_blocks(request.request_id):
-            own.update(id(b) for b in group if not b.is_null and b.pool is pool)
+            own.update(id(b) for b in group if not b.is_null and owner_pool(b) is pool)
         own.update(
             id(b)
             for b in manager.pinned_hit_blocks(request.request_id)
-            if b.pool is pool
+            if owner_pool(b) is pool
         )
         free = pool.get_num_free_blocks()
         held_by_others = usable - free - len(own)

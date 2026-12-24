@@ -108,8 +108,10 @@ def _lookup_reason(rows, gamma, dtype, *, max_tokens=None):
     cap = _cap(max_tokens)
     if not (1 <= rows.shape[0] <= cap):
         return "m_out_of_range"
-    if rows.shape[1] not in (8, 16) or rows.shape[2] != 96 or gamma.shape != rows.shape[1:]:
+    if rows.shape[2] != 96 or gamma.shape != rows.shape[1:]:
         return "shape"
+    if rows.shape[1] not in (8, 16):
+        return "heads_per_rank"
     if not (rows.dtype == gamma.dtype == torch.float32 and dtype == torch.bfloat16):
         return "dtype"
     if not _cuda(rows, gamma):

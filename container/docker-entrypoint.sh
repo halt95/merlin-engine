@@ -8,13 +8,19 @@ recipe="${MERLIN_MODEL:-flash-next}"
 case "$recipe" in
   flash-next|swift1.5|swift1.5-huihui) family=flash ;;
   qwen38-27b|thinkingcap) family=dense ;;
-  *) echo "MERLIN_MODEL must be flash-next, swift1.5, swift1.5-huihui, qwen38-27b or thinkingcap" >&2; exit 2 ;;
+  *)  # every other model `merlin serve` knows, by its registry name
+    names="$("${VENV:-/opt/venv}/bin/python" -c 'import sys; sys.path.insert(0, sys.argv[1]); import launch as L; print(*L.CHECKPOINTS, *L.LAUNCH_ONLY_CHECKPOINTS)' "$REPO/tools/merlin")"
+    case " $names " in
+      *" $recipe "*) family=serve ;;
+      *) echo "MERLIN_MODEL must be one of: qwen38-27b thinkingcap $names" >&2; exit 2 ;;
+    esac ;;
 esac
 CKPT="${CHECKPOINT_DIR:-/models/checkpoint}"
 if [ "$#" -gt 0 ]; then
   case "$1" in -*) ;; "") shift ;; *) CKPT="$1"; shift ;; esac
 fi
-[ -f "$CKPT/config.json" ] || {
+# Mistral-format checkpoints (NemoChonk) carry params.json instead of config.json
+[ -f "$CKPT/config.json" ] || { [ "$family" = serve ] && [ -f "$CKPT/params.json" ]; } || {
   echo "checkpoint not found at $CKPT; mount the checkpoint directory at /models/checkpoint" >&2
   exit 1
 }
@@ -32,7 +38,7 @@ if [ "$family" = flash ]; then
       exit 1
     fi
   fi
-else
+elif [ "$family" = dense ]; then
   [ "$#" = 0 ] || {
     echo "27B/ThinkingCap launchers take environment settings rather than extra vLLM arguments" >&2
     exit 2
@@ -44,8 +50,11 @@ if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; t
   echo "WARNING: no NVIDIA GPU visible; use --gpus all and configure nvidia-container-toolkit on the host" >&2
 fi
 cd "$REPO"
-if [ "$family" != flash ] && [ -n "${MERLIN_PROFILE:-}" ]; then
+if [ "$family" = dense ] && [ -n "${MERLIN_PROFILE:-}" ]; then
   echo "WARNING: MERLIN_PROFILE=$MERLIN_PROFILE ignored: it applies to the Flash-Next family (flash-next, swift1.5, swift1.5-huihui) only" >&2
+fi
+if [ "$family" = serve ]; then
+  exec "$VENV/bin/merlin" serve "$recipe" "$CKPT" ${MERLIN_PROFILE:+--profile "$MERLIN_PROFILE"} -- "$@"
 fi
 if [ "$family" = flash ] && [ -n "${MERLIN_PROFILE:-}" ]; then
   # A layout other than serve.sh's default (quad) is a profile of the one launcher; `merlin serve` checks it against the cards.

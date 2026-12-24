@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Looped Inkling2 checkpoints (`loop_config`).
 
 The core layers `[core_start, core_end)` run `num_passes` times: a prelude,

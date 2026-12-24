@@ -39,6 +39,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -377,8 +378,25 @@ class CompactRowStore:
                 self._tails.pop(part.txn, None)
             raise
 
+    # -- give up
+    def cancel(self, kind: str, txn: int) -> bool:
+        """See ``DiskRowStore.cancel``: each store ends its part, ``poll()`` joins them as ever."""
+        return any([s.cancel(kind, txn) for s in self._stores()])
+
+    def take_late(self) -> list[tuple[str, int, RowKey, str]]:
+        out = []
+        for s in self._stores():
+            for kind, txn, k, why in s.take_late():
+                if kind == "write" and not why:  # it is on disk after all: a delete must find its store
+                    with self._lock:
+                        (self._in_plain if s is self.plain else self._in_compact).add(k)
+                out.append((kind, txn, k, why))
+        return out
+
     # -- delete
-    def delete(self, keys: Iterable[RowKey]) -> None:
+    def queue_delete(self, keys: Iterable[RowKey]) -> None:
+        """See ``DiskRowStore.queue_delete``. The row is unknown here from now on, so a later write
+        of it goes to its store (which knows what became of the delete) and is no duplicate."""
         plain_k, comp_k = [], {}
         with self._lock:
             for key in keys:
@@ -390,9 +408,17 @@ class CompactRowStore:
                     plain_k.append(k)
                     self._in_plain.discard(k)
         if plain_k:
-            self.plain.delete(plain_k)
+            self.plain.queue_delete(plain_k)
         for dg, ks in comp_k.items():
-            self._cstores[dg].delete(ks)
+            self._cstores[dg].queue_delete(ks)
+
+    def run_deletes(self) -> None:
+        for s in self._stores():
+            s.run_deletes()
+
+    def delete(self, keys: Iterable[RowKey]) -> None:
+        self.queue_delete(keys)
+        self.run_deletes()
 
     # -- poll
     def _finish_part_locked(self, part: _Part) -> kds.TxnResult:
@@ -450,6 +476,6 @@ class CompactRowStore:
         out["direct"] = 1 if self.direct else 0
         return out
 
-    def close(self, wipe: bool = False) -> None:
-        for s in self._stores():
-            s.close(wipe)
+    def close(self, wipe: bool = False, *, until: float | None = None) -> bool:
+        end = time.monotonic() + kds.CLOSE_WAIT_S if until is None else until
+        return all([s.close(wipe, until=end) for s in self._stores()])

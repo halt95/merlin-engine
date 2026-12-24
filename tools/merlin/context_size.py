@@ -12,6 +12,12 @@ from pathlib import Path
 
 FACTORS = (1.5, 2.0, 4.0)
 
+# The Flash-Next, Swift1.5 and Huihui quad rows. Their KV demand is replayed through the engine's own sizing
+# (tests/merlin_cpu/test_context_size.py): one block per 4,096 tokens plus a part that does not grow with the request.
+ONE_REQUEST_ROWS = re.compile(r"fn-(swift1\.5-(huihui-)?)?quad-")
+BLOCK_TOKENS = 4096
+DFLASH2_MAX_CHUNK = 2144  # the draft head's windows grow with the chunk; replayed up to the swarm's budget
+
 
 def parse_size(value: str) -> int:
     """--context uses binary K/M (case insensitive); plain integers are tokens."""
@@ -117,6 +123,31 @@ def qualification(checkpoint: str, profile: str, spec: str, factor: float) -> st
 def resolved_pool(plan, flags: dict) -> int:
     """The row's KV pool in tokens at the resolved pin (the registry's replay capacity scaled to the pin), never counting
     host RAM."""
+    return _resolve(plan, flags)[0]
+
+
+def one_request_limit(plan, flags: dict) -> int:
+    """The longest single request the engine admits at the resolved pin.
+
+    The pool figure is in 262,144-token requests, so each 262,144 tokens of it pays the fixed per-request blocks
+    (the GDN state, and DFlash2's draft windows) again. One longer request pays them once: it needs its own length in
+    blocks plus the fixed part, out of every block but two (the null block and the indexer's shared ring block). That
+    is usually more than the pool figure; on a row that holds barely one 262,144-token request it is a little less.
+    Rows and geometries the engine replay does not cover keep the pool as their limit."""
+    pool, blocks, per_262k = _resolve(plan, flags)
+    if (not ONE_REQUEST_ROWS.match(plan.profile["id"]) or not blocks or not per_262k
+            or flags.get("--use-replayssm") != "on"  # without it every draft token reserves a state block
+            or "--mamba-block-size" in flags
+            or (plan.caller_env.get("SPEC") == "dflash2"
+                and int(flags["--max-num-batched-tokens"]) > DFLASH2_MAX_CHUNK)):
+        return pool
+    fixed = per_262k - 262144 // BLOCK_TOKENS
+    return (blocks - 2 - fixed) * BLOCK_TOKENS
+
+
+def _resolve(plan, flags: dict) -> tuple[int, int | None, int | None]:
+    """(pool tokens, KV blocks at the pin, blocks one 262,144-token request holds); the last two are None where the row
+    records no block count."""
     srv = plan.profile["serve"]
     spec = plan.caller_env.get("SPEC") or "mtp"
     dfl = srv.get("dflash2") if spec == "dflash2" else None
@@ -156,30 +187,60 @@ def resolved_pool(plan, flags: dict) -> int:
         # The DFlash2 pin is a round byte figure, not whole blocks: the engine keeps pin // block bytes blocks, and
         # its pool follows from the block count (the registry's measured formula, prefill runs on).
         import registry as R
-        pool = R._dflash2_pool(pin // dfl["kv_block_bytes"], dfl["blocks_per_262k"])
-    elif blocks:
+        resolved_blocks = pin // dfl["kv_block_bytes"]
+        return R._dflash2_pool(resolved_blocks, dfl["blocks_per_262k"]), resolved_blocks, dfl["blocks_per_262k"]
+    if blocks:
         resolved_blocks = pin * blocks // reference
-        pool = pool * resolved_blocks // blocks
-    else:
-        pool = pool * pin // reference
-    return pool
+        return pool * resolved_blocks // blocks, resolved_blocks, round((blocks - 1) * 262144 / cap["pool_tokens"])
+    return pool * pin // reference, None, None
 
 
 def pool_note(plan, size: int, flags: dict) -> str:
     """Conservative pool estimate at the resolved pin, never counting host RAM."""
     spec = plan.caller_env.get("SPEC") or "mtp"
     pool = resolved_pool(plan, flags)
-    if size > pool:
+    limit = one_request_limit(plan, flags)
+    if size > limit:
         raise ValueError(
             f"context {size:,} does not fit the resolved KV pool (~{pool:,} "
-            f"tokens, {spec}); lower --context/--max-model-len. "
+            f"tokens, {spec}); the largest context that fits is {limit:,}; lower --context/--max-model-len. "
             "KV RAM cache adds no per-request context."
         )
+    head = f"context: {size:,} tokens; resolved KV pool ~{pool:,}; "
+    cap = f"scheduler cap {flags['--max-num-seqs']}. Boot reports actual capacity."
+    if size > pool:
+        return (f"{head}one full-length request fits at a time (largest {limit:,}: its recurrent state is held once, "
+                f"the pool figure counts it for every 262,144 tokens), {cap}")
     sessions = min(int(flags["--max-num-seqs"]), pool // size)
-    return (f"context: {size:,} tokens; resolved KV pool ~{pool:,}; "
-            f"estimated resident full-context sessions {sessions} "
-            f"({pool / size:.2f}x pool/context), scheduler cap "
-            f"{flags['--max-num-seqs']}. Boot reports actual capacity.")
+    return (f"{head}estimated resident full-context sessions {sessions} "
+            f"({pool / size:.2f}x pool/context), {cap}")
+
+
+def muse_pool_note(plan, size: int, flags: dict) -> str:
+    """The pool at this context, pin, chunk and drafter, counted in the engine's blocks (muse_rows.py)."""
+    import json
+
+    import muse_rows as M
+
+    if size > 1 << 20:
+        raise ValueError(f"context {size:,}: Muse Glimmer 1.5 takes at most 1,048,576 tokens")
+    lay, pin = plan.profile["layout"], flags["--kv-cache-memory-bytes"]
+    for flag, own in (("--tensor-parallel-size", lay["tp"]), ("--pipeline-parallel-size", lay["pp"]), ("--kv-cache-dtype", "fp8_e4m3")):
+        if flags.get(flag) not in (None, str(own)):
+            raise ValueError(f"context: {flag} changes the pool geometry; use a matching profile")
+    if pin == "auto":
+        raise ValueError("context: cannot resolve a pinned KV pool for this layout")
+    draft = json.loads(flags.get("--speculative-config") or "{}")
+    how = (lay["tp"], lay["pp"], bool(draft), int(flags["--max-num-batched-tokens"]), int(draft.get("num_speculative_tokens", 0)))
+    blocks = vllm_size(pin) // max(M.block_bytes(tuple(lay["partition"] or (M.LAYERS,)), lay["tp"], bool(draft)))
+    limit = M.longest_request(blocks, *how)
+    if size > limit:
+        raise ValueError(f"context {size:,} does not fit the KV pool of {plan.profile['id']} at {vllm_size(pin):,} B per card; the largest "
+                         f"context that fits is {limit:,}; lower --context/--max-model-len. KV RAM cache adds no per-request context.")
+    pool = blocks / M.request_blocks(size, *how) * size
+    cap = int(flags["--max-num-seqs"])
+    return (f"context: {size:,} tokens; KV pool ~{int(pool):,} (calculated); estimated resident full-context sessions "
+            f"{min(cap, int(pool // size))} ({pool / size:.2f}x pool/context), scheduler cap {cap}. Boot reports actual capacity.")
 
 
 def apply(plan, flags: dict, extra_flags: dict, default_length: int) -> None:
@@ -194,6 +255,10 @@ def apply(plan, flags: dict, extra_flags: dict, default_length: int) -> None:
         raise ValueError("context must be positive")
     if any(k in extra_flags for k in ("--block-size", "--num-gpu-blocks-override")):
         raise ValueError("context: custom block geometry has no resolved pool estimate")
+    # The pool in tokens depends on the context, and the model ends at 1M
+    if plan.model == "muse-glimmer":
+        plan.notes.append(muse_pool_note(plan, size, flags))
+        return
     plan.notes.append(pool_note(plan, size, flags))
     if any(k == "--hf-overrides" or k.startswith("--hf-overrides.")
            or k == "--rope-scaling" or k.startswith("--rope-scaling.")

@@ -157,9 +157,17 @@ def effective_flags(args):
 
 # Launcher levers a GPU-class row turns on by default (coordinator, 12-19): the sm_86 TP2 x PP2 rows are the measured 3090 row's
 # class, so they carry its four (the no-P2P ones without PAIR_REDUCE, which needs the PCIe IPC all-reduce). Every other arch and
-# layout carries none, except the 2 x 32 GB rows, which cannot hold the model without the W8A16 trunk.
+# layout carries none, except the 2 x 32 GB rows, which cannot hold the model without the W8A16 trunk, and the one sm_80 row below.
 LEVERS_P2P = ("W8A16_TRUNK", "GDP_FUSED_VERIFY", "C1_L5", "PAIR_REDUCE")
 LEVERS_NOP2P = ("W8A16_TRUNK", "GDP_FUSED_VERIFY", "C1_L5")
+# The one sm_80 row a user ran with levers on (4 x A100-PCIE-80GB, P2P on): the four that ran there, split draft head included. No
+# GDP_FUSED_VERIFY: its kernel runs on sm_86 only. No other sm_80 or sm_89 row, nor this row's no-P2P twin, has been run with them.
+A100_80G_X4_ROW = "nemochonk-sm80-80g-x4-tp2pp2"
+LEVERS_A100_80G_X4 = ("W8A16_TRUNK", "C1_L5", "PAIR_REDUCE", "SPLIT_HEAD")
+CHUNK_8192_ROWS = frozenset({A100_80G_X4_ROW})  # rows that start with a prefill chunk of 8,192
+SPLIT_HEAD_PIN_ROWS = frozenset({A100_80G_X4_ROW})  # rows whose KV pin rests on a reading with the split draft head on
+# The no-P2P 4 x 3090 row also takes IDX_LOCAL_WIDTH and GDP_PREFILL: measured on the P2P row, and inside one card it is the same kernels on the
+# same GPU. Not on the other DCP2 rows: how many rows a top-k launch holds depends on the GPU, and none of them has been timed.
 # Rows that cannot hold the model without the W8A16 trunk: 2 x 32 GB (TP2) and 3 x 24 GB (TP1 x PP3), P2P on or off, every arch the
 # registry names for them; and the no-P2P 4 x 3090 row and the 4 x 20 GB sm_86 rows, whose pins were read with that trunk. A pattern over the row ids, so
 # a missing or added twin changes nothing here.
@@ -188,11 +196,43 @@ W8A16_PIN_ROWS = _PinRows()  # the lane refuses W8A16_TRUNK=0 on these without K
 def default_levers(row):
     if re.match(r"^nemochonk-sm86-\d+g-x4-tp2pp2$", row) or row == "nemochonk-pp2tp2-3090":
         return LEVERS_P2P
-    if re.match(r"^nemochonk-sm86-\d+g-x4-tp2pp2-nop2p$", row) or row == "nemochonk-pp2tp2-3090-nop2p":
+    if row == "nemochonk-pp2tp2-3090-nop2p":
+        return (*LEVERS_NOP2P, "IDX_LOCAL_WIDTH", "GDP_PREFILL")
+    if re.match(r"^nemochonk-sm86-\d+g-x4-tp2pp2-nop2p$", row):
         return LEVERS_NOP2P
+    if row == A100_80G_X4_ROW:
+        return LEVERS_A100_80G_X4
     if W8A16_ROWS.match(row):
         return ("W8A16_TRUNK",)
     return ()
+
+
+# The largest prefill chunk of the 80 GB rows (CHUNK=8192; the 4-card P2P row's default, the others start at 4,096). A row that lists ``serve.chunk_8192`` says, for its tightest card, the MiB the
+# larger chunk adds, the MiB its KV pin leaves free at the default chunk and the MiB that must stay free (tests/merlin_cpu/nemochonk_rows_gen.py);
+# ``bf16_mib`` where those count on the W8A16 trunk: what W8A16_TRUNK=0 takes off the free memory.
+CHUNK_MAX, CHUNK_BASE = 8192, 4096
+
+
+def _chunk_free(c, w8a16):
+    return c["free_mib"] - (0 if w8a16 else c.get("bf16_mib", 0))
+
+
+def chunk_limit(s, w8a16):
+    """The largest CHUNK a row's own KV pin holds: 8,192 where the room is there, else the row's default, at most 4,096."""
+    c = s.get("chunk_8192")
+    fits = bool(c) and _chunk_free(c, w8a16) - c["extra_mib"] >= c["floor_mib"]
+    return CHUNK_MAX if fits else min(s["max_num_batched_tokens"], CHUNK_BASE)
+
+
+def chunk_problem(s, chunk, w8a16):
+    """Why CHUNK above the row's limit is refused on its own pin, in MiB where the row has the figures ('' when there is nothing to add)."""
+    c = s.get("chunk_8192")
+    if not c or chunk <= chunk_limit(s, w8a16):
+        return ""
+    if chunk_limit(s, w8a16) == CHUNK_MAX:
+        return f"the largest chunk worked out for this card size is {CHUNK_MAX:,}"
+    return (f"a chunk of {CHUNK_MAX:,} needs up to {c['extra_mib']:,} MiB more on a card, this row's KV pin leaves about {_chunk_free(c, w8a16):,} MiB free "
+            f"(calculated) and {c['floor_mib']:,} MiB must stay free, so keep CHUNK={chunk_limit(s, w8a16)}")
 
 
 # Speed levers proven on the 4-card TP2 x PP2 lane only; the engine refuses each at another layout
@@ -260,8 +300,13 @@ def validate_extra_row(p, reg):
         errs.append(f"{pid}: a TP{tp} x PP{pp} row names its split in serve.pp_partition (one of {PARTITIONS[key]})")
     if pp == 1 and "pp_partition" in s:
         errs.append(f"{pid}: pp_partition is a pipeline-parallel key")
-    if type(s.get("max_num_batched_tokens")) is not int or not 256 <= s["max_num_batched_tokens"] <= 4096:
-        errs.append(f"{pid}: max_num_batched_tokens must be 256..4096")
+    c8 = s.get("chunk_8192")
+    if type(s.get("max_num_batched_tokens")) is not int or not (
+            256 <= s["max_num_batched_tokens"] <= CHUNK_BASE or (s["max_num_batched_tokens"] == CHUNK_MAX and pid in CHUNK_8192_ROWS and c8)):
+        errs.append(f"{pid}: max_num_batched_tokens must be 256..{CHUNK_BASE} ({CHUNK_MAX} only on {', '.join(sorted(CHUNK_8192_ROWS))}, with serve.chunk_8192)")
+    if c8 is not None and not (isinstance(c8, dict) and set(c8) - {"bf16_mib"} == {"extra_mib", "free_mib", "floor_mib"}
+                               and all(type(x) is int and x > 0 for x in c8.values())):
+        errs.append(f"{pid}: serve.chunk_8192 is extra_mib, free_mib, floor_mib and bf16_mib where it applies (positive integers)")
     if type(s.get("max_images_per_prompt")) is not int or not 1 <= s["max_images_per_prompt"] <= 4:
         errs.append(f"{pid}: max_images_per_prompt must be 1..4")
     if not {"prefill_workspace_factor", "max_logits_mb"} <= set(s.get("provisional") or []):
@@ -302,15 +347,15 @@ SIZED_FOR_MIB = {
     ("sm_86", 48): 46068, ("sm_89", 48): 46068,
     ("sm_80", 64): 65536, ("sm_80", 80): 81920,
 }
-# The measured row carries no replay figures in the registry (its capacity block holds zeros: not engine truth): its 1800 whole
-# blocks x 2,956,800 B (measured) and the engine replay's pool at that pin (3,166,839 tokens; an estimate, used only to
-# scale the pool when a smaller card lowers the pin).
-MEASURED_BLOCKS, MEASURED_BLOCK_BYTES, MEASURED_REPLAY_POOL_TOKENS = 1800, 2956800, 3166839
+# The measured row carries no replay figures in the registry (its capacity block holds zeros: not engine truth): its 1929 whole
+# blocks x 2,956,800 B (measured) and the pool the engine printed at that pin (3,393,797 tokens; used only to scale the
+# pool when a smaller card lowers the pin).
+MEASURED_BLOCKS, MEASURED_BLOCK_BYTES, MEASURED_REPLAY_POOL_TOKENS = 1929, 2956800, 3393797
 MEASURED_STRIDES = (2424576, 2956800)  # stage 0 and stage 1, as the engine prints them at boot
 
 
 # Rows beside the default one that passed their checks on hardware, with the GPU names they were tested on.
-TESTED_ROWS = {"nemochonk-pp2tp2-3090-nop2p": ("RTX 3090$",)}  # the 3 x 3090 row ran too, but three-card rows stay untested (operator 12-21)
+TESTED_ROWS = {"nemochonk-pp2tp2-3090-nop2p": ("RTX 3090$",)}  # the 3 x 3090 row ran too, but three-card rows stay untested
 
 
 def is_row(p):

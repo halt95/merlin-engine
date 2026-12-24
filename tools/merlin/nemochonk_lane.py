@@ -38,9 +38,8 @@ SPEC_K = 3
 ADAPTIVE_MTP_MODES = ("0", "1")
 ADAPTIVE_LOW_K = 2
 ADAPTIVE_HIGH_K_MAX_BATCH = 2
-# Off until the PP sampled-token broadcast carries the lower K's width: at eight requests the last stage sampled fewer
-# tokens than the other stage's fixed receive width and the engine stopped (4 x RTX 3090, TP2 x PP2, 2026-12-20).
-ADAPTIVE_MTP_PP_SUPPORTED = False
+# Most pipeline stages the switch is admitted with: the sampled-token relay between stages is tested with two.
+ADAPTIVE_MTP_MAX_PP = 2
 SEATS_CAP = 16  # the largest scheduler cap a row takes; the default is the row's max_num_seqs
 NATIVE_CONTEXT = 1048576  # the model's native context (NoPE attention)
 # Served context per row: the default TP2 x PP2 + EP row serves the full native 1M; TP4 stays at 262K
@@ -49,17 +48,17 @@ SERVED_CONTEXT = {TP4_ROW: 262144, PP2TP2_ROW: NATIVE_CONTEXT}
 PIN_TO_MEASURE = "TO-MEASURE"
 PIN_MEASURED = "measured"
 KV_DERIVED_ENV = "KV_BYTES_DERIVED"  # merlin serve sets it (value: the card's shortfall in MiB) beside the KV_BYTES preflight derived for a card smaller than the row's
-# The pp2tp2 row's KV pin: 1800 whole blocks x 2,956,800 B, below the largest one the floor allows (a measured boot gave 1895; with
-# long prompts first, images then ran out of memory there). Valid for the
+# The pp2tp2 row's KV pin: 1929 whole blocks x 2,956,800 B, measured on the box on 2026-12-22 with 8 and 16 seats (lowest total minus
+# used 932 MiB, memory.free 481 MiB; bars 524 / 200). The memory cap does not arm above about 1936 blocks at 16 seats. Valid for the
 # default layout only (see _measured_pin_departures); the validator accepts "measured" for the pp2tp2 row with this exact value.
-MEASURED_PIN = 5322240000
+MEASURED_PIN = 5703667200
 # The same layout with the W8A16 trunk and / or the split draft head switched off, keyed (W8A16_TRUNK, SPLIT_HEAD): 2060 blocks
 # passed on hardware; 1770 is below the 1820 that passed there. The BF16 trunk with the split head was never run: no pin, so it is refused
 # without KV_BYTES or POOL_ONLY=1.
 MEASURED_PINS = {("1", "1"): MEASURED_PIN, ("1", "0"): 6091008000, ("0", "0"): 5233536000}
 # Decode context parallelism inside each TP2 pair (DCP2): DCP=2 splits the single KV head's tokens over
 # the pair (about 2x the pool). pp2tp2 row only. The default row ships DCP=2 with the measured ship config:
-# DCP_COMM=ipc, DCP_SELECT=fused, PP_PARTITION=21,19 and the 1800-block KV pin.
+# DCP_COMM=ipc, DCP_SELECT=fused, PP_PARTITION=21,19 and the 1929-block KV pin.
 DCP_SIZES = ("0", "2")
 DCP_DEFAULT = "2"  # the pp2tp2 row's default; the tp4 row has no DCP and keeps "0" (see build)
 DCP_INTERLEAVE = 1
@@ -88,6 +87,8 @@ DCP_FUSED_SELECT_ENV = "MERLIN_NEMOCHONK_DCP_FUSED_SELECT"  # set only by DCP_SE
 # Lever #6 (default off): SM86 TP2 paired MoE PCIe IPC all-reduce,
 # fused PCIe IPC all-reduce + wide-residual, and shortcut-MoE side-stream overlap.
 PAIR_REDUCE_ENV = "MERLIN_NEMOCHONK_PAIR_REDUCE"
+IDX_LOCAL_WIDTH_ENV = "MERLIN_NEMOCHONK_IDX_LOCAL_WIDTH"
+GDP_PREFILL_ENV = "MERLIN_NEMOCHONK_GDP_PREFILL"
 FUSED_AR_WIDE_ENV = "MERLIN_NEMOCHONK_FUSED_AR_WIDE"
 SHORTCUT_MOE_OVERLAP_ENV = "MERLIN_NEMOCHONK_SHORTCUT_MOE_OVERLAP"
 # Lever #5 (default off): DCP2 fused multi-step draft decode graphs, post-verify tail + PP0 deferred
@@ -107,7 +108,11 @@ SPLIT_HEAD_FLAG = "--enable-batch-sharded-sampling"
 # a strict 0/1 knob and `WORD=0` is its off word: W8A16_TRUNK, GDP_FUSED_VERIFY, SPLIT_HEAD, C1_L5 (the L5 bundle: DCP_DRAFT_GRAPHS,
 # POST_VERIFY_TAIL_GRAPH, PP_COMMIT_AFTER_PROPOSE) and PAIR_REDUCE (6a). Lookup order for a switch: its own word, then its
 # bundle word (C1_L5 / C1_L6), then this table, then off. The tp4 row has no default levers.
-ROW_DEFAULT_LEVERS = {PP2TP2_ROW: ("W8A16_TRUNK", "GDP_FUSED_VERIFY", "C1_L5", "PAIR_REDUCE", "SPLIT_HEAD")}
+# IDX_LOCAL_WIDTH: indexer prefill rows as wide as the card's own share of the context, same ids; box A/B 12-22: cold 1M
+# 255.6 -> 205.8 s, more free memory. Its engine name works as the word too. Read under DCP=2 only.
+# GDP_PREFILL: GDP prefill without the expanded copies, bit-identical; box A/B 12-22: cold 32K to 262K -1.3 to -1.6 %, 1M -0.9 %,
+# about 98 MiB more free memory. Its engine name works as the word too.
+ROW_DEFAULT_LEVERS = {PP2TP2_ROW: ("W8A16_TRUNK", "GDP_FUSED_VERIFY", "C1_L5", "PAIR_REDUCE", "SPLIT_HEAD", "IDX_LOCAL_WIDTH", "GDP_PREFILL")}
 # PP_DECODE_BALANCE=1 (lever 0): the scheduler caps a step at ceil(decoding / pp) decode rows, so the
 # PP2 decode microbatches stay [4, 4] and never settle into [8, 0] (one full batch every other step, the two stages
 # serial). It only changes WHICH decode rows a step schedules, never what a request is fed or samples: scheduling-exact.
@@ -237,9 +242,8 @@ def _adaptive_inert_text(max_num_seqs):
 
 
 def _adaptive_pp_text(pp):
-    return (f"ADAPTIVE_MTP=1 is refused with pipeline stages (PP{pp}): when K drops to {ADAPTIVE_LOW_K} the stages disagree "
-            "on the width of the sampled-token broadcast and the engine stops under load. Use ADAPTIVE_MTP=0 (the default, "
-            f"fixed K={SPEC_K})")
+    return (f"ADAPTIVE_MTP=1 is refused with more than {ADAPTIVE_MTP_MAX_PP} pipeline stages (PP{pp}): it is not tested "
+            f"there. Use ADAPTIVE_MTP=0 (the default, fixed K={SPEC_K})")
 
 
 def adaptive_mtp_schedule(max_num_seqs):
@@ -589,6 +593,8 @@ def _validate_kv_ram_cache(L, plan, flags):
             raise L.ConfigRefusal(tier_refusal(
                 f"the extra argument {arg!r} ({name}) is refused with the cache on: it sets the KV geometry or "
                 "connector the cache is qualified on; use the launcher's knobs (DCP, PP_PARTITION, KV_BYTES)"))
+    if (plan.caller_env.get("ADAPTIVE_MTP") or "0").strip() == "1":
+        raise L.ConfigRefusal(tier_refusal(f"ADAPTIVE_MTP=1 is refused with the cache on (tested with fixed K={SPEC_K} only)"))
     want = {"--tensor-parallel-size": str(KV_TIER_TP), "--pipeline-parallel-size": str(KV_TIER_PP),
             "--enable-expert-parallel": "on", "--decode-context-parallel-size": KV_TIER_DCP,
             "--cp-kv-cache-interleave-size": str(DCP_INTERLEAVE), "--use-replayssm": "on"}
@@ -642,7 +648,7 @@ def _refuse_extra_flags(L, flags):
 
 
 def _measured_pin_departures(dcp, partition, vision, seqs, chunk, images, s, dcp_default=DCP_DEFAULT,
-                             partition_default=PP_PARTITION_DEFAULT):
+                             partition_default=PP_PARTITION_DEFAULT, w8a16=False):
     """The knobs that take the pool off the measured layout (an empty list on the default layout)."""
     out = []
     if dcp != dcp_default:
@@ -653,8 +659,9 @@ def _measured_pin_departures(dcp, partition, vision, seqs, chunk, images, s, dcp
         out.append(f"VISION={vision}")
     if int(seqs) > s["max_num_seqs"]:
         out.append(f"SEQS={seqs}")
-    if int(chunk) > s["max_num_batched_tokens"]:
-        out.append(f"CHUNK={chunk}")
+    if int(chunk) > G.chunk_limit(s, w8a16):
+        why = G.chunk_problem(s, int(chunk), w8a16)
+        out.append(f"CHUNK={chunk}" + (f" ({why})" if why else ""))
     if int(images) > s["max_images_per_prompt"]:
         out.append(f"IMAGES={images}")
     return out
@@ -752,7 +759,15 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
             "pin as KV_BYTES=<bytes>, or POOL_ONLY=1 for an engine profiling boot that records the resolved pool")
     seqs = L._int_knob(env, "SEQS", True, str(s["max_num_seqs"]), 2)
     maxlen = L._int_knob(env, "MAXLEN", True, str(s["max_model_len"]), 2)
-    chunk = L._int_knob(env, "CHUNK", True, str(s["max_num_batched_tokens"]), 2)
+    default_chunk = s["max_num_batched_tokens"]
+    if default_chunk > G.CHUNK_BASE:  # a row that starts at 8,192 counts on the W8A16 trunk's room: without it, 4,096 unless CHUNK is said
+        w8_on = _lever_word(L, p["id"], original, "W8A16_TRUNK")[0] == "1"
+        fits = G.chunk_limit(s, w8_on)
+        if fits < default_chunk and not (original.get("CHUNK") or "").strip():
+            notes.append(f"note: this start reads prompts in chunks of {fits} tokens, not the row's {default_chunk}: W8A16_TRUNK=0 keeps larger "
+                         f"weights on the cards, and {G.chunk_problem(s, default_chunk, w8_on)}")
+            default_chunk = fits
+    chunk = L._int_knob(env, "CHUNK", True, str(default_chunk), 2)
     lpt = L._int_knob(env, "LPT", False, str(s.get("long_prefill_token_threshold", 0)), 2)
     pin = L._int_knob(env, "KV_BYTES", True, str(s["kv_cache_memory"]), 2)
     images = L._int_knob(env, "IMAGES", True, str(s["max_images_per_prompt"]), 2)
@@ -874,7 +889,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
             raise L.ConfigRefusal("SPLIT_HEAD=1 needs SPEC=mtp and SPEED_BATCH=1 (it splits the MTP head's sampled drafts)")
         split_head = "0"
         notes.append("note: SPLIT_HEAD is off for this boot: the four-card draft head needs SPEC=mtp and SPEED_BATCH=1")
-    if split_head == "1" and p["id"] != PP2TP2_ROW and pool_only != "1" and not caller_pin:
+    if (split_head == "1" and p["id"] != PP2TP2_ROW and p["id"] not in G.SPLIT_HEAD_PIN_ROWS
+            and pool_only != "1" and not caller_pin):
         raise L.ConfigRefusal(f"{p['id']}: this row's KV pin was sized without the split draft head, which takes card memory of its own: "
                               "with SPLIT_HEAD=1 pass KV_BYTES=<bytes> measured with it, or POOL_ONLY=1 for a profiling boot")
     base_pin = int(s["kv_cache_memory"])  # the pin this build chose before any smaller-card lowering
@@ -901,6 +917,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
             "W8A16_TRUNK=0 would start on a pin the BF16 trunk cannot hold: pass the pin to use as KV_BYTES=<bytes>, or "
             "POOL_ONLY=1 for a profiling boot")
     gdp_fused_verify, _ = _lever_word(L, p["id"], original, "GDP_FUSED_VERIFY")
+    idx_local_width, _ = _lever_word(L, p["id"], original, "IDX_LOCAL_WIDTH", IDX_LOCAL_WIDTH_ENV)
+    gdp_prefill, _ = _lever_word(L, p["id"], original, "GDP_PREFILL", GDP_PREFILL_ENV)
 
     for name, value in SPEED_ENV.items():
         if name in ("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "MERLIN_LATENT_IPC"):
@@ -922,7 +940,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         env.pop("MERLIN_LATENT_IPC", None)
 
     for name in (PAIR_REDUCE_ENV, FUSED_AR_WIDE_ENV, SHORTCUT_MOE_OVERLAP_ENV, W8A16_TRUNK_ENV, GDP_FUSED_VERIFY_ENV,
-                 *SPLIT_HEAD_ENVS):
+                 IDX_LOCAL_WIDTH_ENV, GDP_PREFILL_ENV, *SPLIT_HEAD_ENVS):
         env.pop(name, None)  # no stray export leaks into A arm
     if split_head == "1":
         for name in SPLIT_HEAD_ENVS:
@@ -936,10 +954,25 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         )
     if gdp_fused_verify == "1":
         env[GDP_FUSED_VERIFY_ENV] = "1"
+        if "sm_86" in p["match"]["arch"]:
+            notes.append(
+                "note: GDP_FUSED_VERIFY=1: fused RecoverSSM verify for the GDP layers (NEMOCHONK_GDP_FUSED_VERIFY=1); "
+                "stock path where its conditions do not hold"
+            )
+        else:
+            notes.append(
+                "note: GDP_FUSED_VERIFY=1 has no effect on this row: the fused RecoverSSM verify runs on sm_86 cards only "
+                f"(this row: {', '.join(p['match']['arch'])}), so the stock verify runs"
+            )
+    if idx_local_width == "1" and dcp == "2":
+        env[IDX_LOCAL_WIDTH_ENV] = "1"
         notes.append(
-            "note: GDP_FUSED_VERIFY=1: fused RecoverSSM verify for the GDP layers (NEMOCHONK_GDP_FUSED_VERIFY=1); "
-            "stock path where its conditions do not hold"
+            "note: IDX_LOCAL_WIDTH=1: indexer prefill rows as wide as each card's share of the context, same ids "
+            "(MERLIN_NEMOCHONK_IDX_LOCAL_WIDTH=1)"
         )
+    if gdp_prefill == "1":
+        env[GDP_PREFILL_ENV] = "1"
+        notes.append("note: GDP_PREFILL=1: GDP prefill without the expanded copies, bit-identical (MERLIN_NEMOCHONK_GDP_PREFILL=1)")
     if pair_reduce == "1":
         env[PAIR_REDUCE_ENV] = "1"
         notes.append(
@@ -1079,7 +1112,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         env[PP_TRACE_ENV] = str(int(pp_trace))
         notes.append(f"note: PP_DECODE_TRACE={int(pp_trace)}: the scheduler logs the per-step decode rows every "
                      f"{int(pp_trace)} steps ('PP decode trace:' log lines)")
-    if adaptive_mtp == "1" and pp > 1 and not ADAPTIVE_MTP_PP_SUPPORTED:
+    if adaptive_mtp == "1" and pp > ADAPTIVE_MTP_MAX_PP:
         raise L.ConfigRefusal(_adaptive_pp_text(pp))
     if pp > 1:
         notes.append(f"note: {p['id']} is TP{tp} x PP{pp}{' + EP' if lay.get('ep') else ''}: the stage-boundary wide residual, per-stage GDP state and "
@@ -1167,7 +1200,9 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         if split_head == "1":
             args.append(SPLIT_HEAD_FLAG)
     if speed == "1":
-        args += (["--no-enable-flashinfer-autotune"] if lever1 == "1" else []) + ["--kernel-config", KERNEL_CONFIG]
+        args += (["--no-enable-flashinfer-autotune"] if lever1 == "1" else [])
+        if p["match"]["arch"] == ["sm_86"]:  # the engine refuses persisted autotune on any other GPU (triton_utils/persisted_autotune.py)
+            args += ["--kernel-config", KERNEL_CONFIG]
     # Qwen4 capture rules: explicit cudagraph_mode ("FULL_AND_PIECEWISE") + registry ladder at seats x (K + 1) tokens.
     base_capture = L.R.capture_sizes_for(int(seqs), SPEC_K if draft else 0)
     capture_sizes = adaptive_capture_sizes(int(seqs), base_capture, pp) if (draft and adaptive_mtp == "1") else base_capture
@@ -1185,13 +1220,14 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     args += ["--compilation-config", json.dumps(comp_cfg)]
     pin_status = s.get("kv_pin_status", PIN_TO_MEASURE)
     if pin_status in (PIN_MEASURED, G.PIN_REPLAY) and pool_only != "1" and not caller_pin:
-        departures = _measured_pin_departures(dcp, partition, vision, seqs, chunk, images, s, dcp_default, partition_default)
+        departures = _measured_pin_departures(dcp, partition, vision, seqs, chunk, images, s, dcp_default, partition_default,
+                                              w8a16_trunk == "1")
         if departures:
             raise L.ConfigRefusal(
                 f"{p['id']}: the {pin_status} KV pin ({s['kv_cache_memory']} B) covers the default layout only; "
                 f"{', '.join(departures)} changes the pool: pass KV_BYTES=<bytes> (a measured pin for this layout) "
                 "or POOL_ONLY=1 (an engine profiling boot that records the resolved pool)")
-    notes.append(f"Concurrency {seqs} (row default {s['max_num_seqs']}, cap {SEATS_CAP}); KV pin {pin_status}")
+    notes.append(f"Concurrency {L._flag_values(extra).get('--max-num-seqs', seqs)} (row default {s['max_num_seqs']}, cap {SEATS_CAP}); KV pin {pin_status}")
     plan = L.Plan(
         MODEL, checkpoint, p, ckpt, env, args, extra, repo, venv, tree, cache,
         L.R.label_text(reg, p), mode, notes=notes, caller_env=original,
@@ -1279,13 +1315,15 @@ def _refuse_own_pin_departures(L, plan):
         was, now = base_flags.get(flag, dflt), final.get(flag, dflt)
         if (_num(was) if _num(was) is not None else was) != (_num(now) if _num(now) is not None else now):
             bad.append(f"{flag} {now} (the row runs {was})")
+    w8a16 = plan.env.get(W8A16_TRUNK_ENV) == "1"
     rows = (("--max-model-len", s["max_model_len"], lambda v: L.C.vllm_size(v), "context"),
             ("--max-num-seqs", s["max_num_seqs"], _num, "seats"),
-            ("--max-num-batched-tokens", s["max_num_batched_tokens"], _num, "chunk"))
+            ("--max-num-batched-tokens", G.chunk_limit(s, w8a16), _num, "chunk"))
     for flag, limit, parse, what in rows:
         got = parse(final[flag]) if flag in final else None
         if got is not None and got > limit:
-            bad.append(f"{flag} {got:,} is above the row's {limit:,} ({what})")
+            why = G.chunk_problem(s, got, w8a16) if what == "chunk" else ""
+            bad.append(f"{flag} {got:,} is above the row's {limit:,} ({why or what})")
     if s.get("vision") and "--limit-mm-per-prompt" in final:
         images = _images_of(final["--limit-mm-per-prompt"])
         if images is not None and images > s["max_images_per_prompt"]:
@@ -1353,7 +1391,7 @@ def validate_plan(L, plan):
     adaptive_asked = (plan.caller_env.get("ADAPTIVE_MTP") or "0").strip() == "1"
     if adaptive_asked and spec and max_seqs <= ADAPTIVE_HIGH_K_MAX_BATCH:
         raise L.ConfigRefusal(_adaptive_inert_text(max_seqs))
-    if adaptive_asked and _int_or_one(flags.get("--pipeline-parallel-size")) > 1 and not ADAPTIVE_MTP_PP_SUPPORTED:
+    if adaptive_asked and _int_or_one(flags.get("--pipeline-parallel-size")) > ADAPTIVE_MTP_MAX_PP:
         raise L.ConfigRefusal(_adaptive_pp_text(_int_or_one(flags.get("--pipeline-parallel-size"))))
     if adaptive_asked and _int_or_one(flags.get("--data-parallel-size")) > 1:
         raise L.ConfigRefusal("ADAPTIVE_MTP=1 is refused with data parallelism (--data-parallel-size > 1): upstream drops "

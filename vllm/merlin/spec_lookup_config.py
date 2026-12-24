@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 
 if TYPE_CHECKING:
@@ -234,11 +235,15 @@ def configure_spec_lookup(vllm_config: "VllmConfig") -> bool:
     model_config = getattr(vllm_config, "model_config", None)
     if model_config is None:
         return False
+    reason = None
     if getattr(model_config, "runner_type", "generate") != "generate":
-        return False
-    if getattr(model_config, "is_diffusion", False):
-        return False
-    if getattr(vllm_config, "is_mm_encoder_only", False):
+        reason = "this model does not generate text"
+    elif getattr(model_config, "is_diffusion", False):
+        reason = "this is a diffusion model"
+    elif getattr(vllm_config, "is_mm_encoder_only", False):
+        reason = "this server only encodes images"
+    if reason is not None:
+        stand_down(logger, "MERLIN_SPEC_LOOKUP", reason, "no lookup drafts")
         return False
 
     arch = getattr(model_config, "architecture", None)

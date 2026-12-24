@@ -6,14 +6,14 @@ git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./s
 
 `setup.sh` checks the host, asks a few questions (Enter takes the recommended answer, worked out from your GPUs and RAM), shows every download with its size, installs the engine from the prebuilt release wheel (about 1.5 minutes; nothing system-wide, no sudo), downloads and verifies the model, and starts the server in the foreground. Ctrl+C stops it; `./setup.sh` again starts it with the saved answers and asks nothing.
 
-To update, stop the server, then `git pull && ./setup.sh`. The engine updates; the model is not downloaded again. A checkout of a release tag is on no branch, so `git pull` cannot move it: run `git checkout main && git pull` first.
+To update, stop the server, then `git pull && ./setup.sh`. The engine updates; the model is not downloaded again. A checkout of a release tag is on no branch, so `git pull` cannot move it: use `git fetch origin main && git checkout FETCH_HEAD && ./setup.sh` there.
 
 For serving options after setup, see [Serving](how-to-serve.md). For what runs on which cards, see [Hardware](merlin/hardware-matrix.md).
 
 ## What a run looks like
 
 ```
-Merlin 3.0.3.1 setup (by Halt95)
+Merlin 3.0.3.2 setup (by Halt95)
   host     GPUs 4 x NVIDIA GeForce RTX 3090 (24 GB), P2P on, driver 610.43.02, RAM 96 GiB
 
 Model  (Enter = recommended)
@@ -25,7 +25,7 @@ Access: 1) local (127.0.0.1)  2) network (0.0.0.0, an API key is required)
 Port [8000]:
 
 Downloads
-  engine wheel                                                  130 MB
+  engine wheel                                                  130 MiB
   Python packages (224 from release/requirements-0.35.lock)    3.7 GiB
   checkpoint flash-next                                      115.3 GiB
   total                                                      119.1 GiB
@@ -59,7 +59,7 @@ With more than one NUMA node holding memory, the launcher runs the engine under 
 
 | Question | Default (Enter) | Flag |
 |---|---|---|
-| model | recommended from the hardware: Flash-Next on 4 x 24 GB with at least 96 GiB RAM, otherwise the 27B | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5\|inkling2-mini\|hy4flash\|qwen4-35b-a3b\|qwen4-35b-a3b-abliterated\|qwen4-35b-a3b-thinkingcap\|nemochonk` |
+| model | recommended from the hardware: Flash-Next on 4 x 24 GB with at least 96 GiB RAM, otherwise the 27B | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5\|inkling2-mini\|hy4flash\|qwen4-35b-a3b\|qwen4-35b-a3b-abliterated\|qwen4-35b-a3b-thinkingcap\|nemochonk\|muse-glimmer` |
 | layout | what `merlin serve` picks (the largest tested layout that fits); the other sizes and `--instances N` partitions are listed | `--tp N`, `--instances N` |
 | drafter | asked only where DFlash2 is qualified: `mtp` (bigger KV pool) or `dflash2` (Qwen4 rows default to it) | `--spec mtp\|dflash2` |
 | swarm | asked only on rows with a swarm cap: no (default session cap) or yes (more sessions, with a KV RAM cache; experimental) | `--swarm` / `--no-swarm` |
@@ -76,6 +76,8 @@ The generated key (`VLLM_API_KEY` or `--api-key`) protects the route prefixes `/
 
 Keep the backend on `HOST=127.0.0.1` behind a reverse proxy that authenticates every published route, including `/invocations` and the ops routes, or restrict access with a firewall or private network. An API key alone does not secure the whole listener.
 
+The server's own worker processes also open ports on the machine's network address, whatever `HOST` is. They have no authentication: let a firewall block them from other machines.
+
 Image and media URLs in requests are fetched as in upstream vLLM: any host, with redirects followed. If untrusted clients can reach the server, restrict fetches with `--allowed-media-domains`. Upstream also trusts client-supplied `multi_modal_uuids` as multimodal cache identities, so reusing a UUID can reuse another request's cached image embedding; give mutually untrusted clients separate server instances, or have a trusted gateway strip those fields.
 
 ## Flash-Next host RAM: PLE table and KV RAM cache
@@ -89,7 +91,7 @@ The PLE ("n-gram") embedding table lives in host RAM by default, one copy per se
 | FP8 | 24g (6 GiB) | 93 GiB | 96 GiB |
 | INT6 g32 | off | 60.06 GiB (estimate) | unmeasured |
 
-Qwen4-35B-A3B keeps a smaller table in RAM: about 19 GiB with the FP8 table (the default; 20 GiB with the token embedding) and about 38 GiB with the BF16 table (`--ple bf16`). Setup asks for 69 GiB (FP8) or about 88 GiB (BF16) of free RAM; `merlin serve` itself needs about 40 or 59 GiB.
+Qwen4-35B-A3B keeps a smaller table in RAM: about 19 GiB with the FP8 table (the default; 20 GiB with the token embedding) and about 38 GiB with the BF16 table (`--ple bf16`). Setup and `merlin serve` ask for about 40 GiB (FP8) or 59 GiB (BF16) of free RAM, computed from Flash-Next's measured floor with this table; not measured for Qwen4.
 
 - `--ple-store disk` (experimental) reads the table from the checkpoint's files on NVMe instead and frees that RAM, for about 2 % slower decode on 4 x RTX 3090 once cached. `merlin serve` warns whenever it is on.
 - `--ple int6` (flash-next and swift1.5 only) lays a smaller INT6 table over the FP8 checkpoint as `<folder>-int6`, saving about 9 GiB per server.
@@ -104,6 +106,12 @@ The smallest `--kv-ram-cache` size per server:
 | Flash-Next family, DFlash2 | `48g` |
 | Qwen3.8-27B on 1 / 2 / 4 cards | `9g` / `10g` / `12g` |
 | Qwen4-35B-A3B with DFlash2, 2× / 4× | `48g` / `64g` |
+| Muse Glimmer 1.5 on two RTX 3090 | `2g` |
+| Muse Glimmer 1.5 on four RTX 3090 | `4g` |
+
+## Muse Glimmer 1.5
+
+`./setup.sh --model muse-glimmer` downloads the Merlin pack (20.2 GB) and the DFlash2 drafter (5.5 GB) beside it, checks every file and starts the server; `--models-dir DIR` with a copy of the pack uses that copy. It asks for the layout where four cards have two (`TP2xPP2`, the default, or `TP4`) and for the context length (native 1,048,576 tokens, or shorter). `--tp` and `--context` set the same without questions. `--kv-ram-cache` is offered on two RTX 3090 (TP2, `32g`) and four (TP2×PP2, `96g`, [how to size it](features.md#kv-ram-cache)). `--swarm` is not offered on Muse Glimmer yet. The KV disk cache is not offered on this model yet. Cards without a profile are refused. Images are scaled to at most 4,096 tokens, about 3.2 megapixels. Video is on: one clip per request, at most 16 pictures from it, without sound. [Model page](../models/muse-glimmer/README.md).
 
 ## Drafter: MTP or DFlash2
 

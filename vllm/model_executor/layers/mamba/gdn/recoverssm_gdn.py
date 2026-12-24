@@ -108,18 +108,21 @@ def _gdn_recoverssm_verify_kernel(
     mask_state = mask_v[:, None] & mask_k[None, :]
     if state_idx <= null_block_id:
         for t in tl.static_range(SPEC_QUERY_LEN):
-            tl.store(
-                out_ptr + (bos + t) * stride_out_token + pid_hv * V + offs_v,
-                tl.zeros([BV], dtype=tl.float32),
-                mask=(t < query_len) & mask_v,
-            )
+            if t < query_len:
+                tl.store(
+                    out_ptr + (bos + t) * stride_out_token + pid_hv * V + offs_v,
+                    tl.zeros([BV], dtype=tl.float32),
+                    mask=mask_v,
+                )
         return
-    state = tl.load(
-        state_ptr
-        + state_idx * stride_state_block
+    sp_off = (
+        state_idx * stride_state_block
         + pid_hv * stride_state_head
         + offs_v[:, None] * stride_state_v
-        + offs_k[None, :] * stride_state_k,
+        + offs_k[None, :] * stride_state_k
+    )
+    state = tl.load(
+        state_ptr + sp_off,
         mask=mask_state,
         other=0.0,
     ).to(tl.float32)
@@ -129,61 +132,67 @@ def _gdn_recoverssm_verify_kernel(
         replay_ptr + state_idx * stride_replay_block + pid_hv * stride_replay_head
     )
     for t in tl.static_range(SPEC_QUERY_LEN):
-        valid = t < query_len
-        tok = bos + t
-        q = tl.load(
-            q_ptr + tok * stride_q_token + pid_h * K + offs_k,
-            mask=valid & mask_k,
-            other=0.0,
-        ).to(tl.float32)
-        k = tl.load(
-            k_ptr + tok * stride_k_token + pid_h * K + offs_k,
-            mask=valid & mask_k,
-            other=0.0,
-        ).to(tl.float32)
-        v = tl.load(
-            v_ptr + tok * stride_v_token + pid_hv * V + offs_v,
-            mask=valid & mask_v,
-            other=0.0,
-        ).to(tl.float32)
-        x = (
-            tl.load(a_ptr + tok * stride_a_token + pid_hv, mask=valid, other=0.0).to(
-                tl.float32
+        if t < query_len:
+            tok = bos + t
+            q = tl.load(
+                q_ptr + tok * stride_q_token + pid_h * K + offs_k,
+                mask=mask_k,
+                other=0.0,
+            ).to(tl.float32)
+            k = tl.load(
+                k_ptr + tok * stride_k_token + pid_h * K + offs_k,
+                mask=mask_k,
+                other=0.0,
+            ).to(tl.float32)
+            v = tl.load(
+                v_ptr + tok * stride_v_token + pid_hv * V + offs_v,
+                mask=mask_v,
+                other=0.0,
+            ).to(tl.float32)
+            x = (
+                tl.load(a_ptr + tok * stride_a_token + pid_hv).to(tl.float32)
+                + dt_bias
             )
-            + dt_bias
-        )
-        sp = tl.where(
-            softplus_beta * x <= softplus_threshold,
-            (1 / softplus_beta) * tl.log(1 + tl.exp(softplus_beta * x)),
-            x,
-        )
-        g = neg_A * sp
-        beta = tl.sigmoid(
-            tl.load(b_ptr + tok * stride_b_token + pid_hv, mask=valid, other=0.0).to(
-                tl.float32
+            sp = tl.where(
+                softplus_beta * x <= softplus_threshold,
+                (1 / softplus_beta) * tl.log(1 + tl.exp(softplus_beta * x)),
+                x,
             )
-        )
-        if USE_QK_L2NORM:
-            q = q * tl.rsqrt(tl.sum(q * q) + 1e-6)
-            k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
-        q = q * scale
-        decay = tl.exp(g)
-        new_state = state * decay
-        corr = (v - tl.sum(new_state * k[None, :], 1)) * beta
-        new_state = new_state + corr[:, None] * k[None, :]
-        state = tl.where(valid, new_state, state)
-        o = tl.sum(state * q[None, :], 1)
-        tl.store(
-            out_ptr + tok * stride_out_token + pid_hv * V + offs_v,
-            o.to(out_ptr.dtype.element_ty),
-            mask=valid & mask_v,
-        )
-        rec = rec_base + t * stride_replay_pos
-        tl.store(rec + offs_v * stride_replay_dim, corr, mask=valid & mask_v)
-        if pid_v == 0:
-            tl.store(rec + (V + offs_k) * stride_replay_dim, k, mask=valid & mask_k)
-            # the decay as multiplied here, so the commit replays this exact float
-            tl.store(rec + (V + K) * stride_replay_dim, decay, mask=valid)
+            g = neg_A * sp
+            beta = tl.sigmoid(
+                tl.load(b_ptr + tok * stride_b_token + pid_hv).to(tl.float32)
+            )
+            if USE_QK_L2NORM:
+                q = q * tl.rsqrt(tl.sum(q * q) + 1e-6)
+                k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
+            q = q * scale
+            decay = tl.exp(g)
+            state = state * decay
+            corr = (v - tl.sum(state * k[None, :], 1)) * beta
+            state = state + corr[:, None] * k[None, :]
+            o = tl.sum(state * q[None, :], 1)
+            tl.store(
+                out_ptr + tok * stride_out_token + pid_hv * V + offs_v,
+                o.to(out_ptr.dtype.element_ty),
+                mask=mask_v,
+            )
+            rec = rec_base + t * stride_replay_pos
+            tl.store(
+                rec + offs_v * stride_replay_dim,
+                corr,
+                mask=mask_v,
+            )
+            if pid_v == 0:
+                tl.store(
+                    rec + (V + offs_k) * stride_replay_dim,
+                    k,
+                    mask=mask_k,
+                )
+                # the decay as multiplied here, so the commit replays this exact float
+                tl.store(
+                    rec + (V + K) * stride_replay_dim,
+                    decay,
+                )
 
 
 def gdn_recoverssm_verify(

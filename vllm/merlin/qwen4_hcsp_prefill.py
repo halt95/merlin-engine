@@ -14,7 +14,7 @@ Design (two compiled entry points over one set of weights):
   every row-parallel projection reducing its own output, the PLE tables
   replicated. ``Qwen4ExpForCausalLM.model`` is the same compiled module, with
   the same graph, cache key and CUDA graphs, as today. Every step below the
-  threshold calls it, so decode and verify steps are today's path.
+  threshold calls it, so pure decode and verify steps are today's path.
 * ``Qwen4HCSPPrefillForward`` is a second ``@support_torch_compile`` module
   (its own model tag, compile cache and Dynamo code object) whose forward runs
   the same backbone ``_forward_impl`` with ``hc_sp=True``. Steps at or above
@@ -30,11 +30,19 @@ Design (two compiled entry points over one set of weights):
   at the compile-time size (guards are dropped), which is why the switch is a
   second entry point and not an ``if`` in the forward.
 
-Decode and verify can never take the SP entry: the boot refuses a threshold
-at or below the largest CUDA-graph capture size or the largest uniform decode
-step (``max_num_seqs * (1 + num_speculative_tokens)``), a threshold above
-``max_num_batched_tokens`` (the SP entry could never run), and microbatching
-(DBO / ubatching: two threads would race the reduce view).
+A step made only of decode and verify rows can never take the SP entry: the
+boot refuses a threshold at or below the largest CUDA-graph capture size or
+the largest uniform decode step (``max_num_seqs * (1 + num_speculative_tokens)``),
+a threshold above ``max_num_batched_tokens`` (the SP entry could never run), and
+microbatching (DBO / ubatching: two threads would race the reduce view).
+
+The decision is per step, on all its tokens (``should_shard_step``). A decode
+or verify row that the scheduler batches with another request's prefill chunk
+is therefore computed in the SP layout whenever that step reaches the
+threshold, and in the replicated layout otherwise. The two layouts are
+numerically equivalent, not bitwise equal (the same class of difference as
+ordinary co-batching), so a row's logits can depend on what it shares a step
+with. For that reason the boot also refuses ``VLLM_BATCH_INVARIANT=1``.
 
 Memory: the KV profile runs one SP dummy step at ``max_num_batched_tokens``
 and, with the switch on, one replicated dummy step at ``threshold - 1`` tokens
@@ -62,6 +70,7 @@ from torch import nn
 import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 
 logger = init_logger(__name__)
 
@@ -128,10 +137,11 @@ def resolve_threshold(vllm_config: Any) -> int | None:
             "which shard every step"
         )
     if parallel.tensor_parallel_size == 1:
-        logger.info(
-            "%s: %s=1 has no effect at TP=1 (nothing to shard); not built",
-            LOG_TAG,
+        stand_down(
+            logger,
             ENV_SWITCH,
+            "there is nothing to split at TP=1",
+            "the whole prompt step on one card",
         )
         return None
     if parallel.use_ubatching:
@@ -139,6 +149,13 @@ def resolve_threshold(vllm_config: Any) -> int | None:
             f"{ENV_SWITCH}=1 cannot be combined with microbatching (DBO / "
             "ubatching): two ubatch threads would enter the SP call together "
             "and race the reduce view"
+        )
+    if envs.VLLM_BATCH_INVARIANT:
+        raise ValueError(
+            f"{ENV_SWITCH}=1 cannot be combined with VLLM_BATCH_INVARIANT=1: a "
+            "decode or verify row batched with a long prompt step is computed "
+            "in the SP layout, so its numerics would depend on the other "
+            f"requests in the step. Set {ENV_SWITCH}=0"
         )
     threshold = min_tokens()
     max_batched = int(vllm_config.scheduler_config.max_num_batched_tokens)
@@ -384,15 +401,17 @@ def build(
     # Refuses an uncovered layer (dense, Mega-MoE) at boot, not mid-serve.
     plan = entry.reduce_plan()
     logger.info(
-        "%s on: %s=1, SP layout on steps of >= %d tokens (TP=%d; decode/verify "
-        "max %d tokens, capture max %s); every smaller step runs the replicated "
-        "module unchanged; %d switched fields",
+        "%s on: %s=1, SP layout on steps of >= %d tokens (TP=%d; pure "
+        "decode/verify steps max %d tokens, capture max %s); every smaller step "
+        "runs the replicated module unchanged; decode/verify rows batched into "
+        "a step of >= %d tokens take the SP layout with it; %d switched fields",
         LOG_TAG,
         ENV_SWITCH,
         threshold,
         vllm_config.parallel_config.tensor_parallel_size,
         max_decode_step_tokens(vllm_config),
         getattr(vllm_config.compilation_config, "max_cudagraph_capture_size", None),
+        threshold,
         len(plan),
     )
     return entry

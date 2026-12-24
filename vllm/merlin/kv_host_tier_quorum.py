@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Host-RAM KV tier: one completion rule for a restore, and per-rank evidence.
 
-(astra review findings 1 and 4).
+
 
 **Receive quorum (scheduler).** A restore is acked twice by every rank:
 
@@ -255,14 +255,6 @@ def stuck_transfers(manager: Any, now: float, timeout_s: float) -> list[str]:
     for event, start in manager._store_issued_at.items():
         if now - start > timeout_s:
             out.append(f"store txn {event} ({now - start:.0f} s)")
-    for req_id, state in manager._ready_promotions.items():
-        # Its transaction already resolved on every rank; it waits for the
-        # promotion's followers.
-        if state.issued_at is not None and now - state.issued_at > timeout_s:
-            out.append(
-                f"ready promotion of {req_id} ({now - state.issued_at:.0f} s; "
-                "resolved, waiting for followers)"
-            )
     states = (
         *manager._reqs_to_load.items(),
         *manager._abandoned_reqs_to_load.items(),
@@ -820,8 +812,7 @@ def collect_store_reports(
 def note_unowned_store(manager: Any, event_idx: int, meta: Any) -> None:
     """Reports of a demotion transaction the write-back no longer (or never)
     owned: a replay after retirement (``late``) or an unknown txn
-    (``bad_keys``), counted before the ownership filter drops them (
-    astra re-check F1). A bare legacy ack with no typed report counts too."""
+    (``bad_keys``), counted before the ownership filter drops them. A bare legacy ack with no typed report counts too."""
     rp = participation(manager)
     typed: set[int] = set()
     for key, ranks in meta.store_reports.items():

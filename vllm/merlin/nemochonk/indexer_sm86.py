@@ -357,6 +357,7 @@ def fp8_mqa_logits_sm86(
     max_seqlen_k: int,
     mode: str | None = None,
     block_m: int | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Ragged logits [M, max_seqlen_k] fp32 (DeepGEMM `fp8_mqa_logits` shape).
 
@@ -369,11 +370,14 @@ def fp8_mqa_logits_sm86(
     `rows1` on the GPU), `tiled` (BLOCK_M rows scored one by one,
     bit-identical to `rows1` by construction) or `rows1` (one row per
     program). `block_m` (default MERLIN_NEMOCHONK_IDX_BLOCK_M; 0 = stack 16,
-    tiled autotuned) sets the rows per program."""
-    return _mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, block_m)
+    tiled autotuned) sets the rows per program. `out` (default: a new tensor)
+    is the contiguous [M, max_seqlen_k] fp32 tensor to write and return."""
+    return _mqa_logits(
+        q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, block_m, out=out
+    )
 
 
-def _mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, block_m, hsum=_HSUM_PAIR):
+def _mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, block_m, hsum=_HSUM_PAIR, out=None):
     """`fp8_mqa_logits_sm86` with the stacked head-sum order selectable
     (`hsum`, for the order A/B in the benchmark script)."""
     m, h, d = q.shape
@@ -381,7 +385,9 @@ def _mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, 
     assert q.dtype == torch.uint8 and d == INDEX_HEAD_DIM and k.dtype == torch.uint8
     assert k.shape[1] == d and k.is_contiguous() and ksc.dtype == torch.float32
     assert weights.shape == (m, h) and weights.dtype == torch.float32
-    out = torch.empty((m, max(max_seqlen_k, 1)), dtype=torch.float32, device=q.device)
+    if out is None:
+        out = torch.empty((m, max(max_seqlen_k, 1)), dtype=torch.float32, device=q.device)
+    assert out.shape == (m, max(max_seqlen_k, 1)) and out.dtype == torch.float32 and out.is_contiguous()
     if m == 0 or max_seqlen_k == 0:
         return out
     if mode is None or block_m is None:

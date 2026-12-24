@@ -69,6 +69,8 @@ EVENTS = (
     "outcome_restores_requested", "outcome_restores_completed",
     "outcome_restores_failed", "outcome_restores_cancelled",
     "outcome_geometry_missing", "history_truncated", "history_truncated_full",
+    "readmit_outcomes", "readmit_gpu_tokens", "readmit_host_tokens",
+    "readmit_lost_tokens",
     "flat_store_episodes", "restore_stall_episodes", "host_flush_events",
 )
 
@@ -83,6 +85,8 @@ LEDGER_FIELDS = (
     "outcome_restores_requested", "outcome_restores_completed",
     "outcome_restores_failed", "outcome_restores_cancelled",
     "outcome_geometry_missing", "history_truncated", "history_truncated_full",
+    "readmit_outcomes", "readmit_gpu_tokens", "readmit_host_tokens",
+    "readmit_lost_tokens",
 )
 
 
@@ -928,6 +932,11 @@ class OutcomeLedger:
     second route to the same admission cannot count twice. Counters are written
     into ``counters`` (``TierCounters`` in production) so the existing delta
     export carries them; ``snapshot()`` reads them back.
+
+    A preempted request that comes back (``AdmissionOutcome.readmission``) is
+    counted in ``readmit_*`` only: its prompt, reusable, adopted and lost
+    tokens were booked at its first admission, and vLLM's prompt-token
+    counters count it once too. ``outcome_restores_*`` count every restore.
     """
 
     SEEN_MAX = 8192
@@ -943,7 +952,9 @@ class OutcomeLedger:
         self.align = align
         self.basis = basis
         self.miss_tokens: dict[str, int] = {}
-        self.miss_n: dict[str, int] = {}
+        self.miss_n: Counter = Counter()
+        # Misses of re-admissions: restore demand only, never lost tokens.
+        self.readmit_miss_n: Counter = Counter()
         self._seen: OrderedDict = OrderedDict()
         # MERLIN_KV_TIER_DIAG=1: one "first-turn" line per first-turn outcome.
         self._diag = _diag_on()
@@ -1050,6 +1061,9 @@ class OutcomeLedger:
         # previous prompt's tail, e.g. 8,000 vs 8,128 on a 4,096-token FA block).
         returning = outcome.request_id in self._returning
         self._returning.pop(outcome.request_id, None)
+        if outcome.readmission:
+            self._record_readmission(outcome, reusable, gpu, host)
+            return True
         first = bool(outcome.first_turn) or (
             not returning
             and reusable <= max(0, getattr(outcome, "shared_prefix_tokens", 0))
@@ -1086,7 +1100,7 @@ class OutcomeLedger:
                 # the unit table recorded for the lost unit is the real one.
                 cause = self.resolve_miss_cause(outcome.request_id, gpu + host) or cause
             self.miss_tokens[cause] = self.miss_tokens.get(cause, 0) + lost
-            self.miss_n[cause] = self.miss_n.get(cause, 0) + 1
+            self.miss_n[cause] += 1
         self._hashes.pop(outcome.request_id, None)
         if outcome.restore_requested:
             c.outcome_restores_requested += 1
@@ -1118,6 +1132,45 @@ class OutcomeLedger:
                 self._fail(host, host_capped)
         return True
 
+    def _record_readmission(self, outcome, reusable: int, gpu: int, host: int) -> None:
+        """The admission of a preempted request: ``readmit_*``, its restore and
+        its restore demand, nothing in the reuse ratios."""
+        c = self.c
+        self._full.pop(outcome.request_id, None)
+        lost = max(0, reusable - gpu - host)
+        c.readmit_outcomes += 1
+        c.readmit_gpu_tokens += gpu
+        c.readmit_host_tokens += host
+        c.readmit_lost_tokens += lost
+        if lost:
+            cause = outcome.miss_cause or "unknown"
+            if cause == "unknown":
+                cause = self.resolve_miss_cause(outcome.request_id, gpu + host) or cause
+            self.readmit_miss_n[cause] += 1
+        self._hashes.pop(outcome.request_id, None)
+        if not outcome.restore_requested:
+            return
+        c.outcome_restores_requested += 1
+        if outcome.restore_completed is None:
+            # No host credit to take back if it fails or is cancelled.
+            self._pending_restore[outcome.request_id] = (
+                0, 0,
+                {
+                    "readmit_outcomes": 1,
+                    "readmit_gpu_tokens": gpu,
+                    "readmit_host_tokens": host,
+                    "readmit_lost_tokens": lost,
+                    "outcome_restores_requested": 1,
+                },
+                None,
+            )
+            while len(self._pending_restore) > self.PENDING_MAX:
+                self._pending_restore.popitem(last=False)
+        elif outcome.restore_completed:
+            c.outcome_restores_completed += 1
+        else:
+            self._fail(0, 0)
+
     def _cancel(self, host: int, host_capped: int) -> None:
         """A cancelled restore keeps no host credit anywhere: not in the
         capped numerator (E) and not in the host share (h / combined / E_tier),
@@ -1139,7 +1192,7 @@ class OutcomeLedger:
             self.miss_tokens["restore_failed"] = (
                 self.miss_tokens.get("restore_failed", 0) + host_capped
             )
-            self.miss_n["restore_failed"] = self.miss_n.get("restore_failed", 0) + 1
+            self.miss_n["restore_failed"] += 1
 
     @property
     def pending_restores(self) -> int:
@@ -1172,6 +1225,15 @@ class OutcomeLedger:
         snap["miss_tokens"] = dict(self.miss_tokens)
         snap["miss_n"] = dict(self.miss_n)
         return snap
+
+    def settled_capped_tokens(self) -> int:
+        """``adopted_capped_tokens`` without the credit of restores in flight.
+        A failed or cancelled restore takes its credit back, so the raw
+        counter can fall; this one only rises, as an exported counter must."""
+        return self.c.adopted_capped_tokens - sum(
+            added.get("adopted_capped_tokens", 0)
+            for _host, _capped, added, _missed in self._pending_restore.values()
+        )
 
     def settled_snapshot(self) -> dict:
         """``snapshot`` without the admissions whose restore has not retired:
@@ -1362,18 +1424,15 @@ def series_restore_demand(sample: dict, cum: int | None) -> int | None:
 
 def _diag_on() -> bool:
     """MERLIN_KV_TIER_DIAG=1 (debug log lines only)."""
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered("MERLIN_KV_TIER_DIAG"))
-    except Exception:  # a debug switch must never break the census
-        return False
+    return switch_on("MERLIN_KV_TIER_DIAG")
 
 
 class RestoreProgressDetector:
     """Fires when ``restored_requests`` has not risen for ``window_s`` seconds
-    after the first restore (strictly rising per 10 min) while restores were
-    wanted.
+    while restores were wanted, before the first restore too: a tier that
+    never restores is a stall.
 
     With ``demand`` (cumulative, ``restore_demand``) the stall clock starts at
     the first sample that shows demand above its level at the last restore,
@@ -1381,7 +1440,8 @@ class RestoreProgressDetector:
     ``window_s``: a quiet spell where every return is a GPU hit is not a stall.
     ``pending`` (restores handed off and not retired) counts as demand at
     every sample, so a wedge whose waiters stop admitting still fires.
-    Without ``demand`` (None) the clock runs from the last restore."""
+    Without ``demand`` (None) the clock runs from the last restore and never
+    starts before the first."""
 
     def __init__(self, window_s: float = 600.0) -> None:
         self.window_s = window_s
@@ -1431,9 +1491,11 @@ class RestoreProgressDetector:
             self.demand_since = self.demand_rose_t = None
             return False
         self._note_demand(t, demand, pending)
-        if self.last <= 0 or self.open:
+        if self.open:
             return False
         if demand is None:
+            if self.last <= 0:
+                return False
             start = self.last_t
         elif self.demand_since is None or self.demand_rose_t is None:
             return False

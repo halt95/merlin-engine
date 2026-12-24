@@ -45,6 +45,7 @@ from functools import lru_cache
 
 from vllm.logger import init_logger
 from vllm.merlin import qwen4_decode_step as _step
+from vllm.merlin.stand_down import asked, stand_down
 
 logger = init_logger(__name__)
 
@@ -86,8 +87,18 @@ def _switch(name: str) -> bool:
     return bool(getattr(envs, name))
 
 
-def _qwen4_sm86(name: str) -> bool:
-    return _step.qwen4_official_built() and _switch(name) and _is_sm86()
+def _on(name: str, instead: str, needs_sm86: bool = True) -> bool:
+    if not _switch(name):
+        return False
+    if not _step.qwen4_official_built():
+        reason = "this process holds no official Qwen 4 GDN layer"
+    elif needs_sm86 and not _is_sm86():
+        reason = "the card is not an sm_86 one (RTX 3090)"
+    else:
+        return True
+    if asked(name):  # by default they are for that one card and model
+        stand_down(logger, name, reason, instead)
+    return False
 
 
 def gdn_prefill_launch(default: dict, tuned: dict, k_dim: int, v_dim: int) -> dict:
@@ -96,7 +107,7 @@ def gdn_prefill_launch(default: dict, tuned: dict, k_dim: int, v_dim: int) -> di
         default
         and k_dim == QWEN4_GDN_HEAD_DIM
         and v_dim == QWEN4_GDN_HEAD_DIM
-        and _qwen4_sm86("MERLIN_QWEN4_SM86_GDN_PREFILL")
+        and _on("MERLIN_QWEN4_SM86_GDN_PREFILL", "the stock GDN prefill launch")
     ):
         _log_active("MERLIN_QWEN4_SM86_GDN_PREFILL")
         return tuned
@@ -104,7 +115,7 @@ def gdn_prefill_launch(default: dict, tuned: dict, k_dim: int, v_dim: int) -> di
 
 
 def qsa_sm86_decode_table_on() -> bool:
-    if _qwen4_sm86("MERLIN_QWEN4_SM86_QSA_DECODE"):
+    if _on("MERLIN_QWEN4_SM86_QSA_DECODE", "the stock QSA decode launch"):
         _log_active("MERLIN_QWEN4_SM86_QSA_DECODE")
         return True
     return False
@@ -113,7 +124,7 @@ def qsa_sm86_decode_table_on() -> bool:
 def qsa_e4m3_fold_on() -> bool:
     """Fold the byte decoder's x256 into the scalar scales (sm_8x E4M3 only;
     the kernel path that reads it exists only there)."""
-    if _step.qwen4_official_built() and _switch("MERLIN_QWEN4_QSA_E4M3_FOLD"):
+    if _on("MERLIN_QWEN4_QSA_E4M3_FOLD", "the stock byte decoder", needs_sm86=False):
         _log_active("MERLIN_QWEN4_QSA_E4M3_FOLD")
         return True
     return False
@@ -122,7 +133,7 @@ def qsa_e4m3_fold_on() -> bool:
 def qsa_zero_output(output, num_tokens: int) -> None:
     """Zero what the QSA kernel will not write (the padding rows), or the
     whole buffer when the switch is off (stock)."""
-    if _step.qwen4_official_built() and _switch("MERLIN_QWEN4_QSA_PAD_ZERO"):
+    if _on("MERLIN_QWEN4_QSA_PAD_ZERO", "zeroing the whole output", needs_sm86=False):
         _log_active("MERLIN_QWEN4_QSA_PAD_ZERO")
         if num_tokens < output.shape[0]:
             output[num_tokens:].zero_()

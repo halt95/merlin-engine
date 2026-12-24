@@ -25,16 +25,64 @@ Record row layout (``replay[blk, g, t, :]``, ``HPG = HL // G`` heads per group):
 
 import torch
 
+from vllm.model_executor.layers.mamba.ops import mamba_ssm
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
     softplus,
     try_get_optimal_ssm_config,
 )
 from vllm.model_executor.layers.mamba.ops.triton_helpers import fast_exp
 from vllm.model_executor.layers.mamba.recoverssm_utils import recoverssm_require
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 MAMBA2_RECOVERSSM_RECORD_DTYPE = torch.float32
+
+# Measured sm_86 FP32 verify launch winners (1x RTX 3090 @ 220 W,
+# HL=64, G=8, P=64, N=128, Q=4, B in {1, 8}): m16_w2_s2 beats the fallback m4_w4_s2
+# by 21.4% at B=1 (14.34 -> 11.26 us) and 41.0% at B=8 (62.46 -> 36.86 us),
+# bit-identical (torch.equal, det_100=True).
+_SM86_VERIFY_CONFIGS: dict[tuple[int, int, int], tuple[int, int, int]] = {
+    # (headdim P, dstate N, spec_query_len Q): (BLOCK_SIZE_M, num_warps, num_stages)
+    (64, 128, 4): (16, 2, 2),
+}
+
+
+def _is_sm86_cuda() -> bool:
+    try:
+        return current_platform.is_cuda() and current_platform.is_device_capability(
+            (8, 6)
+        )
+    except Exception:
+        return False
+
+
+def mamba2_verify_launch_config(
+    headdim: int,
+    dstate: int,
+    rows: int,
+    nheads: int,
+    spec_query_len: int,
+    is_blackwell: bool,
+) -> tuple[int, int, int | None]:
+    """Return ``(BLOCK_SIZE_M, num_warps, num_stages)`` for
+    ``_recoverssm_mamba2_verify_kernel``.
+
+    On ``sm_86``, measured FP32 verify shapes use the tuned winner from
+    ``_SM86_VERIFY_CONFIGS`` across all batch sizes and head counts (matching
+    how the existing SSU table transfers configs for a shape). Other GPUs and
+    unmeasured shapes keep ``try_get_optimal_ssm_config`` with Triton's default
+    ``num_stages`` (returned as ``None``).
+    """
+    # `override_ssm_config` (tuning benchmark) wins, as in try_get_optimal_ssm_config
+    if mamba_ssm._ssm_config_override is None and _is_sm86_cuda():
+        tuned = _SM86_VERIFY_CONFIGS.get((headdim, dstate, spec_query_len))
+        if tuned is not None:
+            return tuned
+    block_m, num_warps = try_get_optimal_ssm_config(
+        headdim, dstate, rows, nheads, "float32", is_blackwell
+    )
+    return block_m, num_warps, None
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -327,9 +375,12 @@ def mamba2_recoverssm_verify(
     if rows == 0 or tokens == 0:
         return out
 
-    BLOCK_SIZE_M, num_warps = try_get_optimal_ssm_config(
-        P, N, rows, HL, "float32", is_blackwell
+    BLOCK_SIZE_M, num_warps, num_stages = mamba2_verify_launch_config(
+        P, N, rows, HL, spec_query_len, is_blackwell
     )
+    launch_kwargs: dict[str, int] = {"num_warps": num_warps}
+    if num_stages is not None:
+        launch_kwargs["num_stages"] = num_stages
     grid = (triton.cdiv(P, BLOCK_SIZE_M), rows, HL)
     with torch.accelerator.device_index(x.device.index):
         _recoverssm_mamba2_verify_kernel[grid](
@@ -381,7 +432,7 @@ def mamba2_recoverssm_verify(
             BLOCK_SIZE_DSTATE=triton.next_power_of_2(N),
             SPEC_QUERY_LEN=spec_query_len,
             DT_SOFTPLUS=dt_softplus,
-            num_warps=num_warps,
+            **launch_kwargs,
         )
     return out
 
@@ -502,4 +553,5 @@ __all__ = [
     "_recoverssm_mamba2_verify_kernel",
     "mamba2_recoverssm_record_shape",
     "mamba2_recoverssm_verify",
+    "mamba2_verify_launch_config",
 ]

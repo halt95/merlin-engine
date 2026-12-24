@@ -16,7 +16,14 @@ import torch
 import torch.nn.functional as F
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from vllm.logger import init_logger
 from vllm.merlin.envs import read_registered
+from vllm.merlin.stand_down import stand_down
+
+logger = init_logger(__name__)
+
+logger = init_logger(__name__)
+LOG_TAG = "INKLING2-SM86-GEMV"
 
 # (name, streams; 0 means a 2-D linear, N, K, output dtype, calls/step).
 # off/k7 text tables + attention._project and LoopDecoderLayer.blend.
@@ -269,16 +276,60 @@ def prepare(x, weight, out_dtype=None):
         return None
     with torch.cuda.device(x.device):
         if torch.cuda.get_device_capability(x.device) != (8, 6):
+            _report(key, "the card is not sm_86")
             return None
         cache_key, storage, version = _identity(x, weight, key)
         entry = _decisions.get(cache_key)
         if entry is not None and not entry[0].expired() and entry[1] == version:
             return entry[2]
         if torch.cuda.is_current_stream_capturing():
+            _report(
+                key,
+                "weight first seen during CUDA graph capture, too late to "
+                "qualify until an eager warm-up and recapture",
+            )
             return None
         result = qualify(x, weight, out_dtype)
         _decisions[cache_key] = (StorageWeakRef(storage), version, result)
+        _report(key, outcome(result), result)
         return result
+
+
+# One line per (projection key, outcome): a few dozen at most, however many
+# weights share a shape. A routed one is INFO; the rest goes through stand_down.
+_reported = set()
+
+
+def outcome(decision):
+    """Why a qualified weight is or is not routed to the sm_86 kernel."""
+    if decision.routed:
+        return "routed"
+    if not decision.checks or not all(c.passed for c in decision.checks):
+        return "accuracy check failed"
+    return "not 2% faster than stock"
+
+
+def _report(key, what, decision=None):
+    streams, m, n, k, dtype = key
+    shape = f"streams={streams} M={m} N={n} K={k} out={str(dtype).rpartition('.')[2]}"
+    detail = ""
+    if decision is not None:
+        bitwise = decision.checks and all(c.bitwise for c in decision.checks)
+        detail = (
+            f"stock {decision.stock_ms:.4f} ms, candidate "
+            f"{decision.candidate_ms:.4f} ms, "
+            f"{'' if bitwise else 'not '}bitwise equal to stock; first weight of "
+            "this shape and outcome, decided per weight and per process"
+        )
+        if decision.routed:
+            if (key, what) not in _reported:
+                _reported.add((key, what))
+                logger.info("%s %s: %s (%s)", LOG_TAG, shape, what, detail)
+            return
+    stand_down(
+        logger, f"MERLIN_INKLING2_SM86_GEMV ({shape})", what,
+        "the stock projection", detail=detail,
+    )
 
 
 def try_sm86_projection(x, weight, out_dtype=None):

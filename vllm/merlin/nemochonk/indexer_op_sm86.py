@@ -54,6 +54,8 @@ from vllm.merlin.nemochonk.dcp_topk_sm86 import (
     local_gather_rows,
     local_logits_width,
     merge_dcp_topk,
+    prefill_logits_bytes,
+    prefill_width,
     reserve_merge_peak,
 )
 from vllm.merlin.nemochonk.indexer_sm86 import (
@@ -366,6 +368,22 @@ def _reserve_profile_memory(
     del logits
 
 
+def prefill_logits_out(
+    rows: int, width: int, max_seqlen_k: int, world: int, device: torch.device
+) -> torch.Tensor | None:
+    """The ``[rows, width]`` fp32 view the prefill scorer writes, in a buffer of
+    ``prefill_logits_bytes`` that lives as long as the view (one row slice).
+    None with the switch off: the scorer allocates its exact size."""
+    import vllm.envs as envs
+
+    if world <= 1 or not envs.MERLIN_NEMOCHONK_IDX_LOCAL_WIDTH:
+        return None
+    cap = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    size = prefill_logits_bytes(rows, width, max_seqlen_k, cap)
+    buf = torch.empty(size // 4, dtype=torch.float32, device=device)
+    return buf[: rows * width].view(rows, width)
+
+
 def _prefill(
     meta,
     kv_cache: torch.Tensor,
@@ -419,8 +437,9 @@ def _prefill(
                 kv_cache, k_codes, k_scale, chunk.block_table, chunk.local_cu_seq_lens
             )
         k_scale_f32 = k_scale.view(torch.float32).reshape(-1)
-        dense_rows = dense_logits_rows(chunk.max_seqlen_k)
-        _note_prefill_slices(row_end - row_start, chunk.max_seqlen_k, dense_rows)
+        width = prefill_width(chunk.max_seqlen_k, dcp_world, dcp_interleave)
+        dense_rows = dense_logits_rows(width)
+        _note_prefill_slices(row_end - row_start, width, dense_rows)
         for sub in range(0, row_end - row_start, dense_rows):
             rows = slice(sub, min(sub + dense_rows, row_end - row_start))
             tokens = slice(row_start + rows.start, row_start + rows.stop)
@@ -435,14 +454,17 @@ def _prefill(
                     w[tokens],
                     ks,
                     ke,
-                    chunk.max_seqlen_k,
+                    width,
+                    out=prefill_logits_out(
+                        ks.shape[0], width, chunk.max_seqlen_k, dcp_world, q8.device
+                    ),
                 )
                 indexer_topk(
                     logits,
                     ke - ks,
                     out,
                     topk_tokens,
-                    chunk.max_seqlen_k,
+                    width,
                     workspace=topk_ws,
                 )
             if dcp_world > 1:

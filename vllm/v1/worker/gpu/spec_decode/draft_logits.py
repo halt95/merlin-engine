@@ -147,6 +147,13 @@ class DraftLogitsCache:
             self.inverse_row_mapping = torch.full(
                 (num_rows,), -1, dtype=torch.int32, device=device
             )
+            # Host mirrors of the compact deal.
+            # Batch position i is one (rank, row) pair, so the request last
+            # dealt a position holds that row. Every rank deals identically.
+            # [max_num_reqs] The batch position each request last drafted at.
+            self._batch_pos_np = np.zeros(max_num_reqs, dtype=np.int32)
+            # [max_num_reqs] The request last dealt each batch position.
+            self._pos_holder_np = np.full(max_num_reqs, -1, dtype=np.int32)
         # [num_rows, num_steps, vocab_size]
         self.values = torch.full(
             (num_rows, num_steps, vocab_size), fill, dtype=dtype, device=device
@@ -159,6 +166,9 @@ class DraftLogitsCache:
         if self.row_mapping is None or num_reqs == 0:
             return
         self.shard_mapping_np[idx_mapping_np] = shard_owners(num_reqs, self._num_shards)
+
+        self._batch_pos_np[idx_mapping_np] = np.arange(num_reqs, dtype=np.int32)
+        self._pos_holder_np[:num_reqs] = idx_mapping_np
         block_size = 1024
         _assign_rows_kernel[(triton.cdiv(num_reqs, block_size),)](
             idx_mapping,
@@ -216,6 +226,29 @@ class DraftLogitsCache:
             BLOCK_SIZE=block_size,
         )
         return stale
+
+
+    def lost_drafts(
+        self, input_batch: InputBatch, temperature_np: np.ndarray | None = None
+    ) -> torch.Tensor | None:
+        """`stale_drafts` of a batch about to be verified, or None if every
+        scheduled draft still has its logits.
+
+        Decided on the host, so a step without a lost row launches nothing. A
+        replicated cache and request rows never lose one. Greedy requests
+        (`temperature_np`, by request state) verify without draft logits, so
+        they do not count.
+        """
+        if self.row_mapping is None or self.request_rows:
+            return None
+        reqs = input_batch.idx_mapping_np
+        lost = self._pos_holder_np[self._batch_pos_np[reqs]] != reqs
+        if not lost.any():
+            return None
+        lost &= np.diff(input_batch.cu_num_logits_np) > 1
+        if temperature_np is not None:
+            lost &= temperature_np[reqs] != 0.0
+        return self.stale_drafts(input_batch) if lost.any() else None
 
     def assert_fresh(self, input_batch: InputBatch) -> None:
         """DEBUG ONLY. Raise if a draft about to

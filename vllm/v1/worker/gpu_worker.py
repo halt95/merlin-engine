@@ -1666,7 +1666,6 @@ class Worker(WorkerBase):
         triton_preload.warm_num_accepted_kernels(self.model_runner)
         # compile/load before either monitor.
         triton_preload.warm_hy4_indexer_kernels(self.model_runner)
-        triton_preload.warm_post_update_kernel(self.model_runner)
         triton_preload.preload_boot_kernels()
 
         if hasattr(self.model_runner, "spec_peak_activation_bytes"):
@@ -1716,6 +1715,10 @@ class Worker(WorkerBase):
             _e2_memstats.ensure_started(self)
 
         hy4_memory_readback.mark(self, "ready")
+        # After pool, capture and warm-up
+        from vllm.merlin.nemochonk import memory_cap
+
+        memory_cap.arm(self)
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

@@ -64,6 +64,8 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
         default_factory=dict
     )
     disk_delete: list[tuple[int, tuple[int, bytes]]] = field(default_factory=list)
+    # Transactions to give up: [("read" or "write", txn)].
+    disk_cancel: list[tuple[str, int]] = field(default_factory=list)
     # (KVD-6) - a fill run as a fused restore:
     # txn -> (load event, unit id, [(host row, row key, gpu block or -1)],
     # [(host row, gpu block)] rows already resident). The load event named

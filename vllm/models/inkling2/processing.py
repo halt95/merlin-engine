@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Inkling2 image preprocessing and vLLM multimodal processing.
 
 The renderer emits one `<|content_image|>` token per image. The processor

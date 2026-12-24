@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Qwen4Exp decode GEMM selection on Hopper and Blackwell.
 
 Dispatch follows Kimi-K3 and uses the local `(N, K)` shape and token count.

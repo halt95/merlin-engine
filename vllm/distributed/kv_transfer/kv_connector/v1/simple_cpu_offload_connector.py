@@ -232,6 +232,10 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         from vllm.merlin.kv_host_tier_quorum import final_evidence
 
         final_evidence(getattr(self, "scheduler_manager", None))
+        # The workers are down: free the cache folder.
+        disk = getattr(getattr(self, "scheduler_manager", None), "disk_tier", None)
+        if disk is not None:
+            disk.close()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.worker_handler is not None:

@@ -344,10 +344,11 @@ def load_registry(
         "hy4flash": "hy4flash.json",  # (launch.py-only lane)
         "inkling2-mini": "inkling2-mini.json",
         "nemochonk": "nemochonk.json",
+        "muse-glimmer": "muse-glimmer.json",
     }.get(model)
     if name is None:
         raise ProfileError(
-            f"unknown model {model!r} (flash-next, 27b, svl, ornith, hy4flash, inkling2-mini or nemochonk)"
+            f"unknown model {model!r} (flash-next, 27b, svl, ornith, hy4flash, inkling2-mini, nemochonk or muse-glimmer)"
         )
     path = (profiles_dir or PROFILES_DIR) / name
     with open(path, encoding="utf-8") as f:
@@ -1033,11 +1034,6 @@ def _check_qwen27b_capacity(p: dict[str, Any]) -> list[str]:
     return errs
 
 
-# script-guard-serve: the row / registry field naming the server-wide MERLIN_SCRIPT_GUARD default (launch.py applies it)
-SCRIPT_GUARD_FIELD = "script_guard_default"
-SCRIPT_GUARD_WORDS = ("off", "latin")
-
-
 def validate_registry(reg: dict[str, Any]) -> list[str]:
     errs: list[str] = []
     for key in ("schema", "model", "labels", "profiles"):
@@ -1053,11 +1049,6 @@ def validate_registry(reg: dict[str, Any]) -> list[str]:
         errs.append(
             "labels must be exactly " + " and ".join(repr(a) for a in sorted(allowed))
         )
-    # script-guard-serve: a row, or the registry file, may name its server-wide script guard word
-    for where, holder in [("registry", reg)] + [(str(p.get("id")), p) for p in reg["profiles"]]:
-        word = holder.get(SCRIPT_GUARD_FIELD)
-        if SCRIPT_GUARD_FIELD in holder and word not in SCRIPT_GUARD_WORDS:
-            errs.append(f"{where}: {SCRIPT_GUARD_FIELD} must be one of {', '.join(SCRIPT_GUARD_WORDS)}, not {word!r}")
     n_layers = reg.get("base", {}).get("n_layers", N_LAYERS)
     if type(n_layers) is not int or n_layers <= 0:
         errs.append("base.n_layers must be a positive integer")
@@ -1344,6 +1335,14 @@ def restore_unit_min_gib_per_rank(
         nc_rows, nc_row_bytes = kv.get("restore_unit_rows"), kv.get("host_row_bytes")
         if isinstance(nc_rows, int) and isinstance(nc_row_bytes, int) and nc_rows > 0 and nc_row_bytes > 0:
             return max(1, -(-(nc_rows + 1) * nc_row_bytes // (1 << 30)))
+    # 16-token rows of the full, window and drafter groups, on the fullest card.
+    if model == "muse-glimmer" and p:
+        import muse_rows as M
+
+        lay = p["layout"]
+        tp, drafter = int(lay["tp"]), spec != "none"
+        row = max(M.block_bytes(tuple(lay.get("partition") or (M.LAYERS,)), tp, drafter))
+        return max(1, -(-(M.restore_unit_rows(tp, drafter) + 1) * row // (1 << 30)))
     rows = restore_unit_rows(model, p, spec=spec) if model in RESTORE_UNIT_PAGE_TOKENS else None
     row = host_row_bytes(p, spec=spec)
     if rows and row:
@@ -1416,6 +1415,8 @@ def label_text(reg: dict[str, Any], profile: dict[str, Any], status: str | None 
     status = status or profile["status"]
     if status == LABEL_TESTED and profile.get("tested_label"):
         return profile["tested_label"]
+    if status == "untested" and profile.get("untested_label"):  # calculated rows
+        return profile["untested_label"]
     return reg["labels"][status]
 
 

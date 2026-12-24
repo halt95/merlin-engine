@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Inkling2 attention kernels: FA4 relative attention, gate/sink, log-scaling."""
 
 from dataclasses import dataclass

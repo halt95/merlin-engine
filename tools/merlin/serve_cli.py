@@ -460,6 +460,26 @@ def _pick_ipc_subset(
     return first if first is not None else sorted(idx[:need])
 
 
+def _peer_group_set(
+    inv: pf.Inventory,
+    prof: dict[str, Any],
+    pool: list[pf.Gpu],
+    need: int,
+    want_p2p: str,
+    cards: list[int],
+) -> list[int]:
+    """``cards``, or an order of the pool's cards that preflight starts in ipc mode by itself when ``cards`` isn't one."""
+    if not pf.auto_ipc_row(prof) or inv.p2p_among(cards) == "on":
+        return cards
+    layout = prof.get("layout") or {"tp": prof["serve"].get("tensor_parallel", 1)}
+    peer = _peer_test(inv)
+    other = _pick_ipc_subset(inv, prof, pool, need, want_p2p)
+    groups = pf.tp_groups(layout, other or [])
+    if other and all(peer(s) for s in groups) and pf.auto_ipc(prof, [g for g in inv.gpus if g.index in other]):
+        return other
+    return cards
+
+
 def _p2p_request(env_in: Mapping[str, str], profile: str | None = None) -> str:
     """The P2P mode profile selection checks: ``ipc`` when asked for, ``on`` / ``off`` when asked for AND a profile is
     named, else ``auto``.
@@ -572,6 +592,8 @@ def choose(
                     cards = _pick_ipc_subset(inv, p, group, need, want)
                 else:
                     cards = _pick_subset(inv, p, group, need, want)
+                    if cards is not None and p2p == "auto":
+                        cards = _peer_group_set(inv, p, group, need, want, cards)
                 if cards is None:
                     reasons.append(f"{p['id']}: needs {need} P2P-connected {cls} cards (peer-to-peer is {inv.p2p_among([g.index for g in group])} among them)")
                     continue
@@ -843,6 +865,8 @@ def resolve(
         raise CliError(f"--profile {profile!r} does not belong to {name}; its profiles: {', '.join(ids)}")
     notes: list[str] = [emulation] if emulation else []
     p2p = _p2p_request(env_in, profile)  # P2P=ipc, or on|off with --profile, is checked at selection, else auto
+    if p2p == "auto" and (env_in.get("P2P") or "").strip():
+        p2p = "driver"  # the caller's own P2P: nothing is chosen in its place
     if sel is not None:
         # GPUS / CUDA_VISIBLE_DEVICES: exactly those cards (preflight checks the set it is given)
         picked = [g for g in inv.gpus if g.index in sel]
@@ -943,7 +967,8 @@ def _plan_from_report(
         n_class = len(cards) if selected else len(cards) + len(_idle([g for g in inv.gpus if g.index in free]))
         notes.append(_throughput_note(reg, name, ckpt, inv, p, cards, n_class))
     if len(names) > 1:
-        notes.append(f"mixed cards in one layout ({' + '.join(names)}): it runs at the slower card's pace; P2P {rep.effective_p2p} across the set")
+        notes.append(f"mixed cards in one layout ({' + '.join(names)}): it runs at the slower card's pace; P2P "
+                     f"{'ipc' if rep.p2p_mode == 'ipc' else rep.effective_p2p} across the set")
         if reg["model"] == "flash-next" and status == "untested" and all("3090" in n for n in names):
             status = "untested"
             notes.append(MIXED_FN_EVIDENCE)
@@ -1052,6 +1077,13 @@ def _plan_from_report(
     if (model == "flash-next" and name in L.QWEN4_CHECKPOINTS and L.row_default_spec(p) == "dflash2"
             and not env_in.get("SPEC") and not env_in.get("DFLASH2_MODEL")):
         env["DFLASH2_MODEL"] = str(dflash2_location(None if ckpt == PLACEHOLDER else ckpt, env_in, name)[0])
+    # The drafter setup put beside the checkpoint (or in ~/models)
+    if model == "muse-glimmer" and not env_in.get("DFLASH2_MODEL") and (env_in.get("SPEC") or "dflash2").strip().lower() == "dflash2":
+        import muse_setup
+
+        found = muse_setup.drafter_dir(None if ckpt == PLACEHOLDER else ckpt, env_in)
+        if not muse_setup.drafter_missing(found):
+            env["DFLASH2_MODEL"] = str(found)
     # The launcher prints the sm_80 FP8 warning once when it starts.
     warns = [f"{f.code}: {f.text}" for f in rep.findings if f.level == "WARN" and f.code != "kv-dtype"]
     try:
@@ -1257,7 +1289,7 @@ def plan_instances(
                 names = (e.get("MODEL_NAME") or ck.get("served_names") or reg["base"]["served_names"]).split()
                 e["MODEL_NAME"] = " ".join(f"{x}-{i}" for x in names)
             else:
-                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith", "inkling2-mini", "nemochonk", HY4) else reg["launch"]["checkpoints"][name]["served"]
+                default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith", "inkling2-mini", "nemochonk", "muse-glimmer", HY4) else reg["launch"]["checkpoints"][name]["served"]
                 e["SERVED"] = f"{e.get('SERVED') or default_served}-{i}"
         plan = resolve(name, path, p["id"], inv, extra, repo, e, tp)
         plan.env.update({k: e[k] for k in ("PORT", "MASTER_PORT", "VLLM_PORT", "CACHE_ROOT", "VLLM_CACHE_ROOT", "TRITON_CACHE_DIR",
@@ -1415,13 +1447,13 @@ KV_TIER_FAMILY = "flash-next"  # the Flash-Next family (PLE table, DFlash2)
 # The families whose RecoverSSM path the tier is qualified for (vllm/merlin/kv_host_tier.py): Flash-Next and the
 # dense 27B lanes, where the cache is experimental, and Ornith 1.5 (Qwen3.5 MoE), whose hardware qualification has not
 # run yet, so its plans say untested.
-KV_TIER_FAMILIES = ("flash-next", "27b", "ornith", "inkling2-mini", HY4, "nemochonk")  # hy4flash: the launcher refuses it on the rows without kv_tier_seqs
+KV_TIER_FAMILIES = ("flash-next", "27b", "ornith", "inkling2-mini", HY4, "nemochonk", "muse-glimmer")  # hy4flash: the launcher refuses it on the rows without kv_tier_seqs
 # --swarm: the families that have rows with a qualified high-concurrency cap (profile ``serve.kv_tier_seqs``:
 # Flash-Next 4 x 3090 24 sessions, 27B TP4 32). A row without that block refuses --swarm and names the rows that have it.
 # inkling2-mini is a swarm family too: --swarm takes the launcher's swarm path (_swarm_prepare), which refuses every row
 # until one qualifies its provisional cap (INKSWARM24).
 # hy4flash is one too: the launcher's swarm gate admits the P2P quad row alone (16 seats, untested) and refuses every other Hy4 row.
-SWARM_FAMILIES = ("flash-next", "27b", "inkling2-mini", HY4)
+SWARM_FAMILIES = ("flash-next", "27b", "inkling2-mini", HY4, "muse-glimmer")
 # The plan note per family besides Flash-Next (whose experimental note the launcher adds): 27B experimental, Ornith
 # untested.
 KV_TIER_UNTESTED = {"27b": "KV RAM cache on the 27B: experimental (RecoverSSM path only; a "
@@ -1430,7 +1462,8 @@ KV_TIER_UNTESTED = {"27b": "KV RAM cache on the 27B: experimental (RecoverSSM pa
                               "its hardware qualification has not run yet)",
                     "inkling2-mini": "Inkling KV RAM cache and swarm: untested; restore qualification pending",
                     "nemochonk": "NemoChonk KV RAM cache: experimental (RAM level only, DCP=2 on nemochonk-pp2tp2-3090; "
-                                 "tested at 32g per server)"}
+                                 "tested at 32g per server)",
+                    "muse-glimmer": "KV RAM cache on Muse Glimmer 1.5: experimental (tested at 32g on two and 96g on four RTX 3090)"}
 # Above this --kv-ram-cache total (GiB per server) the plan adds an untested note. 48 GiB is the largest size with a
 # recorded run on a row without a swarm cap; a row with one was tested at its swarm size (min_gib_per_rank x ranks,
 # e.g. 64g on the Qwen4 quad rows): kv_ram_cache_tested_gib.
@@ -1442,6 +1475,8 @@ def kv_ram_cache_tested_gib(prof: dict[str, Any] | None, ranks: int) -> int:
     block's GiB per rank x ``ranks``) when the row has a swarm cap, never below KV_RAM_CACHE_TESTED_GIB."""
     gate = L.swarm_gate(prof) if prof else None
     row = int(gate["min_gib_per_rank"]) * int(ranks) if gate and ranks else 0
+    if prof and prof.get("id") == "muse-glimmer-quad-3090":  # no swarm cap; the run used 96g
+        row = 96
     return max(KV_RAM_CACHE_TESTED_GIB, row)
 _KV_RAM_CACHE = re.compile(r"(\d+)(?:g|gib)?", re.IGNORECASE)
 
@@ -1745,14 +1780,14 @@ def _serve_flags(args: argparse.Namespace, name: str, path: str | None) -> int |
     total = parse_kv_ram_cache(args.kv_ram_cache)
     if total and CHECKPOINTS[name] not in KV_TIER_FAMILIES:
         raise CliError("--kv-ram-cache: the KV RAM cache is available for the Flash-Next family, the 27B, Ornith 1.5, "
-                       f"Inkling 2 Mini, Hy4 Flash and NemoChonk (with DCP=2) only, not {name}. Nothing started.")
+                       f"Inkling 2 Mini, Hy4 Flash, NemoChonk (with DCP=2) and Muse Glimmer only, not {name}. Nothing started.")
     return total
 
 
-def swarm_cache_set_text(total: int, need: int, ranks: int, cap: int) -> str:
+def swarm_cache_set_text(total: int, need: int, ranks: int, cap: int, basis: str = "tested at") -> str:
     """The note for --swarm with no --kv-ram-cache: the cache was sized for the cap."""
     return (f"--swarm: no --kv-ram-cache was given, so the KV RAM cache is {total}g per server ({need} GiB per rank x {ranks} "
-            f"ranks), the size the {cap}-session cap was tested at; --kv-ram-cache SIZE sets another size (at least {total}g)")
+            f"ranks), the size the {cap}-session cap was {basis}; --kv-ram-cache SIZE sets another size (at least {total}g)")
 
 
 def _restore_unit_minimum(plans: list[Plan], spec: str | None = None) -> int:
@@ -1797,7 +1832,7 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
         need, cap = int(gate["min_gib_per_rank"]), int(gate["max_num_seqs"])
         if total is None:
             total = need * sizes[0]
-            swarm_note = swarm_cache_set_text(total, need, sizes[0], cap)
+            swarm_note = swarm_cache_set_text(total, need, sizes[0], cap, L.swarm_size_basis(prof))
             if plans[0].vllm.model == "inkling2-mini":
                 swarm_note = (f"Inkling swarm: {total}g host cache; cap {cap}, "
                               f"{'tested' if L.swarm_tested(prof) else 'untested'}")
@@ -1931,6 +1966,8 @@ def _verification_list(name: str, variant: str = "fp8") -> tuple[Path, dict[str,
         lst = setup_cli.qwen4_bf16_list(name, REPO)
         if not lst.is_file():
             raise CliError(f"{lst} is missing from this release: the BF16 PLE pack cannot be verified")
+    elif name not in setup_cli.RECIPE:  # a launch-only checkpoint without a list of its own
+        raise CliError(f"this release has no checksum list for {name}")
     else:
         lst = setup_cli.checksum_list(name, REPO)
     sums, _ = setup_cli.parse_checksums(lst)
@@ -1958,6 +1995,15 @@ def verification_hint(name: str, path: str, ple: str = "fp8") -> str | None:
 
         try:
             if nemochonk_setup.verified(setup_cli, Path(path), REPO):
+                return None
+        except errors:
+            pass
+        return f"checkpoint shards are unverified (no current size/mtime stamp); run {shlex.join(['merlin', 'verify', path, '--checkpoint', name])}"
+    if name == "muse-glimmer":  # models/muse-glimmer/checkpoint.sha256 (muse_setup)
+        import muse_setup
+
+        try:
+            if muse_setup.verified(setup_cli, Path(path), REPO):
                 return None
         except errors:
             pass
@@ -2064,6 +2110,16 @@ def cmd_verify(args: argparse.Namespace, out: Any) -> int:
             if not ok:
                 raise CliError(f"NemoChonk checkpoint verification failed in {path}:\n  " + "\n  ".join(bad)
                                + f"\n  merlin pull nemochonk --models-dir {shlex.quote(str(path))} fetches the missing files", 1)
+            print(f"merlin: checkpoint verified: {n} files in {path}", file=out)
+            return 0
+        if name == "muse-glimmer":  # the local pack against its list (muse_setup)
+            import muse_setup
+
+            if args.ple == "int6":
+                raise CliError("--ple int6: Muse Glimmer has no PLE table. Nothing verified")
+            ok, bad, n = muse_setup.verify(setup_cli, path, REPO, say=lambda line: print(line, file=out, flush=True))
+            if not ok:
+                raise CliError(f"Muse Glimmer verification failed in {path} (pack {muse_setup.PACK} of this release):\n  " + "\n  ".join(bad), 1)
             print(f"merlin: checkpoint verified: {n} files in {path}", file=out)
             return 0
         if args.ple == "int6":

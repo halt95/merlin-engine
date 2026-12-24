@@ -65,7 +65,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from vllm.logger import init_logger
-from vllm.merlin import qwen4_adaptive_w
+from vllm.merlin import dflash_short_block, qwen4_adaptive_w
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -98,10 +98,12 @@ _ALIGN_TRIES = 8
 
 #: Official Qwen 4 model types (Flash-Next's qwen4_exp is not in scope).
 QWEN4_MODEL_TYPES = frozenset({"qwen4", "qwen4_moe"})
+MUSE_MODEL_TYPES = frozenset({"muse_glimmer"})
 DFLASH2_ARCHS = frozenset({"DFlash2DraftModel", "DFlash2BeamDraftModel"})
 
 # Attribute names on SpeculativeConfig / Request (Merlin-private).
 _K_ATTR = "merlin_suffix_dflash_k"
+_NO_SUFFIX_ATTR = "merlin_suffix_steps_off"
 _KIND_ATTR = "_merlin_suffix_kind"
 _HIST_ATTR = "_merlin_suffix_hist"
 _COOL_ATTR = "_merlin_suffix_cooldown"
@@ -133,15 +135,66 @@ def _draft_archs(spec: Any) -> set[str]:
     return set(getattr(hf, "architectures", None) or [])
 
 
-def eligible(vllm_config: VllmConfig) -> bool:
+def eligible(
+    vllm_config: VllmConfig, model_types: frozenset[str] = QWEN4_MODEL_TYPES
+) -> bool:
     """A Qwen 4 target with a DFlash2 drafter under method dflash."""
     spec = vllm_config.speculative_config
     return (
         spec is not None
         and spec.method == "dflash"
-        and _model_type(vllm_config) in QWEN4_MODEL_TYPES
+        and _model_type(vllm_config) in model_types
         and bool(_draft_archs(spec) & DFLASH2_ARCHS)
     )
+
+
+def _apply_muse(vllm_config: VllmConfig) -> None:
+    """Muse Glimmer 1.5 + DFlash2: probabilistic draft sampling
+    (MERLIN_MUSE_DRAFT_PROBABILISTIC), suffix steps (MERLIN_MUSE_SUFFIX_DRAFT)
+    and the adaptive verify width (MERLIN_MUSE_ADAPTIVE_W), each opt-in and
+    usable without the others. A config that cannot serve a switch that is on
+    is refused, except the adaptive width above PP2 (inert)."""
+    import vllm.envs as envs
+
+    spec = vllm_config.speculative_config
+    if (
+        envs.MERLIN_MUSE_DRAFT_PROBABILISTIC
+        and getattr(spec, "draft_sample_method", "greedy") != "probabilistic"
+    ):
+        object.__setattr__(spec, "draft_sample_method", "probabilistic")
+        logger.info(
+            "MERLIN_MUSE_DRAFT_PROBABILISTIC active: Muse Glimmer DFlash2 uses "
+            "draft_sample_method='probabilistic' (exact rejection sampling at T>0)"
+        )
+    suffix = bool(envs.MERLIN_MUSE_SUFFIX_DRAFT)
+    adaptive = qwen4_adaptive_w.muse_switch_on()
+    dflash_short_block.check_config(adaptive)
+    if not (suffix or adaptive) or getattr(spec, _K_ATTR, None) is not None:
+        return
+    k = int(spec.num_speculative_tokens or 0)
+    problems = _problems(vllm_config, k, wide=False)
+    if problems:
+        on = [
+            name
+            for name, value in (
+                ("MERLIN_MUSE_SUFFIX_DRAFT", suffix),
+                (qwen4_adaptive_w.MUSE_SWITCH, adaptive),
+            )
+            if value
+        ]
+        raise ValueError(f"{', '.join(on)}=1 needs " + ", ".join(problems))
+    object.__setattr__(spec, _K_ATTR, k)
+    object.__setattr__(spec, _NO_SUFFIX_ATTR, not suffix)
+    logger.info(
+        "Muse Glimmer + DFlash2 K=%d: suffix steps at <= %d running requests %s",
+        k,
+        SUFFIX_MAX_RUNNING,
+        "on" if suffix else "off",
+    )
+    if adaptive:
+        tp = int(vllm_config.parallel_config.tensor_parallel_size)
+        pp = int(vllm_config.parallel_config.pipeline_parallel_size)
+        qwen4_adaptive_w.configure(vllm_config, k, qwen4_adaptive_w.muse_lane(tp, pp))
 
 
 def dflash_k(vllm_config: VllmConfig) -> int | None:
@@ -187,6 +240,9 @@ def apply_engine_width(vllm_config: VllmConfig) -> None:
     engine's num_speculative_tokens to SUFFIX_MAX_DRAFT and install the
     batch-size schedule that captures both verify widths; a config it cannot
     serve is refused. Idempotent."""
+    if eligible(vllm_config, MUSE_MODEL_TYPES):
+        _apply_muse(vllm_config)
+        return
     if not switch_on():
         if qwen4_adaptive_w.switch_on() and eligible(vllm_config):
             raise ValueError(
@@ -332,8 +388,11 @@ class SuffixGate:
         width: int = SUFFIX_MAX_DRAFT,
         *,
         adaptive: qwen4_adaptive_w.WidthController | None = None,
+        suffix: bool = True,
     ) -> None:
         self.k = k
+        # False: no step becomes a suffix step (Muse Glimmer, adaptive width only).
+        self.suffix = suffix
         # Suffix-step draft width: k in the default mode, SUFFIX_MAX_DRAFT wide.
         self.width = width
         # MERLIN_QWEN4_DFLASH_ADAPTIVE_W (default mode only): the verify width
@@ -399,7 +458,7 @@ class SuffixGate:
             if self.adaptive is not None and drafting:
                 return self.adaptive.choose(drafting) - 1, False
             return self.k, False
-        if not drafting:
+        if not drafting or not self.suffix:
             return self.k, False
         # Evaluate every request (cooldowns tick for all of them).
         ok = [self.confident(r) for r in drafting]
@@ -462,6 +521,7 @@ def make_gate(vllm_config: VllmConfig) -> SuffixGate | None:
         k,
         int(vllm_config.speculative_config.num_speculative_tokens),
         adaptive=qwen4_adaptive_w.make_controller(vllm_config, k),
+        suffix=not getattr(vllm_config.speculative_config, _NO_SUFFIX_ATTR, False),
     )
 
 

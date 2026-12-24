@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Humming GEMM as a mixed-precision WNA16Int linear kernel."""
 
 import torch
@@ -22,6 +23,9 @@ _ACT_QUANT_KEYS = {
 
 
 class HummingLinearKernel(MPLinearKernel):
+    # False: INT8 activations or an error
+    allow_input_schema_fallback = True
+
     @classmethod
     def get_min_capability(cls) -> int:
         return 75
@@ -70,6 +74,7 @@ class HummingLinearKernel(MPLinearKernel):
             quant_config,
             input_quant_config=input_quant_config,
             input_schema=input_schema,
+            allow_input_schema_fallback=self.allow_input_schema_fallback,
         )
         self.compute_config = get_humming_linear_compute_config()
         self.locks = create_humming_locks(layer.weight.device)

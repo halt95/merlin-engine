@@ -55,8 +55,8 @@ The FlashInfer 0.7.6.post1 tile tooling is integrated. From the repository root,
 release wheel (about 1.5 minutes; the installer checks it against `release/merlin-wheel.sha256`):
 
 ```bash
-curl -fLO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.1/vllm-0.35.0+merlin3.0.3.1.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.1.89ebf9e7a9-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
+curl -fLO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.2/vllm-0.35.0+merlin3.0.3.2.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.2.89ebf9e7a9-cp313-cp313-linux_x86_64.whl" bash release/install-env.sh "$PWD/venv"
 ```
 
 Without `MERLIN_WHEEL` the installer compiles the engine instead (about 1.5 hours on 8 cores):

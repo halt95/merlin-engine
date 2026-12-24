@@ -1,10 +1,10 @@
-# container/ — Merlin 3.0.3.1
+# container/ — Merlin 3.0.3.2
 
 > **Community-qualified on 8 x RTX 3090 at P2P=off (octo, TP4xPP2), on the 3.0.1 image, by
 > [brandon-nuttall](https://github.com/brandon-nuttall). Not qualified at P2P=on, on other layouts, on other cards or
-> models, or on a 3.0.2, 3.0.2.1, 3.0.2.2, 3.0.2.3, 3.0.2.4, 3.0.2.5, 3.0.3.0 or 3.0.3.1 image build.** The 3.0.3.1 image has not been built or requalified on that host, and neither have the 3.0.2 to 3.0.3.0 images. Details under [Hardware qualification](#hardware-qualification).
+> models, or on a 3.0.2, 3.0.2.1, 3.0.2.2, 3.0.2.3, 3.0.2.4, 3.0.2.5, 3.0.3.0, 3.0.3.1 or 3.0.3.2 image build.** The 3.0.3.2 image has not been built or requalified on that host, and neither have the 3.0.2 to 3.0.3.1 images. Details under [Hardware qualification](#hardware-qualification).
 
-**Models:** the image starts `flash-next`, `swift1.5`, `swift1.5-huihui`, `qwen38-27b` and `thinkingcap` (27B) only. It refuses the newer models, Qwen4-35B-A3B and NemoChonk included; install those without the container.
+**Models:** the image starts `flash-next`, `swift1.5`, `swift1.5-huihui`, `qwen38-27b` and `thinkingcap` (27B) through their recipes, and every other model `merlin serve` knows by its registry name: `qwen4-35b-a3b`, `qwen4-35b-a3b-abliterated`, `qwen4-35b-a3b-thinkingcap`, `nemochonk`, `muse-glimmer`, `hy4flash`, `inkling2-mini`, `ornith1.5`, `nemotron-super-vl`. Those have not been run in a built image.
 
 The image installs **this repository checkout**, built on vLLM **0.35.0**, through
 [release/install-env.sh](../release/install-env.sh). That shared installer owns the 0.35
@@ -19,7 +19,7 @@ install resolves. On the 3.0.0 release (vLLM 0.32) a fresh install (2026-10-21) 
 the container image itself is not yet qualified. The build context is the repository root;
 the image retains the checkout because the engine install is editable. The host's private `.git` directory is excluded.
 The build fetches source history from `SOURCE_URL` (default: the public repository)
-at `SOURCE_REF` (default: `merlin-v3.0.3.1`), checks that every copied tracked file matches
+at `SOURCE_REF` (default: `merlin-v3.0.3.2`), checks that every copied tracked file matches
 that ref, and lets the installer verify the checkout's commit and tree identity and its native-source pins. That fetched
 history stays in the image for subsequent source-identity verification.
 Build from the matching clean ref. Use a Docker-tag-safe published tag or full commit SHA as
@@ -69,7 +69,7 @@ MODEL_DIR=/absolute/path/to/Qwen3.8-Flash-Next-W4A16-Merlin \
   docker compose -f container/docker-compose.yml up --build -d
 ```
 
-The local image is named `merlin-engine:merlin-v3.0.3.1` by default, with its tag taken from
+The local image is named `merlin-engine:merlin-v3.0.3.2` by default, with its tag taken from
 `SOURCE_REF`. Compose builds from `..` using `container/Dockerfile` and reserves all NVIDIA GPUs.
 The default Flash-Next recipe
 uses four RTX 3090s. An A100 run must choose a compatible model and parallel
@@ -84,6 +84,7 @@ Choose the checkpoint and canonical [recipe](../models/README.md) with environme
 | `swift1.5-huihui` | `models/swift1.5-huihui/serve.sh` | 4 GPUs |
 | `qwen38-27b` | `models/qwen38-27b/serve.sh` | 2 GPUs |
 | `thinkingcap` | `models/thinkingcap/serve.sh` | 2 GPUs |
+| any other model above | `merlin serve <model> <checkpoint>` | the profile that matches the cards, or `MERLIN_PROFILE` |
 
 ```bash
 MERLIN_MODEL=qwen38-27b MODEL_DIR=/absolute/path/to/Qwen3.8-27B-W4A16-Merlin \
@@ -98,7 +99,7 @@ FlashInfer); the image installs the patch without enabling the tile globally. On
 For direct Docker use:
 
 ```bash
-SOURCE_REF=merlin-v3.0.3.1
+SOURCE_REF=merlin-v3.0.3.2
 docker build -f container/Dockerfile --build-arg SOURCE_REF="$SOURCE_REF" -t "merlin-engine:$SOURCE_REF" .
 docker run --gpus all --stop-timeout 70 --shm-size=8g --ulimit memlock=-1 \
   -p 127.0.0.1:8000:8000 -v /absolute/path/to/checkpoint:/models/checkpoint \
@@ -110,8 +111,8 @@ it. Extra positional flags pass through to the Flash-Next family launchers. The 
 family takes environment settings (`GPUS`, `KV_BYTES`, `SERVED`, etc.); extra flags are
 rejected because those launchers do not forward them.
 
-**`MERLIN_PROFILE`** (Flash-Next family only: `flash-next`, `swift1.5`, `swift1.5-huihui`): pins a layout other than the
-default quad one. When set, the entrypoint starts `merlin serve <recipe> <checkpoint> --profile $MERLIN_PROFILE -- <extra
+**`MERLIN_PROFILE`** (not the 27B family): pins a layout other than the
+default one. On `flash-next`, `swift1.5` and `swift1.5-huihui`, when set, the entrypoint starts `merlin serve <recipe> <checkpoint> --profile $MERLIN_PROFILE -- <extra
 args>` instead of the recipe's fixed `serve.sh`, so the profile is checked against the cards. Unset, nothing changes. On the
 27B family it is ignored with a warning. Example on eight cards (the layout of the qualification below):
 `MERLIN_PROFILE=fn-octo-3090-tp4pp2 GPUS=0,1,2,3,4,5,6,7 P2P=off ...`. Compose forwards `P2P` (`on` or `off`; empty keeps the profile default and the cards' probe) too; with `docker run` pass them with `-e`.

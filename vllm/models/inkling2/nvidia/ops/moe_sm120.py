@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """SM120/121 expert GEMMs with native NVFP4 MMA and dequantized MXFP8.
 
 Weights remain row-major, while activations retain Inkling2's tile-padded

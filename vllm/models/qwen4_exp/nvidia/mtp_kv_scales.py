@@ -65,7 +65,14 @@ def maybe_load_mtp_qsa_static_kv_scales(model) -> None:
         )
         return
     if not layers:
-        logger.info("Qwen4Exp MTP QSA: 0 local FP8 drafter layers to calibrate")
+        from vllm.merlin.stand_down import stand_down
+
+        stand_down(
+            logger,
+            "VLLM_QSA_KV_SCALES (MTP drafter)",
+            "the drafter has no FP8 K/V cache layer on this card",
+            "the drafter keeps its K/V cache unscaled",
+        )
         return
 
     applied = load_qsa_static_kv_scales(layers, path, strict=False, mtp=True)

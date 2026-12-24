@@ -122,6 +122,21 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             assert check_moe_marlin_supports_config(
                 self.moe, self.group_size, allow_tile_padding=True
             )
+        elif self.wna16_backend == WNA16MoEBackend.HUMMING:
+            # Reject runtime actorder (g_idx); allow channelwise strategy
+            # (Humming natively supports channelwise MoE).
+            actorder = getattr(weight_quant, "actorder", None)
+            actorder_val = getattr(actorder, "value", actorder)
+            if actorder_val is not None and str(actorder_val).lower() not in (
+                "none",
+                "static",
+                "weight",
+            ):
+                raise ValueError(
+                    "Humming CT MoE backend does not support runtime "
+                    f"actorder={actorder_val!r} (g_idx permutation)."
+                )
+            assert weight_quant.strategy in ("group", "channel")
         else:
             # channelwise is not supported by this kernel
             assert weight_quant.strategy == "group"

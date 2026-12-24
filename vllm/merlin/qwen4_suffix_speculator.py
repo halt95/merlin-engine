@@ -28,13 +28,14 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.merlin import qwen4_suffix_draft as sd
+from vllm.merlin.dflash_short_block import ShortBlockMixin
 from vllm.triton_utils import triton
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
 logger = init_logger(__name__)
 
 
-class Qwen4SuffixDFlash2Speculator(DFlash2Speculator):
+class Qwen4SuffixDFlash2Speculator(ShortBlockMixin, DFlash2Speculator):
     # Verify batches that mixed the two draft kinds (minority dropped), and the
     # requests whose drafts were dropped. Class defaults; instances count up.
     mixed_verify_steps = 0
@@ -52,6 +53,7 @@ class Qwen4SuffixDFlash2Speculator(DFlash2Speculator):
         super().__init__(sd.dflash_view(vllm_config) if self.wide else vllm_config, device)
         assert self.num_speculative_steps == k
         self.dflash_k = k
+        self._init_short_block(vllm_config)
         # The scheduler's kind for the step being executed (note_suffix_step).
         self._step_suffix = False
         self.req_states = req_states
@@ -222,7 +224,12 @@ class Qwen4SuffixDFlash2Speculator(DFlash2Speculator):
             self.suffix_steps += 1
             return self.wide_drafts[:num_reqs]
 
-        drafts = dflash(min(width, self.dflash_k))
+        n = min(width, self.dflash_k)
+        if self._shadow and n == self.dflash_k and not dummy_run and not is_profile:
+            drafts = self._shadow_step(dflash, input_batch, num_reqs)
+        else:
+            with self._block_scope(self._pass_width(n, num_reqs)):
+                drafts = dflash(n)
         if width > 0 and not dummy_run and not is_profile:
             self.suffix_flags[input_batch.idx_mapping_np[:num_reqs]] = False
             self.dflash_steps += 1

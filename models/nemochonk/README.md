@@ -46,11 +46,11 @@ Defined in [`tools/merlin/profiles/nemochonk.json`](../../tools/merlin/profiles/
 | `nemochonk-pp2tp2-3090` (default) | TP2×PP2 + EP, `DCP=2`, MTP K=3, vision | 1,048,576 | tested |
 | `nemochonk-tp4-3090` (`--profile`, needs `KV_BYTES` or `POOL_ONLY=1`) | TP4, no EP, no DCP | 262,144 | untested |
 
-Default settings worth knowing: FP8 KV (`fp8_ds_mla`), FP32 recurrent state, 8 sessions (`SEQS`, up to 16), 4,096-token prefill chunks, 4 images per prompt, generation defaults `temperature 1.0, top_p 1.0, min_p 0.005`, Mistral reasoning and tool-call parsers, served name `nemochonk-nano` on `127.0.0.1:8000`. KV pin: 5,322,240,000 bytes per card (1,800 blocks), a pool of about 3.17 million tokens. A larger pool ran out of memory on images sent after two 262K prompts, so the default stays at 1,800 blocks.
+Default settings worth knowing: FP8 KV (`fp8_ds_mla`), FP32 recurrent state, 8 sessions (`SEQS`, up to 16), 4,096-token prefill chunks, 4 images per prompt, generation defaults `temperature 1.0, top_p 1.0, min_p 0.005`, Mistral reasoning and tool-call parsers, served name `nemochonk-nano` on `127.0.0.1:8000`. KV pin: 5,703,667,200 bytes per card (1,929 blocks), a pool of about 3.39 million tokens. In the test run at this size every card kept at least 481 MiB of free memory.
 
 ## Settings
 
-Set launcher settings in front of the command, for example `SEQS=4 CHUNK=2048 venv/bin/merlin serve nemochonk /path/to/weights`. Raising `SEQS` above 8, `CHUNK` above 4,096 or `IMAGES` above 4, changing `DCP`, `PP_PARTITION` or `VISION`, or `W8A16_TRUNK=0` with the default head split changes the memory plan: the launcher then refuses unless you pass `KV_BYTES` or `POOL_ONLY=1`.
+Set launcher settings in front of the command, for example `SEQS=4 CHUNK=2048 venv/bin/merlin serve nemochonk /path/to/weights`. Raising `SEQS` above 8, `CHUNK` above 4,096 or `IMAGES` above 4, changing `DCP`, `PP_PARTITION` or `VISION`, or `W8A16_TRUNK=0` with the default head split changes the memory plan: the launcher then refuses unless you pass `KV_BYTES` or `POOL_ONLY=1`. 4 x A100 80 GB with P2P reads prompts in chunks of 8,192 (`CHUNK=4096` goes back; with `W8A16_TRUNK=0` it starts at 4,096 and 8,192 needs `KV_BYTES`). We have not tested that profile: its speed settings are the ones a user reported running, and its KV pool and the memory for chunk 8,192 are calculated from that user's readings at chunk 4,096.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -60,10 +60,14 @@ Set launcher settings in front of the command, for example `SEQS=4 CHUNK=2048 ve
 | `SEQS`, `CHUNK`, `IMAGES`, `MAXLEN` | `8`, `4096`, `4`, `1048576` | Sessions, prefill chunk, images per prompt, context (never above 1M) |
 | `SPLIT_HEAD` | `1` | Splits the draft head over all four cards: faster decode for about 13 % less KV pool |
 | `W8A16_TRUNK` | `1` | 8-bit trunk weights; KLD against the unmodified path: mean 1.2e-3, p99 1.9e-2 |
+| `IDX_LOCAL_WIDTH` | `1` | Faster long prompts at the same output: a cold 1M prompt starts after 206 s instead of 256 s; `0` turns it off |
+| `GDP_PREFILL` | `1` | New prompts start 1 to 1.6 % sooner at the same output, with about 98 MiB more free memory; `0` turns it off |
+| `MERLIN_NEMOCHONK_MEMORY_CAP` | `1` | PyTorch frees its unused memory while 200 MiB per card are still free, instead of when an allocation fails; `0` turns it off |
+| `MERLIN_NEMOCHONK_RESIDUAL_BLOCKS` | `1` | Reads prompts of every length with one set of buffers instead of one per length; `0` turns it off |
 | `SPEC` | `mtp` | `none` is for measurement boots only |
 | `HOST`, `PORT`, `SERVED`, `GPUS` | `127.0.0.1`, `8000`, `nemochonk-nano`, `0,1,2,3` | Endpoint and cards |
 
-Refused rather than changed: any KV dtype other than FP8, any lower-bit trunk or non-BF16 dtype, a non-FP32 recurrent state, reduced draft vocabulary, `SPEC_K` other than 3, `MAXLEN` above 1M, `DCP` on layouts without it, CPU weight offload while images are on, and `--kv-disk-cache`. `ADAPTIVE_MTP=1` is refused on every profile with pipeline stages (it stopped the engine with eight requests at once); the fix is planned for 3.0.3.2.
+Refused rather than changed: any KV dtype other than FP8, any lower-bit trunk or non-BF16 dtype, a non-FP32 recurrent state, reduced draft vocabulary, `SPEC_K` other than 3, `MAXLEN` above 1M, `DCP` on layouts without it, CPU weight offload while images are on, and `--kv-disk-cache`. `ADAPTIVE_MTP=1` now works on two pipeline stages; it is off by default because we measured no clear gain. It is refused with more than two pipeline stages and together with the KV RAM cache.
 
 ## KV RAM cache
 
@@ -92,6 +96,6 @@ Single-request speed depends on how many drafted tokens are accepted, so it vari
 ## Known limits
 
 - Two profiles are labelled `tested`: four RTX 3090 with P2P (the default) and without it. The three-card layout is untested, and so is every other profile. The figures come from one machine.
-- Chinese, Japanese and Korean characters are masked in replies by default, as on every Merlin model since 3.0.3.0. Start with `MERLIN_SCRIPT_GUARD=off` to allow them.
+- If replies come back with stray Chinese characters, start with `MERLIN_SCRIPT_GUARD=latin` to mask them. The filter is off by default.
 - Image-cap overrides sent per request (`mm_processor_kwargs`) can still exceed VRAM.
 - The KV cache cannot spill to disk.

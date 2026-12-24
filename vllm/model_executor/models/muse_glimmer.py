@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Inference-only MuseGlimmer multimodal model for vLLM.
 
 Native port of the MuseGlimmer text decoder (`MuseGlimmerForCausalLM`). The text
@@ -52,6 +53,26 @@ from vllm.distributed import (
 )
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
+from vllm.merlin import muse_rope_once
+from vllm.merlin.muse_glimmer_kernels import (
+    MAX_FUSED_BLOCK_END_COLS,
+    DenseRotation,
+    dense_rotate,
+    dense_rotation_record_of_hf_config,
+    fused_gemma_block_end,
+    resolve_dense_rotation,
+    sigmoid_mul,
+    silu_and_mul_rotate,
+)
+from vllm.merlin.muse_glimmer_quant import (
+    AttnHeadRotation,
+    QuantWeightCheck,
+    prepare_head,
+    report,
+    rotation_block,
+    set_activations,
+    weight_format,
+)
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -60,6 +81,9 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
+    StackedColumnParallelLinear,
+    adjust_block_scale_shard,
+    adjust_marlin_shard,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -70,9 +94,22 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.parameter import (
+    BasevLLMParameter,
+    BlockQuantScaleParameter,
+    PackedColumnParameter,
+    PackedvLLMParameter,
+    PerTensorScaleParameter,
+    RowvLLMParameter,
+)
+from vllm.model_executor.utils import copy_weight_
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
-from vllm.multimodal.parse import ImageSize, MultiModalDataItems
+from vllm.multimodal.parse import (
+    ImageSize,
+    MultiModalDataItems,
+    VideoProcessorItems,
+)
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -96,6 +133,7 @@ from .interfaces import (
 )
 from .utils import (
     AutoWeightsLoader,
+    PPMissingLayer,
     WeightsMapper,
     extract_layer_index,
     make_empty_intermediate_tensors_factory,
@@ -196,8 +234,24 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
             seq_len // num_videos // int(video_processor.max_video_frame_tokens),
         )
         temporal_patch_size = int(video_processor.temporal_patch_size)
-        max_groups = max(1, int(video_processor.num_frames) // temporal_patch_size)
+        # An odd frame count leaves the last frame a group of its own
+        max_groups = max(1, -(-self._max_video_frames() // temporal_patch_size))
         return min(groups, max_groups) * temporal_patch_size
+
+    def _max_video_frames(self) -> int:
+        """Frames kept of one clip: the server's ``num_frames`` (--mm-processor-kwargs), else the checkpoint's 600.
+
+        The encoder cache is sized for one such clip. HF's processor object keeps the checkpoint's number whatever the
+        server sets, and 600 frames are 76,800 tokens: room for 18 large images, about 1 GiB, on every card.
+        """
+        merged = self.ctx.get_merged_mm_kwargs({})
+        scope = merged.get("videos_kwargs")
+        frames = merged.get("num_frames")
+        if frames is None and isinstance(scope, Mapping):
+            frames = scope.get("num_frames")
+        if type(frames) is int and frames > 0:
+            return frames
+        return int(self.get_hf_processor().video_processor.num_frames)
 
 
 class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessingInfo]):
@@ -240,9 +294,36 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
         }
 
 
+# Real times of the frames
+def _video_frame_times(items: object, item_idx: int) -> list[float]:
+    """Second of the clip each sampled frame is from; empty when the metadata doesn't say."""
+    metadata = items.metadata if isinstance(items, VideoProcessorItems) else None
+    if not isinstance(metadata, list) or not metadata[item_idx]:
+        return []
+    fps = metadata[item_idx].get("fps")
+    indices = metadata[item_idx].get("frames_indices")
+    if indices is None or not fps or not fps > 0:
+        return []
+    return [float(index) / float(fps) for index in indices]
+
+
 class MuseGlimmerMultiModalProcessor(
     BaseMultiModalProcessor[MuseGlimmerProcessingInfo]
 ):
+    # With a processor cache the missing videos are parsed again, without their metadata
+    def _get_cache_missing_items(self, cache, mm_data_items, mm_hashes):
+        is_cached, missing = super()._get_cache_missing_items(
+            cache, mm_data_items, mm_hashes
+        )
+        videos, left = mm_data_items.get("video"), missing.get("video")
+        if isinstance(left, VideoProcessorItems) and isinstance(videos.metadata, list):
+            left.metadata = [
+                metadata
+                for metadata, hit in zip(videos.metadata, is_cached["video"])
+                if not hit
+            ]
+        return is_cached, missing
+
     def _call_hf_processor(
         self,
         hf_data: Mapping[str, object],
@@ -250,6 +331,9 @@ class MuseGlimmerMultiModalProcessor(
     ) -> BatchFeature:
         # vLLM samples video frames before processing
         hf_kwargs = {**hf_kwargs, "do_sample_frames": False}
+        # Hugging Face's replace_video_token reads the metadata without asking for it
+        if hf_data.get("videos"):
+            hf_kwargs["return_metadata"] = True
         return super()._call_hf_processor(hf_data, hf_kwargs)
 
     def _get_mm_fields_config(
@@ -315,9 +399,15 @@ class MuseGlimmerMultiModalProcessor(
             if sampling_fps <= 0:
                 raise ValueError("MuseGlimmer video fps must be positive")
 
+            # Real times, as Hugging Face's replace_video_token
+            times = _video_frame_times(mm_items.get("video"), item_idx)
+            times = times[::temporal_patch_size]
+
             replacement = [video_start_id]
             for group_idx in range(num_groups):
                 timestamp = group_idx * temporal_patch_size / sampling_fps
+                if times:
+                    timestamp = times[min(group_idx, len(times) - 1)]
                 replacement.extend(
                     tokenizer.encode(
                         f"Time: {timestamp:.1f}s", add_special_tokens=False
@@ -343,6 +433,10 @@ class MuseGlimmerMultiModalProcessor(
                 replacement=video_replacement,
             ),
         ]
+
+
+# Patches per block where the vision tower works on each patch alone
+_VISION_BLOCK = 4096
 
 
 class MuseGlimmerVisionAttention(nn.Module):
@@ -392,6 +486,8 @@ class MuseGlimmerVisionAttention(nn.Module):
             enable_fp32_compute=True,
         )
 
+    # Takes the block's norm along: its output (48 MiB for the largest image)
+    # is freed as soon as it is projected, which a caller's argument is not
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -400,23 +496,30 @@ class MuseGlimmerVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
+        norm: nn.Module | None = None,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        qkv, _ = self.qkv_proj(hidden_states if norm is None else norm(hidden_states))
         qkv = qkv.view(
             hidden_states.shape[0],
             3,
             self.num_heads,
             self.head_dim,
         )
-        query, key, value = qkv.unbind(1)
-        query, key = self.apply_rotary_emb(
-            torch.stack([query, key]).contiguous(),
-            rotary_pos_emb_cos,
-            rotary_pos_emb_sin,
-        ).unbind(0)
-        query = query.unsqueeze(0)
-        key = key.unsqueeze(0)
-        value = value.unsqueeze(0)
+        # FP32 rotation, each patch alone: in blocks, two copies of 96 MiB (two
+        # cards, largest image) become two of 24. FP32 goes in, so no BF16 copy is made in between
+        rotated = qkv.new_empty((2, qkv.shape[0], self.num_heads, self.head_dim))
+        for start in range(0, qkv.shape[0], _VISION_BLOCK):
+            block = slice(start, start + _VISION_BLOCK)
+            rotated[:, block] = self.apply_rotary_emb(
+                qkv[block, :2]
+                .transpose(0, 1)
+                .to(torch.float32, memory_format=torch.contiguous_format),
+                rotary_pos_emb_cos[block],
+                rotary_pos_emb_sin[block],
+            )
+        query, key = rotated.unsqueeze(1).unbind(0)
+        value = qkv[:, 2].unsqueeze(0)
+        del qkv, rotated
 
         output = self.attn(
             query=query,
@@ -426,19 +529,45 @@ class MuseGlimmerVisionAttention(nn.Module):
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
+        del query, key, value
         output = output.reshape(hidden_states.shape[0], -1)
         output, _ = self.o_proj(output)
         return output
 
 
 class MuseGlimmerVisionMLP(nn.Module):
-    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+    # Split over the cards like the tower's attention; nn.Linear held it whole on each
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        prefix: str = "",
+        disable_tp: bool = False,
+    ) -> None:
         super().__init__()
-        self.c_fc = nn.Linear(hidden_size, intermediate_size, bias=True)
-        self.c_proj = nn.Linear(intermediate_size, hidden_size, bias=True)
+        self.c_fc = ColumnParallelLinear(
+            hidden_size,
+            intermediate_size,
+            bias=True,
+            gather_output=False,
+            prefix=f"{prefix}.c_fc",
+            disable_tp=disable_tp,
+        )
+        self.c_proj = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=True,
+            prefix=f"{prefix}.c_proj",
+            disable_tp=disable_tp,
+        )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.c_proj(F.gelu(self.c_fc(hidden_states)))
+    # GELU in place: a second copy of this layer was 140 MiB
+    def forward(
+        self, hidden_states: torch.Tensor, norm: nn.Module | None = None
+    ) -> torch.Tensor:
+        hidden_states, _ = self.c_fc(hidden_states if norm is None else norm(hidden_states))
+        hidden_states, _ = self.c_proj(torch._C._nn.gelu_(hidden_states))
+        return hidden_states
 
 
 class MuseGlimmerVisionBlock(nn.Module):
@@ -457,7 +586,12 @@ class MuseGlimmerVisionBlock(nn.Module):
             prefix=f"{prefix}.attn",
         )
         self.ln_2 = nn.LayerNorm(hidden_size)
-        self.mlp = MuseGlimmerVisionMLP(hidden_size, intermediate_size)
+        self.mlp = MuseGlimmerVisionMLP(
+            hidden_size,
+            intermediate_size,
+            prefix=f"{prefix}.mlp",
+            disable_tp=self.attn.use_data_parallel,
+        )
 
     def forward(
         self,
@@ -470,15 +604,17 @@ class MuseGlimmerVisionBlock(nn.Module):
     ) -> torch.Tensor:
         batch_size, seq_len, hidden_size = hidden_states.shape
         flattened = hidden_states.view(batch_size * seq_len, hidden_size)
-        flattened = flattened + self.attn(
-            self.ln_1(flattened),
+        # Added in place: the caller's tensor is the encoder's own
+        flattened += self.attn(
+            flattened,
             rotary_pos_emb_cos,
             rotary_pos_emb_sin,
             cu_seqlens,
             max_seqlen,
             sequence_lengths,
+            norm=self.ln_1,
         )
-        flattened = flattened + self.mlp(self.ln_2(flattened))
+        flattened += self.mlp(flattened, norm=self.ln_2)
         return flattened.view(batch_size, seq_len, hidden_size)
 
 
@@ -534,6 +670,23 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 f"MuseGlimmer out_hidden_size={out_hidden_size} does not match "
                 f"pixel-shuffle output {expected_output}"
             )
+
+    def warm_rotary_kernel(self) -> int:
+        """Launch the rotation once per Triton specialization an image can reach, before serving.
+
+        Triton builds a kernel anew when an integer argument stops being a multiple of 16. The start encodes
+        128 x 128 patches only; 90 x 180 (an image twice as wide as high) has 16,200, and its kernel was compiled
+        and loaded in the middle of the first such request. Grids are even in both directions, so 4 and 16
+        patches cover every image."""
+        attn = self.transformer[0].attn
+        for patches in (4, 16):
+            shape = (patches, attn.num_heads, attn.head_dim)
+            table = torch.zeros(
+                patches, attn.head_dim // 2, dtype=torch.float32, device=self.conv1_linear.weight.device
+            )
+            x = torch.zeros((2, *shape), dtype=self.conv1_linear.weight.dtype, device=table.device)
+            attn.apply_rotary_emb(x, table, table)
+        return 2
 
     def _make_2d_rope(
         self, height: torch.Tensor, width: torch.Tensor
@@ -621,10 +774,18 @@ class MuseGlimmerVisionEncoder(nn.Module):
         self, grid_height: int, grid_width: int, device: torch.device
     ) -> torch.Tensor:
         indices, weights = self._get_pos_emb_layout(grid_height, grid_width)
-        return (
-            self.positional_embedding_vlm[async_tensor_h2d(indices, device=device)]
-            * async_tensor_h2d(weights, device=device)[..., None]
-        ).sum(0)
+        # In blocks of patches. At once, the largest image (16,384 patches) needed 384 MiB
+        # in FP32 and 192 MiB in BF16 here, more than the rest of the tower. Every patch is computed as before.
+        table = self.positional_embedding_vlm
+        return torch.cat(
+            [
+                (table[block] * weight[..., None]).sum(0).to(table.dtype)
+                for block, weight in zip(
+                    async_tensor_h2d(indices, device=device).split(2048, dim=1),
+                    async_tensor_h2d(weights, device=device).split(2048, dim=1),
+                )
+            ]
+        )
 
     def _get_pixel_shuffle_order(self, grid_height: int, grid_width: int) -> np.ndarray:
         factor = self.merge_size
@@ -765,12 +926,14 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 for patches in pixel_values.split(global_seq_lens)
             ]
         )
-        pos_embs = {
-            grid: self._get_pos_emb(*grid, device).to(dtype) for grid in layouts
-        }
-        hidden_states = self.ln_pre(
-            hidden_states + torch.cat([pos_embs[grid] for grid in grids])
-        )
+        # Added in place and freed; it was held through all 50 layers
+        for grid in layouts:
+            pos_emb = self._get_pos_emb(*grid, device).to(dtype)
+            for other, part in zip(grids, hidden_states.split(global_seq_lens)):
+                if other == grid:
+                    part += pos_emb
+        del pos_emb, part  # the view would keep the patches of the whole call alive
+        hidden_states = self.ln_pre(hidden_states)
         rotary_pos_emb_cos, rotary_pos_emb_sin = self._make_2d_rope(
             async_tensor_h2d(np.concatenate(heights).astype(np.float32), device=device),
             async_tensor_h2d(np.concatenate(widths).astype(np.float32), device=device),
@@ -837,6 +1000,8 @@ class MuseGlimmerVisionAdapter(nn.Module):
 
 
 class MuseGlimmerMLP(nn.Module):
+    _fuse_silu_rot: bool = False
+
     def __init__(
         self,
         hidden_size: int,
@@ -844,6 +1009,7 @@ class MuseGlimmerMLP(nn.Module):
         hidden_activation: str,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        dense_rotation: DenseRotation | None = None,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -866,12 +1032,266 @@ class MuseGlimmerMLP(nn.Module):
                 f"got `{hidden_activation}`."
             )
         self.act_fn = SiluAndMul()
+        # Opt-in dense R3 Hadamard rotation;
+        # inert (zero overhead) when checkpoint carries no merlin_dense_rotation.
+        self.dense_rotation = dense_rotation
+        # Lever 6: fused SiluAndMul + post-FWHT
+        import vllm.envs as envs
+
+        self._fuse_silu_rot = bool(envs.MERLIN_MUSE_FUSE_SILU_ROT) and (
+            dense_rotation is not None and bool(dense_rotation.post_block)
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Opt-in pre/post dense R3 FWHT
+        rot = self.dense_rotation
+        if rot is not None and rot.pre_block:
+            x = dense_rotate(x, rot.pre_block)
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if self._fuse_silu_rot and rot is not None and rot.post_block:
+            # Lever 6 fused SiLU+mul+FWHT
+            x = silu_and_mul_rotate(gate_up, rot.post_block)
+        else:
+            x = self.act_fn(gate_up)
+            # post-SiLU dense R3 FWHT
+            if rot is not None and rot.post_block:
+                x = dense_rotate(x, rot.post_block)
         x, _ = self.down_proj(x)
         return x
+
+
+# Fused QKV + attention output-gate GEMM
+class MuseGlimmerQKVGateParallelLinear(QKVParallelLinear):
+    """Fused column-parallel projection stacking ``[q, k, v, output_gate]``.
+
+    Avoids reading identical ``hidden_states`` twice per layer (52 extra GEMM
+    launches and activation reads/step) while loading standard HF
+    ``q_proj``/``k_proj``/``v_proj``/``output_gate_proj`` (or legacy
+    ``self_attn.gate_proj``) weights transparently. ``q`` and ``g`` shard by
+    ``tp_rank``; ``k`` and ``v`` replicate across ``num_kv_head_replicas`` when
+    ``tp_size > total_num_kv_heads``.
+    """
+
+    shard_ids: tuple[str, ...] = ("q", "k", "v", "g")
+
+    def __init__(
+        self,
+        hidden_size: int,
+        head_size: int,
+        total_num_heads: int,
+        total_num_kv_heads: int | None = None,
+        bias: bool = False,
+        skip_bias_add: bool = False,
+        params_dtype: torch.dtype | None = None,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+        *,
+        return_bias: bool = True,
+        disable_tp: bool = False,
+        v_head_size: int | None = None,
+    ) -> None:
+        # Mirror QKVParallelLinear.__init__ with a fourth output slice for gate.
+        self.hidden_size = hidden_size
+        self.head_size = head_size
+        self.v_head_size = v_head_size if v_head_size is not None else head_size
+        self.total_num_heads = total_num_heads
+        if total_num_kv_heads is None:
+            total_num_kv_heads = total_num_heads
+        self.total_num_kv_heads = total_num_kv_heads
+        tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self.num_heads = divide(self.total_num_heads, tp_size)
+        if tp_size >= self.total_num_kv_heads:
+            self.num_kv_heads = 1
+            self.num_kv_head_replicas = divide(tp_size, self.total_num_kv_heads)
+        else:
+            self.num_kv_heads = divide(self.total_num_kv_heads, tp_size)
+            self.num_kv_head_replicas = 1
+        self.output_sizes = [
+            self.num_heads * self.head_size * tp_size,  # q_proj
+            self.num_kv_heads * self.head_size * tp_size,  # k_proj
+            self.num_kv_heads * self.v_head_size * tp_size,  # v_proj
+            self.num_heads * self.head_size * tp_size,  # output_gate_proj
+        ]
+        StackedColumnParallelLinear.__init__(
+            self,
+            input_size=self.hidden_size,
+            output_size=sum(self.output_sizes),
+            bias=bias,
+            gather_output=False,
+            skip_bias_add=skip_bias_add,
+            params_dtype=params_dtype,
+            quant_config=quant_config,
+            prefix=prefix,
+            return_bias=return_bias,
+            disable_tp=disable_tp,
+        )
+
+    def _get_shard_offset_mapping(self, loaded_shard_id: str) -> int | None:
+        q_size = self.num_heads * self.head_size
+        k_size = self.num_kv_heads * self.head_size
+        v_size = self.num_kv_heads * self.v_head_size
+        return {
+            "q": 0,
+            "k": q_size,
+            "v": q_size + k_size,
+            "g": q_size + k_size + v_size,
+            "total": 2 * q_size + k_size + v_size,
+        }.get(loaded_shard_id)
+
+    def _get_shard_size_mapping(self, loaded_shard_id: str) -> int | None:
+        q_size = self.num_heads * self.head_size
+        return {
+            "q": q_size,
+            "k": self.num_kv_heads * self.head_size,
+            "v": self.num_kv_heads * self.v_head_size,
+            "g": q_size,
+        }.get(loaded_shard_id)
+
+    def _fused_shard_offsets(self) -> list[tuple[str, int, int]]:
+        q_total = self.total_num_heads * self.head_size
+        k_total = self.total_num_kv_heads * self.head_size
+        v_total = self.total_num_kv_heads * self.v_head_size
+        return [
+            ("q", 0, q_total),
+            ("k", q_total, k_total),
+            ("v", q_total + k_total, v_total),
+            ("g", q_total + k_total + v_total, q_total),
+        ]
+
+    def _load_fused_module_from_checkpoint(
+        self, param: BasevLLMParameter, loaded_weight: torch.Tensor
+    ) -> None:
+        for shard_id, shard_offset, shard_size in self._fused_shard_offsets():
+            if isinstance(param, BlockQuantScaleParameter):
+                weight_block_size = getattr(self, "weight_block_size", None)
+                shard_size, shard_offset = adjust_block_scale_shard(
+                    weight_block_size, shard_size, shard_offset
+                )
+            elif (
+                isinstance(param, (PackedColumnParameter, PackedvLLMParameter))
+                and param.packed_dim == param.output_dim
+            ):
+                shard_size, shard_offset = param.adjust_shard_indexes_for_packing(
+                    shard_size=shard_size, shard_offset=shard_offset
+                )
+            loaded_weight_shard = loaded_weight.narrow(
+                param.output_dim, shard_offset, shard_size
+            )
+            self.weight_loader_v2(param, loaded_weight_shard, shard_id)
+
+    def weight_loader_v2(
+        self,
+        param: BasevLLMParameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: str | None = None,
+    ) -> None:
+        # QKVG is BF16 or INT4 / INT8 with group
+        # scales; refuse a PerTensorScaleParameter instead of silently broadcasting it.
+        if isinstance(param, PerTensorScaleParameter):
+            raise ValueError(
+                "MuseGlimmerQKVGateParallelLinear takes BF16 or group-scaled weights "
+                "and refuses quantized PerTensorScaleParameter"
+            )
+        if loaded_shard_id is None:
+            if type(param) in (RowvLLMParameter, BasevLLMParameter):
+                param.load_qkv_weight(loaded_weight=loaded_weight)
+                return
+            self._load_fused_module_from_checkpoint(param, loaded_weight)
+            return
+        if loaded_shard_id != "g":
+            super().weight_loader_v2(param, loaded_weight, loaded_shard_id)
+            return
+        self.validate_shard_id(loaded_shard_id, param)
+        shard_offset = self._get_shard_offset_mapping("g")
+        shard_size = self._get_shard_size_mapping("g")
+        assert shard_offset is not None and shard_size is not None
+        if isinstance(param, BlockQuantScaleParameter):
+            weight_block_size = getattr(self, "weight_block_size", None)
+            shard_size, shard_offset = adjust_block_scale_shard(
+                weight_block_size, shard_size, shard_offset
+            )
+        # Gate shards identically to Q (indexed directly by tp_rank).
+        param.load_qkv_weight(
+            loaded_weight=loaded_weight,
+            num_heads=1,
+            shard_id="q",
+            shard_offset=shard_offset,
+            shard_size=shard_size,
+        )
+
+    def weight_loader(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: str | None = None,
+    ) -> None:
+        self.validate_shard_id(loaded_shard_id, param)
+        param_data = param.data
+        output_dim = getattr(param, "output_dim", None)
+        needs_scalar_to_array = getattr(param, "needs_scalar_to_array", False)
+
+        if loaded_shard_id is None:
+            if output_dim is None:
+                if needs_scalar_to_array:
+                    if loaded_weight.ndim != 0:
+                        assert loaded_weight.shape[0] == 1
+                        loaded_weight = loaded_weight[0]
+                    param_data = param_data[0]
+                assert param_data.shape == loaded_weight.shape
+                copy_weight_(param_data, loaded_weight)
+                return
+            packed_dim = getattr(param, "packed_dim", None)
+            for shard_id, shard_offset, shard_size in self._fused_shard_offsets():
+                if isinstance(param, BlockQuantScaleParameter):
+                    weight_block_size = getattr(self, "weight_block_size", None)
+                    shard_size, shard_offset = adjust_block_scale_shard(
+                        weight_block_size, shard_size, shard_offset
+                    )
+                if packed_dim == output_dim:
+                    shard_size = round(shard_size // param.packed_factor)
+                    shard_offset = round(shard_offset // param.packed_factor)
+                    shard_size, shard_offset = adjust_marlin_shard(
+                        param, shard_size, shard_offset
+                    )
+                loaded_weight_shard = loaded_weight.narrow(
+                    output_dim, shard_offset, shard_size
+                )
+                self.weight_loader(param, loaded_weight_shard, shard_id)
+            return
+
+        if loaded_shard_id != "g":
+            super().weight_loader(param, loaded_weight, loaded_shard_id)
+            return
+
+        if output_dim is not None:
+            shard_offset = self._get_shard_offset_mapping("g")
+            shard_size = self._get_shard_size_mapping("g")
+            assert shard_offset is not None and shard_size is not None
+            if isinstance(param, BlockQuantScaleParameter):
+                weight_block_size = getattr(self, "weight_block_size", None)
+                shard_size, shard_offset = adjust_block_scale_shard(
+                    weight_block_size, shard_size, shard_offset
+                )
+            packed_dim = getattr(param, "packed_dim", None)
+            if packed_dim == output_dim:
+                shard_size = round(shard_size // param.packed_factor)
+                shard_offset = round(shard_offset // param.packed_factor)
+                shard_size, shard_offset = adjust_marlin_shard(
+                    param, shard_size, shard_offset
+                )
+            is_sharded_weight = getattr(param, "is_sharded_weight", False)
+            param_data = param_data.narrow(output_dim, shard_offset, shard_size)
+            if not is_sharded_weight:
+                loaded_weight = loaded_weight.narrow(
+                    output_dim, self.tp_rank * shard_size, shard_size
+                )
+        elif needs_scalar_to_array:
+            if loaded_weight.ndim != 0:
+                assert loaded_weight.shape[0] == 1
+                loaded_weight = loaded_weight[0]
+            param_data = param_data[3]
+        assert param_data.shape == loaded_weight.shape
+        copy_weight_(param_data, loaded_weight)
 
 
 class MuseGlimmerAttention(nn.Module):
@@ -881,6 +1301,7 @@ class MuseGlimmerAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        rotation: AttnHeadRotation | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -912,14 +1333,15 @@ class MuseGlimmerAttention(nn.Module):
         self.qk_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, has_weight=False)
         self.scale_query_by = config.qk_scale_factor
 
-        self.qkv_proj = QKVParallelLinear(
+        # Fused [q, k, v, output_gate] GEMM
+        self.qkvg_proj = MuseGlimmerQKVGateParallelLinear(
             self.hidden_size,
             self.head_dim,
             self.total_num_heads,
             self.total_num_kv_heads,
             bias=False,
             quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
+            prefix=f"{prefix}.qkvg_proj",
         )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -928,15 +1350,22 @@ class MuseGlimmerAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        # output_gate_proj fused into qkvg_proj
 
-        self.output_gate_proj = ColumnParallelLinear(
-            self.hidden_size,
-            self.total_num_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.output_gate_proj",
+        # BF16, or INT4 / INT8 g128 when the
+        # checkpoint's config says so; Hadamard blocks of the two inputs, 0 = none.
+        self.merlin_formats = {
+            "qkvg_proj": weight_format(self.qkvg_proj, f"{prefix}.qkvg_proj"),
+            "o_proj": weight_format(self.o_proj, f"{prefix}.o_proj"),
+        }
+        set_activations(
+            {f"{prefix}.qkvg_proj": self.qkvg_proj, f"{prefix}.o_proj": self.o_proj},
+            "attention",
         )
+        # Rotated inputs, 0 = none
+        formats = self.merlin_formats
+        self.rotate_in = rotation_block(rotation, "qkvg", formats["qkvg_proj"])
+        self.rotate_out = rotation_block(rotation, "o_proj", formats["o_proj"])
 
         self.rotary_emb = (
             get_rope(
@@ -969,8 +1398,16 @@ class MuseGlimmerAttention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        cos_sin: torch.Tensor | None = None,  # muse_rope_once
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        # Split (qkv, gate) first so
+        # q, k, v = qkv.split(...) stays compatible with MuseGlimmerQkRopeCacheFusionPass.
+        if self.rotate_in:
+            hidden_states = dense_rotate(hidden_states, self.rotate_in)
+        qkvg, _ = self.qkvg_proj(hidden_states)
+        qkv, gate = qkvg.split(
+            [self.q_size + 2 * self.kv_size, self.q_size], dim=-1
+        )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
@@ -981,26 +1418,70 @@ class MuseGlimmerAttention(nn.Module):
         q = q.to(v.dtype)
         k = k.to(v.dtype)
 
-        if self.rotary_emb is not None:
+        if self.rotary_emb is not None and cos_sin is not None:
+            q, k = muse_rope_once.rotate(cos_sin, q, k, self.head_dim, True)
+        elif self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
 
         attn_output = self.attn(q, k, v)
 
-        # Gate reads the layer input hidden states (not the attn output).
-        gate, _ = self.output_gate_proj(hidden_states)
-        attn_output = torch.sigmoid(gate) * attn_output
+        # Fused sigmoid(gate) * attn_output
+        attn_output = sigmoid_mul(gate, attn_output)
+        if self.rotate_out:
+            attn_output = dense_rotate(attn_output, self.rotate_out)
 
         output, _ = self.o_proj(attn_output)
         return output
 
+    # Row-wise QKVg projection for prefill overlap
+    def project_qkvg(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.rotate_in:
+            hidden_states = dense_rotate(hidden_states, self.rotate_in)
+        qkvg, _ = self.qkvg_proj(hidden_states)
+        return qkvg
+
+    # Undivided attention from assembled QKVg
+    def attend_from_qkvg(
+        self,
+        positions: torch.Tensor,
+        qkvg: torch.Tensor,
+        cos_sin: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        qkv, gate = qkvg.split(
+            [self.q_size + 2 * self.kv_size, self.q_size], dim=-1
+        )
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+
+        q = q.reshape(-1, self.head_dim)
+        q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
+        k = k.reshape(-1, self.head_dim)
+        k = self.qk_norm(k).reshape(-1, self.kv_size)
+        q = q.to(v.dtype)
+        k = k.to(v.dtype)
+
+        if self.rotary_emb is not None and cos_sin is not None:
+            q, k = muse_rope_once.rotate(cos_sin, q, k, self.head_dim, True)
+        elif self.rotary_emb is not None:
+            q, k = self.rotary_emb(positions, q, k)
+
+        attn_output = self.attn(q, k, v)
+        attn_output = sigmoid_mul(gate, attn_output)
+        if self.rotate_out:
+            attn_output = dense_rotate(attn_output, self.rotate_out)
+        return attn_output
+
 
 class MuseGlimmerDecoderLayer(nn.Module):
+    _fuse_block_end: bool = False
+
     def __init__(
         self,
         config,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        dense_rotation: DenseRotation | None = None,
+        attn_rotation: AttnHeadRotation | None = None,
     ) -> None:
         super().__init__()
         self.self_attn = MuseGlimmerAttention(
@@ -1008,13 +1489,34 @@ class MuseGlimmerDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
+            rotation=attn_rotation,
         )
+        # Checked for this card's shard
+        layer_dense_rotation = None
+        if dense_rotation is not None:
+            tp_size = get_tensor_model_parallel_world_size()
+            layer_dense_rotation = resolve_dense_rotation(
+                dense_rotation,
+                layer_name=f"{prefix}.mlp",
+                hidden_size=config.hidden_size,
+                intermediate_local=divide(config.intermediate_size, tp_size),
+                tp_size=tp_size,
+            )
         self.mlp = MuseGlimmerMLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_activation=config.hidden_activation,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
+            dense_rotation=layer_dense_rotation,
+        )
+        # 16-bit or INT8 activations
+        set_activations(
+            {
+                f"{prefix}.mlp.gate_up_proj": self.mlp.gate_up_proj,
+                f"{prefix}.mlp.down_proj": self.mlp.down_proj,
+            },
+            "MLP",
         )
         # Sandwich norms with baked +1 offset. Pre-norms use rms_norm_eps; the
         # post-norms use the (typically smaller) post_norm_eps.
@@ -1028,30 +1530,92 @@ class MuseGlimmerDecoderLayer(nn.Module):
         self.post_feedforward_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.post_norm_eps
         )
+        # Lever 6: fused block-end norms
+        import vllm.envs as envs
+
+        self._fuse_block_end = bool(envs.MERLIN_MUSE_FUSE_BLOCK_END)
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        cos_sin: torch.Tensor | None = None,
+        pre_normed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Gemma2-style sandwich, replicated explicitly (matches HF MuseGlimmer).
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = self.post_feedforward_layernorm(hidden_states)
+        attn_in = (
+            pre_normed
+            if pre_normed is not None
+            else self.input_layernorm(hidden_states)
+        )
+        attn_out = self.self_attn(
+            positions=positions, hidden_states=attn_in, cos_sin=cos_sin
+        )
+        if self._fuse_block_end:
+            mlp_in, residual = fused_gemma_block_end(
+                attn_out,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                self.pre_feedforward_layernorm.weight,
+                self.pre_feedforward_layernorm.variance_epsilon,
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(attn_out)
+            residual = residual + hidden_states
+            mlp_in = self.pre_feedforward_layernorm(residual)
+        mlp_out = self.mlp(mlp_in)
+        hidden_states = self.post_feedforward_layernorm(mlp_out)
         hidden_states = residual + hidden_states
         return hidden_states, residual
+
+    # Fuse MLP block end with next layer input norm
+    def forward_fused_end(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        cos_sin: torch.Tensor | None,
+        pre_normed: torch.Tensor | None,
+        next_input_layernorm: GemmaRMSNorm,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        residual = hidden_states
+        attn_in = (
+            pre_normed
+            if pre_normed is not None
+            else self.input_layernorm(hidden_states)
+        )
+        attn_out = self.self_attn(
+            positions=positions, hidden_states=attn_in, cos_sin=cos_sin
+        )
+        mlp_in, residual = fused_gemma_block_end(
+            attn_out,
+            residual,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.variance_epsilon,
+            self.pre_feedforward_layernorm.weight,
+            self.pre_feedforward_layernorm.variance_epsilon,
+        )
+        mlp_out = self.mlp(mlp_in)
+        next_normed, hidden_states = fused_gemma_block_end(
+            mlp_out,
+            residual,
+            self.post_feedforward_layernorm.weight,
+            self.post_feedforward_layernorm.variance_epsilon,
+            next_input_layernorm.weight,
+            next_input_layernorm.variance_epsilon,
+        )
+        return hidden_states, residual, next_normed
 
 
 @support_torch_compile
 class MuseGlimmerModel(nn.Module, EagleModelMixin):
+    # Transport DFlash/EAGLE3 aux hidden
+    # state taps across PP stages via IntermediateTensors.
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = _text_config(vllm_config.model_config.hf_config)
@@ -1059,11 +1623,37 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
-
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
+        # Validate opt-in dense R3 rotation
+        # eagerly at model build so malformed records fail closed.
+        raw_dense_rot = dense_rotation_record_of_hf_config(
+            vllm_config.model_config.hf_config
         )
+        self.dense_rotation = (
+            DenseRotation.from_config(raw_dense_rot)
+            if raw_dense_rot is not None
+            else None
+        )
+        # Input rotation of attention and head
+        self.attn_rotation = AttnHeadRotation.of_hf_config(
+            vllm_config.model_config.hf_config
+        )
+        if self.attn_rotation is not None:
+            self.attn_rotation.validate(
+                config.num_hidden_layers,
+                config.hidden_size,
+                config.num_attention_heads * config.head_dim,
+                get_tensor_model_parallel_world_size(),
+            )
+        # Each table only on the pipeline stage that reads it. A target table on the
+        # last stage would also keep the DFlash loader from loading the drafter's copy, and vLLM shares none across stages.
+        self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+        if get_pp_group().is_first_rank:
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
         # MuseGlimmer normalizes token embeddings with a weightless RMSNorm instead of
         # Gemma's sqrt(hidden_size) multiplier.
         self.embed_norm = RMSNorm(
@@ -1073,16 +1663,89 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: MuseGlimmerDecoderLayer(
-                config, cache_config, quant_config, prefix=prefix
+                # Wire dense_rotation into MLP
+                config,
+                cache_config,
+                quant_config,
+                prefix=prefix,
+                dense_rotation=self.dense_rotation,
+                attn_rotation=self.attn_rotation,
             ),
             prefix=f"{prefix}.layers",
         )
+        # One rotary lookup per pass, off by
+        # default: the first layer here that rotates (all share one table)
+        self.rope_layer: int | None = None
+        if muse_rope_once.switched_on():
+            self.rope_layer = next(
+                (
+                    i
+                    for i in range(self.start_layer, self.end_layer)
+                    if config.layer_rope_theta[i]
+                ),
+                None,
+            )
+        # Lever 6: opt-in fused SiLU+FWHT and block-end norms
+        import vllm.envs as envs
+
+        self._fuse_silu_rot: bool = bool(envs.MERLIN_MUSE_FUSE_SILU_ROT)
+        self._fuse_block_end: bool = bool(envs.MERLIN_MUSE_FUSE_BLOCK_END)
+        local_layers = [
+            layer
+            for layer in self.layers
+            if isinstance(layer, MuseGlimmerDecoderLayer)
+        ]
+        if self._fuse_silu_rot:
+            fused_mlp = [lyr for lyr in local_layers if lyr.mlp._fuse_silu_rot]
+            if fused_mlp:
+                from vllm.merlin import moe_rotation
+
+                rot_backend = moe_rotation._backend_setting()
+                if rot_backend not in ("auto", "fp32"):
+                    raise ValueError(
+                        f"MERLIN_MUSE_FUSE_SILU_ROT=1 requires MERLIN_MOE_ROT_BACKEND "
+                        f"in ('auto', 'fp32'), got {rot_backend!r}"
+                    )
+                blocks = sorted(
+                    {
+                        lyr.mlp.dense_rotation.post_block
+                        for lyr in fused_mlp
+                        if lyr.mlp.dense_rotation is not None
+                    }
+                )
+                logger.info_once(
+                    "MERLIN_MUSE_FUSE_SILU_ROT=1 active: %d Muse decoder MLP layers "
+                    "fuse SiluAndMul + FP32 FWHT (post_block=%s)",
+                    len(fused_mlp),
+                    str(blocks),  # log-once arguments must be hashable
+                )
+            else:
+                logger.info_once(
+                    "MERLIN_MUSE_FUSE_SILU_ROT=1 inactive: no Muse decoder MLP layer "
+                    "on this stage has post-SiLU rotation"
+                )
+        if self._fuse_block_end:
+            if config.hidden_size > MAX_FUSED_BLOCK_END_COLS:
+                raise ValueError(
+                    f"MERLIN_MUSE_FUSE_BLOCK_END=1 requires hidden_size <= "
+                    f"{MAX_FUSED_BLOCK_END_COLS}, got {config.hidden_size}"
+                )
+            logger.info_once(
+                "MERLIN_MUSE_FUSE_BLOCK_END=1 active: %d Muse decoder layers fuse "
+                "block-end norms (%d attn + %d mlp transitions)",
+                len(local_layers),
+                len(local_layers),
+                max(len(local_layers) - 1, 0),
+            )
         # Final norm: weight-as-scale, no offset.
         self.norm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, dtype=torch.float32
         )
+        # MuseGlimmerDecoderLayer overwrites
+        # residual = hidden_states on entry (explicit Gemma2 sandwich residual),
+        # so residual is dead across PP stages; send only hidden_states (+ aux taps).
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states"], config.hidden_size
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1099,26 +1762,51 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
-                hidden_states = self.embed_input_ids(input_ids)
-            residual = None
+                hidden_states = self.embed_input_ids(input_ids)  # residual is set below
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
-            residual = intermediate_tensors["residual"]
+        residual = None  # overwritten by first layer
+        cos_sin = None
+        if self.rope_layer is not None:
+            rope = self.layers[self.rope_layer].self_attn.rotary_emb
+            cos_sin = muse_rope_once.lookup(rope, positions, hidden_states)
         aux_hidden_states = self._maybe_add_hidden_state(
             [], self.start_layer, hidden_states, None
         )
+        normed_in: torch.Tensor | None = None
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
-            hidden_states, residual = layer(positions, hidden_states, residual)
+            if (
+                getattr(self, "_fuse_block_end", False)
+                and layer_idx + 1 < self.end_layer
+                and isinstance(self.layers[layer_idx + 1], MuseGlimmerDecoderLayer)
+            ):
+                hidden_states, residual, normed_in = layer.forward_fused_end(
+                    positions,
+                    hidden_states,
+                    residual,
+                    cos_sin,
+                    normed_in,
+                    self.layers[layer_idx + 1].input_layernorm,
+                )
+            else:
+                hidden_states, residual = layer(
+                    positions, hidden_states, residual, cos_sin, normed_in
+                )
+                normed_in = None
             self._maybe_add_hidden_state(
                 aux_hidden_states, layer_idx + 1, hidden_states, None
             )
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
+                # Relay hidden_states and DFlash aux taps only
+                {
+                    "hidden_states": hidden_states,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
             )
         hidden_states = self.norm(hidden_states)
         if len(aux_hidden_states) > 0:
@@ -1203,15 +1891,22 @@ class MuseGlimmerForCausalLM(
             "model.perception_emb_norm.": "perception_emb_norm.",
         },
         orig_to_new_stacked={
-            ".q_proj": (".qkv_proj", "q"),
-            ".k_proj": (".qkv_proj", "k"),
-            ".v_proj": (".qkv_proj", "v"),
+            # Fuse decoder self_attn q/k/v/output_gate
+            # into qkvg_proj; keep vision_encoder.*.attn q/k/v on qkv_proj.
+            ".self_attn.q_proj": (".self_attn.qkvg_proj", "q"),
+            ".self_attn.k_proj": (".self_attn.qkvg_proj", "k"),
+            ".self_attn.v_proj": (".self_attn.qkvg_proj", "v"),
+            ".self_attn.output_gate_proj": (".self_attn.qkvg_proj", "g"),
+            ".attn.q_proj": (".attn.qkv_proj", "q"),
+            ".attn.k_proj": (".attn.qkv_proj", "k"),
+            ".attn.v_proj": (".attn.qkv_proj", "v"),
             ".gate_proj": (".gate_up_proj", 0),
             ".up_proj": (".gate_up_proj", 1),
         },
     )
 
     packed_modules_mapping = {
+        "qkvg_proj": ["q_proj", "k_proj", "v_proj", "output_gate_proj"],
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
@@ -1239,6 +1934,10 @@ class MuseGlimmerForCausalLM(
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "model"),
             )
+        # TP2 copy-engine prefill overlap (off by default)
+        from vllm.merlin.muse_prefill_overlap import maybe_create_prefill_overlap
+
+        self._prefill_overlap = maybe_create_prefill_overlap(vllm_config, self.model)
 
         self.vision_encoder: MuseGlimmerVisionEncoder | None
         self.vision_adapter: MuseGlimmerVisionAdapter | None
@@ -1266,12 +1965,24 @@ class MuseGlimmerForCausalLM(
             self.vision_projection = None
             self.perception_emb_norm = None
 
-        self.lm_head = ParallelLMHead(
-            text_config.vocab_size,
-            text_config.hidden_size,
-            quant_config=quant_config,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        # 2.5 GiB in BF16, read by the last pipeline stage only
+        self.lm_head: ParallelLMHead | PPMissingLayer
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                text_config.vocab_size,
+                text_config.hidden_size,
+                quant_config=quant_config,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+            # Format, activations, input rotation
+            prepare_head(
+                self.lm_head,
+                quant_config,
+                maybe_prefix(prefix, "lm_head"),
+                self.model.attn_rotation,
+            )
+        else:
+            self.lm_head = PPMissingLayer()
         self.output_multiplier = text_config.output_multiplier
         self.final_logit_softcapping = text_config.final_logit_softcapping
         self.logits_processor = LogitsProcessor(text_config.vocab_size)
@@ -1284,6 +1995,43 @@ class MuseGlimmerForCausalLM(
                 getattr(config, "image_token_id", 200092),
                 getattr(config, "video_token_id", 200091),
             ],
+        )
+
+    def process_weights_after_loading(self) -> None:
+        """Runs after every layer's own: logs what this card's matmuls really run."""
+        layers = {
+            i: x
+            for i, x in enumerate(self.model.layers)
+            if isinstance(x, MuseGlimmerDecoderLayer)
+        }
+        report(
+            {
+                "MLP": {
+                    f"layers.{i}.mlp.{n}": getattr(x.mlp, n)
+                    for i, x in layers.items()
+                    for n in ("gate_up_proj", "down_proj")
+                },
+                "attention": {
+                    f"layers.{i}.self_attn.{n}": getattr(x.self_attn, n)
+                    for i, x in layers.items()
+                    for n in ("qkvg_proj", "o_proj")
+                },
+                "output head": (
+                    {"lm_head": self.lm_head}
+                    if isinstance(self.lm_head, ParallelLMHead)
+                    else {}
+                ),
+            },
+            {
+                f"layers.{i}.{n}": block
+                for i, x in layers.items()
+                for n, block in (
+                    ("mlp.gate_up_proj", getattr(x.mlp.dense_rotation, "pre_block", 0)),
+                    ("mlp.down_proj", getattr(x.mlp.dense_rotation, "post_block", 0)),
+                    ("self_attn.qkvg_proj", x.self_attn.rotate_in),
+                    ("self_attn.o_proj", x.self_attn.rotate_out),
+                )
+            },
         )
 
     def _parse_and_validate_image_input(
@@ -1360,12 +2108,27 @@ class MuseGlimmerForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
+        # TP2 copy-engine prefill overlap
+        overlap = getattr(self, "_prefill_overlap", None)
+        if overlap is not None and overlap.should_overlap(
+            input_ids, inputs_embeds, intermediate_tensors
+        ):
+            return overlap.forward(
+                self.model, input_ids, positions, intermediate_tensors, inputs_embeds
+            )
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         logits = self.logits_processor(self.lm_head, hidden_states)
         if logits is None:
             return None
+        return self.finish_logits(logits)
+
+    # Also run on the few kept logits of a
+    # sparse verify (vllm/merlin/qwen4_sparse_verify.py)
+    sparse_verify_env = "MERLIN_MUSE_SPARSE_VERIFY"
+
+    def finish_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits * self.output_multiplier
         if self.final_logit_softcapping is not None:
             cap = self.final_logit_softcapping
@@ -1374,7 +2137,13 @@ class MuseGlimmerForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        # The tensors must fit the config, none missing
+        check = QuantWeightCheck(self.model.layers, self.lm_head)
+        loaded = loader.load_weights(
+            check.filter(weights), mapper=self.hf_to_vllm_mapper
+        )
+        check.finish()
+        return loaded
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefix in multimodal models"""

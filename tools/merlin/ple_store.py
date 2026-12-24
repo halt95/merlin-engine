@@ -146,8 +146,11 @@ def offer_reason(ckpt: Path, **probe: str) -> str | None:
     """Why setup does not offer NVMe for the table in this folder; None when it does. A folder not there yet is
     judged by its nearest existing parent, where the download will land."""
     at = Path(ckpt)
-    while not at.exists() and at != at.parent:
-        at = at.parent
+    try:
+        while not at.exists() and at != at.parent:
+            at = at.parent
+    except OSError as e:  # a name too long for the file system, or a folder this user may not read
+        return f"{str(ckpt)[:80]} can't be used as a folder ({e.strerror or e})"
     for cls in storage_classes(at, **probe).values():
         if cls != "nvme":
             return f"{at} is on {NAMES[cls]}, and the disk option needs local NVMe"

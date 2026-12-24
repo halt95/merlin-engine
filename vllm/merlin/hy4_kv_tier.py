@@ -4,11 +4,15 @@
 
 from math import lcm
 
+from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
+
+logger = init_logger(__name__)
 
 # 0.35 (vllm#61452): ring and sliding window are the group's manager policy
 # (CircularBufferManager / SlidingWindowManager), no longer spec types
@@ -55,6 +59,33 @@ def sparse_output_rows(vllm_config, chunk):
     return int(chunk) if is_active(vllm_config) else 0
 
 
+def _mismatch(groups, kinds):
+    """Why the restore points below do not fit a Hy4 cache layout, or None."""
+    of = {kind: [g for g, k in zip(groups, kinds) if k == kind] for kind in set(kinds)}
+    if any(g.host_resident or g.slots_per_block != 1 for g in groups):
+        return "a cache group is host-resident or packs several slots per block"
+    # ratio 4; K=0/3/5 gives 4/8/16 slots, and the supported K<=16
+    # needs at most 32. These remain per-request scratch, not unit members.
+    if any(g.block_size not in (4, 8, 16, 32) or g.dcp_sharded for g in of[RING]):
+        return "the IndexPool tail ring has another size"
+    if any(
+        s.tokens_per_state != 4 or s.head_size != 132
+        for g in of[INDEXER] for s in g.distinct_specs
+    ):
+        return "the IndexPool rows have another layout"
+    if any(
+        s.state_content_bytes != 656
+        for g in [*of[SWA], *of[LATENT]] for s in g.distinct_specs
+    ):
+        return "the K/V rows are not packed FP8"
+    if any(
+        g.manager_config.params.sliding_window != 512 or g.dcp_sharded
+        for g in of[SWA]
+    ):
+        return "the sliding window is not 512 or is split over cards"
+    return None
+
+
 def restore_alignment(config, sizes):
     groups = config.kv_cache_groups
     kinds = [_group_kind(g) for g in groups]
@@ -64,34 +95,14 @@ def restore_alignment(config, sizes):
         return None
     if len(sizes) != len(groups):
         raise ValueError("Hy4 restore sizes must cover every group")
-    if any(g.host_resident or g.slots_per_block != 1 for g in groups):
-        return None
-    # ratio 4; K=0/3/5 gives 4/8/16 slots, and the supported K<=16
-    # needs at most 32. These remain per-request scratch, not unit members.
-    if any(g.block_size not in (4, 8, 16, 32) or g.dcp_sharded for g in rings):
-        return None
-    if any(
-        s.tokens_per_state != 4 or s.head_size != 132
-        for g in indexers
-        for s in g.distinct_specs
-    ):
-        return None
-    if any(k is None for k in kinds):
-        return None
-    sliding = [g for g, k in zip(groups, kinds) if k == SWA]
-    latent = [g for g, k in zip(groups, kinds) if k == LATENT]
-    if not sliding or not latent:
-        return None
-    if any(
-        s.state_content_bytes != 656
-        for g in [*sliding, *latent]
-        for s in g.distinct_specs
-    ):
-        return None
-    if any(
-        g.manager_config.params.sliding_window != 512 or g.dcp_sharded
-        for g in sliding
-    ):
+    if set(kinds) != {RING, INDEXER, SWA, LATENT}:
+        return None  # not a Hy4 cache
+    reason = _mismatch(groups, kinds)
+    if reason is not None:
+        stand_down(
+            logger, "MERLIN_KV_HOST_TIER_GIB (Hy4 restore points)", reason,
+            "the general restore rules",
+        )
         return None
     required = config.prefix_cacheable_group_ids
     expected = tuple(i for i, k in enumerate(kinds) if k != RING)

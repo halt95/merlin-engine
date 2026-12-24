@@ -1,0 +1,4764 @@
+{
+ "schema": 1,
+ "model": "muse-glimmer",
+ "labels": {
+  "tested": "tested on the reference host",
+  "testing": "full-model runs passed; kernel parity qualification pending",
+  "untested": "untested / pending box measurement"
+ },
+ "launch": {
+  "note": "Muse Glimmer 1.5 (meta-models/Muse-Glimmer-1.5-30B, MuseGlimmerForConditionalGeneration): 52 dense layers (H=6656, I=19968, vocab=202048), 39 sliding-window (W=2048) + 13 full-attention (num_key_value_heads=2, head_dim=128), 50L vision tower, 1M context (1,048,576). Defaults to FP8 KV, host-RAM BF16 embed_tokens, 524 MiB 8-MP image floor policy, and pure-BF16 DFlash2 K=15 drafter (meta-models/Muse-Glimmer-1.5-30B-assistant).",
+  "port": 8000,
+  "served": "muse-glimmer",
+  "max_model_len": 1048576,
+  "toolchain": "cuda_home",
+  "verify_tree": false,
+  "img_cap_px_default": 8388608,
+  "image_floor_mib": 524,
+  "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+  "drafter_dtype": "bfloat16",
+  "spec_method": "dflash2",
+  "spec_k": 15,
+  "reasoning_parser": "muse_glimmer",
+  "tool_call_parser": "muse_glimmer",
+  "host_embed": true,
+  "prompt_tail_tokens": 512
+ },
+ "profiles": [
+  {
+   "id": "muse-glimmer-2x3090",
+   "title": "Muse Glimmer 1.5 30B: 2 x RTX 3090 24 GB, TP2, FP8 KV, 1M ctx",
+   "status": "tested",
+   "auto_select": false,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 2,
+    "vram_gib": 24,
+    "p2p": "on",
+    "tested_gpu_names": [
+     "RTX 3090$"
+    ]
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 8178679808,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "speed_switches": {
+     "UNIFORM_VERIFY": "1",
+     "SEQ_LENS_ASYNC": "1",
+     "DRAFT_WINDOW": "1",
+     "SPLIT_FC": "1",
+     "ROPE_ONCE": "1",
+     "SPARSE_VERIFY": "1",
+     "FUSE_SILU_ROT": "1",
+     "SM86_LINEAR": "1",
+     "ADAPTIVE_W": "1",
+     "SHORT_DRAFT": "1",
+     "ROWS_32": "1",
+     "STEP_MS": "24:23.91,32:24.73,48:29.88,64:35.16,128:60.22"
+    }
+   },
+   "capacity": {
+    "estimate": false,
+    "engine_truth_pending": false,
+    "kv_blocks": 38399,
+    "pool_tokens": 2360018,
+    "fit_131k": 14,
+    "fit_262k": 8,
+    "fit_1m": 2,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 6635339776,
+     "max_model_len": 1048576
+    },
+    "basis": "Read on these cards under load with this pack and the row's speed switches, in a start that compiles, not only with a filled compile cache."
+   },
+   "evidence": [
+    "Run on these cards for the 3.0.3.2 bench card (benchmarks/2026-12-24/)."
+   ],
+   "notes": [
+    "Tested on these cards."
+   ]
+  },
+  {
+   "id": "muse-glimmer-quad-3090",
+   "title": "Muse Glimmer 1.5 30B: 4 x RTX 3090 24 GB, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "tested",
+   "auto_select": false,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "on",
+    "tested_gpu_names": [
+     "RTX 3090$"
+    ]
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 14860697600,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "speed_switches": {
+     "UNIFORM_VERIFY": "1",
+     "SEQ_LENS_ASYNC": "1",
+     "DRAFT_WINDOW": "1",
+     "SPLIT_FC": "1",
+     "ROPE_ONCE": "1",
+     "SPARSE_VERIFY": "1",
+     "FUSE_SILU_ROT": "1",
+     "SM86_LINEAR": "1",
+     "ADAPTIVE_W": "1",
+     "SHORT_DRAFT": "1",
+     "ROWS_32": "1"
+    },
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 14055358464,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": false,
+    "engine_truth_pending": false,
+    "kv_blocks": 129575,
+    "pool_tokens": 7860528,
+    "fit_131k": 43,
+    "fit_262k": 25,
+    "fit_1m": 7,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 13289930752,
+     "max_model_len": 1048576
+    },
+    "basis": "Read on these cards under load with this pack and the row's speed switches, after a start that compiles its kernels too: 730 MiB of room at the least."
+   },
+   "evidence": [
+    "Run on these cards for the 3.0.3.2 bench card (benchmarks/2026-12-24/)."
+   ],
+   "notes": [
+    "Tested on these cards."
+   ]
+  },
+  {
+   "id": "muse-glimmer-quad-3090-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x RTX 3090 24 GB, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "on"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 14272167936,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 13466845184,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 134016,
+    "pool_tokens": 4165830,
+    "fit_131k": 26,
+    "fit_262k": 14,
+    "fit_1m": 3,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 12554174464,
+     "max_model_len": 1048576
+    },
+    "basis": "Estimate from the memory read on these cards with the pack before (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. It follows the memory read on these cards with the pack before."
+   ]
+  },
+  {
+   "id": "muse-glimmer-1x48g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 1 x 48 GB sm_86, TP1, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 1,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 22249570304,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 38,
+     "kv_cache_memory": 21444034560,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 52231,
+    "pool_tokens": 3210138,
+    "fit_131k": 19,
+    "fit_262k": 10,
+    "fit_1m": 3,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 20531576832,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 21.97 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-1x32g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 1 x 32 GB sm_89, TP1, FP8 KV, 512K ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 1,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 5069635584,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 524288,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 11901,
+    "pool_tokens": 703523,
+    "fit_131k": 4,
+    "fit_262k": 2,
+    "fit_1m": 0,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 3351642112,
+     "max_model_len": 262144
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 21.97 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-1x48g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 1 x 48 GB sm_89, TP1, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 1,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 22249570304,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 38,
+     "kv_cache_memory": 21444034560,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 52231,
+    "pool_tokens": 3210138,
+    "fit_131k": 19,
+    "fit_262k": 10,
+    "fit_1m": 3,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 20531576832,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 21.97 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-1x32g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 1 x 32 GB sm_80, TP1, FP8 KV, 512K ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 1,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 5069635584,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 524288,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 11901,
+    "pool_tokens": 703523,
+    "fit_131k": 4,
+    "fit_262k": 2,
+    "fit_1m": 0,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 3351642112,
+     "max_model_len": 262144
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 21.97 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-1x40g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 1 x 40 GB sm_80, TP1, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 1,
+    "vram_gib": 40,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 13659602944,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 32066,
+    "pool_tokens": 1970789,
+    "fit_131k": 11,
+    "fit_262k": 6,
+    "fit_1m": 1,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 11941609472,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 40 GiB - 0.5 - 21.97 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-1x64g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 1 x 64 GB sm_80, TP1, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 1,
+    "vram_gib": 64,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 39429505024,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 38,
+     "kv_cache_memory": 38623969280,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 92561,
+    "pool_tokens": 5688836,
+    "fit_131k": 33,
+    "fit_262k": 19,
+    "fit_1m": 5,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 37711511552,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 64 GiB - 0.5 - 21.97 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-1x80g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 1 x 80 GB sm_80, TP1, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 1,
+    "vram_gib": 80,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 56609439744,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 38,
+     "kv_cache_memory": 55803904000,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 132891,
+    "pool_tokens": 8167534,
+    "fit_131k": 48,
+    "fit_262k": 27,
+    "fit_1m": 7,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 54891446272,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 80 GiB - 0.5 - 21.97 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x20g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 2 x 20 GB sm_86, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 2,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 4058349568,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 19054,
+    "pool_tokens": 1171066,
+    "fit_131k": 6,
+    "fit_262k": 3,
+    "fit_1m": 1,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 2340356096,
+     "max_model_len": 524288
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x48g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 2 x 48 GB sm_86, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 2,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 34123022336,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 33317699584,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 160208,
+    "pool_tokens": 9846448,
+    "fit_131k": 58,
+    "fit_262k": 33,
+    "fit_1m": 9,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 32405028864,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x20g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 2 x 20 GB sm_89, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 2,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 4058349568,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 19054,
+    "pool_tokens": 1171066,
+    "fit_131k": 6,
+    "fit_262k": 3,
+    "fit_1m": 1,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 2340356096,
+     "max_model_len": 524288
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x24g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 2 x 24 GB sm_89, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 2,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 8353333248,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 39219,
+    "pool_tokens": 2410415,
+    "fit_131k": 14,
+    "fit_262k": 8,
+    "fit_1m": 2,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 6635339776,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x32g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 2 x 32 GB sm_89, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 2,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 16943087616,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 16137764864,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 79548,
+    "pool_tokens": 4889052,
+    "fit_131k": 29,
+    "fit_262k": 16,
+    "fit_1m": 4,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 15225094144,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x48g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 2 x 48 GB sm_89, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 2,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 34123022336,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 33317699584,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 160208,
+    "pool_tokens": 9846448,
+    "fit_131k": 58,
+    "fit_262k": 33,
+    "fit_1m": 9,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 32405028864,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x24g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 2 x 24 GB sm_80, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 2,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 8353333248,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 39219,
+    "pool_tokens": 2410415,
+    "fit_131k": 14,
+    "fit_262k": 8,
+    "fit_1m": 2,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 6635339776,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x32g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 2 x 32 GB sm_80, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 2,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 16943087616,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 16137764864,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 79548,
+    "pool_tokens": 4889052,
+    "fit_131k": 29,
+    "fit_262k": 16,
+    "fit_1m": 4,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 15225094144,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x40g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 2 x 40 GB sm_80, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 2,
+    "vram_gib": 40,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 25533054976,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 24727732224,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 119878,
+    "pool_tokens": 7367750,
+    "fit_131k": 43,
+    "fit_262k": 25,
+    "fit_1m": 7,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 23815061504,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 40 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x64g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 2 x 64 GB sm_80, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 2,
+    "vram_gib": 64,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 51302957056,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 50497634304,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 240868,
+    "pool_tokens": 14803845,
+    "fit_131k": 88,
+    "fit_262k": 50,
+    "fit_1m": 14,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 49584963584,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 64 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-2x80g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 2 x 80 GB sm_80, TP2, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 2,
+    "vram_gib": 80,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 68482678784,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 67677356032,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 321527,
+    "pool_tokens": 19761180,
+    "fit_131k": 117,
+    "fit_262k": 67,
+    "fit_1m": 18,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 66764898304,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 80 GiB - 0.5 - 11.73 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x20g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 3 x 20 GB sm_86, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 3,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 7224197120,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 44093,
+    "pool_tokens": 2640634,
+    "fit_131k": 13,
+    "fit_262k": 8,
+    "fit_1m": 2,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 5506170880,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x24g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 3 x 24 GB sm_86, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 3,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 11519098880,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 10713661440,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 70307,
+    "pool_tokens": 4210533,
+    "fit_131k": 22,
+    "fit_262k": 13,
+    "fit_1m": 4,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 9801236480,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x48g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 3 x 48 GB sm_86, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 3,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 37289000960,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 36483563520,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 227594,
+    "pool_tokens": 13630110,
+    "fit_131k": 71,
+    "fit_262k": 43,
+    "fit_1m": 12,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 35570974720,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x20g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 3 x 20 GB sm_89, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 3,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 7224197120,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 44093,
+    "pool_tokens": 2640634,
+    "fit_131k": 13,
+    "fit_262k": 8,
+    "fit_1m": 2,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 5506170880,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x24g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 3 x 24 GB sm_89, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 3,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 11519098880,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 10713661440,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 70307,
+    "pool_tokens": 4210533,
+    "fit_131k": 22,
+    "fit_262k": 13,
+    "fit_1m": 4,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 9801236480,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x32g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 3 x 32 GB sm_89, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 3,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 20109066240,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 19303628800,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 122736,
+    "pool_tokens": 7350392,
+    "fit_131k": 38,
+    "fit_262k": 23,
+    "fit_1m": 7,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 18391203840,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x48g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 3 x 48 GB sm_89, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 3,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 37289000960,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 36483563520,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 227594,
+    "pool_tokens": 13630110,
+    "fit_131k": 71,
+    "fit_262k": 43,
+    "fit_1m": 12,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 35570974720,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x24g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 3 x 24 GB sm_80, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 3,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 11519098880,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 10713661440,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 70307,
+    "pool_tokens": 4210533,
+    "fit_131k": 22,
+    "fit_262k": 13,
+    "fit_1m": 4,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 9801236480,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x32g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 3 x 32 GB sm_80, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 3,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 20109066240,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 19303628800,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 122736,
+    "pool_tokens": 7350392,
+    "fit_131k": 38,
+    "fit_262k": 23,
+    "fit_1m": 7,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 18391203840,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x40g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 3 x 40 GB sm_80, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 3,
+    "vram_gib": 40,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 28699033600,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 27893596160,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 175165,
+    "pool_tokens": 10490251,
+    "fit_131k": 55,
+    "fit_262k": 33,
+    "fit_1m": 10,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 26981007360,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 40 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x64g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 3 x 64 GB sm_80, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 3,
+    "vram_gib": 64,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 54468771840,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 53663334400,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 332451,
+    "pool_tokens": 19909768,
+    "fit_131k": 104,
+    "fit_262k": 63,
+    "fit_1m": 18,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 52750909440,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 64 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-3x80g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 3 x 80 GB sm_80, TP1 x PP3 (18,20,14), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 3,
+    "vram_gib": 80,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 3,
+    "ep": false,
+    "partition": [
+     18,
+     20,
+     14
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 3,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 71648706560,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 15,
+     "kv_cache_memory": 70843269120,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 437309,
+    "pool_tokens": 26189486,
+    "fit_131k": 137,
+    "fit_262k": 83,
+    "fit_1m": 24,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 69930680320,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 80 GiB - 0.5 - 9.56 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1850 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x20g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 4 x 20 GB sm_86, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 10712891392,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 9907552256,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 93409,
+    "pool_tokens": 5666556,
+    "fit_131k": 31,
+    "fit_262k": 18,
+    "fit_1m": 5,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 8994979840,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x24g-sm86-nop2p",
+   "title": "Muse Glimmer 1.5 30B: 4 x 24 GB sm_86, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "off"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 15007842304,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 14202503168,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 130858,
+    "pool_tokens": 7938360,
+    "fit_131k": 44,
+    "fit_262k": 26,
+    "fit_1m": 7,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 13289930752,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x48g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 4 x 48 GB sm_86, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 40777662464,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 39972323328,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 355553,
+    "pool_tokens": 21569241,
+    "fit_131k": 120,
+    "fit_262k": 71,
+    "fit_1m": 20,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 39059750912,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x20g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 4 x 20 GB sm_89, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 10712891392,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 9907552256,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 93409,
+    "pool_tokens": 5666556,
+    "fit_131k": 31,
+    "fit_262k": 18,
+    "fit_1m": 5,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 8994979840,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x24g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 4 x 24 GB sm_89, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 15007842304,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 14202503168,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 130858,
+    "pool_tokens": 7938360,
+    "fit_131k": 44,
+    "fit_262k": 26,
+    "fit_1m": 7,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 13289930752,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x32g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 4 x 32 GB sm_89, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 23597858816,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 22792519680,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 205757,
+    "pool_tokens": 12482027,
+    "fit_131k": 69,
+    "fit_262k": 41,
+    "fit_1m": 11,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 21879832576,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x48g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 4 x 48 GB sm_89, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 40777662464,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 39972323328,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 355553,
+    "pool_tokens": 21569241,
+    "fit_131k": 120,
+    "fit_262k": 71,
+    "fit_1m": 20,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 39059750912,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x24g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 4 x 24 GB sm_80, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 15007842304,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 14202503168,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 130858,
+    "pool_tokens": 7938360,
+    "fit_131k": 44,
+    "fit_262k": 26,
+    "fit_1m": 7,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 13289930752,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x32g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 4 x 32 GB sm_80, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 23597858816,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 22792519680,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 205757,
+    "pool_tokens": 12482027,
+    "fit_131k": 69,
+    "fit_262k": 41,
+    "fit_1m": 11,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 21879832576,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x40g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 4 x 40 GB sm_80, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 40,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 32187760640,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 31382421504,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 280655,
+    "pool_tokens": 17025634,
+    "fit_131k": 95,
+    "fit_262k": 56,
+    "fit_1m": 16,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 30469734400,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 40 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x64g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 4 x 64 GB sm_80, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 64,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 57957580800,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 57152241664,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 505350,
+    "pool_tokens": 30656516,
+    "fit_131k": 171,
+    "fit_262k": 101,
+    "fit_1m": 29,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 56239554560,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 64 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x80g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 4 x 80 GB sm_80, TP2 x PP2 (28,24), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 80,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 2,
+    "ep": false,
+    "partition": [
+     28,
+     24
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 2,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 75137384448,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 11,
+     "kv_cache_memory": 74332045312,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 655146,
+    "pool_tokens": 39743729,
+    "fit_131k": 222,
+    "fit_262k": 131,
+    "fit_1m": 37,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 73419472896,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 80 GiB - 0.5 - 6.62 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x20g-sm86-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 20 GB sm_86, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 9977184256,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 9171861504,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 93686,
+    "pool_tokens": 2912189,
+    "fit_131k": 18,
+    "fit_262k": 10,
+    "fit_1m": 2,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 8259190784,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x48g-sm86-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 48 GB sm_86, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 40041963520,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 39236640768,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 375995,
+    "pool_tokens": 11687645,
+    "fit_131k": 74,
+    "fit_262k": 41,
+    "fit_1m": 11,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 38323970048,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x20g-sm89-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 20 GB sm_89, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 9977184256,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 9171861504,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 93686,
+    "pool_tokens": 2912189,
+    "fit_131k": 18,
+    "fit_262k": 10,
+    "fit_1m": 2,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 8259190784,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x24g-sm89-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 24 GB sm_89, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 14272167936,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 13466845184,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 134016,
+    "pool_tokens": 4165830,
+    "fit_131k": 26,
+    "fit_262k": 14,
+    "fit_1m": 3,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 12554174464,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x32g-sm89-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 32 GB sm_89, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 22862028800,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 22056706048,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 214675,
+    "pool_tokens": 6673081,
+    "fit_131k": 42,
+    "fit_262k": 23,
+    "fit_1m": 6,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 21144035328,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x48g-sm89-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 48 GB sm_89, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 4,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 40041963520,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 39236640768,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 375995,
+    "pool_tokens": 11687645,
+    "fit_131k": 74,
+    "fit_262k": 41,
+    "fit_1m": 11,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 38323970048,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x24g-sm80-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 24 GB sm_80, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 14272167936,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 13466845184,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 134016,
+    "pool_tokens": 4165830,
+    "fit_131k": 26,
+    "fit_262k": 14,
+    "fit_1m": 3,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 12554174464,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x32g-sm80-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 32 GB sm_80, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 22862028800,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 22056706048,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 214675,
+    "pool_tokens": 6673081,
+    "fit_131k": 42,
+    "fit_262k": 23,
+    "fit_1m": 6,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 21144035328,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x40g-sm80-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 40 GB sm_80, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 40,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 31451996160,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 30646673408,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 295335,
+    "pool_tokens": 9180363,
+    "fit_131k": 58,
+    "fit_262k": 32,
+    "fit_1m": 8,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 29734002688,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 40 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x64g-sm80-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 64 GB sm_80, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 64,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 57221791744,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 56416468992,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 537314,
+    "pool_tokens": 16702177,
+    "fit_131k": 106,
+    "fit_262k": 58,
+    "fit_1m": 15,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 55503798272,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 64 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-4x80g-sm80-tp4",
+   "title": "Muse Glimmer 1.5 30B: 4 x 80 GB sm_80, TP4, FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 4,
+    "vram_gib": 80,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 4,
+    "pp": 1,
+    "ep": false,
+    "partition": []
+   },
+   "serve": {
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 74401619968,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 19,
+     "kv_cache_memory": 73596297216,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 698633,
+    "pool_tokens": 21716710,
+    "fit_131k": 138,
+    "fit_262k": 76,
+    "fit_1m": 20,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 72683732992,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 80 GiB - 0.5 - 6.61 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB for text - 610 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x20g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 8 x 20 GB sm_86, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 8,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 12517294080,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 11711938560,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 152799,
+    "pool_tokens": 9035209,
+    "fit_131k": 44,
+    "fit_262k": 28,
+    "fit_1m": 8,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 10799349760,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x24g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 8 x 24 GB sm_86, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 8,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 16812277760,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 16006922240,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 205228,
+    "pool_tokens": 12135406,
+    "fit_131k": 60,
+    "fit_262k": 37,
+    "fit_1m": 11,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 15094251520,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x48g-sm86",
+   "title": "Muse Glimmer 1.5 30B: 8 x 48 GB sm_86, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 8,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 42582097920,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 41776742400,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 519801,
+    "pool_tokens": 30736528,
+    "fit_131k": 152,
+    "fit_262k": 95,
+    "fit_1m": 29,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 40864071680,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x20g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 8 x 20 GB sm_89, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 8,
+    "vram_gib": 20,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 12517294080,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 11711938560,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 152799,
+    "pool_tokens": 9035209,
+    "fit_131k": 44,
+    "fit_262k": 28,
+    "fit_1m": 8,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 10799349760,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 20 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x24g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 8 x 24 GB sm_89, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 8,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 16812277760,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 16006922240,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 205228,
+    "pool_tokens": 12135406,
+    "fit_131k": 60,
+    "fit_262k": 37,
+    "fit_1m": 11,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 15094251520,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x32g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 8 x 32 GB sm_89, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 8,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 25402245120,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 24596889600,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 310086,
+    "pool_tokens": 18335799,
+    "fit_131k": 91,
+    "fit_262k": 56,
+    "fit_1m": 17,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 23684218880,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x48g-sm89",
+   "title": "Muse Glimmer 1.5 30B: 8 x 48 GB sm_89, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_89"
+    ],
+    "cards": 8,
+    "vram_gib": 48,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 42582097920,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 41776742400,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 519801,
+    "pool_tokens": 30736528,
+    "fit_131k": 152,
+    "fit_262k": 95,
+    "fit_1m": 29,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 40864071680,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 48 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x24g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 8 x 24 GB sm_80, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 8,
+    "vram_gib": 24,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 16812277760,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 16006922240,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 205228,
+    "pool_tokens": 12135406,
+    "fit_131k": 60,
+    "fit_262k": 37,
+    "fit_1m": 11,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 15094251520,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 24 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x32g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 8 x 32 GB sm_80, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 8,
+    "vram_gib": 32,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 25402245120,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 24596889600,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 310086,
+    "pool_tokens": 18335799,
+    "fit_131k": 91,
+    "fit_262k": 56,
+    "fit_1m": 17,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 23684218880,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 32 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x40g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 8 x 40 GB sm_80, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 8,
+    "vram_gib": 40,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 33992130560,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 33186775040,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 414943,
+    "pool_tokens": 24536134,
+    "fit_131k": 122,
+    "fit_262k": 76,
+    "fit_1m": 23,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 32274186240,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 40 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x64g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 8 x 64 GB sm_80, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 8,
+    "vram_gib": 64,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 59761950720,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 58956595200,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 729516,
+    "pool_tokens": 43137256,
+    "fit_131k": 214,
+    "fit_262k": 133,
+    "fit_1m": 41,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 58043924480,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 64 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  },
+  {
+   "id": "muse-glimmer-8x80g-sm80",
+   "title": "Muse Glimmer 1.5 30B: 8 x 80 GB sm_80, TP2 x PP4 (15,15,15,7), FP8 KV, 1M ctx",
+   "status": "untested",
+   "auto_select": false,
+   "untested_label": "calculated, never run on these cards",
+   "match": {
+    "arch": [
+     "sm_80"
+    ],
+    "cards": 8,
+    "vram_gib": 80,
+    "p2p": "any"
+   },
+   "launcher": {
+    "path": null
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     15,
+     15,
+     15,
+     7
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 2,
+    "pipeline_parallel": 4,
+    "block_size": 16,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 76941803520,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 2048,
+    "long_prefill_token_threshold": 512,
+    "max_model_len": 1048576,
+    "default_spec": "dflash2",
+    "spec_k": 15,
+    "drafter": "meta-models/Muse-Glimmer-1.5-30B-assistant",
+    "drafter_dtype": "bfloat16",
+    "host_embed": true,
+    "image_max_pixels": 8388608,
+    "image_floor_mib": 524,
+    "kv_tier_seqs": {
+     "max_num_seqs": 32,
+     "min_gib_per_rank": 8,
+     "kv_cache_memory": 76136448000,
+     "status": "untested",
+     "basis": "Not offered yet. A calculated start value; the CUDA graphs for 32 sessions are not in it. Estimate, nothing measured (tools/merlin/muse_rows.py), after the Qwen4-35B-A3B swarm rows. The pin is the row's less 768 MiB for the larger verify step, in whole KV blocks; it would hold 32 sessions of 44,885 tokens with their window and drafter pages. The KV RAM cache has room for 174,763 tokens per session."
+    }
+   },
+   "capacity": {
+    "estimate": true,
+    "engine_truth_pending": true,
+    "kv_blocks": 939231,
+    "pool_tokens": 55537984,
+    "fit_131k": 276,
+    "fit_262k": 172,
+    "fit_1m": 52,
+    "speed_switches": {
+     "gib_per_card": 1.6,
+     "kv_cache_memory": 75223859200,
+     "max_model_len": 1048576
+    },
+    "basis": "Calculated for this hardware, nothing read on it (tools/merlin/muse_rows.py): 80 GiB - 0.5 - 4.64 GiB weights on the fullest card (INT4 layers and lm_head, vision and drafter BF16, embedding in host RAM) - 3.0 GiB (last stage 3.2) for text - 1012 MiB for images on the first stage, in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
+   },
+   "evidence": [],
+   "notes": [
+    "Untested: no run with this pool. The pool is calculated, nothing was read on this hardware."
+   ]
+  }
+ ]
+}

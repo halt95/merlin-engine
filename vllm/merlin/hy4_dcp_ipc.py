@@ -99,6 +99,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
@@ -1517,7 +1518,7 @@ def install(
     if reason is None and manager.query_gather != manager._gather_query:
         reason = "query gather is not the stock _gather_query"
     if reason is not None:
-        logger.info_once("MERLIN_HY4_DCP_IPC: stock DCP collectives (%s)", reason)
+        stand_down(logger, ENV, reason, "the stock DCP collectives")
         return False
     layout = Hy4IpcLayout(
         max_tokens=manager.max_num_tokens,
@@ -1618,7 +1619,7 @@ def install_indexer(indexer, vllm_config, device) -> bool:
     if reason is None and indexer.group_budget < 1:
         reason = "no candidate budget"
     if reason is not None:
-        logger.info_once("MERLIN_HY4_DCP_IPC_INDEXER: stock gather (%s)", reason)
+        stand_down(logger, INDEXER_ENV, reason, "the stock candidate gather")
         return False
     layout = Hy4CandIpcLayout(max_tokens=cap, budget=indexer.group_budget)
     ws = agreed_workspace(group, torch.device(device), layout, Hy4DcpCandWorkspace)

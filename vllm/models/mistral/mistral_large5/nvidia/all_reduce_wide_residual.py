@@ -330,65 +330,90 @@ def _fused_allreduce_wide_write_read_rms_norm(
         )
 
     # SM86 TP2 PCIe IPC fused AR + wide residual.
-    if (
-        _is_sm8x_fused_ar_wide(hidden_size)
-        and streams.dtype in (torch.float32, torch.bfloat16)
-        and update.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
-        and (weight2 is None or weight2.dtype == torch.bfloat16)
-        and (extra_update is None or extra_update.dtype == torch.bfloat16)
-        and not quantize
-        and not quantize2
-        and streams.is_contiguous()
-        and update.is_contiguous()
-        and (extra_update is None or extra_update.is_contiguous())
-        and width == num_streams * hidden_size
-    ):
+    if envs.MERLIN_NEMOCHONK_FUSED_AR_WIDE:
         from vllm.merlin.nemochonk.fused_ar_wide_residual_sm86 import (
             get_or_create_sm86_workspace,
+            record_dispatch,
         )
 
-        ws = get_or_create_sm86_workspace(hidden_size)
-        if ws is not None and num_tokens <= ws.capacity:
-            outputs = _fused_wide_write_read_rms_norm_fake(
-                streams,
-                update,
-                extra_update,
-                write_logit,
-                retention_logit,
-                max_forget,
-                read_logit,
-                weight,
-                eps,
-                store_normed,
-                False,
-                read_logit2,
-                weight2,
-                eps2,
-                store_normed2,
-                False,
+        sm86_fallback_reason: str | None = None
+        if model_parallel_is_initialized() and get_tp_group().world_size != 2:
+            sm86_fallback_reason = "tp_size"
+        elif not _is_sm8x_fused_ar_wide(hidden_size):
+            sm86_fallback_reason = (
+                "batch_invariant"
+                if envs.VLLM_BATCH_INVARIANT
+                else "unsupported_arch_or_shape"
             )
-            new_streams, out1, _q1, _s1, out2, _q2, _s2 = outputs
-            ws.run_into(
-                partial=update,
-                streams=streams,
-                extra_update=extra_update,
-                write_logit=write_logit,
-                retention_logit=retention_logit,
-                max_forget=max_forget,
-                read_logit1=read_logit,
-                gamma1=weight,
-                eps1=eps,
-                store_normed1=store_normed,
-                read_logit2=read_logit2,
-                gamma2=weight2,
-                eps2=eps2,
-                store_normed2=store_normed2,
-                new_streams=new_streams,
-                out1=out1,
-                out2=out2,
-            )
-            return outputs
+        elif streams.dtype not in (torch.float32, torch.bfloat16) or (
+            update.dtype != torch.bfloat16
+            or weight.dtype != torch.bfloat16
+            or (weight2 is not None and weight2.dtype != torch.bfloat16)
+            or (extra_update is not None and extra_update.dtype != torch.bfloat16)
+        ):
+            sm86_fallback_reason = "unsupported_dtype"
+        elif quantize or quantize2:
+            sm86_fallback_reason = "quantized_input"
+        elif (
+            not streams.is_contiguous()
+            or not update.is_contiguous()
+            or (extra_update is not None and not extra_update.is_contiguous())
+        ):
+            sm86_fallback_reason = "non_contiguous"
+        elif width != num_streams * hidden_size:
+            sm86_fallback_reason = "bad_width"
+        else:
+            ws = get_or_create_sm86_workspace(hidden_size)
+            if ws is None:
+                sm86_fallback_reason = (
+                    "workspace_not_warmed"
+                    if torch.cuda.is_current_stream_capturing()
+                    else "workspace_unavailable"
+                )
+            elif num_tokens > ws.capacity:
+                sm86_fallback_reason = "over_capacity"
+            else:
+                outputs = _fused_wide_write_read_rms_norm_fake(
+                    streams,
+                    update,
+                    extra_update,
+                    write_logit,
+                    retention_logit,
+                    max_forget,
+                    read_logit,
+                    weight,
+                    eps,
+                    store_normed,
+                    False,
+                    read_logit2,
+                    weight2,
+                    eps2,
+                    store_normed2,
+                    False,
+                )
+                new_streams, out1, _q1, _s1, out2, _q2, _s2 = outputs
+                ws.run_into(
+                    partial=update,
+                    streams=streams,
+                    extra_update=extra_update,
+                    write_logit=write_logit,
+                    retention_logit=retention_logit,
+                    max_forget=max_forget,
+                    read_logit1=read_logit,
+                    gamma1=weight,
+                    eps1=eps,
+                    store_normed1=store_normed,
+                    read_logit2=read_logit2,
+                    gamma2=weight2,
+                    eps2=eps2,
+                    store_normed2=store_normed2,
+                    new_streams=new_streams,
+                    out1=out1,
+                    out2=out2,
+                )
+                record_dispatch(True)
+                return outputs
+        record_dispatch(False, sm86_fallback_reason)
 
     op = (
         _get_or_create_workspace(hidden_size, num_streams)

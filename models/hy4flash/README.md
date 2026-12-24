@@ -1,4 +1,4 @@
-# Hy4 Flash · Merlin 3.0.3.1
+# Hy4 Flash · Merlin 3.0.3.2
 
 Tencent Hy4 Flash (220B MoE, text only), W4A16 on 4× RTX 3090. **Status: testing.**
 
@@ -22,6 +22,8 @@ Setup picks the row from your cards. One to three cards are refused.
 |---|---|---|---|
 | `hy4flash-quad-3090` | 4 x RTX 3090, P2P, TP2 x PP2 + EP | testing | 2 |
 | `hy4flash-octo-3090`, `hy4flash-4x48g-tp2pp2-sm89`, `hy4flash-8x48g-tp4pp2-sm89` | 8 x RTX 3090; 4 or 8 x 48 GB Ada | profiles only | - |
+
+Measured by the community on 3.0.3.0, not by us ([GitHub PR #47](https://github.com/halt95/merlin-engine/pull/47), brandon-nuttall, 2026-12-17, with more switches on than these profiles set): `hy4flash-octo-3090` on 8 x 24 GB sm_86 at an 8.20 GB KV pin, and on 3 x RTX 3090 + 1 x RTX 3090 Ti the named rows `hy4flash-quad-3090-1m` (1M context) and `hy4flash-quad-3090-nop2p` (P2P off). The `hy4flash-octo-3090` pin is now 8.20 GB; the earlier 10.8 GB is reported to run out of memory at start.
 
 ## Serve it
 

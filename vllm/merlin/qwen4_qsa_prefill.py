@@ -43,6 +43,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker import guard_telemetry
 
@@ -79,6 +80,19 @@ def _info_once(tag: str, msg: str, *args) -> None:
         return
     _logged.add(tag)
     logger.info(msg, *args)
+
+
+def _warn_once(tag: str, msg: str, *args) -> None:
+    if tag in _logged:
+        return
+    _logged.add(tag)
+    logger.warning(msg, *args)
+
+
+def _fused_refused(reason: str, detail: str = "") -> bool:
+    """The switch is on and the boot line said so: name each stand-down once."""
+    stand_down(logger, ENV_FUSED, reason, "the stock indexer top-k", detail=detail)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -520,21 +534,36 @@ def fused_eligible(
     from vllm.platforms import current_platform
 
     if q.device.type != "cuda":
-        return False
+        return _fused_refused("it needs CUDA", f"the device is {q.device.type}")
     if torch.cuda.is_current_stream_capturing():
-        return False
+        return False  # expected on every captured call: not a stand-down to report
     if token_topk // compress_ratio != FUSED_BLOCK_TOPK:
-        return False
+        return _fused_refused(
+            f"the fused path reproduces only {FUSED_BLOCK_TOPK} blocks",
+            f"the block top-k is {token_topk // compress_ratio}",
+        )
     if logits_width > _MAX_FUSED_COLS:
-        return False
+        return _fused_refused(
+            f"a packed key holds {_MAX_FUSED_COLS} columns",
+            f"the selection width is {logits_width}",
+        )
     # sm_90+ sends <= 64-row launches to cooperative_topk: not reproduced here.
     if current_platform.has_device_capability(90):
-        return False
+        return _fused_refused(
+            "this GPU is sm_90 or newer, whose stock top-k is not reproduced"
+        )
     # The stock emission must be canonical (MERLIN_QSA_SORT, or the kernel's
     # sorted emission); otherwise its order is the radix kernel's.
     if not (ops._QSA_SORT or ops.kernel_sorted_emit()):
-        return False
-    return _tie_recent()
+        return _fused_refused(
+            "the stock top-k order is not canonical (MERLIN_QSA_SORT is off and "
+            "the kernel does not emit sorted)"
+        )
+    if not _tie_recent():
+        return _fused_refused(
+            "this build's persistent top-k resolves ties oldest-first"
+        )
+    return True
 
 
 def _tie_recent() -> bool:
@@ -789,7 +818,7 @@ def qsa_select_paged_prefill_fused(
         out_of_resources=ops._TritonOutOfResources,
     )
     if used == 0:
-        _info_once(
+        _warn_once(
             "fused-small-scratch",
             "Qwen4 QSA prefill indexer fused top-k: the logits backing (%d fp32) "
             "holds no fused row; using the stock path for this call",
@@ -798,14 +827,12 @@ def qsa_select_paged_prefill_fused(
         return False
     if used is None:
         _fused_stages[key] = -1
-        _info_once(
-            "fused-nofit",
-            "Qwen4 QSA prefill indexer fused top-k: no fused config fits this GPU "
-            "at the stock rung TILE_R=%d BLOCK_N=%d num_warps=%d; using the stock "
-            "path",
-            tile_r,
-            block_n,
-            num_warps,
+        stand_down(
+            logger,
+            ENV_FUSED,
+            "no fused kernel fits this GPU",
+            "the stock indexer top-k",
+            detail=f"TILE_R={tile_r} BLOCK_N={block_n} num_warps={num_warps}",
         )
         return False
     _fused_stages[key] = used

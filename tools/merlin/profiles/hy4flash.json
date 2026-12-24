@@ -198,7 +198,8 @@
    "basis": "Estimate, not a boot of this row: the pin, blocks, pool and fit are hy4flash-quad-3090's (measured with P2P on: the boot log reads 609,398 tokens (2.32x 262K) at KV_BYTES 1,600,000,000 (round), fp8_ds_mla, prefix caching on, chunk 1024, DFly2 K=3 and K=7. Engine block arithmetic: 1,600,000,000 // 251,904 B per block (6 sparse layers x 656 B x 64 tokens per card) = 6,351 blocks; a 262,144-token request holds 2,732 blocks per rank (2,516 MLA + indexer, 9 sliding-window groups x 24), so the fit is (6,351 - 1) // 2,733 = 2 x 262K (4 x 128K). The pin leaves at least 578 MiB total minus used on PP0 at idle after capture and at the warm-up peak (660 MiB at K=3); 1,700,000,000 left 478 MiB on PP0 at K=7, under the 524 MiB floor.) Since 3.0.3.1 the pin is the whole-block 1,599,842,304 B (6,351 x 251,904 B); the 1,600,000,000 B pin held the same 6,351 blocks and the same pool."
   },
   "evidence": [
-   "None for this row: no boot with P2P off. The pin, pool and fit are hy4flash-quad-3090's (measured 2026-11-20/21 with P2P on, pool 609,398 tokens at 1,600,000,000 B, floor 578 MiB on PP0 at idle and at the warm-up peak): the engine's KV pool is a function of the pin and the layout, not of the interconnect. The floor and the decode have no P2P-off reading."
+   "Not tested by us: no boot of ours with P2P off. The pin, pool and fit are hy4flash-quad-3090's (measured 2026-11-20/21 with P2P on, pool 609,398 tokens at 1,600,000,000 B, floor 578 MiB on PP0 at idle and at the warm-up peak): the engine's KV pool is a function of the pin and the layout, not of the interconnect. We have no P2P-off reading of the floor or the decode.",
+    "Measured by the community on Merlin 3.0.3.0, not by the maintainers (GitHub PR #47, brandon-nuttall, 2026-12-17): 3 x RTX 3090 + 1 x RTX 3090 Ti at 225 W with P2P off, at 1,600,000,000 B (the same 6,351 blocks as this row's pin): pool 609,398 tokens, 5/5 smoke, 2 x 260K at once and a 260K needle passed, at least 598 MiB free; one request 71.8 / 64.0 / 63.1 tok/s at 4K / 32K / 131K, eight requests 264.9 / 302.3 tok/s. The run had switches on that this row does not set: MERLIN_HY4_SPARSE_DECODE, _SPARSE_DECODE_GRAPHS, _SPARSE_PREFILL and _E4M3_FOLD."
   ],
   "notes": [
    "P2P off: the same layout, partition, pin, chunk, cold experts and speed words as hy4flash-quad-3090 except the three that ride CUDA IPC peer buffers (MERLIN_LATENT_IPC, MERLIN_HY4_DCP_IPC and MERLIN_HY4_DCP_IPC_INDEXER): the LatentMoE latent all-reduce, the DCP2 query gather and combine and the indexer's candidate gather run on NCCL (NCCL_P2P_DISABLE=1), which the P2P row's notes call bit-identical, so a serial token compare against hy4flash-quad-3090 is expected to match. P2P=on on this row is refused: use the P2P row.",
@@ -437,9 +438,11 @@
    "fit_1m": 1,
    "basis": "Estimate until the first boot: the quad row's measured block arithmetic with the two-pool IndexPool backing (MERLIN_HY4_INDEXPAGE=1). One 1,048,576-token request holds 8,364 main rows of 251,904 B per rank (8,192 sparse latent + 3 sliding-window groups x 57 at chunk 1024 + 1 ring; the sliding-window bound counts 3 in-flight batches, PP2 + async) and 2,048 IndexPool rows of 50,688 B (the engine's pool_demand_blocks). The 2,229,834,240 B pin (8,436 x 251,904 B + 2,067 x 50,688 B, whole blocks of both pools; since 3.0.3.1, the 2,230,000,000 B grid pin before it gave the same rows) splits in that ratio into 8,436 + 2,067 rows: 8,435 usable main rows, 71 over one request, and 2,066 usable index rows. The 2,230,000,000 B grid pin was the smallest on the 10 MB grid with 64 rows of headroom (2,220,000,000 B leaves 33); the first box run refused 2,200,000,000 B at init (8,322 usable main rows against 8,364 needed), the registry having counted 8,232. The engine would report 1,057,477 tokens (1.01x 1M); whole sessions: 1 x 1M, 3 x 262K, 7 x 128K. The one-pool layout needs 10,414 rows, 2,623,328,256 B, for the same 1M request. Per card against the quad row (1,599,842,304 B): KV +629,991,936 B (+601 MiB) on every rank; cold layers 12/16 (PP0) and 22/29 (PP1) at hot 0.375 free about 1,012 MiB per PP0 rank (net of the 48 MiB row buffer) and 1,060 MiB per PP1 rank; the RoPE cache grows from 64 to 256 MiB at 1,048,576 positions unless it is computed on the fly (MERLIN_HY4_ROPE_ON_THE_FLY=1); unmeasured."
   },
-  "evidence": [],
+  "evidence": [
+    "Measured by the community on Merlin 3.0.3.0, not by the maintainers (GitHub PR #47, brandon-nuttall, 2026-12-17): 3 x RTX 3090 + 1 x RTX 3090 Ti at 225 W with P2P on, at 2,230,000,000 B (the same KV rows as this row's pin): pool 1,057,477 tokens, 5/5 smoke, 3 x 260K at once and a 1,046K needle passed, at least 832 MiB free; one request 74.3 / 71.4 / 68.4 tok/s at 4K / 32K / 131K, eight requests 355.5 / 291.3 tok/s. The run had switches on that this row does not set: MERLIN_HY4_ROPE_ON_THE_FLY, MERLIN_HY4_SPARSE_DECODE, _SPARSE_DECODE_GRAPHS, _SPARSE_PREFILL and _E4M3_FOLD."
+   ],
   "notes": [
-   "1M opt-in row (auto_select false, launch.py --profile hy4flash-quad-3090-1m): the installer and the default quad row are unchanged. Untested on hardware: the pool and the memory floor are estimates.",
+   "1M opt-in row (auto_select false, launch.py --profile hy4flash-quad-3090-1m): the installer and the default quad row are unchanged. Not tested by us: the pool and the memory floor of this row's own settings are estimates (a community run with more switches on is in the evidence).",
    "Two KV pools (MERLIN_HY4_INDEXPAGE=1): the IndexPool group gets its own 50,688 B row instead of the shared 251,904 B row (393 B per token less). The engine refuses it with the host-RAM KV tier, a KV connector, HiSparse or Model Runner V1, so this row carries no KV RAM cache or swarm cap.",
    "Cold experts on both stages (layout.cold_stages): layers 12 and 16 (PP0) and 22, 28, 29, 30 and 33 (PP1) at hot 0.375 with the calibrated profile and the adaptive hot set; the four added layers are the lowest distinct-expert layers of their stage in the measured distinct-expert counters. Estimated decode cost against the quad row: about 6-12 % at one stream, more at 8 streams (cold reads grow with the distinct experts a batch touches); unmeasured.",
    "Long-prefill workspace on (MERLIN_HY4_PREFILL_WORKSPACE=1): the IndexPool prefill scoring writes into the boot-reserved sparse MLA workspace instead of a fresh logits tensor per slice.",
@@ -511,7 +514,7 @@
     "cp_kv_cache_interleave_size": 64,
     "block_size": 64,
     "kv_cache_dtype": "fp8_ds_mla",
-    "kv_cache_memory": 10799880192,
+    "kv_cache_memory": 8199979008,
     "dfly_spec": {
      "use_local_argmax_reduction": true
     },
@@ -530,24 +533,26 @@
    },
    "capacity": {
     "estimate": true,
-    "kv_blocks": 42873,
-    "pool_tokens": 4145665,
-    "fit_131k": 22,
-    "fit_262k": 13,
+    "kv_blocks": 32552,
+    "pool_tokens": 3147661,
+    "fit_131k": 17,
+    "fit_262k": 10,
     "fit_1m": 3,
-    "basis": "Estimate until the first 8-card boot: the block arithmetic of the 4-card row (measured), per rank, since DCP2 inside TP4 shards tokens over 2 ranks with the same 6 sparse layers per stage. KV_BYTES 10,799,880,192 B = 42,873 whole blocks of 251,904 B (10,800,000,000 B before 3.0.3.1 held the same count); a 1,048,576-token request holds 10,844 blocks per rank at chunk 4096 (8,192 main + 2,048 indexer + 1 ring + 3 sliding-window groups x 201: the window plus the three chunks in flight under async PP2), so the fit is (42,873 - 1) // 10,844 = 3 x 1M (13 x 262K, 22 x 128K) and the engine reports 4,145,665 tokens (3.95x 1M), prefix caching on (replayed through the engine's own KV planning, tests/merlin_cpu/test_registry_fit_engine_replay.py; the earlier desk figure of 4 x 1M / 4,196,751 tokens undercounted a 1M request by 132 blocks). 4 x 1M needs 43,377 blocks, a pin of at least 10,926,839,808 B (11,000,000,000 round); the pin is unchanged here. Desk fit per card: experts at EP4 about 8.4-8.9 GiB, other weights about 2.0-2.2 GiB, activations and graphs about 1-1.5 GiB, KV 10.06 GiB: about 0.5-1 GiB free on each stage, near the 524 MiB floor; unmeasured."
+    "basis": "Estimate for this row's own settings: not tested by us. KV_BYTES 8,199,979,008 B = 32,552 whole blocks of 251,904 B; a 1,048,576-token request holds 10,844 blocks per rank at chunk 4096, so the fit is (32,552 - 1) // 10,844 = 3 x 1M (10 x 262K, 17 x 128K) and the pool is 3,147,661 tokens, as a community boot on 3.0.3.0 read at the same block count (GitHub PR #47). The earlier desk pin, 10,799,880,192 B (42,873 blocks), did not fit on 24 GB cards."
    },
-   "evidence": [],
+   "evidence": [
+    "Measured by the community on Merlin 3.0.3.0, not by the maintainers (GitHub PR #47, brandon-nuttall, 2026-12-17): 8 x 24 GB sm_86 at 225 W with P2P on, chunk 4096, at 8,200,000,000 B (the same 32,552 blocks as this row's pin): pool 3,147,661 tokens, 5/5 smoke, 3 x 260K at once and a 1,046K needle passed, at least 1,481 MiB free; one request 109.3 / 109.0 / 109.9 tok/s at 4K / 32K / 131K, eight requests 472.4 / 442.9 tok/s. The run had more switches on than this row: MERLIN_HY4_SPARSE_DECODE, _SPARSE_DECODE_GRAPHS, _SPARSE_PREFILL and _E4M3_FOLD, MERLIN_LATENT_IPC, MERLIN_HY4_PAIR_REDUCE, _ADAPTIVE_GATHER_COPY and _PREFILL_WORKSPACE. The contributor reports that the earlier pin of 10,799,880,192 B runs out of memory at start (second pipeline stage)."
+   ],
    "notes": [
-    "Boot-attempt row: TP4 x DCP2 sink ownership is checked in the CPU tests, nothing has run on 8 cards.",
+    "Not tested by us: nothing of ours has run on 8 cards. A community run served it at this pin's block count with more switches on (evidence).",
     "CHUNK default 4096: chunk x 16 gathered heads (32 / TP4 x DCP2) x 1152 B = 75.5 MB per sparse layer.",
     "KV RAM cache and swarm: implementation candidate with DFly2; hardware qualification pending.",
     "The 3.0.2.2 speed flags valid without cold experts and off the TP2 IPC path: INDEXER_FAST, SWA_WINDOW_REUSE, DFLY_GRAPHS, INDEXER_SELECT. Not LATENT_IPC (its IPC kernel is measured at TP2 only) and not COLD_EXPERTS_ADAPTIVE (needs the cold-expert offload). Export NAME=0 to turn one off.",
     "3.0.2.3 generic decode switches added; not run on this hardware",
-    "Untested on hardware (pool is an estimate): max_model_len 1,048,576 (the checkpoint's max_position_embeddings) for 3 sessions at 1M each (the engine's demand is 10,844 blocks per 1M request at chunk 4096; four need a pin of about 1.1e10 B).",
+    "max_model_len 1,048,576 (the checkpoint's max_position_embeddings) for 3 sessions at 1M each (the engine's demand is 10,844 blocks per 1M request at chunk 4096; four need a pin of about 1.1e10 B, which the community run could not fit).",
     "FUSED_ROUTER is opt-in (not bit-identical; the release's serial token compare matched without it).",
     "SPARSE_DECODE (MERLIN_HY4_SPARSE_DECODE) is default-on on hy4flash-quad-3090 with its decode graphs, sparse prefill and E4M3 fold (GitHub #21); on the other Hy4 rows it is opt-in (=1).",
-    "Octo profile switches: MERLIN_HY4_DCP_IPC=1 and MERLIN_HY4_DCP_IPC_INDEXER=1 (DCP2 pairs (0,1) (2,3) (4,5) (6,7): the DCP query/LSE/output exchange and the indexer candidate gather on peer buffers, bit-identical to the stock collectives on eligible decode calls; prefill-sized calls, or a host without peer access on a pair, keep the stock NCCL path), MERLIN_HY4_ENGRAM_QUERY_PACK=1 (a copy of the exact BF16 (4,4,3072) case) and MERLIN_HY4_ROPE_ON_THE_FLY=1 (the same FP32 cos/sin computed per step instead of a cached table). All four are bitwise by design and measured on hy4flash-quad-3090 only; they are untested on 8-card hardware, pending an outside tester. Export NAME=0 to turn one off. Not on this row: MERLIN_LATENT_IPC, MERLIN_HY4_BF16_GEMM and MERLIN_HY4_PAIR_REDUCE (lossless candidates at TP4 EP4, not bitwise: each needs its own qualification)."
+    "Octo profile switches: MERLIN_HY4_DCP_IPC=1 and MERLIN_HY4_DCP_IPC_INDEXER=1 (DCP2 pairs (0,1) (2,3) (4,5) (6,7): the DCP query/LSE/output exchange and the indexer candidate gather on peer buffers, bit-identical to the stock collectives on eligible decode calls; prefill-sized calls, or a host without peer access on a pair, keep the stock NCCL path), MERLIN_HY4_ENGRAM_QUERY_PACK=1 (a copy of the exact BF16 (4,4,3072) case) and MERLIN_HY4_ROPE_ON_THE_FLY=1 (the same FP32 cos/sin computed per step instead of a cached table). All four are bitwise by design and measured on hy4flash-quad-3090 only; they are untested by us on 8-card hardware; the community run (evidence) had them on. Export NAME=0 to turn one off. Not on this row: MERLIN_LATENT_IPC, MERLIN_HY4_BF16_GEMM and MERLIN_HY4_PAIR_REDUCE (lossless candidates at TP4 EP4, not bitwise: each needs its own qualification)."
    ],
    "env": {
     "MERLIN_HY4_INDEXER_FAST": "1",

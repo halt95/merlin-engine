@@ -8,6 +8,7 @@ two 2026-10-12 cards.
 
 | date | card | release |
 |---|---|---|
+| 2026-12-24 | [Merlin 3.0.3.2: Muse Glimmer 1.5 30B](2026-12-24/README.md) | Merlin 3.0.3.2 (vLLM 0.35; Muse Glimmer new in 3.0.3.2 on two and four RTX 3090; every other model keeps its 3.0.3.1 or earlier card) |
 | 2026-12-21 | [Merlin 3.0.3.1: NemoChonk Nano 95B-A7B and ThinkingCap-Qwen4-35B-A3B](2026-12-21/README.md) | Merlin 3.0.3.1 (vLLM 0.35; NemoChonk new in 3.0.3.1 on four and three RTX 3090; ThinkingCap-Qwen4-35B-A3B on four and two; Qwen4-35B-A3B and the abliterated pack keep their 3.0.3.0 cards, as does every other model) |
 | 2026-12-14 | [Merlin 3.0.3.0: Qwen4-35B-A3B and Qwen4-35B-A3B-abliterated](2026-12-14/README.md) | Merlin 3.0.3.0 (vLLM 0.35; both Qwen4 lanes on the rotated pack, four and two RTX 3090, DFlash2 and MTP, FP8 and BF16 PLE builds; every other lane keeps its 3.0.2.5 or earlier card) |
 | 2026-12-06 | [Merlin 3.0.2.5: re-measured lanes](2026-12-06/README.md) | Merlin 3.0.2.5 (vLLM 0.33; Qwen4-35B-A3B re-run on four and two RTX 3090, DFlash2 and MTP, plus the shipped DFlash2 defaults; Hy4 Flash quad kernel A/B for the new sparse defaults; every other lane keeps its 3.0.2.4 or earlier card) |

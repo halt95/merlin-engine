@@ -115,9 +115,12 @@ _BLOCK_EVENTS = {
 class TierCounters:
     """Cumulative tier counters (drained as deltas into the stats payload).
 
-    - hit_tokens / miss_tokens: at admission, the tokens past the local
-      prefix-cache hit that the tier was asked for, split into those it
-      served (accepted for loading) and those it did not have.
+    - hit_tokens / miss_tokens: at a request's first admission, the tokens
+      past the local prefix-cache hit that the tier was asked for, split into
+      those it served (accepted for loading) and those it did not have. A
+      request that comes back after a preemption books neither, as in vLLM's
+      own prompt-token counters; its restores show in ``readmit_*`` and
+      ``restore_completed_*``.
     - stored / evicted: host blocks that gained a key at store completion /
       lost it to LRU reuse of the host pool (a cache reset is not eviction).
     - load_failed: restores whose copy failed; their requests recompute.
@@ -174,7 +177,8 @@ class TierCounters:
     restore_completed_blocks: int = 0
     # Admitted restore attempts that fail, abort, or lose their plan/epoch.
     restore_failed: int = 0
-    # A restore whose request went away: cancellation, not transfer failure.
+    # A restore whose request went away or whose copy never started:
+    # cancellation, not transfer failure.
     restore_cancelled: int = 0
     preemption_flushes: int = 0
     preempted_requests: int = 0
@@ -208,6 +212,12 @@ class TierCounters:
     outcome_restores_failed: int = 0
     outcome_restores_cancelled: int = 0
     outcome_geometry_missing: int = 0
+    # Admissions of preempted requests, outside every token field above
+    # (``outcome_restores_*`` count their restores too).
+    readmit_outcomes: int = 0
+    readmit_gpu_tokens: int = 0
+    readmit_host_tokens: int = 0
+    readmit_lost_tokens: int = 0
     # Hashes the bounded request history dropped (cumulative; non-zero
     # on the prompt basis invalidates the ceiling / E claims from then on).
     history_truncated: int = 0
@@ -388,16 +398,19 @@ class TierRuntime:
         *,
         hit_tokens: int | None = None,
         local_tokens: int | None = None,
+        readmission: bool = False,
     ) -> None:
-        """``hit_tokens``: the external tokens actually handed off to a restore
+        """``readmission``: a preempted request comes back; its load is tracked
+        but it books no hit or miss tokens. ``hit_tokens``: the external tokens actually handed off to a restore
         (default: all of them). A plan whose hand-off was refused books miss
         tokens only, as ``hit_tokens`` in the tier log line does; its load
         state is still tracked from ``num_external_tokens``."""
         queried = self._queried.pop(req_id, 0)
         booked = num_external_tokens if hit_tokens is None else hit_tokens
         hit = min(booked, queried) if queried else booked
-        self.counters.hit_tokens += hit
-        self.counters.miss_tokens += max(0, queried - hit)
+        if not readmission:
+            self.counters.hit_tokens += hit
+            self.counters.miss_tokens += max(0, queried - hit)
         if local_tokens is not None:
             self.note_return(req_id, local_tokens, booked)
         if num_external_tokens > 0:
@@ -694,7 +707,14 @@ class TierRuntime:
             if delta > 0:
                 stats.increase_counter(MetricName.BLOCKS, delta, (event,))
         for name in EVENTS:
-            delta = getattr(cur, name) - getattr(prev, name)
+            if name == "adopted_capped_tokens":
+                # The one field that can fall (a restore that fails or is
+                # cancelled): export it once its restore has settled.
+                value = self.ledger.settled_capped_tokens()
+                delta = value - self._extra_drained.get(name, 0)
+                self._extra_drained[name] = value
+            else:
+                delta = getattr(cur, name) - getattr(prev, name)
             if delta > 0:
                 stats.increase_counter(MetricName.CENSUS_EVENTS, delta, (name,))
         for name in GAUGES:
@@ -858,7 +878,8 @@ class TierRuntime:
         """Cumulative restore demand (``kv_host_tier_census.restore_demand``):
         restores requested plus host-restorable misses, from the ledger."""
         return restore_demand(
-            self.counters.outcome_restores_requested, self.ledger.miss_n
+            self.counters.outcome_restores_requested,
+            self.ledger.miss_n + self.ledger.readmit_miss_n,
         )
 
     def poll_metrics(self, now: float | None = None) -> str | None:

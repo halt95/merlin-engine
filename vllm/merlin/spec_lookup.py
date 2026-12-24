@@ -65,6 +65,7 @@ from vllm.merlin.spec_lookup_config import (
     validate_lookup_spec_config,
     verify_no_drafter_recoverssm,
 )
+from vllm.merlin.stand_down import stand_down
 from vllm.merlin.spec_lookup_matcher import (
     DEFAULT_LOOKUP_MAX_N,
     DEFAULT_LOOKUP_MIN_N,
@@ -208,7 +209,11 @@ def _get_prom_counters() -> dict[str, Any]:
                     labelnames=("source",),
                 ),
             }
-        except Exception:
+        except Exception as exc:
+            logger.info(
+                "MERLIN_SPEC_LOOKUP: its four Prometheus counters are missing from "
+                "/metrics (%s); the lookup itself runs.", exc,
+            )
             _PROM_COUNTERS = {}
         return _PROM_COUNTERS
 
@@ -771,6 +776,12 @@ def _infer_mode(vllm_config: "VllmConfig", speculator: BaseSpeculator | None) ->
         return "dflash2"
     if "mtp" in cls_name:
         return "mtp"
+    stand_down(
+        logger,
+        "MERLIN_SPEC_LOOKUP (drafter)",
+        f"it does not know the drafter {method or cls_name}",
+        "the lookup drives it like an MTP drafter",
+    )
     return "mtp"
 
 
@@ -937,6 +948,14 @@ class LookupProposeHook:
         spec = vllm_config.speculative_config
         assert spec is not None
         self.num_speculative_steps = int(spec.num_speculative_tokens)
+        if self.mode == "dflash2" and self.num_speculative_steps > DFLASH2_LOOKUP_MAX_K:
+            stand_down(
+                logger,
+                "MERLIN_SPEC_LOOKUP",
+                f"a copy holds at most {DFLASH2_LOOKUP_MAX_K} tokens and only a full "
+                f"row may replace this drafter's K={self.num_speculative_steps}",
+                "the drafter alone",
+            )
         self.max_num_reqs = int(vllm_config.scheduler_config.max_num_seqs)
         self.max_model_len = int(vllm_config.model_config.max_model_len)
         self.async_scheduling = bool(
@@ -1610,6 +1629,12 @@ class LookupProposeHook:
             return
         by_req = getattr(draft_tokens_handler, "_draft_tokens_by_req", None)
         if not isinstance(by_req, dict):
+            stand_down(
+                logger,
+                "MERLIN_SPEC_LOOKUP (one-token step on a miss)",
+                "the draft token store has another layout",
+                "a full-width step without drafts",
+            )
             return
         for req_id in input_batch.req_ids[: int(input_batch.num_reqs)]:
             by_req[req_id] = 0

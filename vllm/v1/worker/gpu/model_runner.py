@@ -71,9 +71,6 @@ from vllm.merlin.inkling2_kv_groups import (
     ring_off_reason as _ring_off_reason,
 )
 from vllm.merlin.prompt_logprobs import prompt_logprobs_chunk_size
-from vllm.merlin.qwen4_tail_graph import (
-    maybe_capture_tail_graphs, note_tail_graph_output,
-)
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
@@ -183,6 +180,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
+from vllm.merlin.pp_sampled_width import StageWidthCheck
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
@@ -574,6 +572,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
             )
+            # Batches of different K in flight.
+            spec = self.vllm_config.speculative_config
+            if spec is not None and spec.uses_dynamic_speculative_decoding():
+                self.pp_handler.width_check = StageWidthCheck()
         # None unless MERLIN_HY4_PP_LOOKAHEAD is on.
         self._pp_look = hy4_pp_lookahead.create(self)
         # Standalone post-verify tail CUDA graph;
@@ -1692,7 +1694,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if self.speculator is not None:
                         with self.draft_context():
                             self.speculator.capture()
-                    maybe_capture_tail_graphs(self)
                     # Post-verify tail graphs, in
                     # the quiescent capture phase after every forward capture
                     # (none is open). Real capture only: the graphs allocate
@@ -1723,7 +1724,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             torch.accelerator.empty_cache()
             end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
+        # The memory estimate captures sample
+        # graphs that are thrown away; keep them out of the logged summary.
+        if profile_only and envs.MERLIN_NEMOCHONK_FUSED_AR_WIDE:
+            from vllm.merlin.nemochonk.fused_ar_wide_residual_sm86 import (
+                reset_dispatch_counts,
+            )
+
+            reset_dispatch_counts()
         if not profile_only:
+            # Warm per-stream Marlin lock
+            # tensors on both main and overlap side streams before locking,
+            # and log the fused AR dispatch summary once per rank after warmup.
+            if envs.MERLIN_NEMOCHONK_SHORTCUT_MOE_OVERLAP:
+                from vllm.merlin.nemochonk.shortcut_moe_overlap_sm86 import (
+                    warm_marlin_locks,
+                )
+
+                warm_marlin_locks(self.device)
+            if envs.MERLIN_NEMOCHONK_FUSED_AR_WIDE:
+                from vllm.merlin.nemochonk.fused_ar_wide_residual_sm86 import (
+                    log_dispatch_summary_once,
+                )
+
+                log_dispatch_summary_once()
             # Lock workspace to prevent resizing during execution. A resize after
             # capture frees the static cuda graph buffer.
             lock_workspace()
@@ -2347,9 +2371,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
-        # PP0 is waiting before broadcast.
+        # nemochonk-w8a16-head - PP0 is waiting before broadcast.
         head = getattr(self, "four_card_head", None)
-        split_target = getattr(head, "c1", False) and head.verify_rows(input_batch)
+        split_target = 0
+        if getattr(head, "c1", False):
+            verify_n = head.verify_rows(input_batch)
+            if not getattr(head, "target_w8a16", False):
+                split_target = verify_n
         greedy_output = None if split_target else try_vocab_parallel_sample(
             self, hidden_states, input_batch, grammar_output
         )
@@ -3271,10 +3299,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 raise RuntimeError("PLE test fault: exc_async_output")
             # Same wire order as PP1:
             # sampled tokens/counts, head round trips, then draft tokens.
-            # Verification precedes samples.
+            # nemochonk-w8a16-head - verification precedes samples.
             head = getattr(self, "four_card_head", None)
-            if getattr(head, "c1", False) and (rows := head.verify_rows(input_batch)):
-                head.serve(rows, 1)
+            if getattr(head, "c1", False):
+                rows = head.verify_rows(input_batch)
+                if rows and not getattr(head, "target_w8a16", False):
+                    head.serve(rows, 1)
             before_drafts = None
             if (
                 getattr(self, "four_card_head", None) is not None
@@ -3321,9 +3351,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
 
+        sampled_wide = sampler_output.sampled_token_ids
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
-            self.pp_handler.broadcast(
+            # Postprocess at the broadcast width,
+            # the one the post-verify tail graphs are captured at.
+            sampled_wide = self.pp_handler.broadcast(
                 sampler_output.sampled_token_ids,
                 num_sampled,
                 num_rejected,
@@ -3380,7 +3413,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
-        note_tail_graph_output(self, async_output)
         # Feed committed AsyncOutput tokens to incremental index.
         if self._lookup_hook is not None:
             self._lookup_hook.record_async_output(input_batch, async_output)
@@ -3414,7 +3446,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.postprocess_sampled(
             input_batch.idx_mapping,
-            sampler_output.sampled_token_ids,
+            sampled_wide,
             num_sampled,
             num_rejected,
             input_batch.query_start_loc,

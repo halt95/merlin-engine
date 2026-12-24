@@ -88,6 +88,10 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         if draft_lm_head is not None:
             del dflash_model.lm_head
         dflash_model.lm_head = target_lm_head
+    # Precision and rotation of the draft head
+    from vllm.merlin.muse_glimmer_quant import report_draft_head
+
+    report_draft_head(dflash_model, target_lm_head)
 
     return dflash_model
 

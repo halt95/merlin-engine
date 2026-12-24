@@ -35,10 +35,23 @@ import numpy as np
 import torch
 
 from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 
 logger = init_logger(__name__)
 
+_INSTEAD = "spec verify gathers the full vocabulary"
+_STAGE_ROW = (
+    "a row has a logits stage (bias, penalties, bad words, "
+    "script guard, thinking budget or custom processor)"
+)
+
 ENV = "MERLIN_QWEN4_SPARSE_VERIFY_LOGITS"
+# Muse Glimmer: its own switch, named by the model class in ``sparse_verify_env``.
+# The model scales and soft-caps its logits (``finish_logits``). Both are monotone, so the raw
+# top-M is the finished top-M; the guard reads the finished values, where the cap adds ties.
+# A greedy batch needs no guard: each shard finishes all its logits and sends the best one, of equal
+# ones the lowest id, so the lowest id of the whole row's best is always there, as on the full path.
+MUSE_ENV = "MERLIN_MUSE_SPARSE_VERIFY"
 MAX_K = 64
 MIN_M = 8
 REPORT_EVERY = 4096
@@ -52,7 +65,9 @@ def candidate_count(k_max: int, local_vocab: int) -> int:
 
 
 class _State:
-    def __init__(self, owner: Any, device: torch.device) -> None:
+    def __init__(self, owner: Any, device: torch.device, env: str = ENV) -> None:
+        self.env = env
+        self.finish = owner.finish_logits if env == MUSE_ENV else None
         self.lp = owner.logits_processor
         self.lm_head = owner.lm_head
         self.guard = torch.zeros((), dtype=torch.int64, device=device)
@@ -60,11 +75,26 @@ class _State:
         self.announced = False
         # Refusal and skip reasons already logged (each once per runner).
         self.noted: set[str] = set()
+        self._masked: torch.Tensor | None = None
+
+    def masked_columns(self, token_ids: torch.Tensor | None, local_vocab: int) -> torch.Tensor | None:
+        """This shard's columns of --masked-token-ids, looked up once. Muse only: Qwen 4 keeps its path."""
+        if token_ids is None or self.env != MUSE_ENV:
+            return None
+        if self._masked is None:
+            from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+            with gpu_sync_allowed():
+                columns = token_ids - int(self.lm_head.shard_indices.org_vocab_start_index)
+                self._masked = columns[(columns >= 0) & (columns < local_vocab)]
+        return self._masked
 
 
 # compute_logits methods known to be exactly ``logits_processor(lm_head, h)`` on
 # the head owner, or a plain delegate to ``language_model.compute_logits``.
 _OWNER_COMPUTE = frozenset({"Qwen4ExpForCausalLM.compute_logits"})
+# finish_logits(logits_processor(lm_head, h))
+_MUSE_COMPUTE = "MuseGlimmerForCausalLM.compute_logits"
 _DELEGATE_COMPUTE = frozenset({"Qwen3VLForConditionalGeneration.compute_logits"})
 
 
@@ -82,6 +112,10 @@ def resolve_head_owner(model: Any) -> tuple[Any | None, str | None]:
     """
     if model is None:
         return None, "no model on the runner"
+    if _model_env(model) == MUSE_ENV:
+        if _compute_qualname(model) != _MUSE_COMPUTE:
+            return None, f"{type(model).__name__}.compute_logits is {_compute_qualname(model)}"
+        return model, None
     module = type(model).__module__
     if not module.startswith("vllm.models.qwen4_exp."):
         return None, f"model {type(model).__name__} ({module}) is not official Qwen 4"
@@ -127,34 +161,35 @@ def model_refusal(model: Any) -> tuple[Any | None, str | None]:
     return owner, None
 
 
-def _enabled() -> bool:
+def _model_env(model: Any) -> str:
+    return getattr(type(model), "sparse_verify_env", ENV)
+
+
+def _enabled(env: str = ENV) -> bool:
     from vllm.merlin.envs import read_registered
 
-    return bool(read_registered(ENV))
+    return bool(read_registered(env))
 
 
 def _state(runner: Any) -> _State | None:
     state = getattr(runner, _STATE_ATTR, None)
     if state is None:
-        if not _enabled():
+        model = getattr(runner, "model", None)
+        env = _model_env(model)
+        if not _enabled(env):
             state = False
         else:
-            owner, reason = model_refusal(getattr(runner, "model", None))
+            owner, reason = model_refusal(model)
             if owner is None:
                 state = False
-                logger.info(
-                    "%s=1 refused for this model: %s. Spec verify keeps the "
-                    "full-vocab all-gather.",
-                    ENV,
-                    reason,
-                )
+                stand_down(logger, env, reason, _INSTEAD)
             else:
-                state = _State(owner, runner.device)
+                state = _State(owner, runner.device, env)
                 logger.info(
-                    "%s=1: Qwen 4 spec verify exchanges top-M target logit pairs "
+                    "%s=1: spec verify exchanges top-M target logit pairs "
                     "instead of all-gathering the full vocabulary (head %s, "
                     "tp_size %d).",
-                    ENV,
+                    env,
                     type(owner).__name__,
                     int(owner.lm_head.tp_size),
                 )
@@ -162,12 +197,15 @@ def _state(runner: Any) -> _State | None:
     return state or None
 
 
-def _note(state: _State, reason: str) -> None:
+def _note(state: _State, reason: str, fixed: bool = False) -> None:
+    if fixed:  # the server's set-up, not this batch: no step can take the path
+        stand_down(logger, state.env, reason, _INSTEAD)
+        return
     if reason not in state.noted:
         state.noted.add(reason)
         logger.info(
             "%s: full-vocab all-gather this step: %s (logged once per reason).",
-            ENV,
+            state.env,
             reason,
         )
 
@@ -176,7 +214,11 @@ def note_skip(runner: Any, branch: str) -> None:
     """Log once when the switch is on but a runner branch never reaches the hook."""
     state = _state(runner)
     if state is not None:
-        _note(state, f"sampler branch {branch} skips the sparse hook")
+        _note(
+            state,
+            f"sampler branch {branch} skips the sparse hook",
+            fixed=runner.batch_sharder is not None,
+        )
 
 
 def batch_k_max_reason(
@@ -197,8 +239,7 @@ def batch_k_max_reason(
     if temperature.size == 0:
         return None, "no sampling rows"
     if np.any(stage_rows):
-        return None, ("a row has a logits stage (bias, penalties, bad words, "
-                      "script guard, thinking budget or custom processor)")
+        return None, _STAGE_ROW
     if np.any(min_p != 0.0):
         return None, "a row sets min_p"
     if np.all(temperature == 0.0):
@@ -229,17 +270,14 @@ def batch_k_max(
     )[0]
 
 
-def _runner_refusal(runner: Any, input_batch: Any, grammar_output: Any) -> str | None:
+def _server_refusal(runner: Any) -> str | None:
+    """A reason that holds for every step of this server, or None."""
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
     sampler = runner.sampler
     rejection = runner.rejection_sampler
     checks = (
-        (grammar_output is not None, "grammar bitmask"),
-        (input_batch.has_structured_output_reqs, "structured output request"),
-        (input_batch.num_reqs == 0, "no requests on this step"),
-        (input_batch.num_draft_tokens == 0, "no draft tokens (not a verify step)"),
         (runner.batch_sharder is not None, "batch-sharded sampling"),
         (runner.vllm_config.lora_config is not None, "LoRA"),
         (type(sampler) is not Sampler, f"sampler {type(sampler).__name__}"),
@@ -261,6 +299,23 @@ def _runner_refusal(runner: Any, input_batch: Any, grammar_output: Any) -> str |
     for hit, reason in checks:
         if hit:
             return reason
+    return None
+
+
+def _runner_refusal(runner: Any, input_batch: Any, grammar_output: Any) -> str | None:
+    checks = (
+        (grammar_output is not None, "grammar bitmask"),
+        (input_batch.has_structured_output_reqs, "structured output request"),
+        (input_batch.num_reqs == 0, "no requests on this step"),
+        (input_batch.num_draft_tokens == 0, "no draft tokens (not a verify step)"),
+    )
+    for hit, reason in checks:
+        if hit:
+            return reason
+    reason = _server_refusal(runner)
+    if reason is not None:
+        return reason
+    sampler = runner.sampler
     indices = input_batch.idx_mapping_np
     if sampler.get_logprobs_dims(indices) is not None:
         return "logprobs requested"
@@ -299,21 +354,39 @@ def sparse_logits_from_local(
     all_gather: Any,
     tp_size: int,
     topk: Any,
+    finish: Any = None,
+    masked: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Full-vocab logits holding each shard's top-M values, -inf elsewhere.
 
     ``local`` is this rank's [rows, local_vocab] head output, exactly the slice
     the full all-gather would contribute. ``all_gather(t)`` gathers along dim 0.
+    ``finish`` is a monotone elementwise function of the logits, applied to the kept ones. With k_max 1
+    it is applied to all of ``local``, because it can make any number of them equal.
+    ``masked`` are columns of ``local`` the runner masks in the full logits later: masked here first,
+    they take no candidate's place and don't hide a tie from the guard.
     """
+    greedy = finish is not None and k_max == 1
+    if greedy:
+        local = finish(local)  # before the masks: it would make -inf finite
     if num_pad > 0:
         local[..., -num_pad:] = -float("inf")
+    if masked is not None and masked.numel():
+        local.index_fill_(-1, masked, -float("inf"))
     rows, local_vocab = local.shape
-    m = candidate_count(k_max, local_vocab)
-    vals, ids = topk(local, m)  # values sorted descending
-    if m > k_max:
-        guard.add_(vals[:, k_max - 1].eq(vals[:, m - 1]).sum())
+    if greedy:
+        m = 1
+        vals, ids = local.max(dim=-1, keepdim=True)  # of equal values the first, as torch documents
     else:
-        guard.add_(rows)
+        m = candidate_count(k_max, local_vocab)
+        vals, ids = topk(local, m)  # values sorted descending
+        if finish is not None:
+            # A shard with fewer than m real tokens also returns padding, which stays -inf.
+            vals = torch.where(vals == -float("inf"), vals, finish(vals))
+        if m > k_max:
+            guard.add_(vals[:, k_max - 1].eq(vals[:, m - 1]).sum())
+        else:
+            guard.add_(rows)
     packed = torch.empty((rows, 2 * m), dtype=torch.int32, device=local.device)
     packed[:, :m].copy_(ids)
     if vocab_start:
@@ -331,11 +404,23 @@ def sparse_logits_from_local(
         all_vals = bits.to(torch.int16).view(local.dtype)
     else:
         all_vals = bits.contiguous().view(local.dtype)
+    # A last shard with fewer than m real tokens sends padding columns, whose ids lie behind the vocabulary.
+    width = org_vocab_size
+    if org_vocab_size - (tp_size - 1) * local_vocab < m:
+        width = tp_size * local_vocab
     out = torch.full(
-        (rows, org_vocab_size), -float("inf"), dtype=local.dtype, device=local.device
+        (rows, width), -float("inf"), dtype=local.dtype, device=local.device
     )
     out.scatter_(1, all_ids, all_vals)
-    return out
+    return out[:, :org_vocab_size]
+
+
+def _holds_every_step(runner: Any, reason: str | None) -> bool:
+    if reason == _STAGE_ROW:  # the server-wide guard puts a stage on every row
+        from vllm.merlin.script_guard import parse_env_script_guard
+
+        return parse_env_script_guard() is not None
+    return reason is not None and reason == _server_refusal(runner)
 
 
 def maybe_sparse_verify_logits(
@@ -350,7 +435,7 @@ def maybe_sparse_verify_logits(
         return None
     k_max, reason = _eligible_k_max(runner, input_batch, grammar_output)
     if k_max is None:
-        _note(state, reason or "refused")
+        _note(state, reason or "refused", fixed=_holds_every_step(runner, reason))
         return None
 
     from vllm.distributed import tensor_model_parallel_all_gather
@@ -358,6 +443,7 @@ def maybe_sparse_verify_logits(
 
     lp, lm_head = state.lp, state.lm_head
     local = lp._apply_head(lm_head, sample_hidden_states, None)
+    masked = state.masked_columns(getattr(runner, "masked_token_ids", None), local.shape[-1])
     out = sparse_logits_from_local(
         local,
         k_max,
@@ -368,16 +454,18 @@ def maybe_sparse_verify_logits(
         lambda t: tensor_model_parallel_all_gather(t, dim=0),
         int(lm_head.tp_size),
         _topk,
+        state.finish,
+        masked,
     )
     state.calls += 1
     if not state.announced:
         state.announced = True
-        logger.info("%s: first sparse verify call (k_max=%d).", ENV, k_max)
+        logger.info("%s: first sparse verify call (k_max=%d).", state.env, k_max)
     if state.calls % REPORT_EVERY == 0:
         logger.info(
             "%s: %d sparse verify calls, %d rows outside the exactness proof "
             "(tie group across the top-M boundary; exact by top-k tie order).",
-            ENV,
+            state.env,
             state.calls,
             int(state.guard.item()),
         )

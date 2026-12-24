@@ -25,9 +25,23 @@ def _owner_and_mode(path: Path) -> tuple[int, int]:
 
 
 MAX_MODULES = 500  # the most files of one kind read in one directory; more is refused rather than walked
-# Engine files the launcher loads from the checkout in the same process: runpy.run_path (the Flash-Next family parser)
-# and importlib exec_module (the cold-expert profile checker).
-ENGINE_FILES = ("vllm/flashnext_family.py", "vllm/merlin/cold_experts_plan.py")
+# Every file outside tools/merlin that a module in tools/merlin runs from the checkout (runpy.run_path, or importlib
+# spec_from_file_location + exec_module). tests/merlin_cpu/test_merlin_checkout_lookup.py reads the loaders in
+# tools/merlin and fails when one names a file that is not here.
+ENGINE_FILES = (
+    "vllm/flashnext_family.py",  # launch.py: the Flash-Next family parser
+    "vllm/merlin/cold_experts_plan.py",  # launch.py: the cold-expert profile checker
+    "vllm/merlin/cudagraph_sizes.py",  # launch.py: the engine's CUDA-graph size rules
+    "vllm/merlin/inkling2_kv_scales.py",  # inkling2_lane.py: the Inkling KV scales reader
+    "vllm/merlin/qwen4_contract.py",  # qwen4_day0.py (it loads vllm/flashnext_family.py itself)
+    "vllm/merlin/nvlink_topology.py",  # qualify_nvlink.py
+    "release/wheel.py",  # native_build.py
+    "release/apply-flashinfer-workload-patch.py",  # native_build.py, and release/wheel.py
+    "release/prebuild-flashinfer.py",  # fi_prebuild.py
+)
+# The bytecode caches Python reads for what is loaded as a module: tools/merlin (imports) and the exec_module files
+# above (vllm/merlin, release). runpy.run_path compiles from source, so vllm/__pycache__ is never read.
+CACHE_DIRS = ("tools/merlin/__pycache__", "vllm/merlin/__pycache__", "release/__pycache__")
 
 
 def _scan(directory: Path, suffix: str) -> list[Path] | str:
@@ -53,10 +67,10 @@ def untrusted_reason(root: Path) -> str | None:
 
     - the checkout directory, ``tools`` and ``tools/merlin``, and every ``*.py`` in ``tools/merlin`` (``serve_cli``
       imports ``launch``, ``preflight``, ``registry``, ``setup_cli`` and the rest from there);
-    - ``vllm/flashnext_family.py`` and ``vllm/merlin/cold_experts_plan.py`` (the launcher runs both from the checkout),
-      with the ``vllm`` and ``vllm/merlin`` directories that hold them;
-    - the bytecode Python would read for those: ``tools/merlin/__pycache__`` and ``vllm/merlin/__pycache__`` (the
-      directory and every ``*.pyc`` in it), so a planted cache cannot stand in for a checked source file.
+    - every file in ``ENGINE_FILES`` (what the modules in ``tools/merlin`` run from ``vllm``, ``vllm/merlin`` and
+      ``release``), with each directory between the checkout and the file;
+    - the bytecode Python would read for those, ``CACHE_DIRS`` (the directory and every ``*.pyc`` in it), so a planted
+      cache cannot stand in for a checked source file.
 
     Not covered, because nothing from it is loaded on this path: ``vllm/flashnext_family.py`` runs from source, so
     ``vllm/__pycache__`` is never read; the ``vllm`` package the launcher imports lazily comes from the Python
@@ -78,8 +92,8 @@ def untrusted_reason(root: Path) -> str | None:
     for rel in ENGINE_FILES:
         f = root / rel
         if os.path.lexists(f):
-            paths += [root / "vllm", f.parent, f]
-    for cache in (pkg / "__pycache__", root / "vllm" / "merlin" / "__pycache__"):
+            paths += [*reversed([d for d in f.parents if root in d.parents]), f]
+    for cache in (root / c for c in CACHE_DIRS):
         if os.path.lexists(cache):
             found = _scan(cache, ".pyc")
             if isinstance(found, str):

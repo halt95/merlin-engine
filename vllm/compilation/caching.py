@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 import contextlib
 import hashlib
@@ -436,6 +437,11 @@ def compute_env_and_config_hashes(
     stay in sync.
     """
     env_factors = envs.compile_factors()
+    # Only with a Humming layer in this process
+    from vllm.merlin.humming_tables import compile_factor
+
+    if (tables := compile_factor()) is not None:
+        env_factors["humming_tables"] = tables
     env_hash = hash_factors(env_factors)
     config_factors = vllm_config.compile_factors()
     config_hash = hash_factors(config_factors)

@@ -13,6 +13,7 @@ from vllm.merlin.dflash_sm86_linear import (
     Sm86DraftLMHeadProxy,
     sm86_draft_linear_enabled,
 )
+from vllm.merlin.dflash_short_block import conv_block_size
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -99,6 +100,7 @@ def dflash2_grouped_conv_impl(
     group_size: int,
 ) -> torch.Tensor:
     """DFlash2 grouped convolution adapted from LightSeek TokenSpeed PR #1399."""
+    block_size = conv_block_size(block_size)
     num_rows, num_channels = x.shape
     output = torch.empty_like(x)
     if num_rows == 0:
@@ -166,6 +168,7 @@ def _grouped_conv(
     if hidden_states.is_cuda:
         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
 
+    block_size = conv_block_size(block_size)
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
     output = coefficients[:, 0] * blocks

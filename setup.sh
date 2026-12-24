@@ -87,8 +87,8 @@ for cand in "$(command -v uv || true)" "$MERLIN_DIR/bin/uv"; do
   if [ -n "$cand" ] && [ -x "$cand" ] && uv_ok "$cand"; then UV="$cand"; break; fi
 done
 if [ -z "$UV" ]; then
-  size="$(curl -sIL "$UV_URL" | tr -d '\r' | awk 'tolower($1)=="content-length:"{s=$2} END{print s+0}')" \
-    || die "cannot reach $UV_URL (offline/proxy?)"
+  size="$(curl -sIL --connect-timeout 20 "$UV_URL" | tr -d '\r' | awk 'tolower($1)=="content-length:"{s=$2} END{print s+0}')" \
+    || { [ "$DRY_RUN" = 1 ] || die "cannot reach $UV_URL (offline/proxy?)"; size=0; }  # a dry run fetches nothing: it goes on offline
   if [ "$size" -gt 0 ] 2>/dev/null; then size="$((size / 1024 / 1024)) MB"; else size="size unknown"; fi
   if [ "$DRY_RUN" = 1 ]; then
     say "setup: dry run: would fetch uv $UV_VERSION ($size) -> .merlin/bin/uv and Python $PYTHON_VERSION (about 35 MB) -> .merlin/python"

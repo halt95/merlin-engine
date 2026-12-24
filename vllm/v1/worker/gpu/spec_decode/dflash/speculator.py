@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 import copy
 from typing import Any
 
@@ -15,7 +16,6 @@ from vllm.merlin.dflash_prefill_window import (
     clip_intervals,
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.merlin.qwen4_tail_graph import maybe_dflash_prep_tail_graph
 from vllm.merlin.spec_jit_nospec import nospec as _spec_nospec  # (gh26)
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
@@ -192,8 +192,17 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.vllm_config,
             self.device,
             cudagraph_mode,
-            decode_query_lens={self.num_query_per_req: self.max_num_reqs},
+            decode_query_lens=self._query_graph_lens(),
         )
+
+    def _query_graph_lens(self) -> dict[int, int]:
+        """Query length of each kind of draft graph -> the most requests it runs at."""
+        return {self.num_query_per_req: self.max_num_reqs}
+
+
+    def _query_lens_to_warm(self) -> tuple[int, ...]:
+        """Other query lengths whose input kernel this step compiles beside its own launch."""
+        return ()
 
     def capture(self) -> None:
         logger.info("Capturing model for %s speculator...", self._speculator_name)
@@ -669,16 +678,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         # That buffer's address is what the captured CUDA graph reads from at replay.
         assert self.draft_kv_cache_group_id >= 0
         query_pad_end = self._query_pad_end()
-        # MERLIN_QWEN4_TAIL_GRAPH=1: dispatch once, then
-        # replay the captured input prep (the loop below + _prepare_graph_replay)
-        # when this step matches a captured key. None = switch off / no candidate.
-        tail = maybe_dflash_prep_tail_graph(
-            self, input_batch, last_hidden_states, aux_hidden_states, num_sampled,
-            num_rejected, last_sampled, next_prefill_tokens, temperature, seeds,
-            query_pad_end, num_speculative_tokens, dp_sync_state, dummy_run, is_profile,
-        )
+        lens = self._query_lens_to_warm()
+        warm = {"warm_query_lens": lens} if lens else {}
         # Support multiple draft KV cache groups by preparing inputs once for each
-        for i, gid in enumerate(() if tail and tail.replayed else self.draft_kv_cache_group_ids):
+        for i, gid in enumerate(self.draft_kv_cache_group_ids):
             block_stride = self.block_tables.block_sizes[gid]
             group = self.attn_groups[gid][0]
             if group.kernel_block_stride:
@@ -715,6 +718,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.max_model_len,
                 self.sample_from_anchor,
                 num_reqs,
+                **warm,
             )
 
         if num_speculative_tokens == 0:
@@ -744,7 +748,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             else (None, num_query_tokens)
         )
         # Every DFlash step has exactly num_query_per_req tokens, so we can use FULL CGs
-        batch_desc, batch_sync = tail[:2] if tail else dispatch_cg_and_sync_dp(
+        batch_desc, batch_sync = dispatch_cg_and_sync_dp(
             self.query_cudagraph_manager,
             num_reqs,
             num_batch_tokens,
@@ -760,9 +764,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             batch_sync.num_tokens_across_dp if batch_sync is not None else None
         )
 
-        if tail and tail.replayed:  # the replay staged it
-            pass
-        elif batch_desc.cg_mode == CUDAGraphMode.FULL:
+        if batch_desc.cg_mode == CUDAGraphMode.FULL:
             assert batch_desc.num_reqs is not None
             self._prepare_graph_replay(
                 input_batch,
@@ -1167,6 +1169,7 @@ def prepare_dflash_inputs(
     max_model_len: int,
     sample_from_anchor: bool = False,
     num_reqs_override: int | None = None,
+    warm_query_lens: tuple[int, ...] = (),  # compiled, not launched
 ) -> None:
     num_reqs = input_batch.num_reqs if num_reqs_override is None else num_reqs_override
     assert num_reqs <= input_batch.num_reqs
@@ -1177,41 +1180,8 @@ def prepare_dflash_inputs(
     max_tokens_per_req = max_target_query_len + num_query_per_req
     BLOCK_SIZE = 128
     num_blocks = triton.cdiv(max_tokens_per_req, BLOCK_SIZE)
-    _prepare_dflash_inputs_kernel[(num_reqs + _NUM_PAD_PROGRAMS, num_blocks)](
-        input_buffers.input_ids,
-        input_buffers.positions,
-        input_buffers.is_padding,
-        input_buffers.query_start_loc,
-        input_buffers.seq_lens,
-        query_slot_mapping,
-        context_positions,
-        context_slot_mapping,
-        sample_indices,
-        sample_pos,
-        sample_idx_mapping,
-        temperature,
-        seeds,
-        input_batch.positions,
-        input_batch.query_start_loc,
-        input_batch.idx_mapping,
-        last_sampled,
-        next_prefill_tokens,
-        num_sampled,
-        num_rejected,
-        input_temperature,
-        input_seeds,
-        block_table,
-        block_table.stride(0),
-        parallel_drafting_token_id,
-        block_size,
-        block_stride,
-        num_query_per_req,
-        num_speculative_steps,
-        max_num_reqs,
-        max_num_tokens,
-        max_model_len,
-        cp_rank,
-        num_reqs,
+    grid = (num_reqs + _NUM_PAD_PROGRAMS, num_blocks)
+    constants: dict[str, Any] = dict(
         SAMPLE_FROM_ANCHOR=sample_from_anchor,
         PAD_SLOT_ID=PAD_SLOT_ID,
         CP_SIZE=cp_size,
@@ -1219,3 +1189,46 @@ def prepare_dflash_inputs(
         BLOCK_SIZE=BLOCK_SIZE,
         NUM_PAD_PROGRAMS=_NUM_PAD_PROGRAMS,
     )
+
+    def launch_args(num_query_per_req: int) -> tuple[Any, ...]:
+        return (
+            input_buffers.input_ids,
+            input_buffers.positions,
+            input_buffers.is_padding,
+            input_buffers.query_start_loc,
+            input_buffers.seq_lens,
+            query_slot_mapping,
+            context_positions,
+            context_slot_mapping,
+            sample_indices,
+            sample_pos,
+            sample_idx_mapping,
+            temperature,
+            seeds,
+            input_batch.positions,
+            input_batch.query_start_loc,
+            input_batch.idx_mapping,
+            last_sampled,
+            next_prefill_tokens,
+            num_sampled,
+            num_rejected,
+            input_temperature,
+            input_seeds,
+            block_table,
+            block_table.stride(0),
+            parallel_drafting_token_id,
+            block_size,
+            block_stride,
+            num_query_per_req,
+            num_speculative_steps,
+            max_num_reqs,
+            max_num_tokens,
+            max_model_len,
+            cp_rank,
+            num_reqs,
+        )
+
+
+    for query_len in warm_query_lens:
+        _prepare_dflash_inputs_kernel.warmup(*launch_args(query_len), grid=grid, **constants)
+    _prepare_dflash_inputs_kernel[grid](*launch_args(num_query_per_req), **constants)

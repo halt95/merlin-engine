@@ -48,14 +48,14 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 5322240000,
+    "kv_cache_memory": 5703667200,
     "kv_pin_status": "measured",
     "provisional": [
      "max_num_seqs",
      "max_num_batched_tokens",
      "pp_partition"
     ],
-    "provisional_basis": "Measured pin: 5,322,240,000 B = 1800 whole blocks x 2,956,800 B on 4 x RTX 3090, with decode context parallelism, the 21,19 layer split, the W8A16 trunk and the split draft head on. 1895 blocks ran out of memory on image requests sent after long prompts. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Measured pin: 5,703,667,200 B = 1929 whole blocks x 2,956,800 B on 4 x RTX 3090, with decode context parallelism, the 21,19 layer split, the W8A16 trunk and the split draft head on. Read on 2026-12-22 with 8 and 16 seats: at least 932 MiB total minus used and 481 MiB memory.free on every card (bars 524 and 200). The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 8,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -103,14 +103,15 @@
     "target_pool_tokens": 786432,
     "target_fit_131k": 6,
     "target_fit_262k": 3,
-    "basis": "The pool at the shipped pin is about 3.17 million tokens (replay of the engine's own KV planning); one 1,048,576-token request was served."
+    "basis": "The pool at the shipped pin is 3,393,797 tokens (printed by the engine at boot); one 1,048,576-token request was served."
    },
    "evidence": [
-    "Four RTX 3090 24 GB at 220 W, 2026-12-19: 262K prompts with an 8 MP image, two 262K prompts at once, image requests after them, a 1M needle, eight requests at once and 12 greedy prompts against the previous build passed at the shipped pin. GSM8K (49 of 50) and the image questions (5 of 5) passed at 1895 blocks."
+    "Four RTX 3090 24 GB at 220 W, 2026-12-19: 262K prompts with an 8 MP image, two 262K prompts at once, image requests after them, a 1M needle, eight requests at once and 12 greedy prompts against the previous build passed at 1,800 blocks. GSM8K (49 of 50) and the image questions (5 of 5) passed at 1895 blocks.",
+    "Four RTX 3090 24 GB at 220 W, 2026-12-22, at the shipped pin (1,929 blocks): images, mixed prompt lengths with 8 and 16 streams, 262K prompts with images, a 1M prompt to the context limit and eight cold prompts passed."
    ],
    "notes": [
     "Tested on 4 x RTX 3090 24 GB at 220 W with P2P on: about 168 tok/s for one request (median of 8 prompts, five boots), 603 to 636 tok/s for eight; cold time to first token 3.8 s at 32K, 33 s at 262K, 256 s at 1M. GSM8K 49 of 50, needles at 100K, 250K and 1M found, images 5 of 5.",
-    "The KV pin leaves 221 MiB of usable memory on the tightest card at the peak (a 262K prompt with an 8 MP image, two 262K prompts, then image requests). One 1,048,576-token request fits the pool.",
+    "The KV pin leaves 481 MiB of memory.free (932 MiB total minus used) on the tightest card at the lowest reading of the 2026-12-22 run. One 1,048,576-token request fits the pool.",
     "On by default: 8-bit weights with 16-bit activations (W8A16) for the dense trunk layers, the fused linear-attention verify step, the paired all-reduce and the draft head split over the four cards. W8A16_TRUNK=0 and SPLIT_HEAD=0 switch two of them off; each combination starts on its own KV pin.",
     "MTP with three draft tokens on the checkpoint's one MTP layer, full vocabulary, BF16 draft head. FP8 KV on every attention layer, the indexer cache and the draft layer. FP32 recurrent state with RecoverSSM. Routed experts keep the checkpoint's MXFP4 weights and run through Marlin. The vision tower stays on the cards.",
     "Chunk 4,096: the largest image (1540 x 1540) is 3,080 prompt tokens and must fit one scheduler step."
@@ -264,7 +265,7 @@
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "No-P2P row: NCCL_P2P_DISABLE=1, no SYS level, DCP exchanges on NCCL (DCP_COMM a2a2 default), every peer path off by name; the boot check refuses the plan if one is on.",
     "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
-    "Launcher levers on by default for this row (same rule as the measured 3090 row): W8A16_TRUNK, GDP_FUSED_VERIFY, C1_L5; each has a `WORD=0` off word. W8A16_TRUNK is what lets this setup hold the model at all (its weight saving, computed from the checkpoint's tensor shapes, is in the pin; not measured). PAIR_REDUCE is not on: it rides the PCIe IPC all-reduce, a peer path.",
+    "Launcher levers on by default for this row (same rule as the measured 3090 row): W8A16_TRUNK, GDP_FUSED_VERIFY, C1_L5, IDX_LOCAL_WIDTH, GDP_PREFILL; each has a `WORD=0` off word. W8A16_TRUNK is what lets this setup hold the model at all (its weight saving, computed from the checkpoint's tensor shapes, is in the pin; not measured). PAIR_REDUCE is not on: it rides the PCIe IPC all-reduce, a peer path.",
     "Table note: Pin read from this layout's own run (W8A16 trunk, no extra headroom); the sm_80 and sm_89 rows of this size are calculated on the BF16 trunk with 1,024 MiB headroom for an unread card class, so their pool is about 35 % smaller."
    ]
   },
@@ -582,7 +583,7 @@
   },
   {
    "id": "nemochonk-sm86-20g-x4-tp2pp2",
-   "title": "NemoChonk Nano 95B-A7B (untested on this hardware): 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB), TP2 x PP2 + EP, DCP2, split 20,20, P2P on, MTP K=3, vision, 262K context, tight-memory settings",
+   "title": "NemoChonk Nano 95B-A7B (measured by the community, not tested by us): 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB), TP2 x PP2 + EP, DCP2, split 20,20, P2P on, MTP K=3, vision, 262K context, tight-memory settings",
    "status": "untested",
    "auto_select": true,
    "match": {
@@ -646,22 +647,23 @@
     "basis": "engine replay only, not measured: pool 608,850 tokens at 360 blocks (gate length 262,144); fits 0 x 1M / 2 x 262K / 4 x 131K / 13 x 32K. Not measured, not engine truth."
    },
    "evidence": [
-    "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
+    "Measured by the community on Merlin 3.0.3.1, not by the maintainers (GitHub PR #69, brandon-nuttall, 2026-12-22): 4 x RTX 3080 20 GB (20,480 MiB) at 225 W with P2P on, at this row's pin of 1,064,448,000 B (608,850-token pool) and its defaults: 5/5 smoke, 8 MP images, 2 x 131K with an 8 MP image and 12/12 needles at 131K and 262K passed, 467 MiB memory.free at the lowest (about 841 MiB total minus used). One request: 16.97 to 18.07 ms per step (120.6 to 138.0 tok/s); two requests: 185.1 tok/s.",
     "Rules held by this row (no exception taken): trunk weights in BF16 or 8 bits (W8A16_TRUNK), nothing lower, FP8 KV (fp8_ds_mla) on every attention layer incl. the MTP draft, FP32 recurrent state with RecoverSSM, MTP K=3 with the full vocabulary, vision tower resident."
    ],
    "notes": [
-    "Untested on 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB); this layout passed its checks on RTX 3090s capped to 20 GB, and the pin is computed from that run.",
+    "Not tested by us. Measured by the community on 3.0.3.1 at this row's pin and defaults (evidence), not on 3.0.3.2; this layout also passed our checks on RTX 3090s capped to 20 GB, and the pin is computed from that run.",
     "Served context 262,144: the largest standard context whose replayed pool holds one request; this tight-memory row is capped at 262K.",
     "Tight-memory settings ride in the row, not in a note: --attention-config sparse_mla_prefill_workspace_factor=2, VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128, chunk 1024, 2 seats, 1 image per prompt, context 262,144; W8A16 trunk on (its saving is in the pin).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC and DCP IPC as on the measured 3090 row.",
     "Chunk 1024: one max-size image (3,080 tokens) is served chunked.",
     "Launcher levers on by default for this row (same rule as the measured 3090 row): W8A16_TRUNK, GDP_FUSED_VERIFY, C1_L5, PAIR_REDUCE; each has a `WORD=0` off word. W8A16_TRUNK is what lets this setup hold the model at all (its weight saving, computed from the checkpoint's tensor shapes, is in the pin; not measured). ",
-    "Table note: Pin read from a capped run (3090s limited to 20,470 MiB, W8A16 trunk, no extra headroom); the sm_89 row of this size adds 512 MiB headroom."
+    "Table note: Pin read from a capped run (3090s limited to 20,470 MiB, W8A16 trunk, no extra headroom); the sm_89 row of this size adds 512 MiB headroom.",
+    "Table note: Measured by the community on 3.0.3.1 at this pin (RTX 3080 20 GB, GitHub PR #69); not tested by us."
    ]
   },
   {
    "id": "nemochonk-sm86-20g-x4-tp2pp2-nop2p",
-   "title": "NemoChonk Nano 95B-A7B (untested on this hardware): 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB), TP2 x PP2 + EP, DCP2, split 20,20, no P2P, MTP K=3, vision, 262K context, tight-memory settings",
+   "title": "NemoChonk Nano 95B-A7B (measured by the community, not tested by us): 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB), TP2 x PP2 + EP, DCP2, split 20,20, no P2P, MTP K=3, vision, 262K context, tight-memory settings",
    "status": "untested",
    "auto_select": true,
    "match": {
@@ -725,17 +727,18 @@
     "basis": "engine replay only, not measured: pool 608,850 tokens at 360 blocks (gate length 262,144); fits 0 x 1M / 2 x 262K / 4 x 131K / 13 x 32K. Not measured, not engine truth."
    },
    "evidence": [
-    "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
+    "Measured by the community on Merlin 3.0.3.1, not by the maintainers (GitHub PR #69, brandon-nuttall, 2026-12-22): 4 x RTX 3080 20 GB (20,480 MiB) at 225 W with P2P off, at this row's pin of 1,064,448,000 B (608,850-token pool) and its defaults: 5/5 smoke, 8 MP images, 2 x 131K with an 8 MP image and 12/12 needles at 131K and 262K passed, 785 MiB memory.free at the lowest. One request: 22.35 to 23.41 ms per step (90.6 to 104.7 tok/s); two requests: 163.3 tok/s.",
     "Rules held by this row (no exception taken): trunk weights in BF16 or 8 bits (W8A16_TRUNK), nothing lower, FP8 KV (fp8_ds_mla) on every attention layer incl. the MTP draft, FP32 recurrent state with RecoverSSM, MTP K=3 with the full vocabulary, vision tower resident."
    ],
    "notes": [
-    "Untested on 4 x 20 GB sm_86 (RTX A4500, modified RTX 3080 20 GB); this layout passed its checks on RTX 3090s capped to 20 GB, and the pin is computed from that run.",
+    "Not tested by us. Measured by the community on 3.0.3.1 at this row's pin and defaults (evidence), not on 3.0.3.2; this layout also passed our checks on RTX 3090s capped to 20 GB, and the pin is computed from that run.",
     "Served context 262,144: the largest standard context whose replayed pool holds one request; this tight-memory row is capped at 262K.",
     "Tight-memory settings ride in the row, not in a note: --attention-config sparse_mla_prefill_workspace_factor=2, VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128, chunk 1024, 2 seats, 1 image per prompt, context 262,144; W8A16 trunk on (its saving is in the pin).",
     "No-P2P row: NCCL_P2P_DISABLE=1, no SYS level, DCP exchanges on NCCL (DCP_COMM a2a2 default), every peer path off by name; the boot check refuses the plan if one is on.",
     "Chunk 1024: one max-size image (3,080 tokens) is served chunked.",
     "Launcher levers on by default for this row (same rule as the measured 3090 row): W8A16_TRUNK, GDP_FUSED_VERIFY, C1_L5; each has a `WORD=0` off word. W8A16_TRUNK is what lets this setup hold the model at all (its weight saving, computed from the checkpoint's tensor shapes, is in the pin; not measured). PAIR_REDUCE is not on: it rides the PCIe IPC all-reduce, a peer path.",
-    "Table note: Pin read from a capped run (3090s limited to 20,470 MiB, W8A16 trunk, no extra headroom); the sm_89 row of this size adds 512 MiB headroom."
+    "Table note: Pin read from a capped run (3090s limited to 20,470 MiB, W8A16 trunk, no extra headroom); the sm_89 row of this size adds 512 MiB headroom.",
+    "Table note: Measured by the community on 3.0.3.1 at this pin (RTX 3080 20 GB, GitHub PR #69); not tested by us."
    ]
   },
   {
@@ -1861,8 +1864,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 64957939200,
-    "kv_blocks": 21969,
+    "kv_cache_memory": 60519782400,
+    "kv_blocks": 20468,
     "kv_block_bytes": 2956800,
     "kv_pin_status": "replay",
     "provisional": [
@@ -1873,9 +1876,9 @@
      "max_logits_mb",
      "pp_partition"
     ],
-    "provisional_basis": "Pin: 21969 whole blocks x 2,956,800 B = 64,957,939,200 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 2,424,576, 2,956,800 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 4 x RTX 3090 row (1820 blocks, BF16 trunk, free 544 / 544 / 1022 / 1022 MiB) and moved by +0 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 20468 whole blocks x 2,956,800 B = 60,519,782,400 B (per-stage strides 2,424,576, 2,956,800 B; card size 81,920 MiB). Measured: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams. Calculated: this pin is 1,529 blocks larger, which leaves about 2,718 MiB at chunk 4096; this row's chunk of 8192 needs up to 1,989 MiB more, residual buffers included, which leaves about 729 MiB (bar 524). Chunk 8192 is calculated, not measured on this card. Community-reported, not run by us, and not run at this pin; the pool is engine replay only, not measured. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, SEQS or IMAGES above the row defaults, CHUNK above 8192, or CHUNK above 4096 with W8A16_TRUNK=0, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
-    "max_num_batched_tokens": 4096,
+    "max_num_batched_tokens": 8192,
     "long_prefill_token_threshold": 0,
     "max_model_len": 1048576,
     "max_images_per_prompt": 4,
@@ -1885,29 +1888,36 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "21,19"
+    "pp_partition": "21,19",
+    "chunk_8192": {
+     "extra_mib": 1989,
+     "free_mib": 2718,
+     "floor_mib": 524,
+     "bf16_mib": 667
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 38651285,
-    "fit_1m": 36,
-    "fit_262k": 139,
-    "fit_131k": 261,
-    "fit_32k": 757,
-    "basis": "engine replay only, not measured: pool 38,651,285 tokens at 21969 blocks (gate length 1,048,576); fits 36 x 1M / 139 x 262K / 261 x 131K / 757 x 32K. Not measured, not engine truth."
+    "pool_tokens": 36010492,
+    "fit_1m": 34,
+    "fit_262k": 130,
+    "fit_131k": 243,
+    "fit_32k": 705,
+    "basis": "engine replay only, not measured: pool 36,010,492 tokens at 20468 blocks (gate length 1,048,576); fits 34 x 1M / 130 x 262K / 243 x 131K / 705 x 32K. Not measured, not engine truth."
    },
    "evidence": [
-    "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
+    "Community-reported, not tested by us: one user ran 4 x A100-PCIE-80GB at 18,939 blocks with W8A16_TRUNK, C1_L5, PAIR_REDUCE and SPLIT_HEAD on, the row's defaults, at chunk 4096. This larger pin and the row's chunk of 8192 were not run.",
     "Rules held by this row (no exception taken): trunk weights in BF16 or 8 bits (W8A16_TRUNK), nothing lower, FP8 KV (fp8_ds_mla) on every attention layer incl. the MTP draft, FP32 recurrent state with RecoverSSM, MTP K=3 with the full vocabulary, vision tower resident."
    ],
    "notes": [
-    "Untested on 4 x 80 GB sm_80 (A100 80 GB); the pin is engine replay only, not measured.",
+    "Untested on 4 x 80 GB sm_80 (A100 80 GB) by us; one user reported these speed settings running there at 18,939 blocks.",
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC and DCP IPC as on the measured 3090 row.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
-    "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available)."
+    "Chunk 8192, for faster long prompts: up to 1,989 MiB more on a card than chunk 4096 (calculated, not run), of about 2,718 MiB free there; 524 must stay free. CHUNK=4096 goes back; W8A16_TRUNK=0 starts at 4096, because the BF16 trunk takes 667 MiB more.",
+    "Launcher levers on by default for this row, as one user ran them on 4 x A100-PCIE-80GB: W8A16_TRUNK, C1_L5, PAIR_REDUCE, SPLIT_HEAD; each has a `WORD=0` off word. The reading the pin rests on was taken with them. GDP_FUSED_VERIFY stays off: its kernel runs on sm_86 cards only.",
+    "Table note: With P2P the speed settings one user ran on this hardware are on by default (`W8A16_TRUNK`, `C1_L5`, `PAIR_REDUCE`, `SPLIT_HEAD`; `WORD=0` turns one off), and prompts are read in chunks of 8192 (`CHUNK=4096` goes back). The settings are reported by that user, chunk 8192 is calculated; neither is tested by us. Without P2P and on the other sm_80 and sm_89 rows the settings are off and the chunk is 4096 or less."
    ]
   },
   {
@@ -1939,8 +1949,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 64957939200,
-    "kv_blocks": 21969,
+    "kv_cache_memory": 60519782400,
+    "kv_blocks": 20468,
     "kv_block_bytes": 2956800,
     "kv_pin_status": "replay",
     "provisional": [
@@ -1951,7 +1961,7 @@
      "max_logits_mb",
      "pp_partition"
     ],
-    "provisional_basis": "Pin: 21969 whole blocks x 2,956,800 B = 64,957,939,200 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 2,424,576, 2,956,800 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 4 x RTX 3090 row (1820 blocks, BF16 trunk, free 544 / 544 / 1022 / 1022 MiB) and moved by +0 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 20468 whole blocks x 2,956,800 B = 60,519,782,400 B (per-stage strides 2,424,576, 2,956,800 B; card size 81,920 MiB). Measured: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams. Calculated: this pin is 1,529 blocks larger, which leaves about 2,718 MiB. Community-reported, not run by us, and not run at this pin or without P2P; the pool is engine replay only, not measured. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -1963,17 +1973,22 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "21,19"
+    "pp_partition": "21,19",
+    "chunk_8192": {
+     "extra_mib": 1989,
+     "free_mib": 2718,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 38651285,
-    "fit_1m": 36,
-    "fit_262k": 139,
-    "fit_131k": 261,
-    "fit_32k": 757,
-    "basis": "engine replay only, not measured: pool 38,651,285 tokens at 21969 blocks (gate length 1,048,576); fits 36 x 1M / 139 x 262K / 261 x 131K / 757 x 32K. Not measured, not engine truth."
+    "pool_tokens": 36010492,
+    "fit_1m": 34,
+    "fit_262k": 130,
+    "fit_131k": 243,
+    "fit_32k": 705,
+    "basis": "engine replay only, not measured: pool 36,010,492 tokens at 20468 blocks (gate length 1,048,576); fits 34 x 1M / 130 x 262K / 243 x 131K / 705 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -1984,7 +1999,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "No-P2P row: NCCL_P2P_DISABLE=1, no SYS level, DCP exchanges on NCCL (DCP_COMM a2a2 default), every peer path off by name; the boot check refuses the plan if one is on.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 1,989 MiB more on a card (calculated, not run); this pin leaves about 2,718 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available)."
    ]
   },
@@ -2625,8 +2640,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 48554795520,
-    "kv_blocks": 9123,
+    "kv_cache_memory": 46404610560,
+    "kv_blocks": 8719,
     "kv_block_bytes": 5322240,
     "kv_pin_status": "replay",
     "provisional": [
@@ -2636,7 +2651,7 @@
      "prefill_workspace_factor",
      "max_logits_mb"
     ],
-    "provisional_basis": "Pin: 9123 whole blocks x 5,322,240 B = 48,554,795,520 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 5,322,240 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 4 x RTX 3090 row (1820 blocks, BF16 trunk, free 544 / 544 / 1022 / 1022 MiB) and moved by +0 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 8719 whole blocks x 5,322,240 B = 46,404,610,560 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 5,322,240 B, context 1,048,576, card size 81,920 MiB), less 2 GiB per card. Measured, on another layout: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams, 3,063 MiB less than the replay gives there. Calculated: with the same difference this pin leaves about 539 MiB. NOT measured on this setup. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -2647,17 +2662,22 @@
     "recoverssm": true,
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
-    "max_logits_mb": 256
+    "max_logits_mb": 256,
+    "chunk_8192": {
+     "extra_mib": 1126,
+     "free_mib": 539,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 16104644,
-    "fit_1m": 15,
-    "fit_262k": 58,
-    "fit_131k": 111,
-    "fit_32k": 337,
-    "basis": "engine replay only, not measured: pool 16,104,644 tokens at 9123 blocks (gate length 1,048,576); fits 15 x 1M / 58 x 262K / 111 x 131K / 337 x 32K. Not measured, not engine truth."
+    "pool_tokens": 15391471,
+    "fit_1m": 14,
+    "fit_262k": 56,
+    "fit_131k": 106,
+    "fit_32k": 322,
+    "basis": "engine replay only, not measured: pool 15,391,471 tokens at 8719 blocks (gate length 1,048,576); fits 14 x 1M / 56 x 262K / 106 x 131K / 322 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -2668,7 +2688,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC and DCP IPC as on the measured 3090 row.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 1,126 MiB more on a card (calculated, not run); this pin leaves about 539 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available)."
    ]
   },
@@ -2701,8 +2721,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 48554795520,
-    "kv_blocks": 9123,
+    "kv_cache_memory": 46404610560,
+    "kv_blocks": 8719,
     "kv_block_bytes": 5322240,
     "kv_pin_status": "replay",
     "provisional": [
@@ -2712,7 +2732,7 @@
      "prefill_workspace_factor",
      "max_logits_mb"
     ],
-    "provisional_basis": "Pin: 9123 whole blocks x 5,322,240 B = 48,554,795,520 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 5,322,240 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 4 x RTX 3090 row (1820 blocks, BF16 trunk, free 544 / 544 / 1022 / 1022 MiB) and moved by +0 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 8719 whole blocks x 5,322,240 B = 46,404,610,560 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 5,322,240 B, context 1,048,576, card size 81,920 MiB), less 2 GiB per card. Measured, on another layout: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams, 3,063 MiB less than the replay gives there. Calculated: with the same difference this pin leaves about 539 MiB. NOT measured on this setup. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -2723,17 +2743,22 @@
     "recoverssm": true,
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
-    "max_logits_mb": 256
+    "max_logits_mb": 256,
+    "chunk_8192": {
+     "extra_mib": 1126,
+     "free_mib": 539,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 16104644,
-    "fit_1m": 15,
-    "fit_262k": 58,
-    "fit_131k": 111,
-    "fit_32k": 337,
-    "basis": "engine replay only, not measured: pool 16,104,644 tokens at 9123 blocks (gate length 1,048,576); fits 15 x 1M / 58 x 262K / 111 x 131K / 337 x 32K. Not measured, not engine truth."
+    "pool_tokens": 15391471,
+    "fit_1m": 14,
+    "fit_262k": 56,
+    "fit_131k": 106,
+    "fit_32k": 322,
+    "basis": "engine replay only, not measured: pool 15,391,471 tokens at 8719 blocks (gate length 1,048,576); fits 14 x 1M / 56 x 262K / 106 x 131K / 322 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -2744,7 +2769,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "No-P2P row: NCCL_P2P_DISABLE=1, no SYS level, DCP exchanges on NCCL (DCP_COMM a2a2 default), every peer path off by name; the boot check refuses the plan if one is on.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 1,126 MiB more on a card (calculated, not run); this pin leaves about 539 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available)."
    ]
   },
@@ -3093,8 +3118,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 14595863040,
-    "kv_blocks": 1422,
+    "kv_cache_memory": 12440355840,
+    "kv_blocks": 1212,
     "kv_block_bytes": 10264320,
     "kv_pin_status": "replay",
     "provisional": [
@@ -3104,7 +3129,7 @@
      "prefill_workspace_factor",
      "max_logits_mb"
     ],
-    "provisional_basis": "Pin: 1422 whole blocks x 10,264,320 B = 14,595,863,040 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 10,264,320 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 3 x RTX 3090 TP1 x PP3 row (440 blocks at 262,144 context, W8A16 trunk, free 1206 / 778 / 1068 MiB) and moved by +3248 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 1212 whole blocks x 10,264,320 B = 12,440,355,840 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 10,264,320 B, context 1,048,576, card size 81,920 MiB), less 2 GiB per card. Measured, on another layout: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams, 3,063 MiB less than the replay gives there. Calculated: with the same difference this pin leaves about 548 MiB. NOT measured on this setup. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 2,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -3115,17 +3140,22 @@
     "recoverssm": true,
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
-    "max_logits_mb": 256
+    "max_logits_mb": 256,
+    "chunk_8192": {
+     "extra_mib": 1708,
+     "free_mib": 548,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 2424512,
-    "fit_1m": 2,
-    "fit_262k": 8,
-    "fit_131k": 16,
-    "fit_32k": 52,
-    "basis": "engine replay only, not measured: pool 2,424,512 tokens at 1422 blocks (gate length 1,048,576); fits 2 x 1M / 8 x 262K / 16 x 131K / 52 x 32K. Not measured, not engine truth."
+    "pool_tokens": 2066461,
+    "fit_1m": 1,
+    "fit_262k": 7,
+    "fit_131k": 14,
+    "fit_32k": 44,
+    "basis": "engine replay only, not measured: pool 2,066,461 tokens at 1212 blocks (gate length 1,048,576); fits 1 x 1M / 7 x 262K / 14 x 131K / 44 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -3136,7 +3166,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "One card: no GPU-to-GPU traffic, no all-reduce words.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 1,708 MiB more on a card (calculated, not run); this pin leaves about 548 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available)."
    ]
   },
@@ -3380,7 +3410,7 @@
   },
   {
    "id": "nemochonk-sm86-24g-x8-tp2pp4",
-   "title": "NemoChonk Nano 95B-A7B (untested on this hardware): 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000), TP2 x PP4 + EP, DCP2, split 10,10,10,10, P2P on, MTP K=3, vision, 1M context",
+   "title": "NemoChonk Nano 95B-A7B (not tested by us): 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000), TP2 x PP4 + EP, DCP2, split 10,10,10,10, P2P on, MTP K=3, vision, 1M context",
    "status": "untested",
    "auto_select": true,
    "match": {
@@ -3444,17 +3474,18 @@
     "basis": "engine replay only, not measured: pool 11,521,979 tokens at 6527 blocks (gate length 1,048,576); fits 10 x 1M / 42 x 262K / 79 x 131K / 241 x 32K. Not measured, not engine truth."
    },
    "evidence": [
-    "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
+    "Measured by the community on Merlin 3.0.3.1, not by the maintainers (GitHub PR #69, brandon-nuttall, 2026-12-22): 8 x 24 GB sm_86 (7 x RTX 3090 + 1 x RTX 3090 Ti) at 225 W with P2P on, at a KV pin below this row's. At 11,570,549,760 B (11,513,152-token pool): 5/5 smoke, 8 MP images, 2 x 262K with an 8 MP image and 18/18 needles up to 1M passed, at least 1,733 MiB free. The stock baseline passed at 11,559,905,280 B (1,407 MiB free): 19.22 ms per step for one request at 4K (113.4 tok/s), 296.3 tok/s for eight.",
     "Rules held by this row (no exception taken): trunk weights in BF16 or 8 bits (W8A16_TRUNK), nothing lower, FP8 KV (fp8_ds_mla) on every attention layer incl. the MTP draft, FP32 recurrent state with RecoverSSM, MTP K=3 with the full vocabulary, vision tower resident."
    ],
    "notes": [
-    "Untested on 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000); the pin is engine replay only, not measured.",
+    "Not tested by us on this hardware. A community run passed with a KV pin below this row's (evidence); this row's pin is engine replay only, not measured.",
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC and DCP IPC as on the measured 3090 row.",
     "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available).",
-    "Table note: DCP2 splits each token's KV over the TP pair and each stage has 10 layers: about 4 x the pool of the same cards at TP4 x PP2."
+    "Table note: DCP2 splits each token's KV over the TP pair and each stage has 10 layers: about 4 x the pool of the same cards at TP4 x PP2.",
+    "Table note: Community runs on 7 x RTX 3090 + 1 x RTX 3090 Ti at a slightly lower pin (GitHub PR #69); not tested by us."
    ]
   },
   {
@@ -3538,7 +3569,7 @@
   },
   {
    "id": "nemochonk-sm86-24g-x8-tp4pp2",
-   "title": "NemoChonk Nano 95B-A7B (untested on this hardware): 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000), TP4 x PP2 + EP, no DCP, split 20,20, P2P on, MTP K=3, vision, 1M context",
+   "title": "NemoChonk Nano 95B-A7B (not tested by us): 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000), TP4 x PP2 + EP, no DCP, split 20,20, P2P on, MTP K=3, vision, 1M context",
    "status": "untested",
    "auto_select": true,
    "match": {
@@ -3602,17 +3633,18 @@
     "basis": "engine replay only, not measured: pool 2,496,673 tokens at 5593 blocks (gate length 1,048,576); fits 2 x 1M / 9 x 262K / 18 x 131K / 68 x 32K. Not measured, not engine truth."
    },
    "evidence": [
-    "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
+    "Measured by the community on Merlin 3.0.3.1, not by the maintainers (GitHub PR #69, brandon-nuttall, 2026-12-22): 8 x 24 GB sm_86 (7 x RTX 3090 + 1 x RTX 3090 Ti) at 225 W with P2P on, at a KV pin below this row's. With SPLIT_HEAD=1, ADAPTIVE_MTP=1 and W8A16_TRUNK=1 at 8,250,950,400 B: 5/5 smoke, 8 MP images, 2 x 262K with an 8 MP image and 18/18 needles up to 1M passed, at least 3,691 MiB free. The stock baseline passed at 8,252,428,800 B (3,371 MiB free): 13.18 ms per step for one request at 4K (165.4 tok/s), 685.3 tok/s for eight.",
     "Rules held by this row (no exception taken): trunk weights in BF16 or 8 bits (W8A16_TRUNK), nothing lower, FP8 KV (fp8_ds_mla) on every attention layer incl. the MTP draft, FP32 recurrent state with RecoverSSM, MTP K=3 with the full vocabulary, vision tower resident."
    ],
    "notes": [
-    "Untested on 8 x 24 GB sm_86 (RTX 3090 (the measured card), RTX A5000); the pin is engine replay only, not measured.",
+    "Not tested by us on this hardware. A community run passed with a KV pin below this row's (evidence); this row's pin is engine replay only, not measured.",
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC as on the measured 3090 row.",
     "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available).",
-    "Table note: TP4 x PP2 has no DCP (DCP4 is refused), so every rank keeps the whole latent KV: the same cards at TP2 x PP4 with DCP2 hold about 4 x this pool."
+    "Table note: TP4 x PP2 has no DCP (DCP4 is refused), so every rank keeps the whole latent KV: the same cards at TP2 x PP4 with DCP2 hold about 4 x this pool.",
+    "Table note: Community runs on 7 x RTX 3090 + 1 x RTX 3090 Ti at a slightly lower pin (GitHub PR #69); not tested by us."
    ]
   },
   {
@@ -8143,8 +8175,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 56498238720,
-    "kv_blocks": 16513,
+    "kv_cache_memory": 54349574400,
+    "kv_blocks": 15885,
     "kv_block_bytes": 3421440,
     "kv_pin_status": "replay",
     "provisional": [
@@ -8155,7 +8187,7 @@
      "max_logits_mb",
      "pp_partition"
     ],
-    "provisional_basis": "Pin: 16513 whole blocks x 3,421,440 B = 56,498,238,720 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 3,421,440, 3,421,440, 3,421,440 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 3 x RTX 3090 TP1 x PP3 row (440 blocks at 262,144 context, W8A16 trunk, free 1206 / 778 / 1068 MiB) and moved by +3248 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 15885 whole blocks x 3,421,440 B = 54,349,574,400 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 3,421,440, 3,421,440, 3,421,440 B, context 1,048,576, card size 81,920 MiB), less 2 GiB per card. Measured, on another layout: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams, 3,063 MiB less than the replay gives there. Calculated: with the same difference this pin leaves about 535 MiB. NOT measured on this setup. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -8167,17 +8199,22 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "14,14,12"
+    "pp_partition": "14,14,12",
+    "chunk_8192": {
+     "extra_mib": 1676,
+     "free_mib": 535,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 27972755,
-    "fit_1m": 26,
-    "fit_262k": 100,
-    "fit_131k": 187,
-    "fit_32k": 532,
-    "basis": "engine replay only, not measured: pool 27,972,755 tokens at 16513 blocks (gate length 1,048,576); fits 26 x 1M / 100 x 262K / 187 x 131K / 532 x 32K. Not measured, not engine truth."
+    "pool_tokens": 26908933,
+    "fit_1m": 25,
+    "fit_262k": 96,
+    "fit_131k": 180,
+    "fit_32k": 512,
+    "basis": "engine replay only, not measured: pool 26,908,933 tokens at 15885 blocks (gate length 1,048,576); fits 25 x 1M / 96 x 262K / 180 x 131K / 512 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -8188,7 +8225,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "P2P-on row: no TP all-reduce at TP1 (no FlashInfer / latent IPC words), no DCP; the stage hand-off rides NCCL P2P at the SYS level as on the measured row.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 1,676 MiB more on a card (calculated, not run); this pin leaves about 535 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available)."
    ]
   },
@@ -8221,8 +8258,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 56498238720,
-    "kv_blocks": 16513,
+    "kv_cache_memory": 54349574400,
+    "kv_blocks": 15885,
     "kv_block_bytes": 3421440,
     "kv_pin_status": "replay",
     "provisional": [
@@ -8233,7 +8270,7 @@
      "max_logits_mb",
      "pp_partition"
     ],
-    "provisional_basis": "Pin: 16513 whole blocks x 3,421,440 B = 56,498,238,720 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 3,421,440, 3,421,440, 3,421,440 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 3 x RTX 3090 TP1 x PP3 row (440 blocks at 262,144 context, W8A16 trunk, free 1206 / 778 / 1068 MiB) and moved by +3248 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 15885 whole blocks x 3,421,440 B = 54,349,574,400 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 3,421,440, 3,421,440, 3,421,440 B, context 1,048,576, card size 81,920 MiB), less 2 GiB per card. Measured, on another layout: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams, 3,063 MiB less than the replay gives there. Calculated: with the same difference this pin leaves about 535 MiB. NOT measured on this setup. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -8245,17 +8282,22 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "14,14,12"
+    "pp_partition": "14,14,12",
+    "chunk_8192": {
+     "extra_mib": 1676,
+     "free_mib": 535,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 27972755,
-    "fit_1m": 26,
-    "fit_262k": 100,
-    "fit_131k": 187,
-    "fit_32k": 532,
-    "basis": "engine replay only, not measured: pool 27,972,755 tokens at 16513 blocks (gate length 1,048,576); fits 26 x 1M / 100 x 262K / 187 x 131K / 532 x 32K. Not measured, not engine truth."
+    "pool_tokens": 26908933,
+    "fit_1m": 25,
+    "fit_262k": 96,
+    "fit_131k": 180,
+    "fit_32k": 512,
+    "basis": "engine replay only, not measured: pool 26,908,933 tokens at 15885 blocks (gate length 1,048,576); fits 25 x 1M / 96 x 262K / 180 x 131K / 512 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -8266,7 +8308,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "No-P2P row: NCCL_P2P_DISABLE=1, no SYS level, DCP exchanges on NCCL (DCP_COMM a2a2 default), every peer path off by name; the boot check refuses the plan if one is on.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 1,676 MiB more on a card (calculated, not run); this pin leaves about 535 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available)."
    ]
   },
@@ -8299,8 +8341,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 71708313600,
-    "kv_blocks": 40420,
+    "kv_cache_memory": 69559902720,
+    "kv_blocks": 39209,
     "kv_block_bytes": 1774080,
     "kv_pin_status": "replay",
     "provisional": [
@@ -8311,7 +8353,7 @@
      "max_logits_mb",
      "pp_partition"
     ],
-    "provisional_basis": "Pin: 40420 whole blocks x 1,774,080 B = 71,708,313,600 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 1,216,512, 1,216,512, 1,216,512, 1,774,080 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 4 x RTX 3090 row (1820 blocks, BF16 trunk, free 544 / 544 / 1022 / 1022 MiB) and moved by +0 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 39209 whole blocks x 1,774,080 B = 69,559,902,720 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 1,216,512, 1,216,512, 1,216,512, 1,774,080 B, context 1,048,576, card size 81,920 MiB), less 2 GiB per card. Measured, on another layout: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams, 3,063 MiB less than the replay gives there. Calculated: with the same difference this pin leaves about 535 MiB. NOT measured on this setup. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -8323,17 +8365,22 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "10,10,10,10"
+    "pp_partition": "10,10,10,10",
+    "chunk_8192": {
+     "extra_mib": 1989,
+     "free_mib": 535,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 71352595,
-    "fit_1m": 68,
-    "fit_262k": 260,
-    "fit_131k": 492,
-    "fit_32k": 1497,
-    "basis": "engine replay only, not measured: pool 71,352,595 tokens at 40420 blocks (gate length 1,048,576); fits 68 x 1M / 260 x 262K / 492 x 131K / 1497 x 32K. Not measured, not engine truth."
+    "pool_tokens": 69214842,
+    "fit_1m": 66,
+    "fit_262k": 252,
+    "fit_131k": 478,
+    "fit_32k": 1452,
+    "basis": "engine replay only, not measured: pool 69,214,842 tokens at 39209 blocks (gate length 1,048,576); fits 66 x 1M / 252 x 262K / 478 x 131K / 1452 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -8344,7 +8391,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC and DCP IPC as on the measured 3090 row.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 1,989 MiB more on a card (calculated, not run); this pin leaves about 535 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available).",
     "Table note: DCP2 splits each token's KV over the TP pair and each stage has 10 layers: about 4 x the pool of the same cards at TP4 x PP2."
    ]
@@ -8378,8 +8425,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 71708313600,
-    "kv_blocks": 40420,
+    "kv_cache_memory": 69559902720,
+    "kv_blocks": 39209,
     "kv_block_bytes": 1774080,
     "kv_pin_status": "replay",
     "provisional": [
@@ -8390,7 +8437,7 @@
      "max_logits_mb",
      "pp_partition"
     ],
-    "provisional_basis": "Pin: 40420 whole blocks x 1,774,080 B = 71,708,313,600 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 1,216,512, 1,216,512, 1,216,512, 1,774,080 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 4 x RTX 3090 row (1820 blocks, BF16 trunk, free 544 / 544 / 1022 / 1022 MiB) and moved by +0 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 39209 whole blocks x 1,774,080 B = 69,559,902,720 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 1,216,512, 1,216,512, 1,216,512, 1,774,080 B, context 1,048,576, card size 81,920 MiB), less 2 GiB per card. Measured, on another layout: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams, 3,063 MiB less than the replay gives there. Calculated: with the same difference this pin leaves about 535 MiB. NOT measured on this setup. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -8402,17 +8449,22 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "10,10,10,10"
+    "pp_partition": "10,10,10,10",
+    "chunk_8192": {
+     "extra_mib": 1989,
+     "free_mib": 535,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 71352595,
-    "fit_1m": 68,
-    "fit_262k": 260,
-    "fit_131k": 492,
-    "fit_32k": 1497,
-    "basis": "engine replay only, not measured: pool 71,352,595 tokens at 40420 blocks (gate length 1,048,576); fits 68 x 1M / 260 x 262K / 492 x 131K / 1497 x 32K. Not measured, not engine truth."
+    "pool_tokens": 69214842,
+    "fit_1m": 66,
+    "fit_262k": 252,
+    "fit_131k": 478,
+    "fit_32k": 1452,
+    "basis": "engine replay only, not measured: pool 69,214,842 tokens at 39209 blocks (gate length 1,048,576); fits 66 x 1M / 252 x 262K / 478 x 131K / 1452 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -8423,7 +8475,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "No-P2P row: NCCL_P2P_DISABLE=1, no SYS level, DCP exchanges on NCCL (DCP_COMM a2a2 default), every peer path off by name; the boot check refuses the plan if one is on.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 1,989 MiB more on a card (calculated, not run); this pin leaves about 535 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available).",
     "Table note: DCP2 splits each token's KV over the TP pair and each stage has 10 layers: about 4 x the pool of the same cards at TP4 x PP2."
    ]
@@ -8457,8 +8509,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 68398176000,
-    "kv_blocks": 46265,
+    "kv_cache_memory": 66250060800,
+    "kv_blocks": 44812,
     "kv_block_bytes": 1478400,
     "kv_pin_status": "replay",
     "provisional": [
@@ -8469,7 +8521,7 @@
      "max_logits_mb",
      "pp_partition"
     ],
-    "provisional_basis": "Pin: 46265 whole blocks x 1,478,400 B = 68,398,176,000 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 1,216,512, 1,478,400 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 4 x RTX 3090 row (1820 blocks, BF16 trunk, free 544 / 544 / 1022 / 1022 MiB) and moved by +3104 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 44812 whole blocks x 1,478,400 B = 66,250,060,800 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 1,216,512, 1,478,400 B, context 1,048,576, card size 81,920 MiB), less 2 GiB per card. Measured, on another layout: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams, 3,063 MiB less than the replay gives there. Calculated: with the same difference this pin leaves about 534 MiB. NOT measured on this setup. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -8481,17 +8533,22 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "20,20"
+    "pp_partition": "20,20",
+    "chunk_8192": {
+     "extra_mib": 835,
+     "free_mib": 534,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 20652349,
+    "pool_tokens": 20003741,
     "fit_1m": 19,
-    "fit_262k": 77,
-    "fit_131k": 153,
-    "fit_32k": 564,
-    "basis": "engine replay only, not measured: pool 20,652,349 tokens at 46265 blocks (gate length 1,048,576); fits 19 x 1M / 77 x 262K / 153 x 131K / 564 x 32K. Not measured, not engine truth."
+    "fit_262k": 75,
+    "fit_131k": 148,
+    "fit_32k": 546,
+    "basis": "engine replay only, not measured: pool 20,003,741 tokens at 44812 blocks (gate length 1,048,576); fits 19 x 1M / 75 x 262K / 148 x 131K / 546 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -8502,7 +8559,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "P2P-on row: FlashInfer PCIe IPC all-reduce and latent IPC as on the measured 3090 row.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 835 MiB more on a card (calculated, not run); this pin leaves about 534 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available).",
     "Table note: TP4 x PP2 has no DCP (DCP4 is refused), so every rank keeps the whole latent KV: the same cards at TP2 x PP4 with DCP2 hold about 4 x this pool."
    ]
@@ -8536,8 +8593,8 @@
     "trunk": "bf16",
     "kv_cache_dtype": "fp8_ds_mla",
     "mamba_ssm_dtype": "float32",
-    "kv_cache_memory": 68398176000,
-    "kv_blocks": 46265,
+    "kv_cache_memory": 66250060800,
+    "kv_blocks": 44812,
     "kv_block_bytes": 1478400,
     "kv_pin_status": "replay",
     "provisional": [
@@ -8548,7 +8605,7 @@
      "max_logits_mb",
      "pp_partition"
     ],
-    "provisional_basis": "Pin: 46265 whole blocks x 1,478,400 B = 68,398,176,000 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 1,216,512, 1,478,400 B), weights per card from the checkpoint header, runtime reserve calibrated on the measured memory of the 4 x RTX 3090 row (1820 blocks, BF16 trunk, free 544 / 544 / 1022 / 1022 MiB) and moved by +3104 MiB for this row's computed workspace and logits buffers (context 1,048,576, prefill workspace factor 2, indexer logits cap 256 MiB; no credit for the estimated chunk, seat or image shrink), card size 81,920 MiB (the smallest card of the class), image floor bar 524 MiB plus 1024 MiB headroom for a card class no box has read. NOT measured on this hardware: the first run on it sets the pin. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
+    "provisional_basis": "Pin: 44812 whole blocks x 1,478,400 B = 66,250,060,800 B, engine replay only, not measured: the engine's own KV planning for this layout (per-stage strides 1,216,512, 1,478,400 B, context 1,048,576, card size 81,920 MiB), less 2 GiB per card. Measured, on another layout: one user's 4 x A100-PCIE-80GB (P2P on, W8A16 trunk, split draft head, 16 seats, chunk 4096) at 18,939 blocks had at least 7,030 MiB free on the cards of the last stage during a 1M prompt and 16 streams, 3,063 MiB less than the replay gives there. Calculated: with the same difference this pin leaves about 534 MiB. NOT measured on this setup. The pin covers the default layout only: DCP, PP_PARTITION or VISION changes, or SEQS, CHUNK or IMAGES above the row defaults, need KV_BYTES=<bytes> or POOL_ONLY=1.",
     "max_num_seqs": 16,
     "max_num_batched_tokens": 4096,
     "long_prefill_token_threshold": 0,
@@ -8560,17 +8617,22 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "20,20"
+    "pp_partition": "20,20",
+    "chunk_8192": {
+     "extra_mib": 835,
+     "free_mib": 534,
+     "floor_mib": 1024
+    }
    },
    "capacity": {
     "estimate": true,
     "engine_truth_pending": true,
-    "pool_tokens": 20652349,
+    "pool_tokens": 20003741,
     "fit_1m": 19,
-    "fit_262k": 77,
-    "fit_131k": 153,
-    "fit_32k": 564,
-    "basis": "engine replay only, not measured: pool 20,652,349 tokens at 46265 blocks (gate length 1,048,576); fits 19 x 1M / 77 x 262K / 153 x 131K / 564 x 32K. Not measured, not engine truth."
+    "fit_262k": 75,
+    "fit_131k": 148,
+    "fit_32k": 546,
+    "basis": "engine replay only, not measured: pool 20,003,741 tokens at 44812 blocks (gate length 1,048,576); fits 19 x 1M / 75 x 262K / 148 x 131K / 546 x 32K. Not measured, not engine truth."
    },
    "evidence": [
     "None: this row has not run on this hardware. Its pin is an engine replay, not a measurement.",
@@ -8581,7 +8643,7 @@
     "Served context 1,048,576: the model's native 1M, the pool holds it.",
     "Prefill workspace factor 2 and indexer logits cap 256 MiB ride in the row (the pin assumes them).",
     "No-P2P row: NCCL_P2P_DISABLE=1, no SYS level, DCP exchanges on NCCL (DCP_COMM a2a2 default), every peer path off by name; the boot check refuses the plan if one is on.",
-    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply.",
+    "Chunk 4096: one max-size image (3,080 tokens) needs it; the Flash-Next per-class chunks do not apply. CHUNK=8192 needs up to 835 MiB more on a card (calculated, not run); this pin leaves about 534 MiB and 1,024 must stay free, so it is refused without KV_BYTES or POOL_ONLY=1.",
     "No launcher levers are on by default for this row: they are measured on the sm_86 3090 row only (words stay available).",
     "Table note: TP4 x PP2 has no DCP (DCP4 is refused), so every rank keeps the whole latent KV: the same cards at TP2 x PP4 with DCP2 hold about 4 x this pool."
    ]

@@ -134,11 +134,37 @@ def _install_worker_parent_death_signal(expected_parent_pid: int) -> None:
 # started their shutdown (see MultiprocExecutor._ensure_worker_termination).
 _FAILED_WORKER_WAIT_S = 1.0
 _FAILED_DRAIN_GRACE_S = 2.0
+# How long the worker monitor waits for the
+# owner's own signal handler when a worker has exited with code 0. A signal sent
+# to the whole process group (Ctrl-C) reaches the workers and the EngineCore
+# together; the EngineCore records it only once its main thread runs Python.
+_SIGNAL_STOP_WAIT_S = 1.0
+# How much longer than the workers'
+# grace period a second caller of shutdown() waits for the first one: the
+# termination ladder's SIGTERM wait (4 s) and some room for SIGKILL.
+_WORKER_STOP_WAIT_MARGIN_S = 10.0
 # Per-worker shared byte (WorkerProcHandle.shutdown_state): written by the
 # worker in worker_main's finally, read by the executor's termination ladder.
 _SHUTDOWN_NOT_STARTED = 0
 _SHUTDOWN_STARTED = 1
 _SHUTDOWN_DONE = 2
+
+
+def _exited_on_shutdown_signal(executor: Any, proc: BaseProcess) -> bool:
+    """Whether `proc` exited 0 and the executor's owner has a shutdown signal.
+
+    Any other exit code, or no signal within _SIGNAL_STOP_WAIT_S, is a worker
+    death as before.
+    """
+    requested = getattr(executor, "shutdown_requested", None)
+    if requested is None or proc.exitcode != 0:
+        return False
+    deadline = time.monotonic() + _SIGNAL_STOP_WAIT_S
+    while not (requested() or getattr(executor, "shutting_down", False)):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 class WorkerShutdownRequested(RuntimeError):
@@ -340,6 +366,15 @@ class MultiprocExecutor(Executor):
         self._finalizer = weakref.finalize(self, self.shutdown)
         self.is_failed = False
         self.failure_callback: FailureCallback | None = None
+        # Set by the owner (EngineCoreProc):
+        # true once it has received SIGTERM/SIGINT. stopped_by_signal is set by
+        # the monitor when a worker's clean exit is that same signal's doing.
+        self.shutdown_requested: Callable[[], bool] | None = None
+        self.stopped_by_signal = False
+        # (name, exit code) of workers
+        # that ended an orderly shutdown with an error, or whose death the
+        # monitor reported (code None: a fatal fault, still exiting).
+        self.shutdown_worker_failures: list[tuple[str, int | None]] = []
 
         tp_size, pp_size, pcp_size = self._get_parallel_sizes()
         assert self.world_size == tp_size * pp_size * pcp_size, (
@@ -614,8 +649,30 @@ class MultiprocExecutor(Executor):
             if not _self or getattr(_self, "shutting_down", False):
                 logger.debug("MultiprocWorkerMonitor: shutdown already initiated")
                 return
-            _self.is_failed = True
             proc = handle.proc
+            # A worker that exits 0 because
+            # the shutdown signal reached it directly is not a failure.
+            if not reported_fatal and _exited_on_shutdown_signal(_self, proc):
+                if getattr(_self, "shutting_down", False):
+                    return
+                logger.info(
+                    "[shutdown] Executor: worker %s exited on the shutdown "
+                    "signal (exit code 0); stopping the executor",
+                    proc.name,
+                )
+                _self.stopped_by_signal = True
+                _self.shutdown()
+                callback = _self.failure_callback
+                if callback is not None:
+                    _self.failure_callback = None
+                    callback()
+                return
+            # Noted before is_failed is
+            # set, for an owner that is leaving on a signal at this moment.
+            _self.__dict__.setdefault("shutdown_worker_failures", []).append(
+                (proc.name, proc.exitcode)
+            )
+            _self.is_failed = True
             if reported_fatal:
                 logger.error(
                     "Worker proc %s reported a fatal fault (fail-closed) and is "
@@ -654,7 +711,7 @@ class MultiprocExecutor(Executor):
         monitor_workers()
 
     def register_failure_callback(self, callback: FailureCallback):
-        if self.is_failed:
+        if self.is_failed or getattr(self, "stopped_by_signal", False):
             callback()
         else:
             self.failure_callback = callback
@@ -749,7 +806,14 @@ class MultiprocExecutor(Executor):
         # Retain rank on pre-existing failure.
         if method == "determine_available_memory":
             self._check_profile_workers()
-        assert self.rpc_broadcast_mq is not None, (
+        # Take the queues before looking at the
+        # flags: the monitor sets the flag first and drops the queues later, so a
+        # call that passes the check below never runs into a dropped queue.
+        rpc_broadcast_mq = self.rpc_broadcast_mq
+        all_response_mqs: Sequence[MessageQueue] = getattr(self, "response_mqs", ())
+        if getattr(self, "stopped_by_signal", False):
+            raise RuntimeError("Executor failed.")
+        assert rpc_broadcast_mq is not None, (
             "collective_rpc should not be called on follower node"
         )
         if self.is_failed:
@@ -781,9 +845,9 @@ class MultiprocExecutor(Executor):
             send_method = method
         else:
             send_method = cloudpickle.dumps(method, protocol=pickle.HIGHEST_PROTOCOL)
-        self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
+        rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
 
-        response_mqs: Sequence[MessageQueue] = self.response_mqs
+        response_mqs = all_response_mqs
         if output_rank is not None:
             response_mqs = (response_mqs[output_rank],)
 
@@ -968,36 +1032,85 @@ class MultiprocExecutor(Executor):
             for p in remaining:
                 p.kill()
 
+    def _record_shutdown_worker_failures(self, workers) -> None:
+        """Note workers that ended an orderly shutdown with an error.
+
+        A worker whose shutdown raised (for example a fatal guard hit found by
+        the final drain) exits with code 1, and nothing else reads it. SIGTERM
+        and SIGKILL are the termination ladder's own signals to a slow worker,
+        which it already logs; any other exit status is a failure. After a
+        worker death the monitor has reported the failure already.
+        """
+        if getattr(self, "is_failed", False):
+            return
+        failures = self.__dict__.setdefault("shutdown_worker_failures", [])
+        for w in workers:
+            code = getattr(w.proc, "exitcode", None)
+            if code in (None, 0, -signal.SIGTERM, -signal.SIGKILL):
+                continue
+            if (w.proc.name, code) in failures:
+                continue  # read by an earlier call
+            failures.append((w.proc.name, code))
+            logger.error(
+                "[shutdown] Executor: worker %s ended its shutdown with an "
+                "error (exit code: %s)",
+                w.proc.name,
+                code,
+            )
+
+    def _stop_workers(self) -> None:
+        """Stop the worker processes; shutdown() calls it once."""
+        workers = getattr(self, "workers", None) or []
+        logger.debug("[shutdown] Executor: start worker_count=%d", len(workers))
+        self.shutting_down = True
+        if not workers:
+            return
+
+        # Make sure all the worker processes are terminated first.
+        for w in workers:
+            # Close death_writer to signal child processes to exit
+            if w.death_writer is not None:
+                w.death_writer.close()
+                w.death_writer = None
+        self._ensure_worker_termination(
+            [w.proc for w in workers],
+            after_failure=getattr(self, "is_failed", False),
+            shutdown_states=[getattr(w, "shutdown_state", None) for w in workers],
+        )
+
+        for w in workers:
+            # Shutdown response queues
+            if w.worker_response_mq is not None:
+                w.worker_response_mq.shutdown()
+                w.worker_response_mq = None
+
     def shutdown(self):
         """Properly shut down the executor and its workers."""
-        if not getattr(self, "shutting_down", False):
-            worker_count = len(getattr(self, "workers", None) or [])
-            logger.debug(
-                "[shutdown] Executor: start worker_count=%d",
-                worker_count,
-            )
-            self.shutting_down = True
-
-            # Make sure all the worker processes are terminated first.
-            if workers := getattr(self, "workers", None):
-                for w in workers:
-                    # Close death_writer to signal child processes to exit
-                    if w.death_writer is not None:
-                        w.death_writer.close()
-                        w.death_writer = None
-                self._ensure_worker_termination(
-                    [w.proc for w in workers],
-                    after_failure=getattr(self, "is_failed", False),
-                    shutdown_states=[
-                        getattr(w, "shutdown_state", None) for w in workers
-                    ],
+        # The worker monitor (a daemon
+        # thread) and the owner's main thread can both get here. The second one
+        # waits until the first has stopped the workers: if the main thread
+        # returned earlier, the process would end and take the monitor, and the
+        # exit codes it was about to read, with it. The wait is bounded, and the
+        # lock is re-entrant, so a nested call from the same thread passes.
+        lock = self.__dict__.setdefault("_worker_stop_lock", threading.RLock())
+        wait_s = float(envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+        wait_s += _WORKER_STOP_WAIT_MARGIN_S
+        locked = lock.acquire(timeout=wait_s)
+        try:
+            if not locked:
+                logger.warning(
+                    "[shutdown] Executor: another thread is still stopping the "
+                    "workers after %.0f s; going on without it",
+                    wait_s,
                 )
-
-                for w in workers:
-                    # Shutdown response queues
-                    if w.worker_response_mq is not None:
-                        w.worker_response_mq.shutdown()
-                        w.worker_response_mq = None
+            elif not getattr(self, "shutting_down", False):
+                self._stop_workers()
+            # Also after a wait that ran out or a stop that raised: whatever
+            # has exited by now is read here.
+            self._record_shutdown_worker_failures(getattr(self, "workers", None) or [])
+        finally:
+            if locked:
+                lock.release()
 
         if rpc_broadcast_mq := getattr(self, "rpc_broadcast_mq", None):
             rpc_broadcast_mq.shutdown()

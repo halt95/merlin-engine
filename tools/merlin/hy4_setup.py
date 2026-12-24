@@ -35,7 +35,7 @@ import preflight as pf
 import registry as R
 
 MODEL = "hy4flash"
-TITLE = "Hy4 Flash W4A16 + FP8 or BF16 Engram (4 or 8 cards, 24 GB sm_86 or 48 GB sm_89)"
+TITLE = "Hy4 Flash W4A16 (Tencent; 4 or 8 cards)"  # the Engram packs and card classes: models/hy4flash/README.md
 # Two packs: FP8 Engram tables (the default) and BF16
 # Engram tables (./setup.sh --model hy4flash --engram bf16). Both publish in one
 # Hugging Face repository, PACK_REPO: the main revision is FP8, the PACK_BRANCH_BF16

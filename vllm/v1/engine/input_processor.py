@@ -233,7 +233,6 @@ class InputProcessor:
 
             validate_script_guard_params(
                 params,
-                reasoning_config=self.vllm_config.reasoning_config,
                 tokenizer=self.tokenizer,
                 check_tokenizer=True,
             )

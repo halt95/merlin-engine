@@ -12,6 +12,7 @@ Layout under ``<kv-disk-dir>``::
       units/<hh>/<unit_id_hex>.unit       # CBOR manifest, written only after every rank's rows are durable
       r<rank>/LAYOUT.json                 # per-rank tensor layout + digest
       r<rank>/g<gid>/<hh>/<hash_hex>.row  # 4 KiB header + payload (each tensor slice padded to 4 KiB)
+    merlin-kv/<model_slug>-<ns16>.lock    # held by the one server that writes there (``NamespaceLock``)
 
 ``DiskRowStore`` is the worker side (one per rank, owns the row files, does
 O_DIRECT ``preadv``/``pwritev`` on its own read and write threads).
@@ -37,12 +38,15 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
+import fcntl
 import json
 import logging
 import mmap
 import os
 import queue
 import shutil
+import stat
 import struct
 import sys
 import threading
@@ -66,6 +70,16 @@ NS_REQUIRED = ("format_version", "engine_version", "engine_git_sha", "model_conf
                "kv_groups", "tp_size", "pp_size", "recoverssm", "mamba_cache_mode", "mamba_ssm_dtype",
                "spec_tokens", "device_capability")
 RowKey = tuple[int, bytes]  # (group_id, block_hash bytes) == BlockHashWithGroupId's parts
+# Read failures that say the row on disk is gone or wrong. Every other reason (a timeout, a failed
+# upload, a closing store) says nothing about the file.
+ROW_LOST = frozenset({"verify", "short", "missing", "header"})
+# What a read of an open row returns when the drive or the filesystem cannot give its bytes back.
+MEDIA_ERRNOS = frozenset({errno.EIO, errno.ENODATA, errno.EBADMSG,
+                          getattr(errno, "EUCLEAN", errno.EIO)})
+# Rows of a cancelled txn: never started (the buffer was not touched and never will be), or inside a
+# system call that nothing can stop: the buffer stays in use until ``take_late`` names the row.
+ROW_CANCELLED, ROW_BUSY = "cancelled", "busy"
+CLOSE_WAIT_S = 5.0  # close() waits this long in all for the I/O threads
 
 MAGIC = b"MKVROW01"
 MANIFEST_VERSION = 1
@@ -76,6 +90,10 @@ UNITS_DIR = "units"
 ROW_SUFFIX = ".row"
 UNIT_SUFFIX = ".unit"
 TMP_MARK = ".tmp"
+LOCK_SUFFIX = ".lock"  # <root>/merlin-kv/<namespace>.lock, beside the folder
+# The namespace fields that a compact store (kv_disk_tier_compact) adds to those of its plain store.
+COMPACT_NS_FIELDS = ("gdn_compact_format", "gdn_compact_layout")
+BOOT_PROBE_SALT = "bootprobe"  # ``ns_salt`` of the short-lived folder that --kv-disk-probe writes
 NS_SALT_ENV = "MERLIN_KV_DISK_TIER__NS_SALT"
 RESERVE_ENV = "MERLIN_KV_DISK_TIER__RESERVE_GIB"
 DEFAULT_RESERVE_GIB = 16.0
@@ -396,18 +414,22 @@ def _fsync_dir(path: str) -> None:
 
 
 def _write_small_atomic(path: str, data: bytes) -> None:
-    """tmp + fsync + rename + dir fsync, mode 0600."""
+    """tmp + fsync + rename + dir fsync, mode 0600. A failed write leaves no tmp file (a full disk stays usable)."""
     tmp = f"{path}{TMP_MARK}.{os.getpid()}.{threading.get_ident()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
     try:
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            view = view[n:]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        try:
+            view = memoryview(data)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        _silent_unlink(tmp)
+        raise
     _fsync_dir(os.path.dirname(path))
 
 
@@ -433,6 +455,140 @@ def _rmtree(path: str) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def folder_exposure(path: str) -> str:
+    """Why another user could change the files in ``path``, "" when none can (or it does not exist)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    why = []
+    if st.st_uid not in (0, os.geteuid()):
+        why.append(f"it belongs to uid {st.st_uid} and this server runs as uid {os.geteuid()}")
+    if st.st_mode & 0o022:
+        why.append(f"other users can write to it (mode {stat.S_IMODE(st.st_mode):04o})")
+    return " and ".join(why)
+
+
+def guarding_dir(ns_dir: str) -> str | None:
+    """The namespace folder whose lock covers ``ns_dir``: itself, or for the folder of a compact store or
+    of the boot probe the plain folder of the same server, which that server locks before it makes or
+    opens any other. None: not a folder of this cache, or not finished by the server that is making it
+    (nobody may delete it). Its own NAMESPACE.json says what it is; the folder's name must fit it."""
+    try:
+        fd = os.open(os.path.join(ns_dir, NAMESPACE_FILE),
+                     os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(fd, encoding="utf-8") as f:
+            fields = json.load(f)["fields"]
+
+        def name() -> str:  # no NS_REQUIRED here: an older build may have written fewer fields
+            return f"{_slug(fields)}-{blake3.blake3(_canon_json(fields).encode()).hexdigest()[:16]}"
+
+        if os.path.islink(ns_dir) or name() != os.path.basename(ns_dir):
+            return None
+        for k in COMPACT_NS_FIELDS:
+            fields.pop(k, None)
+        if fields.get("ns_salt") == BOOT_PROBE_SALT:
+            del fields["ns_salt"]
+        return os.path.join(os.path.dirname(ns_dir), name())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+def remove_namespace(ns_dir: str) -> bool:
+    """Delete a namespace folder whose lock the caller holds. True: it is gone. NAMESPACE.json goes last,
+    so what an interrupted removal leaves is still known as this cache's and goes with the next one."""
+    try:
+        for name in os.listdir(ns_dir):
+            if name != NAMESPACE_FILE:
+                _silent_unlink(os.path.join(ns_dir, name))
+        if os.listdir(ns_dir) == [NAMESPACE_FILE]:
+            os.unlink(os.path.join(ns_dir, NAMESPACE_FILE))
+        os.rmdir(ns_dir)
+    except OSError:
+        return False
+    return True
+
+
+class ReaderLock:
+    """A read-only server's hold on a namespace folder: a shared ``flock`` on its NAMESPACE.json. It writes
+    nothing (the folder may be mounted read-only) and does not keep the writing server out, only a prune,
+    which asks for the same lock ``exclusive``."""
+
+    def __init__(self, ns_dir: str) -> None:
+        self.path = os.path.join(ns_dir, NAMESPACE_FILE)
+        self._fd = -1
+
+    def acquire(self, exclusive: bool = False) -> bool:
+        """False: a prune is deleting the folder (``exclusive``: a server is reading it)."""
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return True  # no cache there: nothing to hold
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except OSError:
+            pass  # a filesystem without locks: NamespaceLock warns about it
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+
+class NamespaceLock:
+    """One server's claim on a namespace folder: ``flock`` on ``<namespace>.lock`` beside it.
+
+    The lock is the open file, not its existence: the kernel drops it when the process ends, however it
+    ends, so what a crashed server leaves blocks nobody. The file is outside the folder because a wipe or a
+    prune removes the folder, and it is never deleted (a deleted lock file could be locked twice)."""
+
+    def __init__(self, ns_dir: str) -> None:
+        self.path = ns_dir.rstrip(os.sep) + LOCK_SUFFIX
+        self._fd = -1
+
+    def acquire(self) -> str | None:
+        """None: held (again is a no-op). Else who holds it. OSError: the file cannot be made, or
+        something else is in its place (a link, a pipe): never followed, never written to."""
+        if self._fd >= 0:
+            return None
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise OSError(errno.EINVAL, "not a regular file", self.path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pid = os.pread(fd, 32, 0).decode("ascii", "replace").strip()
+            os.close(fd)
+            return f"pid {pid}" if pid.isdecimal() else "pid unknown"
+        except OSError as e:
+            logger.warning("KV disk tier: %s cannot be locked (%s); make sure no second server uses this "
+                           "folder", self.path, e)
+        self._fd = fd
+        # The pid is only for the other server's message. A file of another user (root in a container
+        # on a user's folder) or one with a second name is locked but keeps its content.
+        if st.st_uid != os.geteuid() or st.st_nlink != 1:
+            return None
+        try:
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, b"%d\n" % os.getpid(), 0)
+        except OSError:
+            pass
+        return None
+
+    def release(self) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+
 # --------------------------------------------------------------------------- worker side
 
 
@@ -453,22 +609,37 @@ class TxnResult:
     txn: int
     kind: str  # "write" | "read"
     ok_keys: list[RowKey]
-    failed_keys: dict[RowKey, str]  # reason: verify|short|missing|header (reads), io|closed
+    failed_keys: dict[RowKey, str]  # verify|short|missing|header|internal (reads), "io: <error>"|closed|cancelled|busy
     bytes: int
     seconds: float
     row_ms: list[float] = field(default_factory=list)
 
 
-class _Txn:
-    __slots__ = ("txn", "kind", "remaining", "ok", "failed", "nbytes", "t0", "row_ms")
+class _Row:
+    """One row of a txn on its way through an I/O thread."""
 
-    def __init__(self, txn: int, kind: str, n: int) -> None:
-        self.txn, self.kind, self.remaining = txn, kind, n
+    __slots__ = ("st", "key", "views", "state")
+    QUEUED, ACTIVE, DONE, GIVEN_UP = range(4)  # GIVEN_UP: its txn was cancelled and has ended without it
+
+    def __init__(self, st: "_Txn", key: RowKey, views: list[memoryview]) -> None:
+        self.st, self.key, self.views, self.state = st, key, views, _Row.QUEUED
+
+
+class _Txn:
+    __slots__ = ("txn", "kind", "rows", "remaining", "ok", "failed", "nbytes", "t0", "row_ms")
+
+    def __init__(self, txn: int, kind: str, items: Sequence[tuple[RowKey, list[memoryview]]]) -> None:
+        self.txn, self.kind, self.remaining = txn, kind, len(items)
+        self.rows = [_Row(self, k, v) for k, v in items]
         self.ok: list[RowKey] = []
         self.failed: dict[RowKey, str] = {}
         self.nbytes = 0
         self.t0 = time.perf_counter()
         self.row_ms: list[float] = []
+
+    def result(self) -> TxnResult:
+        return TxnResult(self.txn, self.kind, self.ok, self.failed, self.nbytes,
+                         time.perf_counter() - self.t0, self.row_ms)
 
 
 class DiskRowStore:
@@ -514,12 +685,16 @@ class DiskRowStore:
         self._threads: list[threading.Thread] = []
         self._txns: dict[tuple[str, int], _Txn] = {}
         self._done: list[TxnResult] = []
+        self._late: list[tuple[str, int, RowKey, str]] = []  # see take_late
         self._reads_pending = 0
+        self._del_queued: dict[RowKey, None] = {}  # deletes asked for and not started, oldest first
+        self._deleting: set[RowKey] = set()  # an unlink is running
         self._opened = False
         self._refused = False
         self._closing = False
         self._dirs_ok: set[str] = set()
         self._tls = threading.local()
+        self._said: set[tuple[str, type]] = set()  # unexpected errors already logged
         self._stats: dict[str, int] = {k: 0 for k in (
             "rows_written", "rows_read", "bytes_written", "bytes_read", "dedupe", "bounce", "write_fail",
             "read_fail_verify", "read_fail_short", "read_fail_missing", "read_fail_header", "deleted")}
@@ -673,7 +848,7 @@ class DiskRowStore:
         if writing and self.mode != "rw":
             raise RuntimeError("DiskRowStore is read-only (mode=ro)")
 
-    def _prep(self, txn: int, kind: str, items: Sequence[tuple[RowKey, list]]) -> tuple[_Txn, list]:
+    def _prep(self, txn: int, kind: str, items: Sequence[tuple[RowKey, list]]) -> list[_Row]:
         prepped = []
         for key, bufs in items:
             k = _norm_key(key)
@@ -683,43 +858,94 @@ class DiskRowStore:
             if kind == "read" and any(v.readonly for v in views):
                 raise ValueError("read destinations must be writable")
             prepped.append((k, views))
-        st = _Txn(int(txn), kind, len(prepped))
+        st = _Txn(int(txn), kind, prepped)
         with self._lock:
             if (kind, st.txn) in self._txns:
                 raise ValueError(f"{kind} txn {txn} already in flight")
             if not prepped:
                 self._done.append(TxnResult(st.txn, kind, [], {}, 0, 0.0))
                 self._cv.notify_all()
-                return st, []
+                return []
             self._txns[(kind, st.txn)] = st
             if kind == "read":
                 self._reads_pending += len(prepped)
-        return st, prepped
+            else:
+                for k, _ in prepped:  # wanted again: the file, if it is still there, is this row
+                    self._del_queued.pop(k, None)
+        return st.rows
 
     def submit_write(self, txn: int, items: Sequence[tuple[RowKey, list[memoryview]]]) -> None:
         """Async: write rows (tmp + fdatasync + rename + dir fsync). Existing rows are skipped (dedupe)."""
         self._check_ready(writing=True)
-        st, prepped = self._prep(txn, "write", items)
-        for k, views in prepped:
-            self._wq.put((st, k, views))
+        for row in self._prep(txn, "write", items):
+            self._wq.put(row)
 
     def submit_read(self, txn: int, items: Sequence[tuple[RowKey, list[memoryview]]]) -> None:
         """Async: one wave; read + verify every row into its destination buffers.
         On a failed row the destination bytes are undefined (never publish them)."""
         self._check_ready(writing=False)
-        st, prepped = self._prep(txn, "read", items)
-        for k, views in prepped:
-            self._rq.put((st, k, views))
+        for row in self._prep(txn, "read", items):
+            self._rq.put(row)
+
+    def cancel(self, kind: str, txn: int) -> bool:
+        """Give up on a txn ("read" or "write"). Its result comes with the next ``poll()``, whatever the
+        disk does: rows that no thread has started fail as ROW_CANCELLED, a row that a thread is busy
+        with fails as ROW_BUSY and is named by ``take_late()`` once the thread is through with it.
+        False: no such txn (its result is out already)."""
+        with self._cv:
+            st = self._txns.pop((kind, int(txn)), None)
+            if st is None:
+                return False
+            for row in st.rows:
+                if row.state == _Row.DONE:
+                    continue
+                st.failed[row.key] = ROW_BUSY if row.state == _Row.ACTIVE else ROW_CANCELLED
+                row.state = _Row.GIVEN_UP
+                if kind == "read":
+                    self._reads_pending -= 1  # the writers do not wait for it
+            self._done.append(st.result())
+            self._cv.notify_all()
+        return True
+
+    def take_late(self) -> list[tuple[str, int, RowKey, str]]:
+        """ROW_BUSY rows whose buffers are free since the last call: (kind, txn, key, "" or why it failed)."""
+        with self._lock:
+            out, self._late = self._late, []
+        return out
+
+    def queue_delete(self, keys: Iterable[RowKey]) -> None:
+        """Ask for row files to be removed; ``run_deletes`` does it, on any thread. Call this on the
+        thread that submits: a write of the same row submitted later takes the request back (the write
+        then keeps the file as a duplicate), and one that is too late for that waits for the unlink.
+        So a row whose write was reported ok is never removed by an older delete."""
+        self._check_ready(writing=True)
+        ks = [_norm_key(k) for k in keys]
+        with self._lock:
+            self._del_queued.update(dict.fromkeys(ks))
+
+    def run_deletes(self) -> None:
+        """Unlink what ``queue_delete`` asked for (missing files are ignored). ``close()`` ends it: rows
+        left over belong to no unit, and the next open deletes them."""
+        while True:
+            with self._lock:
+                k = next(iter(self._del_queued), None)
+                if k is None or self._closing:
+                    return
+                del self._del_queued[k]
+                self._deleting.add(k)
+            gone = False
+            try:
+                gone = _silent_unlink(self.row_path(k))
+            finally:
+                with self._cv:
+                    self._deleting.discard(k)
+                    self._stats["deleted"] += gone
+                    self._cv.notify_all()
 
     def delete(self, keys: Iterable[RowKey]) -> None:
         """Synchronous unlink of row files (missing files ignored)."""
-        self._check_ready(writing=True)
-        n = 0
-        for k in keys:
-            if _silent_unlink(self.row_path(k)):
-                n += 1
-        with self._lock:
-            self._stats["deleted"] += n
+        self.queue_delete(keys)
+        self.run_deletes()
 
     def poll(self) -> list[TxnResult]:
         with self._lock:
@@ -749,22 +975,38 @@ class DiskRowStore:
         out["direct"] = 1 if self.direct else 0
         return out
 
-    def close(self, wipe: bool = False) -> None:
+    def close(self, wipe: bool = False, *, until: float | None = None) -> bool:
         """Stop the threads (queued rows finish as failed 'closed'). Wipes this
-        rank's rows (rank 0 also the manifests) when ``wipe`` or persist=False."""
+        rank's rows (rank 0 also the manifests) when ``wipe`` or persist=False.
+
+        False: a thread is still inside a system call at ``until`` (``time.monotonic``, default
+        CLOSE_WAIT_S from now). It is left behind: the caller must keep the buffers of its rows
+        allocated, and nothing is wiped (the disk does not answer; persist=False wipes at the next open)."""
         if self._closing:
-            return
+            return True
         self._closing = True
+        end = time.monotonic() + CLOSE_WAIT_S if until is None else until
         for t in self._threads:
             (self._rq if "read" in t.name else self._wq).put(None)
         with self._cv:
             self._cv.notify_all()
         for t in self._threads:
-            t.join()
+            t.join(max(0.0, end - time.monotonic()))
+        stuck = [t.name for t in self._threads if t.is_alive()]
         self._threads.clear()
+        with self._cv:
+            while self._deleting and (left := end - time.monotonic()) > 0:
+                self._cv.wait(left)
+            if self._deleting:
+                stuck.append("a delete")
+        if stuck:
+            logger.error("KV disk tier: %s did not return from the disk (%s); shutting down without it",
+                         ", ".join(stuck), self.root)
+            return False
         if (wipe or not self.persist) and self.mode == "rw" and self._opened and not self._refused:
             self._wipe_own()
             self._maybe_remove_ns_dir()
+        return True
 
     def _wipe_own(self) -> None:
         _rmtree(self.rank_dir)
@@ -806,28 +1048,49 @@ class DiskRowStore:
 
     def _worker(self, q: queue.Queue, kind: str) -> None:
         while True:
-            item = q.get()
-            if item is None:
+            row = q.get()
+            if row is None:
                 return
-            st, key, views = item
             t0 = time.perf_counter()
-            if self._closing:
-                ok, reason, nbytes = False, "closed", 0
-            elif kind == "read":
-                ok, reason, nbytes = self._read_row(key, views)
-            else:
-                with self._cv:
-                    while self._reads_pending > 0 and not self._closing:
-                        self._cv.wait(0.05)
-                ok, reason, nbytes = self._write_row(key, views) if not self._closing else (False, "closed", 0)
-            self._finish(st, key, ok, reason, nbytes, time.perf_counter() - t0)
+            try:
+                if kind == "write":
+                    with self._cv:
+                        while self._reads_pending > 0 and not self._closing:
+                            self._cv.wait(0.05)
+                with self._lock:
+                    if row.state == _Row.GIVEN_UP:
+                        continue
+                    row.state = _Row.ACTIVE
+                if self._closing:
+                    ok, reason, nbytes = False, "closed", 0
+                else:
+                    ok, reason, nbytes = (self._read_row if kind == "read" else self._write_row)(row.key, row.views)
+            except Exception as e:  # noqa: BLE001 - the row fails; without its thread every later row would hang
+                self._unexpected(kind, e)
+                ok, reason, nbytes = False, "internal", 0
+            self._finish(row, ok, reason, nbytes, time.perf_counter() - t0)
 
-    def _finish(self, st: _Txn, key: RowKey, ok: bool, reason: str, nbytes: int, dt: float) -> None:
+    def _unexpected(self, kind: str, e: Exception) -> None:
+        """Log an error no row should run into, once per kind of error (a broken path fails every row)."""
+        with self._lock:
+            new = (kind, type(e)) not in self._said
+            self._said.add((kind, type(e)))
+        if new:
+            logger.error("KV disk tier: rank %d: a row %s failed unexpectedly (%s: %s). The row is given up "
+                         "and the cache goes on; the next errors of this kind are only counted",
+                         self.rank, kind, type(e).__name__, e, exc_info=e)
+
+    def _finish(self, row: _Row, ok: bool, reason: str, nbytes: int, dt: float) -> None:
+        st = row.st
         with self._cv:
+            if row.state == _Row.GIVEN_UP:
+                self._late.append((st.kind, st.txn, row.key, reason))
+                return
+            row.state = _Row.DONE
             if ok:
-                st.ok.append(key)
+                st.ok.append(row.key)
             else:
-                st.failed[key] = reason
+                st.failed[row.key] = reason
             st.nbytes += nbytes
             st.row_ms.append(dt * 1e3)
             st.remaining -= 1
@@ -835,8 +1098,7 @@ class DiskRowStore:
                 self._reads_pending -= 1
             if st.remaining == 0:
                 del self._txns[(st.kind, st.txn)]
-                self._done.append(TxnResult(st.txn, st.kind, st.ok, st.failed, st.nbytes,
-                                            time.perf_counter() - st.t0, st.row_ms))
+                self._done.append(st.result())
             self._cv.notify_all()
 
     def _pack_header(self, buf: memoryview, key: RowKey, digest: bytes) -> None:
@@ -857,6 +1119,9 @@ class DiskRowStore:
 
     def _write_row(self, key: RowKey, views: list[memoryview]) -> tuple[bool, str, int]:
         final = self.row_path(key)
+        with self._cv:
+            while key in self._deleting and not self._closing:
+                self._cv.wait(0.05)
         if os.path.exists(final):
             with self._lock:
                 self._stats["dedupe"] += 1
@@ -903,17 +1168,20 @@ class DiskRowStore:
             os.fdatasync(fd)
             if not self.direct:
                 _fadvise_dontneed(fd)
-            os.close(fd)
-            fd = -1
+            done, fd = fd, -1  # a failing close releases the descriptor too: never close it twice
+            os.close(done)
             os.replace(tmp, final)
             _fsync_dir(d)
-        except OSError:
+        except Exception as e:  # noqa: BLE001 - whatever it was: no open file and no tmp file stay behind
             if fd >= 0:
                 os.close(fd)
             _silent_unlink(tmp)
             with self._lock:
                 self._stats["write_fail"] += 1
-            return False, "io", 0
+            if isinstance(e, OSError):
+                return False, f"io: {e.strerror or e}", 0
+            self._unexpected("write", e)
+            return False, f"{type(e).__name__}: {e}", 0
         with self._lock:
             self._stats["rows_written"] += 1
             self._stats["bytes_written"] += self._file_bytes
@@ -923,7 +1191,11 @@ class DiskRowStore:
 
     def _read_row(self, key: RowKey, views: list[memoryview]) -> tuple[bool, str, int]:
         path = self.row_path(key)
-        reason = self._read_row_inner(path, key, views)
+        try:
+            reason = self._read_row_inner(path, key, views)
+        except Exception as e:  # noqa: BLE001 - says nothing about the file: it stays
+            self._unexpected("read", e)
+            reason = "internal"
         if not reason:
             with self._lock:
                 self._stats["rows_read"] += 1
@@ -939,10 +1211,8 @@ class DiskRowStore:
         flags = os.O_RDONLY | os.O_CLOEXEC | (os.O_DIRECT if self.direct else 0)
         try:
             fd = os.open(path, flags)
-        except FileNotFoundError:
-            return "missing"
-        except OSError:
-            return "missing"
+        except (FileNotFoundError, NotADirectoryError):
+            return "missing"  # any other error (no descriptor left, no memory, no permission) is not the file's
         try:
             size = os.fstat(fd).st_size
             if size < self._file_bytes:
@@ -969,7 +1239,9 @@ class DiskRowStore:
                         iov.append(tl.pad[:pad])  # padding is not hashed; scratch may be shared
             try:
                 got = _xfer_all(os.preadv, fd, iov, 0)
-            except OSError:
+            except OSError as e:
+                if e.errno not in MEDIA_ERRNOS:
+                    raise
                 return "short"
             if not self.direct:
                 _fadvise_dontneed(fd)
@@ -1061,15 +1333,19 @@ def free_bytes(path: str) -> int:
     return st.f_bavail * st.f_frsize
 
 
+class NoSpaceError(RuntimeError):
+    """The drive has no room for the cache that was asked for."""
+
+
 def check_free_space(path: str, requested_bytes: int, *, reserve_bytes: int, already_used_bytes: int = 0) -> int:
-    """Refuse (RuntimeError) unless free + already cached - reserve >= requested.
+    """Refuse (NoSpaceError) unless free + already cached - reserve >= requested.
 
     ``already_used_bytes`` is what this cache already holds under ``path`` (it is
     reused, so it counts towards the request). Returns the headroom in bytes."""
     free = free_bytes(path)
     avail = free + int(already_used_bytes) - int(reserve_bytes)
     if avail < int(requested_bytes):
-        raise RuntimeError(
+        raise NoSpaceError(
             f"KV disk tier refused: {requested_bytes / GIB:.1f} GiB requested at {path}, but free "
             f"{free / GIB:.1f} GiB + already cached {already_used_bytes / GIB:.1f} GiB - reserve "
             f"{reserve_bytes / GIB:.1f} GiB = {avail / GIB:.1f} GiB (lower --kv-disk-cache, free space, "
@@ -1131,7 +1407,7 @@ class DiskUnitIndex:
                  row_bytes_per_rank: Sequence[int], *, write_gib_per_day: float,
                  clock: Callable[[], float] = time.monotonic, read_only: bool = False,
                  reserve_bytes: int | None = None, check_free: bool = True,
-                 budget_path: str | None = None,
+                 budget_path: str | None = None, own_dirs: Iterable[str] = (),
                  wall_clock: Callable[[], float] = time.time) -> None:
         if ranks < 1 or len(row_bytes_per_rank) != ranks:
             raise ValueError(f"row_bytes_per_rank needs {ranks} entries")
@@ -1147,9 +1423,10 @@ class DiskUnitIndex:
         self.reserve_bytes = default_reserve_bytes() if reserve_bytes is None else int(reserve_bytes)
         if check_free and not self.read_only:
             # All ranks share the directory: the bound is the sum over ranks. Rows and
-            # manifests this namespace already holds are reused, so they count as available.
+            # manifests this namespace already holds are reused, so they count as available
+            # (``own_dirs``: the workers' other store folders, with rows of the same units).
             check_free_space(ns_dir, sum(self.capacity), reserve_bytes=self.reserve_bytes,
-                             already_used_bytes=dir_used_bytes(ns_dir))
+                             already_used_bytes=sum(map(dir_used_bytes, {ns_dir, *own_dirs})))
         self._clock = clock
         # Daily write budget: bytes written in the current UTC day. With ``budget_path`` the
         # figure is kept in that file (atomic rewrite, at most every BUDGET_FLUSH_S or
@@ -1489,7 +1766,9 @@ class DiskUnitIndex:
     def publish(self, boundary: int, boundary_key: tuple[int, bytes], ordered_keys: Sequence[RowKey],
                 endpoints: Sequence[RowKey], meta: Mapping[str, Any] | None = None) -> str:
         """Call only after every rank reported every row durable. Writes the
-        manifest (tmp + fsync + rename + dir fsync) and refcounts its rows."""
+        manifest (tmp + fsync + rename + dir fsync) and refcounts its rows.
+        Raises OSError when the manifest cannot be written: the unit is then
+        neither on disk nor in the index."""
         if self.read_only:
             raise RuntimeError("DiskUnitIndex is read-only")
         order = tuple(_norm_key(k) for k in ordered_keys)
@@ -1506,8 +1785,13 @@ class DiskUnitIndex:
                          tuple(nrows * rb for rb in self.row_bytes), now, now,
                          None if meta is None else dict(meta))
         path = self._unit_path(uid)
-        _makedirs_durable(os.path.dirname(path), self.ns_dir)
-        _write_small_atomic(path, self._encode(m))
+        body = self._encode(m)
+        try:
+            _makedirs_durable(os.path.dirname(path), self.ns_dir)
+            _write_small_atomic(path, body)
+        except OSError:
+            _silent_unlink(path)  # renamed but not durable: the caller deletes the rows it lists
+            raise
         self._register(m)
         self._stats["published"] += 1
         return uid

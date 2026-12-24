@@ -546,12 +546,9 @@ def _family_lookup_on() -> bool:
     managers into spec families, lock ``cap`` on one representative per family,
     and verify siblings directly at ``cap`` (falling back to the group finder
     on any mismatch)."""
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered("MERLIN_KV_TIER_FAMILY_LOOKUP"))
-    except Exception:
-        return False
+    return switch_on("MERLIN_KV_TIER_FAMILY_LOOKUP")
 
 
 def _family_key(manager) -> tuple:

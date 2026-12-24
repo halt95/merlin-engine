@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Qwen3.5 model — hardware-isolated entry point.
 
 The NVIDIA and ROCm variants use the eager + breakable CUDA-graph modelling

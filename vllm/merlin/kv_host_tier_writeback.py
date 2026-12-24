@@ -230,6 +230,11 @@ def default_copy_credits_d(
 
     if loop_cache_alignment(kv_cache_config, allow_eagle=True) is None:
         return DEFAULT_COPY_CREDITS_D
+    return scaled_copy_credits_d(row_bytes)
+
+
+def scaled_copy_credits_d(row_bytes: int) -> int:
+    """Rows of ``row_bytes`` in ``INKLING_COPY_BYTES_D_TARGET``, within the limits above."""
     scaled = INKLING_COPY_BYTES_D_TARGET // row_bytes
     return max(DEFAULT_COPY_CREDITS_D, min(scaled, MAX_SCALED_COPY_CREDITS_D))
 
@@ -317,12 +322,9 @@ def _plain_free_queue(pool: "BlockPool") -> bool:
 
 
 def _stage5_switch(name: str) -> bool:
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered(name))
-    except Exception:
-        return False
+    return switch_on(name)
 
 
 def room_plan_cap() -> int:
@@ -703,12 +705,9 @@ class WriteBack:
         # MERLIN_KV_TIER_DIAG=1: one line per ``never_fit`` verdict of the
         # walk (``_diag_never_fit``). Debug only; off, the verdict path reads
         # this one attribute.
-        try:
-            from vllm.merlin.envs import read_registered
+        from vllm.merlin.stand_down import switch_on
 
-            self._diag = bool(read_registered("MERLIN_KV_TIER_DIAG"))
-        except Exception:
-            self._diag = False
+        self._diag = switch_on("MERLIN_KV_TIER_DIAG")
         # Host row bytes per rank (set by the runtime; 0 = rows only).
         self._row_bytes = 0
         # Lane config captured by ``bind_manager`` for per-lane defaults.
@@ -973,6 +972,10 @@ class WriteBack:
             self.gate_running = _has_conv_group_without_sconv_tail(cfg)
             if not self._credits_d_explicit and self._row_bytes > 0:
                 self._credits_d = default_copy_credits_d(cfg, self._row_bytes)
+        # A finished 2,500-token prompt leaves 312 rows of 104 to 208 KiB, so 64 rows
+        # a step fell behind the prefill and most evicted prompts were lost. Only Muse sets boundary_step.
+        elif getattr(self.units, "boundary_step", 0) and not self._credits_d_explicit and self._row_bytes > 0:
+            self._credits_d = scaled_copy_credits_d(self._row_bytes)
 
     def _log_effective_credits(self) -> None:
         """One boot line with the demotion credits in force (after the lane
@@ -1544,6 +1547,26 @@ class WriteBack:
             del self._res[key]
             self._res_progress.pop(key, None)
         return row
+
+    def _unpick(self, blocks) -> None:
+        """Picked ``blocks`` get no copy after all: release their reserved
+        rows, their holds and their offers."""
+        rows: list[KVCacheBlock] = []
+        for b in blocks:
+            bid = b.block_id
+            self._offer_of.pop(bid, None)
+            key = self._res_members.pop(bid, None)
+            if key is None:
+                continue
+            held, todo = self._res[key]
+            todo.pop(bid, None)
+            rows.append(held.pop())
+            if not held and not todo:
+                del self._res[key]
+                self._res_progress.pop(key, None)
+        if rows:
+            self.cpu_pool.free_blocks(rows)
+        self._release_held(blocks)
 
     def _sweep_reserved(self, tier) -> None:
         """Release reserved rows whose member no longer needs a copy: its
@@ -3866,6 +3889,11 @@ class WriteBack:
         other_picks = [b for b in lone_picks if b.block_id not in fresh_ids]
         fresh_rows = self._alloc_rows(len(fresh_picks), guarded=True)
         lone_rows = self._alloc_rows(len(other_picks))
+        if len(fresh_rows) < len(fresh_picks):
+            # Short: a pick that needs no copy any more (below) takes no row.
+            fresh_picks = [
+                b for b in fresh_picks if tier.state(b) is BlockState.DIRTY
+            ]
         drop = {b.block_id for b in fresh_picks[len(fresh_rows):]}
         for bid in drop:
             ident = (bid, tier.generation[bid])
@@ -3876,6 +3904,18 @@ class WriteBack:
         drop.update(b.block_id for b in other_picks[len(lone_rows):])
         if drop:
             picked = [b for b in picked if b.block_id not in drop]
+        # Host rows were evicted since the
+        # picks (``room``, ``_alloc_rows``), and a pick may have been DIRTY only
+        # for one of them: an older copy under its key (``_host_holds_foreign``)
+        # or a row of the one unit that retained it. No restore reads such a
+        # page now and the host offers nothing under its keys, so it is CLEAN,
+        # as any page outside every retained window: ``begin_demote`` passes
+        # over it and it is unpicked.
+        self._staged = tier.begin_demote(picked)
+        if len(self._staged) < len(picked):
+            staged = {t.block.block_id for t in self._staged}
+            self._unpick([b for b in picked if b.block_id not in staged])
+            picked = [b for b in picked if b.block_id in staged]
         fresh_rows.reverse()
         lone_rows.reverse()
         out: list[KVCacheBlock] = []
@@ -3886,12 +3926,12 @@ class WriteBack:
                 out.append(fresh_rows.pop())
             else:
                 out.append(lone_rows.pop())
+        if fresh_rows or lone_rows:
+            self.cpu_pool.free_blocks(fresh_rows + lone_rows)  # unpicked
         self._note_reserved()
         if not picked:
             return []
         self.host_rows = out
-        self._staged = tier.begin_demote(picked)
-        assert len(self._staged) == len(picked)
         c.credits_d_issued += len(picked)
         c.copy_reactive_rows += sum(
             1 for b in picked if b.block_id not in self._offer_of
@@ -5632,6 +5672,7 @@ __all__ = [
     "WritebackCounters",
     "copy_credits",
     "default_copy_credits_d",
+    "scaled_copy_credits_d",
     "derive_reserve",
     "escape_steps",
 ]

@@ -54,12 +54,9 @@ logger = init_logger(__name__)
 
 def _diag_on() -> bool:
     """MERLIN_KV_TIER_DIAG=1: log junction publish / pop lines (debug only)."""
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered("MERLIN_KV_TIER_DIAG"))
-    except Exception:  # a debug switch must never break the pool
-        return False
+    return switch_on("MERLIN_KV_TIER_DIAG")
 
 
 def _diag(event: str, key: BlockHashWithGroupId, block: KVCacheBlock, **extra) -> None:

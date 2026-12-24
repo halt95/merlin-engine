@@ -372,9 +372,8 @@ class StructuredOutputManager:
             synthetic = False
 
         spec_tokens = strip_speculative_padding(spec_tokens)
-        grammar_start, constraint_start = self._get_constraint_bounds(
-            request, spec_tokens
-        )
+
+        grammar_start, _ = self._get_constraint_bounds(request, spec_tokens)
         if grammar_start >= len(spec_tokens):
             return spec_tokens
 
@@ -390,10 +389,6 @@ class StructuredOutputManager:
             grammar.validate_tokens(spec_tokens[grammar_start:])
         )
         if synthetic:
-            return spec_tokens[:first_invalid]
-        if first_invalid < constraint_start:
-            # An implicit reasoning end: this position's row is unconstrained,
-            # so a kept invalid token would not be rejected. Cut it as before.
             return spec_tokens[:first_invalid]
         return spec_tokens[: first_invalid + 1]
 

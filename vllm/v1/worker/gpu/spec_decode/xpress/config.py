@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 from vllm.config import SpeculativeConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
@@ -12,6 +13,16 @@ class XPressSpeculatorConfig(DFlashSpeculatorConfig):
 
     @classmethod
     def apply_options(cls, spec: SpeculativeConfig) -> None:
+        # XPress drafts the argmax chain and
+        # has no draft distribution to cache. Verifying those drafts as samples
+        # of one biases the output towards the drafter's choice.
+        if spec.draft_sample_method != "greedy":
+            raise ValueError(
+                "XPress only supports draft_sample_method='greedy', got "
+                f"{spec.draft_sample_method!r}: its drafts are never sampled. "
+                "Remove the option or set it to 'greedy'; the output follows the "
+                "target model's distribution at any temperature."
+            )
         hf_config = spec.draft_model_config.hf_config
         xpress_topc = spec.xpress_topc
         if xpress_topc is None:

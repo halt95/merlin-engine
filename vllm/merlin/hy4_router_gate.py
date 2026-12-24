@@ -42,6 +42,7 @@ from vllm.merlin.hy4_fused_router import (
     fused_router_gate,
     fused_router_requested,
 )
+from vllm.merlin.stand_down import stand_down
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
@@ -92,7 +93,16 @@ class CheckpointDtypeGate(GateLinear):
                         "but gate stands down): gate does not use tier-7 "
                         "checkpoint-dtype storage"
                     )
+            self._warn_fused_router("the router gate has a native FP32 kernel here")
             return
+        if envs.VLLM_BATCH_INVARIANT:
+            self._warn_fused_router("batch-invariant mode is on")
+        elif not envs.VLLM_USE_FUSED_MOE_GROUPED_TOPK:
+            self._warn_fused_router("VLLM_USE_FUSED_MOE_GROUPED_TOPK is off")
+        elif tuple(self.weight.shape) != (512, 3072):
+            self._warn_fused_router(
+                f"it needs a 512 x 3072 gate, not {tuple(self.weight.shape)}"
+            )
         if fp32_resident_requested():
             if self._fused_router_enabled:
                 raise ValueError(
@@ -120,11 +130,19 @@ class CheckpointDtypeGate(GateLinear):
         self.register_parameter("weight", new)
         set_weight_attrs(new, attrs)
 
+    def _warn_fused_router(self, reason: str) -> None:
+        if self._fused_router_enabled:
+            stand_down(
+                logger, "MERLIN_HY4_FUSED_ROUTER", reason, "the stock router gate"
+            )
+
     def _checkpoint_dtype_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         # Hold exactly what the checkpoint delivers: re-type the storage to its dtype.
         if loaded_weight.dtype != param.dtype:
             dtype = loaded_weight.dtype if loaded_weight.dtype in _STORABLE else torch.float32
             param.data = torch.empty(param.shape, dtype=dtype, device=param.device)
+        if param.dtype != torch.bfloat16:
+            self._warn_fused_router(f"the checkpoint's gate is {param.dtype}, not BF16")
         self.weight_loader(param, loaded_weight)
 
     def forward(self, x: torch.Tensor):

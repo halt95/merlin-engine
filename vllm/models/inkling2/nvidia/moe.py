@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Inkling2 mixture-of-experts layer (routed experts only, NVFP4 or MXFP8).
 
 Experts are sharded contiguously over the TP group (EP size = TP size); each

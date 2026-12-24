@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -943,7 +944,9 @@ class OnlineRenderer:
         # Exception: Mistral grammar-capable tokenizers always call
         # adjust_request — even for tool_choice="none" — so that the grammar
         # factory can prevent special-token leakage.
-        if parser is not None:
+        # /tokenize hands the
+        # parser over for the prompt only: there is no reply to adjust for
+        if parser is not None and not isinstance(request, TokenizeChatRequest):
             tokenizer = renderer.get_tokenizer()
             tool_parser = parser.tool_parser_cls
             tool_choice = getattr(request, "tool_choice", "none")

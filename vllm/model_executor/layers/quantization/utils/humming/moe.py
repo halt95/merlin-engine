@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Configure, prepare weights for, and assemble Humming MoE kernels."""
 
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 import vllm.model_executor.layers.quantization.utils.humming.schema as humming_schema
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.merlin.humming_tables import note_experts
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     maybe_make_prepare_finalize,
 )
@@ -424,6 +426,7 @@ def _prepare_and_transform_sublayer(
         if name in source_tensors:
             tensors[name] = source_tensors[name]
     _replace_layer_parameters(layer, sublayer_name, tensors)
+    note_experts()
     return config
 
 

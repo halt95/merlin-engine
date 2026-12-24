@@ -402,7 +402,15 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                     )
             install_mtp_skinny_gemm(*linears)
 
-        # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
+
+        from vllm.merlin.nemochonk.w8a16_trunk import w8a16_lm_head_enabled
+
+        if w8a16_lm_head_enabled():
+            # Keep an independent BF16 draft head; load_eagle_model installs
+            # the preserved target BF16 shard before quantization drops it.
+            self.has_own_lm_head = True
+        # Unquantized placeholder replaced by `load_eagle_model` with target lm_head
+        # (or populated with the preserved BF16 shard when W8A16 lm_head is on).
         self.lm_head = ParallelLMHead(
             draft_hf_config.vocab_size,
             draft_hf_config.hidden_size,

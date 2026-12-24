@@ -320,7 +320,9 @@ def check_speculative(vllm_config: "VllmConfig") -> None:
 
     from vllm.merlin.nemochonk.w8a16_trunk import check_w8a16_speculative_rules
 
-    check_w8a16_speculative_rules(spec)
+    check_w8a16_speculative_rules(
+        spec, model_config=getattr(vllm_config, "model_config", None)
+    )
     if spec.kv_cache_dtype not in (None, FP8_KV_DTYPE):
         raise NotImplementedError(
             "NemoChonk: speculative kv_cache_dtype "

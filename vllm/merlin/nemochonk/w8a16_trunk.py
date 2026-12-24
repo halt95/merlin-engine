@@ -15,9 +15,9 @@ Two independent switches, both default off:
   (56 modules), and the 4 dense FFN blocks' ``mlp.{w1,w2}`` (8 modules) --
   128 trunk modules total.
 * ``MERLIN_NEMOCHONK_W8A16_LM_HEAD``: converts the target ``lm_head``
-  (``ParallelLMHead``) independently. Refused when MTP speculative decoding is
-  active because ``MistralLarge5MTP`` shares ``target.lm_head`` and the MTP
-  draft head must remain BF16.
+  (``ParallelLMHead``) independently. Under MTP speculative decoding, the
+  original BF16 tensor-parallel shard is preserved as the drafter's own head
+  before the target ``lm_head`` is quantized; otherwise MTP is refused.
 
 Left untouched (BF16 / FP32 / MXFP4): routed experts (MXFP4), router/gate,
 ``routed_expert_{down,up}_proj``, GDP ``w_decay_beta`` and ``conv1d``,
@@ -51,7 +51,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     amax_for_tp_weight_quant,
     weight_amax,
 )
-from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    UnquantizedEmbeddingMethod,
+)
 from vllm.model_executor.model_loader.reload.layerwise import (
     initialize_online_processing,
 )
@@ -69,6 +72,11 @@ logger = init_logger(__name__)
 
 TRUNK_SWITCH_NAME = "MERLIN_NEMOCHONK_W8A16_TRUNK"
 LM_HEAD_SWITCH_NAME = "MERLIN_NEMOCHONK_W8A16_LM_HEAD"
+PRESERVED_BF16_WEIGHT_ATTR = "_nemochonk_bf16_draft_lm_head_weight"
+PRESERVED_BF16_SOURCE_ATTR = "_nemochonk_bf16_draft_lm_head_source"
+BF16_DRAFT_SOURCE_ATTR = "_nemochonk_bf16_draft_source_weight"
+BF16_DRAFT_SOURCE_FP_ATTR = "_nemochonk_bf16_draft_source_fingerprint"
+DRAFT_SOURCE_WEIGHT_ATTR = "_nemochonk_source_weight"
 
 INT8_SYM_MAX = 127.0
 INT8_UINT8_BIAS = 128
@@ -120,22 +128,116 @@ def w8a16_lm_head_enabled() -> bool:
     return bool(envs.MERLIN_NEMOCHONK_W8A16_LM_HEAD)
 
 
-def check_w8a16_speculative_rules(speculative_config: Any) -> None:
-    """Enforce the BF16 draft-head rule when MTP speculative decoding is on.
+def _is_ml5_mtp_draft_config(speculative_config: Any) -> bool:
+    if getattr(speculative_config, "method", None) != "mtp":
+        return False
+    draft_mc = getattr(speculative_config, "draft_model_config", None)
+    draft_hf = getattr(draft_mc, "hf_config", None) if draft_mc is not None else None
+    if draft_hf is not None and hasattr(draft_hf, "get_text_config"):
+        draft_hf = draft_hf.get_text_config()
+    if draft_hf is None:
+        return False
+    if getattr(draft_hf, "model_type", None) == "mistral_large5_mtp":
+        return True
+    archs = getattr(draft_hf, "architectures", None) or ()
+    return "MistralLarge5MTP" in archs
 
-    ``MistralLarge5MTP`` has ``has_own_lm_head = False`` and shares the target
-    ``lm_head`` via ``load_eagle_model``. Quantizing ``lm_head`` with MTP on
-    would turn the MTP draft head into INT8, so fail closed.
+
+def drafter_needs_own_bf16_head(speculative_config: Any) -> bool:
+    """Whether the ML5 MTP drafter was built to own its BF16 head (it is then an
+    uninitialized placeholder until the target's shard is installed)."""
+    return w8a16_lm_head_enabled() and _is_ml5_mtp_draft_config(speculative_config)
+
+
+def _is_mtp_speculative_config(speculative_config: Any) -> bool:
+    return speculative_config is not None and _is_ml5_mtp_draft_config(
+        speculative_config
+    )
+
+
+def _bf16_draft_head_missing_reason(
+    speculative_config: Any,
+    *,
+    draft_model: Any = None,
+    target_lm_head: Any = None,
+    model_config: Any = None,
+) -> str | None:
+    """Return None if the drafter owns (or will own) a BF16 head, else reason."""
+    if getattr(speculative_config, "draft_lm_head_quant", None) is not None:
+        return "draft_lm_head_quant must be unset"
+    if getattr(speculative_config, "draft_lm_head_quantization", None) is not None:
+        return "draft_lm_head_quantization must be unset"
+    if draft_model is not None:
+        if not getattr(draft_model, "has_own_lm_head", False):
+            return "drafter does not set has_own_lm_head=True"
+        draft_head = getattr(draft_model, "lm_head", None)
+        if draft_head is None:
+            return "drafter is missing lm_head"
+        if target_lm_head is not None and draft_head is target_lm_head:
+            return "drafter lm_head still aliases target lm_head"
+        qm = getattr(draft_head, "quant_method", None)
+        if not isinstance(qm, UnquantizedEmbeddingMethod):
+            return (
+                "drafter lm_head must use UnquantizedEmbeddingMethod, "
+                f"got {type(qm).__name__}"
+            )
+        weight = getattr(draft_head, "weight", None)
+        if not isinstance(weight, torch.Tensor):
+            return "drafter lm_head has no weight tensor"
+        if weight.is_meta:
+            return "drafter lm_head weight is still on meta"
+        if weight.dtype != torch.bfloat16:
+            return f"drafter lm_head weight must be bfloat16, got {weight.dtype}"
+        if not weight.is_contiguous():
+            return "drafter lm_head weight must be contiguous"
+        # The placeholder passes every check above with uninitialized values, so
+        # require the mark install_preserved_bf16_draft_lm_head leaves.
+        if not getattr(draft_head, DRAFT_SOURCE_WEIGHT_ATTR, None):
+            return "drafter lm_head was not filled from the target's BF16 shard"
+        return None
+    if getattr(speculative_config, "method", None) != "mtp":
+        method = getattr(speculative_config, "method", None)
+        return (
+            "only MTP with MistralLarge5MTP preserves its own BF16 draft head "
+            f"(got method={method!r})"
+        )
+    if not _is_ml5_mtp_draft_config(speculative_config):
+        return "draft_model_config is not MistralLarge5MTP (missing own BF16 head)"
+    if model_config is not None:
+        dtype = getattr(model_config, "dtype", None)
+        if dtype is not None and dtype != torch.bfloat16:
+            return f"target model dtype must be bfloat16, got {dtype}"
+    return None
+
+
+def check_w8a16_speculative_rules(
+    speculative_config: Any,
+    *,
+    draft_model: Any = None,
+    target_lm_head: Any = None,
+    model_config: Any = None,
+) -> None:
+    """Enforce the BF16 draft-head rule when speculative decoding is on.
+
+    Allows ``MERLIN_NEMOCHONK_W8A16_LM_HEAD=1`` only when the drafter owns an
+    unquantized BF16 ``lm_head`` (verified against the live ``draft_model`` at
+    load time, and against the MTP draft config before model construction).
+    Otherwise fails closed and names what is missing.
     """
-    if speculative_config is None:
+    if speculative_config is None or not w8a16_lm_head_enabled():
         return
-    if w8a16_lm_head_enabled():
+    reason = _bf16_draft_head_missing_reason(
+        speculative_config,
+        draft_model=draft_model,
+        target_lm_head=target_lm_head,
+        model_config=model_config,
+    )
+    if reason is not None:
         raise NotImplementedError(
-            "NemoChonk: MERLIN_NEMOCHONK_W8A16_LM_HEAD=1 is refused with MTP "
-            "speculative decoding enabled because MistralLarge5MTP shares "
-            "target lm_head and the MTP draft head must stay BF16. Keep "
-            "MERLIN_NEMOCHONK_W8A16_LM_HEAD=0 with MTP (trunk W8A16 runs "
-            "independently), or disable speculative decoding."
+            "NemoChonk: MERLIN_NEMOCHONK_W8A16_LM_HEAD=1 is refused with "
+            f"speculative decoding because the draft head must stay BF16 "
+            f"({reason}). Keep MERLIN_NEMOCHONK_W8A16_LM_HEAD=0 (trunk W8A16 "
+            "runs independently), or provide an owned BF16 MTP draft head."
         )
 
 
@@ -370,9 +472,15 @@ class NemoChonkW8A16LinearMethod(LinearMethodBase):
     supports_lm_head: bool = True
     activation_quant_key = None
 
-    def __init__(self, *, is_lm_head: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        is_lm_head: bool = False,
+        preserve_bf16_weight: bool = False,
+    ) -> None:
         super().__init__()
         self.is_lm_head = is_lm_head
+        self.preserve_bf16_weight = bool(is_lm_head and preserve_bf16_weight)
         self.mp_config: MPLinearLayerConfig | None = None
         self.kernel_cls: type[MPLinearKernel] | None = None
         self.kernel: MPLinearKernel | None = None
@@ -503,10 +611,40 @@ class NemoChonkW8A16LinearMethod(LinearMethodBase):
         )
         packed_is_cuda = packed.is_cuda
 
+        if self.preserve_bf16_weight:
+            from vllm.merlin.four_card_draft_head import _fingerprint
+
+            saved = weight.detach().as_subclass(torch.Tensor)
+            if saved.dtype != torch.bfloat16 or not saved.is_contiguous():
+                saved = saved.to(dtype=torch.bfloat16).contiguous()
+            source = getattr(layer, "prefix", "") or "lm_head"
+            setattr(layer, PRESERVED_BF16_WEIGHT_ATTR, saved)
+            setattr(layer, PRESERVED_BF16_SOURCE_ATTR, source)
+            setattr(layer, BF16_DRAFT_SOURCE_FP_ATTR, _fingerprint(saved))
+
         # Replace weight and release BF16 source storage BEFORE Marlin repack.
+        # When preserving the BF16 shard for the MTP drafter, never call
+        # replace_parameter: _in_own_storage would copy the smaller INT8 tensor
+        # into the preserved BF16 storage and corrupt it.
         if isinstance(layer.weight, BasevLLMParameter):
             set_weight_attrs(packed, {"packed_dim": 1})
-            replace_parameter(layer, "weight", packed)
+            if self.preserve_bf16_weight:
+                layer.register_parameter(
+                    "weight",
+                    _make_vllm_param(
+                        packed,
+                        input_dim=1,
+                        output_dim=0,
+                        packed_dim=1,
+                        weight_loader=getattr(
+                            layer.weight, "weight_loader", default_weight_loader
+                        ),
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                    ),
+                )
+            else:
+                replace_parameter(layer, "weight", packed)
         else:
             layer.register_parameter(
                 "weight",
@@ -585,6 +723,81 @@ def _current_ml5_text_config() -> Any:
     return getattr(mc, "hf_text_config", None) or getattr(mc, "hf_config", None)
 
 
+def install_preserved_bf16_draft_lm_head(
+    draft_model: nn.Module,
+    target_lm_head: nn.Module,
+) -> nn.Module | None:
+    """Install the target's preserved BF16 lm_head shard onto the drafter.
+
+    Moves ownership to ``draft_model.lm_head`` without copying the tensor,
+    records the source weight name on both modules (keeping only the 24-byte
+    fingerprint on the target), and drops the temporary BF16 reference from
+    ``target_lm_head``.
+    """
+    saved = getattr(target_lm_head, PRESERVED_BF16_WEIGHT_ATTR, None)
+    if not isinstance(saved, torch.Tensor):
+        return None
+    if saved.is_meta or saved.dtype != torch.bfloat16 or not saved.is_contiguous():
+        raise ValueError(
+            "NemoChonk: preserved BF16 draft lm_head shard must be a "
+            f"contiguous materialized BF16 tensor, got dtype={saved.dtype}, "
+            f"is_meta={saved.is_meta}, contiguous={saved.is_contiguous()}."
+        )
+    draft_lm_head = getattr(draft_model, "lm_head", None)
+    if not isinstance(draft_lm_head, ParallelLMHead):
+        raise ValueError(
+            "NemoChonk: drafter must provide a ParallelLMHead to own the "
+            f"preserved BF16 shard, got {type(draft_lm_head).__name__}."
+        )
+    if not isinstance(draft_lm_head.quant_method, UnquantizedEmbeddingMethod):
+        raise ValueError(
+            "NemoChonk: draft lm_head must use UnquantizedEmbeddingMethod, "
+            f"got {type(draft_lm_head.quant_method).__name__}."
+        )
+    expected_shape = (
+        draft_lm_head.output_size_per_partition,
+        draft_lm_head.input_size_per_partition,
+    )
+    if tuple(saved.shape) != expected_shape:
+        raise ValueError(
+            "NemoChonk: preserved BF16 draft lm_head shard shape "
+            f"{tuple(saved.shape)} does not match draft head {expected_shape}."
+        )
+    target_expected = (
+        getattr(target_lm_head, "output_size_per_partition", None),
+        getattr(target_lm_head, "input_size_per_partition", None),
+    )
+    if target_expected != (None, None) and tuple(saved.shape) != target_expected:
+        raise ValueError(
+            "NemoChonk: preserved BF16 draft lm_head shard shape "
+            f"{tuple(saved.shape)} does not match target head {target_expected}."
+        )
+    source = getattr(target_lm_head, PRESERVED_BF16_SOURCE_ATTR, None) or "lm_head"
+    old_param = getattr(draft_lm_head, "weight", None)
+    weight_loader = getattr(old_param, "weight_loader", default_weight_loader)
+    tp_rank = int(getattr(draft_lm_head, "tp_rank", 0))
+    tp_size = int(getattr(draft_lm_head, "tp_size", 1))
+    draft_lm_head.register_parameter(
+        "weight",
+        _make_vllm_param(
+            saved,
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+        ),
+    )
+    if hasattr(draft_lm_head, "update_param_tp_status"):
+        draft_lm_head.update_param_tp_status()
+    setattr(draft_lm_head, DRAFT_SOURCE_WEIGHT_ATTR, source)
+    setattr(target_lm_head, BF16_DRAFT_SOURCE_ATTR, source)
+    delattr(target_lm_head, PRESERVED_BF16_WEIGHT_ATTR)
+    if hasattr(target_lm_head, PRESERVED_BF16_SOURCE_ATTR):
+        delattr(target_lm_head, PRESERVED_BF16_SOURCE_ATTR)
+    return draft_lm_head
+
+
 def maybe_get_w8a16_quant_method(
     layer: nn.Module,
     prefix: str,
@@ -593,6 +806,7 @@ def maybe_get_w8a16_quant_method(
     is_draft: bool | None = None,
     trunk_enabled: bool | None = None,
     lm_head_enabled: bool | None = None,
+    preserve_bf16_weight: bool | None = None,
 ) -> NemoChonkW8A16LinearMethod | None:
     """Return ``NemoChonkW8A16LinearMethod`` when ``layer``/``prefix`` is
     selected by the NemoChonk W8A16 switches, else ``None``.
@@ -634,7 +848,18 @@ def maybe_get_w8a16_quant_method(
     )
     if kind is None:
         return None
-    return NemoChonkW8A16LinearMethod(is_lm_head=(kind == "lm_head"))
+    preserve = False
+    if kind == "lm_head":
+        if preserve_bf16_weight is None:
+            vc = get_current_vllm_config_or_none()
+            spec = getattr(vc, "speculative_config", None) if vc is not None else None
+            preserve = _is_mtp_speculative_config(spec)
+        else:
+            preserve = bool(preserve_bf16_weight)
+    return NemoChonkW8A16LinearMethod(
+        is_lm_head=(kind == "lm_head"),
+        preserve_bf16_weight=preserve,
+    )
 
 
 def compute_w8a16_logits(
@@ -657,7 +882,8 @@ def compute_w8a16_logits(
     if not skip_gather and lm_head.tp_size > 1:
         logits = logits_processor._gather_logits(logits)
     if logits is not None:
-        logits = logits[..., : logits_processor.org_vocab_size]
+        if not skip_gather:
+            logits = logits[..., : logits_processor.org_vocab_size]
         soft_cap = getattr(logits_processor, "soft_cap", None)
         if soft_cap is not None:
             logits.div_(soft_cap).tanh_().mul_(soft_cap)
@@ -668,18 +894,25 @@ def compute_w8a16_logits(
 
 
 __all__ = [
+    "BF16_DRAFT_SOURCE_ATTR",
+    "BF16_DRAFT_SOURCE_FP_ATTR",
+    "DRAFT_SOURCE_WEIGHT_ATTR",
     "INT8_SYM_MAX",
     "INT8_UINT8_BIAS",
     "LM_HEAD_SWITCH_NAME",
     "MIN_CHANNEL_SCALE",
     "NEMOCHONK_W8A16_SHAPES",
     "NemoChonkW8A16LinearMethod",
+    "PRESERVED_BF16_SOURCE_ATTR",
+    "PRESERVED_BF16_WEIGHT_ATTR",
     "TRUNK_SWITCH_NAME",
     "check_w8a16_speculative_rules",
     "classify_nemochonk_w8a16_target",
     "compute_per_channel_int8_scales",
     "compute_w8a16_logits",
     "dequantize_per_channel_int8",
+    "drafter_needs_own_bf16_head",
+    "install_preserved_bf16_draft_lm_head",
     "is_w8a16_linear_module",
     "maybe_get_w8a16_quant_method",
     "quantize_per_channel_int8",

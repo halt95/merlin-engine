@@ -278,7 +278,6 @@ class FourCardDraftHead:
     _topk_pass_idx: int = 0
 
     def __init__(self, vllm_config, device: torch.device):
-        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 
         self.ladder = check_config(vllm_config)
@@ -298,16 +297,7 @@ class FourCardDraftHead:
         self.vllm_config = vllm_config
 
         free_before = _gpu_mib(device)
-        # Collective over the world, as make_sibling_device_group: every rank
-        # creates every pair's group and keeps its own. PyNccl needs a CPU
-        # group for its unique-id exchange.
-        cpu_group = None
-        for ranks in pp.group_ranks:
-            group = torch.distributed.new_group(ranks, backend="gloo")
-            if pp.rank in ranks:
-                cpu_group = group
-        assert cpu_group is not None
-        self.comm = PyNcclCommunicator(cpu_group, device=device)
+        self.comm = self._pair_comm(pp, device)
         if self.comm.disabled:
             raise RuntimeError(f"{KNOB}: pair NCCL communicator is unavailable.")
         self.stream = None if self.is_last else torch.cuda.Stream(device)
@@ -366,6 +356,21 @@ class FourCardDraftHead:
         self.serving_num_reqs: int | None = None
         self.serving_topk_plan: TopKStepPlan | None = None
         self._topk_pass_idx: int = 0
+
+    def _pair_comm(self, pp, device: torch.device):
+        """The NCCL communicator of this rank's PP pair (ranks STAGE0, LAST)."""
+        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+        # Collective over the world, as make_sibling_device_group: every rank
+        # creates every pair's group and keeps its own. PyNccl needs a CPU
+        # group for its unique-id exchange.
+        cpu_group = None
+        for ranks in pp.group_ranks:
+            group = torch.distributed.new_group(ranks, backend="gloo")
+            if pp.rank in ranks:
+                cpu_group = group
+        assert cpu_group is not None
+        return PyNcclCommunicator(cpu_group, device=device)
 
     def _warm(self) -> None:
         """Allocate NCCL peer buffers before the memory profile."""

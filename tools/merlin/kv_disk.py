@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ple_store as PS  # noqa: E402
 
 GIB = 2**30
+CACHE_SUBDIR = "merlin-kv"  # vllm.merlin.kv_disk_tier_store.TOP_DIR: everything the cache writes is under it
 MIB = 2**20
 
 # ---- the engine's knobs (NVKV-API.md, design 2.7 and 9) ----------------------------------------------------------------
@@ -57,6 +58,7 @@ INT_KNOBS = {  # name -> (minimum, what)
     "MERLIN_KV_DISK_TIER__READ_THREADS": (1, "a whole number of threads"),
     "MERLIN_KV_DISK_TIER__WRITE_THREADS": (1, "a whole number of threads"),
     "MERLIN_KV_DISK_TIER__FILL_TIMEOUT_S": (1, "a whole number of seconds"),
+    "MERLIN_KV_DISK_TIER__KEY_TIMEOUT_S": (0, "a whole number of seconds"),  # 0: as long as it takes
     "MERLIN_KV_DISK_TIER__RESERVE_GIB": (0, "a whole number of GiB"),
     # KVD-6 fused restore tuning (env only; no flag).
     "MERLIN_KV_DISK_TIER__FUSED_CHUNK_ROWS": (1, "a whole number of rows"),
@@ -74,14 +76,14 @@ DEFAULT_WRITE_GIB_PER_DAY = 200  # the engine's default; shown in notes and docs
 DEFAULT_RESERVE_GIB = 10  # free space kept beyond the cache when the engine knob is not set
 MODES = ("rw", "ro")
 
-# 3.0.3.0 shipped the NVMe core (the flags and knobs above); fused restore (KVD-6) and GDN compaction (KVD-7) stay parked
-# to 3.0.3.2. They have no launcher flag, only these engine knobs. One constant per parked part; 3.0.3.2 empties it (the engine keeps
+# 3.0.3.0 shipped the NVMe core (the flags and knobs above); fused restore (KVD-6) and GDN compaction (KVD-7) stay
+# parked. They have no launcher flag, only these engine knobs. One constant per parked part; shipping it empties it (the engine keeps
 # the same two in vllm/merlin/envs.py). Any non-blank value is refused, so nothing is dropped silently; only a 0/1 sub-switch given as
 # "0" (off, what 3.0.3.1 does anyway) passes.
 PARKED_FUSED = ("MERLIN_KV_DISK_TIER__FUSED", "MERLIN_KV_DISK_TIER__FUSED_CHUNK_ROWS", "MERLIN_KV_DISK_TIER__FUSED_WINDOW",
                 "MERLIN_KV_DISK_TIER__FUSED_MIN_ROWS")
 PARKED_COMPACT = ("MERLIN_KV_DISK_TIER__COMPACT", "MERLIN_KV_DISK_TIER__COMPACT_STRICT", "MERLIN_KV_DISK_TIER__COMPACT_AUDIT")
-PARKED = "{name} (fused NVMe restore / GDN compaction) is not available in 3.0.3.1; it is planned for 3.0.3.2."
+PARKED = "{name} (fused NVMe restore / GDN compaction) is not available yet."
 
 
 def refuse_parked(environ: Mapping[str, str]) -> None:
@@ -95,6 +97,7 @@ def refuse_parked(environ: Mapping[str, str]) -> None:
 # Lanes where the disk tier is refused (the RAM tier under it is not qualified there, or the lane is gated).
 REFUSED_MODELS = {
     "svl": "the KV RAM cache is not qualified on Super VL, so there is no RAM tier to put the disk cache under",
+    "muse-glimmer": "the KV disk cache is not offered on Muse Glimmer: it has not been proven with this model yet",
     # The KV plugin on NemoChonk is the RAM level only
     "nemochonk": "the NVMe KV cache is refused on NemoChonk (it has the RAM cache only, "
                  "--kv-ram-cache)",
@@ -317,7 +320,7 @@ def validate_env(env: Mapping[str, str], *, model: str, ranks: int, ram_gib_per_
     Raises KvDiskError for a typo'd knob name, a value the engine would refuse, the disk tier without the RAM tier, a refused
     lane, or any knob set while the tier is off. ``ram_gib_per_rank`` is the RAM tier as the launcher resolved it (0 = off).
     """
-    refuse_parked(env)  # fused restore and compaction are planned for 3.0.3.2
+    refuse_parked(env)  # fused restore and compaction are parked
     given = {k: str(v).strip() for k, v in env.items() if k.startswith(PREFIX) and str(v).strip() != ""}
     if not given:
         return None
@@ -429,6 +432,16 @@ def tree_bytes(path: str, limit_entries: int = 200_000) -> int:
     return total
 
 
+def cache_bytes(base: str) -> int:
+    """Bytes of the caches kept under ``--kv-disk-dir``: the server's own and those of ``--instances N``. Anything else in a
+    shared folder is not reused by the cache, so it must not count as room for it."""
+    try:
+        subs = [n for n in os.listdir(base) if re.fullmatch(r"instance-\d+", n)]
+    except OSError:
+        subs = []
+    return sum(tree_bytes(os.path.join(base, *p, CACHE_SUBDIR)) for p in ((), *((n,) for n in subs)))
+
+
 def odirect_check(directory: str) -> str | None:
     """None when ``directory`` takes real O_DIRECT I/O (a 4 KiB aligned write and read back), else the reason.
 
@@ -475,7 +488,7 @@ class HostProbes:
     device_class: Callable[[str], str] = PS.device_class
     fs_type: Callable[[str], str | None] = PS._fs_type
     free_bytes: Callable[[str], int] = lambda p: shutil.disk_usage(p).free
-    existing_bytes: Callable[[str], int] = tree_bytes
+    existing_bytes: Callable[[str], int] = cache_bytes
     odirect: Callable[[str], str | None] = odirect_check
     drives: Callable[[str], list["DriveInfo"]] = lambda p: detect_drives(p)
 

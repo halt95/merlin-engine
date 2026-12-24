@@ -1201,6 +1201,9 @@ class AsyncLLM(EngineClient):
         if self.logger_manager:
             self.logger_manager.log()
 
+        in_flight = self.output_processor.get_num_unfinished_requests()
+        await self._stall.report(in_flight, self.engine_core)
+
     async def check_health(self) -> None:
         logger.debug("Called check_health.")
         if get_elastic_ep_rank_retired():

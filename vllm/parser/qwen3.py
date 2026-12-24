@@ -70,13 +70,31 @@ _PARAM_RE = re.compile(
     re.DOTALL,
 )
 _PARTIAL_PARAM_RE = re.compile(r"<\s*parameter\s*=\s*([^>]+)>(.*)$", re.DOTALL)
+# The tags as the argument converter
+# reads them, spaces inside included. The one definition for the converter and for
+# the check of a block held in reasoning: what the converter could read as a tag
+# is never accepted there as value text.
+_PARAM_OPEN_TAG = r"<\s*parameter\s*="
+_PARAM_CLOSE_TAG = r"<\s*/\s*parameter\s*>"
+_CALL_CLOSE_TAG = r"<\s*/\s*tool_call\s*>"
+_FUNC_CLOSE_TAG = r"<\s*/\s*function\s*>"
+_ANY_TOOL_TAG = "|".join(
+    (
+        _PARAM_OPEN_TAG,
+        _PARAM_CLOSE_TAG,
+        _CALL_CLOSE_TAG,
+        _FUNC_CLOSE_TAG,
+        r"<\s*tool_call\s*>",
+        r"<\s*function\s*=",
+    )
+)
 # Structural delimiters.
-_PARAM_OPEN_RE = re.compile(r"<\s*parameter\s*=\s*([^>]*)>")
-_PARAM_CLOSE_RE = re.compile(r"<\s*/\s*parameter\s*>")
+_PARAM_OPEN_RE = re.compile(_PARAM_OPEN_TAG + r"\s*([^>]*)>")
+_PARAM_CLOSE_RE = re.compile(_PARAM_CLOSE_TAG)
 # A closer is structural before the next parameter, a stray call closer or the end.
-_PARAM_CLOSE_TAIL_RE = re.compile(r"\s*(?:<\s*parameter\s*=|<\s*/\s*tool_call\s*>|$)")
-_PARAM_OPEN_START_RE = re.compile(r"<\s*parameter\s*=")
-_PARAM_OPENER_RE = re.compile(r"<\s*parameter\s*=")
+_PARAM_CLOSE_TAIL_RE = re.compile(rf"\s*(?:{_PARAM_OPEN_TAG}|{_CALL_CLOSE_TAG}|$)")
+_PARAM_OPEN_START_RE = re.compile(_PARAM_OPEN_TAG)
+_PARAM_OPENER_RE = re.compile(_PARAM_OPEN_TAG)
 
 
 def _trim_wrapping_newlines(value: str) -> str:
@@ -183,7 +201,7 @@ def _qwen3_arg_converter(raw_args: str, partial: bool) -> str:
 
 
 # What ends an open value in ``_PARAM_RE``: a closing tag or the next opener.
-_PARAM_VALUE_END_RE = re.compile(r"<\s*/\s*parameter\s*>|<\s*parameter\s*=")
+_PARAM_VALUE_END_RE = re.compile(f"{_PARAM_CLOSE_TAG}|{_PARAM_OPEN_TAG}")
 
 
 def _param_value_end_window(text: str) -> str:
@@ -319,7 +337,7 @@ def _merge_arg_chunks(events: list[SemanticEvent]) -> list[SemanticEvent]:
 # reading: a parameter tag, or a call closer (it can make an earlier literal
 # ``</parameter>`` structural). Other text only extends the open value.
 _ANCHORED_VALUE_END_RE = re.compile(
-    r"<\s*/\s*parameter\s*>|<\s*parameter\s*=|<\s*/\s*(?:tool_call|function)\s*>"
+    "|".join((_PARAM_CLOSE_TAG, _PARAM_OPEN_TAG, _CALL_CLOSE_TAG, _FUNC_CLOSE_TAG))
 )
 
 
@@ -352,8 +370,8 @@ def _anchored_value_extender(raw_args: str, anchored: str) -> ArgValueExtender |
 
 
 # A ``</parameter>`` and the whitespace after it.
-_PARAM_CLOSE_WS_RE = re.compile(r"<\s*/\s*parameter\s*>\s*")
-_PARAM_CLOSE_END_RE = re.compile(r"<\s*/\s*parameter\s*>\s*$")
+_PARAM_CLOSE_WS_RE = re.compile(_PARAM_CLOSE_TAG + r"\s*")
+_PARAM_CLOSE_END_RE = re.compile(_PARAM_CLOSE_TAG + r"\s*$")
 
 
 def _anchored_extender(raw: str) -> ArgValueExtender:
@@ -710,6 +728,13 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
         self._gate: list[tuple[str, str, str | None, int]] = []
         self._quote: list[tuple[str, str, str | None, int]] = []
         self._quote_closed = False  # a ``</think>`` is the last held terminal
+        # Where in a block the held
+        # text is (``_QUOTE_STEPS``), and an opener of this reasoning stayed
+        # text: nothing opened later in it is a call any more
+        self._quote_at, self._quote_failed = "block", False
+        # a held block was settled as quoted: an opener held after it is a new
+        # hold (Qwen3Parser._feed keeps ids from the newest opener only)
+        self.quote_settled = False
         # An opener inside an open inline
         # code span, and what follows it on its line
         self._code_items: list[tuple[str, str, str | None, int]] = []
@@ -779,6 +804,7 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
             self._track_value(terminal)
             self.opened_held_call = terminal == "TOOL_START"
         else:
+            self._opener_stays_text()
             events = super()._emit_for_state(tag, tag_tokens)
         for text, token_count in rest:  # fence-tracked when they were held
             events.extend(self._emit_for_state(text, token_count, tracked=True))
@@ -931,6 +957,8 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
                 and self.state == ParserState.CONTENT
             ):
                 self._after_spelled_start = True
+            if tok.terminal == "TOOL_START" and tok.terminal in self._token_id_terminal_names:
+                self._opener_stays_text()
         return events
 
 
@@ -985,6 +1013,7 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
                 if kind == "text":
                     events.extend(self._emit_for_state(a, token_count))
                 elif literal and self._opens_call(a):
+                    self._opener_stays_text()
                     events.extend(self._emit_for_state(b, token_count))
                 else:
                     replayed = self._on_terminal(a, b, token_count)
@@ -1022,19 +1051,74 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
         )
         return self._replay_items(items, "gate", literal)
 
+    def _opener_stays_text(self) -> None:
+        """A ``<tool_call>`` of the reasoning was settled as text, whatever rule
+        did it (prose, an unoffered name, a fence, a code span): what the model
+        wrote there is a quote, so nothing opened later in it is a call."""
+        if self.state == ParserState.REASONING:
+            self._quote_failed = True
+
+    @functools.cached_property
+    def _call_run_re(self) -> re.Pattern:
+        """All that a hold in reasoning may be if it is to run: one or more
+        complete blocks with only whitespace between and after them. A value
+        holds no tool-call tag at all, in no spelling the converter reads
+        (``_ANY_TOOL_TAG``), so there is one reading of where each parameter,
+        call and block ends, and it is the tool pass's."""
+        t = {name: re.escape(text) for name, text in self.config.terminals.items()}
+        value = rf"[^<]*+(?:(?!{_ANY_TOOL_TAG})<[^<]*+)*+"
+        param = rf"{t['PARAM_START']}[^<>\n]+>{value}{t['PARAM_END']}\s*"
+        block = (
+            rf"\s*{t['TOOL_START']}\s*{t['FUNC_PREFIX']}(?P<name>[^<>\n]+)>\s*"
+            rf"(?:{param})*{t['FUNC_END']}\s*{t['TOOL_END']}"
+        )
+        return re.compile(rf"(?:{block})+\s*")
+
+    # The order of the tags in a run
+    # of blocks: (where the held text is, tag) -> where it is after the tag
+    _QUOTE_STEPS = {
+        ("block", "TOOL_START"): "call",
+        ("call", "FUNC_PREFIX"): "name",
+        ("name", "CLOSE_ANGLE"): "body",
+        ("body", "PARAM_START"): "key",
+        ("key", "CLOSE_ANGLE"): "value",
+        ("value", "CLOSE_ANGLE"): "value",
+        ("value", "PARAM_END"): "body",
+        ("body", "FUNC_END"): "end",
+        ("end", "TOOL_END"): "block",
+    }
+
+    def _quote_step(self, kind: str, a: str) -> bool:
+        """Whether the held text can still be a run of blocks with this item.
+        Constant work per item: value text is not looked at here, the whole
+        text is checked once at the end (``_quote_at_end``)."""
+        if kind == "term":
+            self._quote_at = self._QUOTE_STEPS.get((self._quote_at, a), "")
+            return bool(self._quote_at)
+        if self._quote_at in ("name", "key"):
+            return "<" not in a and "\n" not in a
+        return self._quote_at == "value" or not a.strip()
+
+    def _quote_release(self, calls: bool) -> list[SemanticEvent]:
+        """Settle the hold: all of it calls, or all of it reasoning text (then
+        nothing opened later in this reasoning is a call either)."""
+        items, self._quote = self._quote, []
+        self._quote_closed, self._quote_at = False, "block"
+        self.quote_settled = self.quote_settled or not calls
+        return self._replay_items(items, "quote", literal=not calls)
+
     def _hold_quote(self, item: tuple) -> list[SemanticEvent]:
-        """A tool block opened in reasoning is held: an explicit ``</think>``
-        followed by more output makes it quoted reasoning; the end of output
-        (after nothing but whitespace) keeps it a call (implicit end)."""
+        """Text from a ``<tool_call>`` opened in reasoning on is held and runs
+        nothing until the reasoning or the output ends. Then all of it is
+        calls if all of it is complete blocks of offered tools
+        (``_call_run_re``); in every other case all of it is reasoning text.
+        Text whose tags are out of order is released as reasoning at once."""
         kind, a, b, token_count = item
         more = a.strip() if kind == "text" else a in self.config.terminals
-        if self._quote_closed and more:  # a turn-end marker is not more output
-            items, self._quote, self._quote_closed = self._quote, [], False
-            k = next(
-                i for i, it in enumerate(items) if it[0] == "term" and it[1] == "THINK_END"
-            )
-            events = self._replay_items(items[:k], "quote", literal=True)
-            events.extend(self._replay_items(items[k:], "quote", literal=False))
+        if self._quote_closed and more:
+            # an explicit ``</think>`` followed by more output: quoted, as
+            # before (a turn-end marker is not more output)
+            events = self._quote_release(calls=False)
             events.extend(
                 self._emit_for_state(a, token_count)
                 if kind == "text"
@@ -1042,9 +1126,29 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
             )
             return events
         self._quote.append(item)
+        if not more or self._quote_closed:
+            return []
         if kind == "term" and a == "THINK_END":
             self._quote_closed = True
-        return []
+            return []
+        return [] if self._quote_step(kind, a) else self._quote_release(calls=False)
+
+    def _quote_at_end(self) -> bool:
+        """End of output: whether what is held (up to a held ``</think>``) is
+        calls, all of it."""
+        held: list[str] = []
+        for kind, a, b, _ in self._quote:
+            if kind == "term" and a == "THINK_END":
+                break
+            if kind == "text":
+                held.append(a)
+            elif a in self.config.terminals:  # not a dropped marker
+                held.append(b)
+        match = self._call_run_re.fullmatch("".join(held))
+        return match is not None and (
+            self.offered_tools is None
+            or all(find_tool_name(self.offered_tools, n.strip()) for n in match.captures("name"))
+        )
 
     def _reset_fence_tracking(self) -> None:
         self._line_start, self._indent = True, 0
@@ -1139,6 +1243,7 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
 
     # An opener the span rules keep as text
     def _opener_as_text(self, value: str, token_count: int) -> list[SemanticEvent]:
+        self._opener_stays_text()
         self._untracked += 1  # the opener's text is already tracked
         try:
             return self._emit_for_state(value, token_count)
@@ -1226,8 +1331,7 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
                     self.code_flushed = self.code_flushed or not literal
                     events.extend(self._release_code(literal=literal))
                 elif layer == "quote":
-                    items, self._quote, self._quote_closed = self._quote, [], False
-                    events.extend(self._replay_items(items, "quote", literal=False))
+                    events.extend(self._quote_release(calls=self._quote_at_end()))
                 else:
                     items, self._gate = self._gate, []
                     # The header never completed
@@ -1304,6 +1408,8 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
             and terminal == "TOOL_START"
             and self.state == ParserState.REASONING
         ):
+            if self._quote_failed:
+                return self._opener_as_text(value, token_count)
             return self._hold_quote(item)
         return None
 
@@ -1470,7 +1576,8 @@ class Qwen3StreamingParserEngine(StreamingParserEngine):
             # Leave nothing half-flushed
             self._gate, self._quote, self._defer = [], [], []
             self._code_items, self._untracked = [], 0
-            self._quote_closed, self._held_terminal, self._held = False, None, []
+            self._held_terminal, self._held = None, []
+            self._quote_closed, self._quote_at = False, "block"
             raise
         finally:
             self._finishing = False
@@ -1550,7 +1657,12 @@ class Qwen3Parser(ParserEngine):
         engine = self._engine
         # Any hold of an opener counts.
         held_ids = self._held_call_ids if engine.holding_opener else []
+        engine.quote_settled = False
         events = super()._feed(delta_text, delta_token_ids)
+        if engine.quote_settled:
+            # The block held so far
+            # was quoted: its ids are not part of a call held after it
+            held_ids = []
         self._content_ids_prefix = held_ids if engine.opened_held_call else []
         engine.opened_held_call = False
         if not engine.holding_opener:

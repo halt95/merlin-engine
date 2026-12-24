@@ -206,6 +206,33 @@ def gated_delta_net_prefill(
     return output[0].unflatten(0, (-1, num_householder))[:, -1], final_state
 
 
+def gated_delta_net_prefill_sm8x(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merlin: `gated_delta_net_prefill` on sm_8x without the 3x
+    Householder expansion copies and computing `chunk_fwd_o` only on the real
+    query rows (`vllm.merlin.nemochonk.gdp_prefill_sm86`). Same 64-step chunks
+    and per-step ops as the FLA path, so outputs and the float32 final state
+    are bit-identical."""
+    from vllm.merlin.nemochonk.gdp_prefill_sm86 import gdp_prefill_sm86
+
+    return gdp_prefill_sm86(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        cu_seqlens=cu_seqlens,
+    )
+
+
 @tensor_cache
 def _fresh_state_rows(
     state_indices: torch.Tensor, has_initial_state: torch.Tensor
@@ -746,21 +773,35 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         # Merlin: sm_8x decodes on the fused GDP step (float32 state,
         # one store per token); MERLIN_NEMOCHONK_GDP_FLA=1 keeps upstream's
-        # FLA Householder expansion. Prefill stays on FLA either way.
+        # FLA Householder expansion.
         self.sm8x_decode = (
             current_platform.is_cuda()
             and current_platform.is_device_capability_family(80)
+            and not envs.MERLIN_NEMOCHONK_GDP_FLA
+        )
+        # Merlin: sm_8x exact no-expansion GDP prefill (query-only
+        # chunk_fwd_o + folded loads, bit-identical to the FLA expansion).
+        # The launcher sets it on the 4 x RTX 3090 rows; MERLIN_NEMOCHONK_GDP_FLA=1
+        # overrides back to stock FLA.
+        self.sm8x_prefill = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(80)
+            and envs.MERLIN_NEMOCHONK_GDP_PREFILL
             and not envs.MERLIN_NEMOCHONK_GDP_FLA
         )
         if current_platform.is_cuda() and current_platform.is_device_capability_family(
             80
         ):
             logger.info_once(
-                "NemoChonk GDP on sm_8x: decode %s, prefill FLA chunked with the "
-                "Householder expansion (cuDNN / Cake GDP need SM90+)",
+                "NemoChonk GDP on sm_8x: decode %s, prefill %s "
+                "(cuDNN / Cake GDP need SM90+)",
                 "FLA expansion (MERLIN_NEMOCHONK_GDP_FLA=1)"
                 if envs.MERLIN_NEMOCHONK_GDP_FLA
                 else "fused sm_86 step (vllm.merlin.nemochonk.gdp_sm86)",
+                "exact query-only sm_86 (MERLIN_NEMOCHONK_GDP_PREFILL=1, "
+                "vllm.merlin.nemochonk.gdp_prefill_sm86)"
+                if self.sm8x_prefill
+                else "FLA chunked with the Householder expansion",
             )
         # Decodes are windows of one token, speculative ones of 1 + num_spec,
         # verified with a state slot per token as vLLM's other linear-attention
@@ -1678,7 +1719,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             g, beta = self._gates(
                 decay[num_decode_tokens:], beta_logits[num_decode_tokens:]
             )
-            prefill_output, final_state = gated_delta_net_prefill(
+            prefill_fn = (
+                gated_delta_net_prefill_sm8x
+                if self.sm8x_prefill
+                else gated_delta_net_prefill
+            )
+            prefill_output, final_state = prefill_fn(
                 q[num_decode_tokens:],
                 k[num_decode_tokens:],
                 v[num_decode_tokens:],

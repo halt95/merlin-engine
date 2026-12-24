@@ -355,7 +355,8 @@ class DraftModelSpeculator(BaseSpeculator):
                 speculator_name=type(self).__name__,
                 supported=self.supports_step_keyed_rng,
                 has_watermarker=self.draft_watermarker is not None,
-                probabilistic_draft=self.draft_logits is not None,
+                # draft_logits is only allocated in load_model.
+                probabilistic_draft=self.use_draft_logits,
             )
     @property
     def max_model_len(self) -> int:
@@ -470,6 +471,18 @@ class DraftModelSpeculator(BaseSpeculator):
             ),
             sharded=sharded,
         )
+
+        if (
+            sharded
+            and not self.draft_logits.request_rows
+            and getattr(parallel_config, "pipeline_parallel_size", 1) > 1
+        ):
+            logger.warning(
+                "--enable-batch-sharded-sampling with pipeline parallelism: "
+                "batches in flight share the draft logits rows, so most drafts of "
+                "requests with temperature > 0 are rejected. The output stays "
+                "exact; leave the flag off for full speculative decoding speed."
+            )
 
     def set_eplb_state(self, eplb_state: EplbState) -> None:
         """Inject EPLB state after construction."""

@@ -4,6 +4,7 @@
 import contextlib
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, fields
+from dataclasses import field as dataclass_field
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
 from pydantic import Field, field_validator
@@ -345,7 +346,11 @@ class KernelConfig:
     persist_triton_autotune: bool = False
     """Persist native Triton autotune choices qualified on sm_86 / Triton 3.8.0."""
 
-    triton_autotune_cache_identity: str = Field(default="", init=False, repr=False)
+    # dataclasses.field, as in the other configs: pydantic's Field(init=False) leaves
+    # the field in dataclasses.replace(), whose copy the constructor then refuses.
+    triton_autotune_cache_identity: str = dataclass_field(
+        default="", init=False, repr=False
+    )
     """Derived before worker startup; includes imported choices in the AOT hash."""
 
     log_startup_warmup: bool = False

@@ -205,7 +205,10 @@ def _block_bound(element: Any) -> tuple[str, int] | None:
     if not (begin.startswith("<parameter=") and begin.endswith(">\n")):
         return None
     name = begin[len("<parameter=") : -2]
-    if content.get("type") != "grammar" or set(content) != {"type", "grammar"}:
+    # xgrammar 0.2.9 writes the grammar's syntax as a third key; 0.2.8 has only EBNF.
+    if content.get("type") != "grammar" or content.get("syntax", "ebnf") != "ebnf":
+        return None
+    if not {"type", "grammar"} <= set(content) <= {"type", "grammar", "syntax"}:
         return None
     text = content["grammar"]
     if not isinstance(text, str) or not text.startswith("root[max_chars="):

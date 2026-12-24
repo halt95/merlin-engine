@@ -20,9 +20,13 @@ from typing import Any
 import torch
 from torch import nn
 
+from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.utils.torch_utils import direct_register_custom_op
+
+logger = init_logger(__name__)
 
 ENV_NAME = "MERLIN_HY4_ROPE_ON_THE_FLY"
 
@@ -361,6 +365,12 @@ def get_hy4_rope(
         or "mrope_section" in params
         or params.get("use_fope", False)
     ):
+        stand_down(
+            logger,
+            ENV_NAME,
+            "the model's RoPE is not the plain 1-D kind (scaled, M-RoPE or FoPE)",
+            "the stock RoPE with a table for the whole context",
+        )
         return get_rope(
             head_size,
             max_position=max_position,

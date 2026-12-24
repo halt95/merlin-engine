@@ -47,6 +47,7 @@ import fi_prebuild as FP  # noqa: E402
 import hy4_setup as H  # noqa: E402
 import kv_disk as KD  # noqa: E402
 import launch as L  # noqa: E402
+import muse_setup as MS  # noqa: E402
 import nemochonk_setup as NCS  # noqa: E402
 import ple_pack as PP  # noqa: E402
 import ple_store as PS  # noqa: E402
@@ -74,21 +75,27 @@ MODELS = [m for m in L.CHECKPOINTS if m not in SETUP_WITHHELD]
 MENU_LAST = ("qwen4-35b-a3b", "qwen4-35b-a3b-abliterated", "qwen4-35b-a3b-thinkingcap")
 CHOICES = [m for m in MODELS if m not in MENU_LAST] + [H.MODEL] + [m for m in MODELS if m in MENU_LAST]
 CHOICES.append(NCS.MODEL)  # NemoChonk (nemochonk_setup.py): Mistral AI's checkpoint, last so every other menu number stays
+CHOICES.append(MS.MODEL)  # Muse Glimmer (muse_setup.py), after it for the same reason
+LANES = {NCS.MODEL: NCS, MS.MODEL: MS}  # models whose questions, checks and downloads are their own module's
 FAMILY = {k: v[0] for k, v in L.CHECKPOINTS.items()}
 RECIPE = {k: v[1] for k, v in L.CHECKPOINTS.items()}
 FAMILY_DIR = {k: Path(v[1]).name for k, v in L.CHECKPOINTS.items()}
+# The model menu's titles: the model, its maker or fine-tuner and the cards it needs, in one short line
+# (TITLE_MAX; the Hy4 Flash and NemoChonk titles too). PLE options, tested / untested rows and licence detail are in
+# each model's README; the licence consent prompt is unchanged.
+TITLE_MAX = 70
 TITLE = {
     "flash-next": "Qwen3.8 Flash-Next W4A16 (the reference recipe)",
     "swift1.5": "Swift 1.5 Flash-Next W4A16 (UkisAI fine-tune)",
     "swift1.5-huihui": "Swift 1.5 Huihui Flash-Next W4A16 (abliterated)",
     "27b": "Qwen3.8 27B W4A16 (dense; 1, 2 or 4 cards)",
-    "27b-thinkingcap": "ThinkingCap Qwen3.8 27B W4A16 (BottleCap AI; separate weight licence)",
+    "27b-thinkingcap": "ThinkingCap Qwen3.8 27B W4A16 (BottleCap AI; 1, 2 or 4 cards)",
     "nemotron-super-vl": "Nemotron 3.5 Super VL 120B-A12B W4A16 (4 cards)",
     "ornith1.5": "Ornith 1.5 122B-A10B W4A16 (4 x 24 GB; with or without P2P)",
-    "inkling2-mini": "Inkling 2 Mini (official NVFP4/MXFP8; 1, 2 or 4 x 3090 testing, 48 GB Ada untested)",
-    "qwen4-35b-a3b": "Qwen4-35B-A3B Merlin pack (official Qwen 4 MoE; FP8 PLE default, --ple bf16 for the BF16 PLE pack; tested on 4 x and 2 x RTX 3090; other rows untested)",
-    "qwen4-35b-a3b-abliterated": "Qwen4-35B-A3B-abliterated Merlin pack (huihui-ai's abliterated Qwen4-35B-A3B on Merlin's rotated W4A16 recipe; FP8 PLE default, --ple bf16 for the BF16 PLE pack; the vanilla lane's rows and statuses, by identity)",
-    "qwen4-35b-a3b-thinkingcap": "ThinkingCap-Qwen4-35B-A3B Merlin pack (BottleCap AI's fine-tune on Merlin's rotated W4A16 recipe; FP8 PLE default, --ple bf16 for the BF16 PLE pack)",
+    "inkling2-mini": "Inkling 2 Mini NVFP4/MXFP8 (Thinking Machines; 1, 2 or 4 cards)",
+    "qwen4-35b-a3b": "Qwen4-35B-A3B W4A16 (official Qwen 4 MoE; 1 to 8 cards)",
+    "qwen4-35b-a3b-abliterated": "Qwen4-35B-A3B abliterated W4A16 (huihui-ai; 1 to 8 cards)",
+    "qwen4-35b-a3b-thinkingcap": "ThinkingCap Qwen4-35B-A3B W4A16 (BottleCap AI; 1 to 8 cards)",
 }
 WHEEL_RELEASE_URL = "https://github.com/halt95/merlin-engine/releases/download/merlin-v{version}/{wheel}"
 SETUP_JSON = "setup.json"
@@ -137,7 +144,6 @@ PLE_TABLES = {
     "bf16": PleTable("bf16", "bfloat16", 38.14, "BF16 (the Qwen 4 BF16 PLE pack)"),
 }
 PLE_DEFAULT = "fp8"
-QWEN4_BF16_EXTRA_GIB = 19.07  # host RAM the BF16 table adds over the FP8 one on a Qwen4-35B-A3B server
 # The members whose checksum lists carry the ten model-plefp8-* shards the pack replaces, byte for byte (the same sha256
 # in each list; int6_reason re-checks it).
 PLE_INT6_MODELS = ("flash-next", "swift1.5")
@@ -294,8 +300,8 @@ def tier_family(model: str | None) -> bool:
 
 def yarn_family(model: str | None) -> bool:
     """The models the setup context menu (native 262K, YaRN x1.5 / x2 / x4 sizes) describes: the swarm families except Inkling 2
-    Mini, which serves 1M natively on its TP2 / TP4 rows and takes --context rather than a YaRN menu."""
-    return swarm_family(model) and FAMILY.get(model) != "inkling2-mini"
+    Mini and Muse Glimmer, which serve 1M natively and take --context rather than a YaRN menu."""
+    return swarm_family(model) and FAMILY.get(model) not in ("inkling2-mini", "muse-glimmer")
 
 
 def swarm_family(model: str | None) -> bool:
@@ -755,7 +761,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise SetupError(f"--engram {args.engram}: applies to {H.MODEL} only (--model {H.MODEL}"
                          + (f", not {args.model})" if args.model else "; the model was not named)"), 2)
     bad_flags = hy4_flag_problem(args) if args.model == H.MODEL else (
-        NCS.flag_problem(args, NCS.kv_disk_flags(args)) if args.model == NCS.MODEL else None)
+        LANES[args.model].flag_problem(args, NCS.kv_disk_flags(args)) if args.model in LANES else None)
     if bad_flags:
         raise SetupError(bad_flags, 2)
     args.ple_table = args.ple
@@ -768,7 +774,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         args.kv_ram_cache_gib = None if args.kv_ram_cache is None else S.parse_kv_ram_cache(args.kv_ram_cache)
     except S.CliError as e:
         raise SetupError(str(e), 2) from None
-    if args.model and not fn_family(args.model) and args.spec == "dflash2":
+    if args.model and not fn_family(args.model) and args.model != MS.MODEL and args.spec == "dflash2":
         raise SetupError(f"--spec dflash2: DFlash2 is only available for the Flash-Next family ({L.FN_FAMILY_NAMES}); "
                          f"{args.model} uses {L.own_drafter(args.model)}", 2)
     if args.model and not fn_family(args.model) and is_variant(args.ple):
@@ -778,7 +784,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if args.model and not fn_family(args.model) and args.model != H.MODEL and args.ple_store == "disk":
         raise SetupError(f"--ple-store disk applies to the Flash-Next family and {H.MODEL} only, not {args.model}", 2)
     try:  # (KVD-5)
-        KD.refuse_parked(os.environ)  # fused NVMe restore and GDN compaction knobs are planned for 3.0.3.2
+        KD.refuse_parked(os.environ)  # fused NVMe restore and GDN compaction knobs are parked
         kv_disk =KD.flags_from_args(args)
         if kv_disk is not None:
             KD.check_flags(kv_disk, S.CHECKPOINTS.get(args.model or "", ""))
@@ -786,17 +792,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                 raise KD.KvDiskError("--kv-disk-cache needs the KV RAM cache; --kv-ram-cache 0 turns it off")
     except KD.KvDiskError as e:
         raise SetupError(str(e).removesuffix(" Nothing started."), 2) from None
-    no_tier = args.model and args.model not in (H.MODEL, NCS.MODEL) and not tier_family(args.model)
+    no_tier = args.model and args.model not in (H.MODEL, *LANES) and not tier_family(args.model)
     if no_tier and args.kv_ram_cache_gib:
         raise SetupError(f"--kv-ram-cache applies to the Flash-Next family, the 27B, Ornith 1.5, Inkling 2 Mini and "
                          f"Hy4 Flash only, not {args.model}", 2)
     if args.swarm:
-        if args.model and not swarm_family(args.model):
+        if args.model and args.model != MS.MODEL and not swarm_family(args.model):
             raise SetupError(f"--swarm applies to the Flash-Next family, the 27B, Hy4 Flash and Inkling 2 Mini only, not {args.model}", 2)
         if args.kv_ram_cache_gib == 0:
             raise SetupError("--swarm needs the KV RAM cache (it is sized for the swarm cap when --kv-ram-cache is not given); "
                              "--kv-ram-cache 0 turns it off", 2)
-        if args.spec == "dflash2" and not _swarm_dflash2_model(args.model):
+        if args.spec == "dflash2" and args.model != MS.MODEL and not _swarm_dflash2_model(args.model):
             raise SetupError("--swarm with --spec dflash2: qualified only on the Qwen4-35B-A3B rows and Flash-Next's fn-quad-3090; "
                              f"{args.model} serves --swarm with MTP (elsewhere the KV RAM cache --swarm needs is qualified with MTP only)", 2)
     return args
@@ -838,6 +844,11 @@ def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
                     v = block.get(k)
                     if isinstance(v, int) and not isinstance(v, bool) and v >= 1 and (k != "port" or v <= 65535):
                         b[k] = v
+                if m == MS.MODEL:  # its layout and swarm answers outlast another model
+                    if isinstance(block.get("profile"), str):
+                        b["profile"] = block["profile"]
+                    if isinstance(block.get("muse_swarm"), bool):
+                        b["muse_swarm"] = block["muse_swarm"]
                 if fn_family(m) and isinstance(block.get("ple_table"), str) and block["ple_table"] in PLE_TABLES:
                     b["ple_table"] = block["ple_table"]
                 if fn_family(m) and block.get("ple_store") in PS.STORES:
@@ -1120,42 +1131,52 @@ def ram_budget(inv: pf.Inventory, avail: Callable[[], int | None] | None = None)
     return total, "host RAM (MemTotal or the cgroup memory.max)"
 
 
-def fn_ram_need_gib(ple: str | None, tier_gib: int | None, sizes: list[int], store: str | None = None) -> float:
+def ple_table_ram_gib(ple: str | None, model: str | None = None) -> float:
+    """Host RAM of the PLE table ``model`` serves with ``ple``. Qwen4-35B-A3B has its own, smaller tables, the sizes
+    merlin serve reads from the pack's config.json (19.07 GiB FP8, 38.15 GiB BF16); else Flash-Next's (PLE_TABLES)."""
+    if qwen4_model(model):
+        return L.QWEN4_BF16_PLE_GIB if ple == "bf16" else pf.QWEN4_PLE_TABLE_GIB
+    return PLE_TABLES[ple or PLE_DEFAULT].gib
+
+
+def fn_ram_need_gib(ple: str | None, tier_gib: int | None, sizes: list[int], store: str | None = None,
+                    model: str | None = None) -> float:
     """Resident host RAM of Flash-Next servers with ``sizes`` workers each (TP x PP; one entry per --instances
     server): per server the measured floor with the FP8 table swapped for ``ple``'s (none under ``store`` disk, the full
     credit), plus the KV tier's arena of ``tier_gib`` per rank. The floor is preflight's (69 GiB at four
-    workers, +2 GiB per worker above four)."""
-    delta = (0.0 if store == "disk" else PLE_TABLES[ple or PLE_DEFAULT].gib) - PLE_TABLES[PLE_DEFAULT].gib
-    if ple == "bf16":  # Qwen 4 only: the BF16 table over the FP8 one it replaces (the floor's FP8 term is Flash-Next's, larger)
-        delta = 0.0 if store == "disk" else QWEN4_BF16_EXTRA_GIB
+    workers, +2 GiB per worker above four). A Qwen4 ``model`` swaps in its own table, as merlin serve does: computed
+    from Flash-Next's measured floor, about 40 GiB (FP8) or 59 GiB (BF16); no capped-host Qwen4 boot exists."""
+    delta = (0.0 if store == "disk" else ple_table_ram_gib(ple, model)) - PLE_TABLES[PLE_DEFAULT].gib
     return sum(pf.ram_floor_gib(n, tier_gib or 0) + delta for n in sizes)  # the floor serve's gates use, tier included
 
 
 def qwen4_ram_note(a: Answers) -> str:
-    """Said with a Qwen4 RAM refusal: its own table size, and that the floor is setup's threshold."""
-    t = PLE_TABLES[a.ple_table or PLE_DEFAULT]
-    return f"Qwen4's own {t.key.upper()} PLE table is {19.07 if t.key == 'fp8' else t.gib:.1f} GiB; the ~69 GiB floor is setup's threshold (the Flash-Next floor), not a measured Qwen4 need"
+    """Said with a Qwen4 RAM refusal: its own table size, and that the floor is computed, not measured."""
+    key = a.ple_table or PLE_DEFAULT
+    return (f"Qwen4's own {key.upper()} PLE table is {ple_table_ram_gib(key, a.model):.1f} GiB; the floor is computed from "
+            "Flash-Next's measured one with that table, not measured for Qwen4")
 
 
 def fn_ram_parts(ple: str | None, tier_gib: int | None, sizes: list[int], store: str | None = None, model: str | None = None) -> str:
     t = PLE_TABLES[ple or PLE_DEFAULT]
     per = f"{len(sizes)} servers x " if len(sizes) > 1 else ""
-    q4 = qwen4_model(model)  # Qwen4-35B-A3B's own FP8 table is 19.07 GiB; the 69 GiB floor stays Flash-Next's (setup's threshold)
-    table = f"{t.key.upper()} PLE table on disk" if store == "disk" else f"{t.key.upper()} PLE table {19.07 if q4 and t.key == 'fp8' else t.gib:.1f} GiB"
+    q4 = qwen4_model(model)
+    table = f"{t.key.upper()} PLE table on disk" if store == "disk" else f"{t.key.upper()} PLE table {ple_table_ram_gib(t.key, model):.1f} GiB"
     parts = f"{per}{table} + the rest of the server ~{fn_ram_need_gib(PLE_DEFAULT, 0, sizes) / len(sizes) - PLE_TABLES[PLE_DEFAULT].gib:.0f} GiB"
     if q4:
-        parts += "; setup's threshold is the Flash-Next floor, not a measured Qwen4 need"
+        parts += "; computed from Flash-Next's measured floor, not measured for Qwen4"
     if tier_gib:
         parts += f", KV host tier {tier_gib * sizes[0]} GiB per server ({tier_gib} GiB x {sizes[0]} ranks)"
     return parts
 
 
-def max_kv_ram_cache_gib(ple: str | None, sizes: list[int], have: float | None, store: str | None = None) -> int | None:
+def max_kv_ram_cache_gib(ple: str | None, sizes: list[int], have: float | None, store: str | None = None,
+                         model: str | None = None) -> int | None:
     """The largest --kv-ram-cache (GiB per server, a whole number of GiB per rank) that fits ``have`` beside the servers;
     None when RAM is unknown."""
     if have is None:
         return None
-    per_rank = max(0, int((have - fn_ram_need_gib(ple, 0, sizes, store)) // max(1, sum(sizes))))
+    per_rank = max(0, int((have - fn_ram_need_gib(ple, 0, sizes, store, model)) // max(1, sum(sizes))))
     return per_rank * (sizes[0] if sizes else 4)
 
 
@@ -1182,20 +1203,22 @@ def ram_problem(model: str, inv: pf.Inventory, cards: int, ple: str | None = Non
     sizes = sizes or [cards]
     ple, tier_gib = ple or PLE_DEFAULT, tier_gib or 0
     have, what = budget or ram_budget(inv)
+    q4 = qwen4_model(model)
+    who = "Qwen4-35B-A3B" if q4 else "Flash-Next"
     if have is None:
-        return Problem("WARN", "ram", f"host RAM unknown; Flash-Next needs ~{fn_ram_need_gib(ple, tier_gib, sizes, store):.0f} GiB resident here")
-    need = fn_ram_need_gib(ple, tier_gib, sizes, store)
+        return Problem("WARN", "ram", f"host RAM unknown; {who} needs ~{fn_ram_need_gib(ple, tier_gib, sizes, store, model):.0f} GiB resident here")
+    need = fn_ram_need_gib(ple, tier_gib, sizes, store, model)
     if have < need:
         fixes = []
         if tier_gib:
-            top = max_kv_ram_cache_gib(ple, sizes, have, store)
+            top = max_kv_ram_cache_gib(ple, sizes, have, store, model)
             fixes.append(f"a smaller KV host tier (--kv-ram-cache {top}g or less)" if top else "the KV host tier off (--kv-ram-cache 0)")
-        if ple == "fp8" and int6_why is None and have >= fn_ram_need_gib("int6", tier_gib, sizes):
-            fixes.append(f"the INT6 g32 PLE table (--ple int6, ~{fn_ram_need_gib('int6', tier_gib, sizes):.0f} GiB)")
-        if store != "disk" and disk_why is None and have >= fn_ram_need_gib(ple, tier_gib, sizes, "disk"):
-            fixes.append(f"the PLE table on NVMe, chosen explicitly with --ple-store disk (~{fn_ram_need_gib(ple, tier_gib, sizes, 'disk'):.0f} GiB; {PS.DISK_COST})")
+        if ple == "fp8" and int6_why is None and have >= fn_ram_need_gib("int6", tier_gib, sizes, model=model):
+            fixes.append(f"the INT6 g32 PLE table (--ple int6, ~{fn_ram_need_gib('int6', tier_gib, sizes, model=model):.0f} GiB)")
+        if store != "disk" and disk_why is None and have >= fn_ram_need_gib(ple, tier_gib, sizes, "disk", model):
+            fixes.append(f"the PLE table on NVMe, chosen explicitly with --ple-store disk (~{fn_ram_need_gib(ple, tier_gib, sizes, 'disk', model):.0f} GiB; {PS.DISK_COST})")
         fixes += ["add RAM (or raise the container's memory limit)", "choose 27b (--model 27b), which needs no PLE table"]
-        return Problem("FAIL", "ram", f"{what} {have:.0f} GiB is below the ~{need:.0f} GiB Flash-Next needs resident here "
+        return Problem("FAIL", "ram", f"{what} {have:.0f} GiB is below the ~{need:.0f} GiB {who} needs resident here "
                        f"({fn_ram_parts(ple, tier_gib, sizes, store, model)}): the load would be OOM-killed", "; or ".join(fixes))
     if store == "disk":  # the full credit, with a warning below floor + 16 GiB of page cache
         if have < need + PS.CACHE_WARN_GIB:
@@ -1205,7 +1228,7 @@ def ram_problem(model: str, inv: pf.Inventory, cards: int, ple: str | None = Non
     if ple == PLE_DEFAULT and not tier_gib:
         if have < pf.RAM_WARN_GIB:
             return Problem("WARN", "ram", f"{what} {have:.0f} GiB is below the qualified {pf.RAM_WARN_GIB:.0f} GiB "
-                           f"(floor ~{need:.0f} GiB; the boot peak is unmeasured)")
+                           f"({'computed ' if q4 else ''}floor ~{need:.0f} GiB; the boot peak is unmeasured)")
         return None
     margin = pf.RAM_WARN_GIB - pf.RAM_FLOOR_GIB  # the qualified allocation's headroom over the FP8 floor
     if have < need + margin:
@@ -1227,7 +1250,7 @@ def _choose(model: str, inv: pf.Inventory, tp: int | None = None) -> S.Choice | 
 
 # Inkling 2 Mini serves its native 1,048,576-token context by default on the two- and four-card rows (3090 and 48 GB Ada;
 # 1M superseded the earlier 262K default: the rows' own pins now hold 1M with the image floor).
-# MAXLEN=262144 in front of the serve command is the optional override (the KV host tier no longer needs it: the ring
+# MAXLEN=262144 before HOST= in the serve command is the optional override (the KV host tier no longer needs it: the ring
 # block tables stay on with the tier); setup's final notes name both.
 INK_1M_ROWS = ("inkling2-mini-tp2-3090", "inkling2-mini-tp4-3090", "inkling2-mini-tp2-48g-sm89", "inkling2-mini-tp4-48g-sm89")
 
@@ -1236,7 +1259,7 @@ def ink_1m_note(profile_id: str) -> str | None:
     if profile_id not in INK_1M_ROWS:
         return None
     return (f"{profile_id} serves 1,048,576 tokens by default; to serve 262,144 instead (optional) put "
-            f"MAXLEN=262144 in front of the serve command (models/inkling2-mini/README.md)")
+            f"MAXLEN=262144 directly before HOST= in the serve command (models/inkling2-mini/README.md)")
 
 
 # The hardware Inkling 2 Mini has rows for (a host with none of these, a 24 GB Ada card say, is refused).
@@ -1376,7 +1399,7 @@ def serve_plan(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[S.Plan]
     if a.context is not None:
         env.pop("MAXLEN", None)  # explicit --context replaces the inherited limit
     if fn_family(a.model):  # the table the served folder will carry (an INT6 overlay may not be built yet)
-        inv = replace(inv, ple_table_gib=0.0 if a.ple_store == "disk" else PLE_TABLES[a.ple_table or PLE_DEFAULT].gib)
+        inv = replace(inv, ple_table_gib=0.0 if a.ple_store == "disk" else ple_table_ram_gib(a.ple_table, a.model))
     # the layout is resolved with the KV host tier off: ram_problem counts the tier (and the table) itself and names the
     # fixes, which serve's tier-aware RAM gates would otherwise pre-empt with a bare layout refusal
     env.pop(KV_TIER_ENV, None)
@@ -1435,9 +1458,10 @@ def doctor_argv(a: Answers, plans: list[S.Plan]) -> list[str]:
     """The doctor run setup prints before it starts the server. Under a --tp / --instances layout it names the row that
     layout launches (serve's own default pick may be another row); the default layout leaves the pick to doctor, which
     makes the same one."""
-    argv = ["doctor", "--model", FAMILY[a.model]]
     # A Qwen 4 pack lives on the Flash-Next registry, and doctor's own pick over that registry is Flash-Next's, which does not
     # fit two 24 GB cards although the Qwen 4 rows do: name the row the install serves, so the checks judge the installed model.
+    # The model is named too: under Flash-Next's name the RAM check asks for Flash-Next's table, about 69 GiB instead of 40.
+    argv = ["doctor", "--model", a.model if qwen4_model(a.model) else FAMILY[a.model]]
     if ((a.tp or a.instances) or qwen4_model(a.model)) and plans:
         argv += ["--profile", plans[0].profile_id]
     return argv
@@ -1465,16 +1489,26 @@ def serve_argv(a: Answers, repo: Path = REPO) -> list[str]:
     return argv
 
 
+def with_key(a: Any, repo: Path, words: list[str]) -> list[str]:
+    """``words`` (HOST=, PORT= and what follows) with the API key read from its file, never printed. The path is absolute
+    and the command stops when the file cannot be read or is empty: an empty VLLM_API_KEY is no key, so the server would
+    answer everyone."""
+    if not a.api_key:
+        return words
+    key_file = shlex.quote(str(repo / ".merlin" / KEY_FILE))
+    return [f'MERLIN_KEY="$(cat {key_file})"', "&&", *words[:2], 'VLLM_API_KEY="${MERLIN_KEY:?is empty}"', *words[2:]]
+
+
 def serve_words(a: Answers, repo: Path = REPO) -> list[str]:
     """The serve command's shell words (environment first; the key is read from its file, never printed)."""
-    pre = [f"HOST={a.host}", f"PORT={a.port}"] + (["VLLM_API_KEY=\"$(cat .merlin/api-key)\""] if a.api_key else [])
+    pre = [f"HOST={shlex.quote(str(a.host))}", f"PORT={a.port}"]
     if a.kv_bytes:
         pre.append(f"KV_BYTES={a.kv_bytes}")
     if fn_family(a.model) and a.spec == "dflash2":
         pre.append(f"DFLASH2_MODEL={shlex.quote(str(drafter_dir(a)))}")
     if qwen4_model(a.model) and a.ple_table == "bf16":
         pre.append(f"{L.PLE_TABLE_ENV}=bf16")
-    return pre + [shlex.quote(x) for x in serve_argv(a, repo)]
+    return with_key(a, repo, pre + [shlex.quote(x) for x in serve_argv(a, repo)])
 
 
 def default_port(model: str) -> int:
@@ -1484,8 +1518,8 @@ def default_port(model: str) -> int:
 def served_name(model: str) -> str:
     if model == H.MODEL:
         return H.registry()["launch"]["served"]
-    if model == NCS.MODEL:
-        return NCS.served()
+    if model in LANES:
+        return LANES[model].served()
     reg = S._load(model)
     if FAMILY[model] == "flash-next":
         ck = reg.get("checkpoints", {}).get(model, {})
@@ -3234,7 +3268,10 @@ class Asker:
             self.out.flush()
             self._blank = False
             line = self.inp.readline()
-            if not line:  # EOF: the default
+            if not line and tty:  # Ctrl-D: the user wants out, as with Ctrl-C
+                self.out.write("\n")
+                raise KeyboardInterrupt
+            if not line:  # piped answers have run out: the default
                 self.out.write(default + "\n")
                 return default
             v = line.strip() or default
@@ -3265,7 +3302,7 @@ def ask_questions(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Names
 
     if want("model"):
         a = _ask_model(a, inv, ui, args, table, saved)
-        if a.model in (H.MODEL, NCS.MODEL):
+        if a.model in (H.MODEL, *LANES):
             return a
     if want("layout"):
         a = _ask_layout(a, inv, ui, args, repo)
@@ -3575,8 +3612,9 @@ def _ask_model(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespac
         ui.section("Model", "(Enter = recommended)")
         sizes = {m: gib(table["checkpoints"][m].get("bytes")) if table["checkpoints"][m].get("bytes") else "" for m in MODELS}
         sizes[H.MODEL] = gib(H.PACK_BYTES)
-        sizes[NCS.MODEL] = gib(table["checkpoints"].get(NCS.MODEL, {}).get("bytes"))
-        titles = {**TITLE, H.MODEL: H.TITLE, NCS.MODEL: NCS.TITLE}
+        for m in LANES:
+            sizes[m] = gib(table["checkpoints"].get(m, {}).get("bytes"))
+        titles = {**TITLE, H.MODEL: H.TITLE, **{m: lane.TITLE for m, lane in LANES.items()}}
         nw, sw = max(map(len, CHOICES)), max(map(len, sizes.values()))
         iw = len(f"{len(CHOICES)})")
         for i, m in enumerate(CHOICES, 1):
@@ -3600,7 +3638,7 @@ def _ask_model(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespac
             a = reconcile_ple_store(a, args, ui)  # the new block's saved NVMe answer is not kept either
     else:
         ui.row("Model", f"{a.model} (--model)")
-    if a.model in (H.MODEL, NCS.MODEL):  # its row, checks and questions are hy4_main's / nemochonk_setup's
+    if a.model in (H.MODEL, *LANES):  # its row, checks and questions are hy4_main's / nemochonk_setup's
         return a
     if _choose(a.model, inv) is None:
         ui.note("NOTE", f"no {a.model} layout fits this hardware ("
@@ -3664,8 +3702,9 @@ def _keep_text(host: str) -> str:
     return f"the saved address {host} only, an API key is required"
 
 
-def _ask_access(a: Answers, ui: Asker, args: argparse.Namespace, key_path: Path) -> Answers:
-    if args.host is None:
+def _ask_access(a: Answers, ui: Asker, args: argparse.Namespace, key_path: Path, ask: bool = True) -> Answers:
+    """``ask`` False (a saved set is reused): the saved address stays, its key is still made when it has none."""
+    if args.host is None and (ask or not a.host):
         cur = access_kind(a.host)
         keep = a.host if cur == "keep" else None
         if not ui.yes:
@@ -3716,7 +3755,7 @@ def review_answers(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Name
             return a
         before = a.model
         a = ask_questions(a, inv, ui, args, repo, table, saved, key_path, only={pick})
-        if a.model in (H.MODEL, NCS.MODEL):  # hy4_main / nemochonk_setup ask their own folder, access and port
+        if a.model in (H.MODEL, *LANES):  # hy4_main / nemochonk_setup ask their own folder, access and port
             return a
         if pick == "model" and a.model != before:
             a = ask_questions(a, inv, ui, args, repo, table, saved, key_path, only={"layout", "drafter", "swarm", "context", "folder", "port"})
@@ -3972,9 +4011,31 @@ def main(argv: list[str] | None = None, inp: Any = None, out: Any = None, run: C
     except SetupError as e:
         print(f"setup: {e}", file=sys.stderr)
         return e.code
+    except OSError as e:  # a full disk, a folder this user cannot write, a file that went away
+        print(f"setup: {os_error_text(e)}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("\nsetup: interrupted; ./setup.sh again continues (finished downloads stay)", file=sys.stderr)
         return 130
+
+
+def os_error_text(e: OSError) -> str:
+    """One line for a file or system error: what failed and where, and for a full disk what to do."""
+    text = f"{e.filename}: {e.strerror}" if e.filename and e.strerror else str(e) or type(e).__name__
+    if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+        text += ". The disk is full: free space, then run the same command again (finished downloads stay)"
+    return text
+
+
+def host_inventory(spec: str | None) -> pf.Inventory:
+    """The cards setup plans for: ``--simulate``'s or this machine's. A bad description, or a CUDA_VISIBLE_DEVICES / GPUS
+    that is no list of indices, is refused in one line, as merlin doctor and merlin serve do."""
+    try:
+        inv = pf.simulate(spec) if spec else pf.probe()
+        S._gpu_selection(pf.selection_env(inv.source == "probe"))
+    except (ValueError, S.CliError) as e:
+        raise SetupError((str(e).splitlines() or [type(e).__name__])[0], 2) from None
+    return inv
 
 
 def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | None]) -> int:
@@ -3988,15 +4049,15 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     a = merge_answers(saved, args, args.api_key or read_key(key_path))
     if args.pull_only and a.model == H.MODEL:
         return hy4_pull_main(args, a, repo, ui)
-    if args.pull_only and a.model == NCS.MODEL and args.model == NCS.MODEL:
-        return NCS.pull_main(sys.modules[__name__], args, a, repo, table, ui)
+    if args.pull_only and a.model in LANES and args.model == a.model:
+        return LANES[a.model].pull_main(sys.modules[__name__], args, a, repo, table, ui)
     if args.pull_only:
         return pull_main(args, a, repo, table, ui)
     bad_host = bad_saved_host(saved, args)
     if bad_host and ui.yes:
         raise SetupError(f"{merlin_dir / SETUP_JSON} has host {bad_host}, which is not an IP address; give --host "
                          "(127.0.0.1 for this machine only, 0.0.0.0 for the network, or the address to bind)", 2)
-    inv = pf.simulate(args.simulate) if args.simulate else pf.probe()
+    inv = host_inventory(args.simulate)
     ui.say(ui.style(f"Merlin {release_version(repo)} setup") + " (by Halt95)")
     ui.row("  repo", str(repo), 10)
     host_report(inv, ui)
@@ -4017,8 +4078,8 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     resume = not args.reconfigure and not bad_host  # a bare ./setup.sh serves the model saved last
     if a.model == H.MODEL and (args.model == H.MODEL or resume):
         return hy4_main(args, a, inv, ui, repo, table, key_path, run, env)
-    if a.model == NCS.MODEL and (args.model == NCS.MODEL or resume):
-        return NCS.setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
+    if a.model in LANES and (args.model == a.model or resume):
+        return LANES[a.model].setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
     a = reconcile_ple_store(a, args, ui)  # a saved NVMe answer is never kept
     # Questions (a complete saved set for this model is reused unless --reconfigure).
     asked = False
@@ -4035,14 +4096,14 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         a = ask_questions(a, inv, ui, args, repo, table, saved, key_path)
         if a.model == H.MODEL:  # chosen from the menu
             return hy4_main(args, a, inv, ui, repo, table, key_path, run, env)
-        if a.model == NCS.MODEL:
-            return NCS.setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
+        if a.model in LANES:
+            return LANES[a.model].setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
         if not ui.yes:
             a = review_answers(a, inv, ui, args, repo, table, saved, key_path)
             if a.model == H.MODEL:  # changed to it in the review
                 return hy4_main(args, a, inv, ui, repo, table, key_path, run, env)
-            if a.model == NCS.MODEL:
-                return NCS.setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
+            if a.model in LANES:
+                return LANES[a.model].setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
         asked = True
     else:
         if a.ple_reask:
@@ -4238,15 +4299,14 @@ def hy4_words(
 ) -> list[str]:
     """The launcher command's shell words (environment first; the key is read from its
     file, never printed)."""
-    key = ['VLLM_API_KEY="$(cat .merlin/api-key)"'] if a.api_key else []
-    pre = [f"HOST={a.host}", f"PORT={a.port}", f"{L.HY4_ENGRAM_ENV}={engram}"] + key
+    pre = [f"HOST={shlex.quote(str(a.host))}", f"PORT={a.port}", f"{L.HY4_ENGRAM_ENV}={engram}"]
     pre.append(f"{PS.STORE_ENV}={store}")  # always the answer: a stale export never wins
     if tier_per_rank:
         pre.append(f"{L.FN_KV_HOST_TIER}={tier_per_rank}")
     if a.swarm:
         pre.append(f"{L.SWARM_ENV}=1")
     argv = H.launcher_argv(repo, profile_id, a.base_dir())
-    return pre + [shlex.quote(x) for x in argv]
+    return with_key(a, repo, pre + [shlex.quote(x) for x in argv])
 
 
 def hy4_main(
@@ -4639,7 +4699,7 @@ def pull_main(args: argparse.Namespace, a: Answers, repo: Path, table: dict[str,
         if previous_release_pack(a.model, a.base_dir(), a.ple_table, repo):  # its plan
             ui.gap()
             # merlin pull probes no hardware: a --simulate ...:disk=N spec still sets the migration's disk line
-            sim = pf.simulate(args.simulate) if getattr(args, "simulate", None) else None
+            sim = host_inventory(args.simulate) if getattr(args, "simulate", None) else None
             if migrate_pack(a.model, a.base_dir(), a.ple_table, dry_run=True, repo=repo, say=ui.say,
                             free=disk_free_for(sim)):
                 return 1

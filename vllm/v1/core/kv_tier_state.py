@@ -162,9 +162,9 @@ def _stepcost_parity_on() -> bool:
     """MERLIN_KV_TIER_STEPCOST_PARITY=1 (debug, CPU soaks): every
     shortcut of the step-cost paths re-runs its reference and raises on a
     difference."""
-    import os
+    from vllm.merlin.stand_down import debug_switch_on
 
-    return os.environ.get("MERLIN_KV_TIER_STEPCOST_PARITY", "") == "1"
+    return debug_switch_on("MERLIN_KV_TIER_STEPCOST_PARITY")
 
 
 _STEPCOST_PARITY = _stepcost_parity_on()
@@ -172,12 +172,9 @@ _STEPCOST_PARITY = _stepcost_parity_on()
 
 def _twin_shadow_on() -> bool:
     """MERLIN_KV_TIER_TWIN_SHADOW (twin shadow), default off."""
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered("MERLIN_KV_TIER_TWIN_SHADOW"))
-    except Exception:
-        return False
+    return switch_on("MERLIN_KV_TIER_TWIN_SHADOW")
 
 
 class BlockTierState:

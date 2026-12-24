@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """NVFP4 per-token activation quantization ("fouroversix_mae" scale rule).
 
 Each row gets a per-token global scale `amax / 1536`. For every 16-element

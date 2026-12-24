@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """GLM-5.3-Flash specialized decode: a decode executor over the stock backbone for
 Blackwell TP4 and fused mHC boundaries on Hopper TP4, enabled by default;
 `decode_backend=stock` disables it.

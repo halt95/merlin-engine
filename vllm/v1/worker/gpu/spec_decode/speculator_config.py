@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Per-speculator configuration.
 
 Each speculator has a `SpeculatorConfig` subclass, in a `config.py` next to its

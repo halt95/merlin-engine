@@ -80,6 +80,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_fuse_shared_experts,
     maybe_prefix,
+    spec_decode_needs_target_embed,
 )
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -660,9 +661,16 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         validate_qsa_block_topk(config)
 
         self.dflash_tap = resolve_dflash_tap(vllm_config)
-        self.uses_host_embed_table = (
-            get_pp_group().is_first_rank
-            and should_use_host_embed_table("Qwen4ExpForCausalLM")
+        # Port of vllm-project/vllm#72846:
+        # the last PP rank keeps the input embedding for the MTP drafter, which
+        # has none of its own, in host memory under the same setting as the
+        # first rank. Other drafters (DFlash2) keep their own handling.
+        owns_embed_tokens = get_pp_group().is_first_rank or (
+            getattr(vllm_config.speculative_config, "method", None) == "mtp"
+            and spec_decode_needs_target_embed(vllm_config)
+        )
+        self.uses_host_embed_table = owns_embed_tokens and (
+            should_use_host_embed_table("Qwen4ExpForCausalLM")
         )
         if self.uses_host_embed_table and getattr(
             config, "tie_word_embeddings", False
@@ -672,6 +680,13 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             from vllm import envs as _envs
 
             if _envs.VLLM_HOST_EMBED_TABLE is not True:
+                from vllm.merlin.stand_down import stand_down
+
+                stand_down(
+                    logger, "VLLM_HOST_EMBED_TABLE",
+                    "the checkpoint ties the embedding to the LM head",
+                    "the embedding table stays on the GPU",
+                )
                 self.uses_host_embed_table = False
         if self.uses_host_embed_table and getattr(
             config, "tie_word_embeddings", False
@@ -681,7 +696,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 "tie_word_embeddings=True"
             )
         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
-        if get_pp_group().is_first_rank:
+        if owns_embed_tokens:
             embedding_cls = (
                 PinnedHostVocabParallelEmbedding
                 if self.uses_host_embed_table

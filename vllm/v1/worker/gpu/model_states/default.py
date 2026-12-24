@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 from typing import Any
 
 import torch
@@ -290,5 +291,7 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            # Async seq_lens on non-hybrid models
+            seq_lens_cpu_exact=None if for_capture else input_batch.seq_lens_cpu_exact,
         )
         return attn_metadata

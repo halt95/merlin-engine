@@ -173,6 +173,8 @@ def nemochonk_tier_refusal(vllm_config: "VllmConfig") -> str | None:
     else:
         if getattr(spec, "method", None) != "mtp":
             why.append(f"needs speculative method mtp (got {spec.method!r})")
+        if getattr(spec, "num_speculative_tokens_per_batch_size", None) is not None:
+            why.append("needs a fixed K (adaptive MTP depth is not tested with it)")
         if getattr(spec, "num_speculative_tokens", None) != NEMOCHONK_TIER_SPEC_K:
             why.append(
                 f"needs num_speculative_tokens {NEMOCHONK_TIER_SPEC_K} (got "
@@ -214,6 +216,17 @@ def nemochonk_tier_refusal(vllm_config: "VllmConfig") -> str | None:
     return (
         f"{KNOB} on NemoChonk is qualified only on the nemochonk-pp2tp2-3090 "
         "geometry: " + "; ".join(why)
+    )
+
+
+def ends_units_on_whole_pages(vllm_config: "VllmConfig") -> bool:
+    """Muse Glimmer's target pages hold 64
+    tokens (four cards: 32), its drafter's 16, the hash step. A hit ends on a
+    whole target page, and the sliding window's pages are kept up to there."""
+    model_config = getattr(vllm_config, "model_config", None)
+    return getattr(model_config, "architecture", None) in (
+        "MuseGlimmerForCausalLM",
+        "MuseGlimmerForConditionalGeneration",
     )
 
 

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import bisect
 import heapq
+import math
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -419,12 +420,9 @@ _INCR_CAND_SITES = frozenset({
 def _incr_candidates_on() -> bool:
     """``MERLIN_KV_TIER_INCR_CANDIDATES`` (default off): incremental
     ``UnitTable._candidates`` maintenance across ``apply()`` within a step."""
-    try:
-        from vllm.merlin.envs import read_registered
+    from vllm.merlin.stand_down import switch_on
 
-        return bool(read_registered("MERLIN_KV_TIER_INCR_CANDIDATES"))
-    except Exception:
-        return False
+    return switch_on("MERLIN_KV_TIER_INCR_CANDIDATES")
 
 
 def _merge_sorted_candidates(
@@ -794,6 +792,7 @@ class UnitTable:
         chain_sliding: bool = False,
     ) -> None:
         from vllm.merlin.envs import read_registered
+        from vllm.merlin.stand_down import switch_on
 
         self.gpu_pool = gpu_pool
         self.host_pool = host_pool
@@ -809,10 +808,7 @@ class UnitTable:
         self.prompt_resend_boundary = prompt_resend_boundary
         # MERLIN_KV_TIER_DIAG=1: one victim line per eviction plan that takes
         # a host-only (LRU) unit, with the host row split. Debug only.
-        try:
-            self._diag = bool(read_registered("MERLIN_KV_TIER_DIAG"))
-        except Exception:
-            self._diag = False
+        self._diag = switch_on("MERLIN_KV_TIER_DIAG")
         self.groups = list(groups)
         self.hash_block_size = hash_block_size
         self.replay_records: dict[str, dict[int, int]] = {}
@@ -832,6 +828,10 @@ class UnitTable:
             ):
                 raise ValueError("Invalid Inkling loop restore alignment")
         self._sliding_boundary_alignment = sliding_boundary_alignment
+        # A unit ends on a multiple of this
+        # (0: of the hash step). Between two whole pages a window page is not
+        # kept, so such a unit was incomplete and nothing was stored.
+        self.boundary_step = 0
         self.incomplete_why = ""
         self._recurrent = [g for g in self.groups if g.kind is GroupKind.RECURRENT]
         self._full = [g for g in self.groups if g.kind is GroupKind.FULL]
@@ -911,10 +911,7 @@ class UnitTable:
         self.waiting_last = bool(
             read_registered("MERLIN_KV_HOST_TIER__EVICT_WAITING_LAST")
         )
-        try:
-            census = bool(read_registered("MERLIN_KV_HOST_TIER_CENSUS"))
-        except Exception:
-            census = False
+        census = switch_on("MERLIN_KV_HOST_TIER_CENSUS")
         self.waiting_counters: WaitingCounters | None = (
             WaitingCounters() if self.waiting_last or census else None
         )
@@ -932,24 +929,9 @@ class UnitTable:
         # - MERLIN_KV_TIER_TOUCH_INDEX: boundary-key index for _touch_units
         # - MERLIN_KV_TIER_ANCHOR_INDEX: single-anchor index for record_finished
         # - MERLIN_KV_TIER_DEFER_CLAIM: defer claim_waiting until request waits
-        try:
-            self._touch_index_on = bool(
-                read_registered("MERLIN_KV_TIER_TOUCH_INDEX")
-            )
-        except Exception:
-            self._touch_index_on = False
-        try:
-            self._anchor_index_on = bool(
-                read_registered("MERLIN_KV_TIER_ANCHOR_INDEX")
-            )
-        except Exception:
-            self._anchor_index_on = False
-        try:
-            self._defer_claim_on = bool(
-                read_registered("MERLIN_KV_TIER_DEFER_CLAIM")
-            )
-        except Exception:
-            self._defer_claim_on = False
+        self._touch_index_on = switch_on("MERLIN_KV_TIER_TOUCH_INDEX")
+        self._anchor_index_on = switch_on("MERLIN_KV_TIER_ANCHOR_INDEX")
+        self._defer_claim_on = switch_on("MERLIN_KV_TIER_DEFER_CLAIM")
         self._deferred_claims: dict[str, tuple[int, Any, bool]] = {}
         self._parity_claims: dict[str, tuple[int, tuple, Any]] = {}
         self._boundary_units: dict[object, set[int]] = {}
@@ -1351,7 +1333,7 @@ class UnitTable:
         # such turn was INCOMPLETE (Q4DFKV8 T: 252 of 292).
         reach = self._full[:1] if self._recurrent else ()
 
-        step = self._sliding_boundary_alignment or hbs
+        step = self._sliding_boundary_alignment or self.boundary_step or hbs
         limit -= limit % step
         for tokens in range(limit, 0, -step):
             if all(
@@ -1382,7 +1364,7 @@ class UnitTable:
         # The page holding the boundary's LAST token, as the lookup's finders
         # read it (``(units - 1) // scale_factor``; ``_UnionView`` ``top``): at
         # a page-aligned boundary that is the page ending at it, so nothing
-        # later substitutes and the exact key decides (audit 3.0.3.0 finding 7).
+        # later substitutes and the exact key decides.
         page_end = min(((boundary - 1) // size + 1) * size, len(block_hashes) * hbs)
         for tokens in range(page_end, boundary, -hbs):
             key = unit_key(block_hashes, hbs, tokens, gid)
@@ -5990,6 +5972,7 @@ def mount(
     prompt_resend_boundary: bool = False,
     chain_sliding: bool = False,
     rank_pages: bool = False,
+    whole_pages: bool = False,
 ) -> UnitTable:
     """Mount the unified tier on ``gpu_pool``: its ``BlockTierState``
     (``gpu_pool.tier``) with the unit table as listener.
@@ -6034,6 +6017,8 @@ def mount(
         prompt_resend_boundary=prompt_resend_boundary,
         chain_sliding=chain_sliding,
     )
+    if whole_pages:
+        units.boundary_step = math.lcm(hash_block_size, *(g.block_size for g in units.groups))
     units.inkling_answer_units = answer_units
     units.answer_units_recorded = 0
     units.answer_grid = {}

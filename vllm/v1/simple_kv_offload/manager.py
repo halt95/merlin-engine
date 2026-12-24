@@ -183,7 +183,9 @@ class TierStats:
     """Cumulative host-tier counters for the periodic tier log line.
 
     ``loaded_tokens`` are tokens accepted from the host tier (scheduler side,
-    at allocation). Reset by ``reset()``.
+    at allocation). ``lookups``, ``hit_lookups`` and ``hit_tokens`` count a
+    request once: a preempted request that comes back adds to ``loaded_*``
+    only. Reset by ``reset()``.
     """
 
     lookups: int = 0
@@ -302,6 +304,7 @@ class SimpleCPUOffloadScheduler:
         # Tiny units counted in one
         # rank's FA pages on the qualified NemoChonk geometry only.
         self._tiny_rank_pages = kv_host_tier.tiny_counts_rank_pages(vllm_config)
+        self._whole_page_units = kv_host_tier.ends_units_on_whole_pages(vllm_config)
         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
@@ -615,6 +618,7 @@ class SimpleCPUOffloadScheduler:
                 ),
                 chain_sliding=getattr(self, "_dflash_keep_tail", False),
                 rank_pages=getattr(self, "_tiny_rank_pages", False),
+                whole_pages=getattr(self, "_whole_page_units", False),
             )
         # Write-back engine on the tier state.
         if self.writeback is not None:
@@ -798,6 +802,8 @@ class SimpleCPUOffloadScheduler:
 
 
     def _check_transfer_age(self) -> None:
+        # Ready promotions are not in the list: every rank finished their copy,
+        # so nothing is in flight however long they are kept.
         if self.tier_runtime is None:
             return
         now = time.monotonic()
@@ -806,7 +812,6 @@ class SimpleCPUOffloadScheduler:
             for state in (
                 *self._reqs_to_load.values(),
                 *self._abandoned_reqs_to_load.values(),
-                *self._ready_promotions.values(),
             )
             if state.issued_at is not None
         ]
@@ -973,7 +978,10 @@ class SimpleCPUOffloadScheduler:
 
         if self.tier_runtime is not None:
             self._census().admission(req_id, num_external_tokens, pending)
-            self.tier_runtime.on_admission(req_id, num_external_tokens)
+            self.tier_runtime.on_admission(
+                req_id, num_external_tokens,
+                readmission=request.num_preemptions > 0,
+            )
 
         if num_external_tokens == 0:
             if pending is not None:
@@ -1871,6 +1879,12 @@ class SimpleCPUOffloadScheduler:
                     # abort's ``on_request_gone``), no host row un-keyed.
                     self.tier_runtime.ledger.restore_retired(req_id, None)
                     self._tier_load_finished(req_id, False, stale=True)
+                elif state is not None and state.failed and state.load_event == -1:
+                    # Its hand-off was refused (no restore slot left, or the
+                    # source changed): no copy ran, so none failed. The
+                    # request recomputes.
+                    self._census().load_done(req_id, False, cancelled=True)
+                    self.tier_runtime.on_load_done(req_id)
                 else:
                     self._tier_load_finished(req_id, req_id in failed_recving)
             # A notice copied nothing.
@@ -2161,8 +2175,6 @@ class SimpleCPUOffloadScheduler:
 
         cpu_blocks = [self.cpu_block_pool.blocks[bid] for bid in cpu_block_ids]
 
-        self.tier_stats.stored_blocks += len(cpu_blocks)
-
         assert self._gpu_block_pool is not None
         # Whether each source's copy was published.
         landed = [False] * len(gpu_block_ids)
@@ -2188,6 +2200,7 @@ class SimpleCPUOffloadScheduler:
             primary_hash = gpu_block.block_hash
             assert primary_hash is not None
 
+            self.tier_stats.stored_blocks += 1  # published, not discarded above
             was_keyed = cpu_block.block_hash is not None
             self.cpu_block_pool._insert_block_hash(
                 primary_hash,
@@ -2644,6 +2657,7 @@ class SimpleCPUOffloadScheduler:
             and state.load_event >= 0
             and self._promotion_waiters.get(state.lease.key)
         ):
+            state.issued_at = None  # nothing in flight
             self._ready_promotions[req_id] = state
             self._retire_ready_promotions()
             return len(state.transfer_meta.gpu_block_ids)

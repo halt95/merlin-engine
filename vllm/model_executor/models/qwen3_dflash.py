@@ -271,6 +271,9 @@ class DFlashQwen3Attention(nn.Module):
         )
 
         self.sliding_window = sliding_window
+        # None unless MERLIN_MUSE_DRAFT_WINDOW=1
+        from vllm.merlin.muse_draft_window import attn_backend
+
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -283,6 +286,9 @@ class DFlashQwen3Attention(nn.Module):
             attn_type=attn_type,
             sinks=self.attention_sink_bias,
             query_pre_quantized=query_pre_quantized,
+            attn_backend=attn_backend(
+                cache_config, sliding_window, causal, add_swa_attention_sink_bias
+            ),
         )
         self.causal = causal
         if current_platform.is_rocm():
@@ -524,7 +530,13 @@ class DFlashQwen3Model(nn.Module):
             ]
         )
         if self.use_aux_hidden_state:
-            self.fc = ReplicatedLinear(
+            # Stock unless MERLIN_MUSE_SPLIT_FC=1
+            from vllm.merlin.dflash_split_fc import fc_cls
+
+            spec_config = current_vllm_config.speculative_config
+            self.fc = fc_cls(
+                getattr(spec_config, "target_model_config", None), self.quant_config
+            )(
                 input_size=_get_dflash_fc_input_size(
                     vllm_config,
                 ),

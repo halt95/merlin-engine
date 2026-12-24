@@ -63,7 +63,8 @@ CHECKPOINTS: dict[str, tuple[str, str]] = {
 }
 FAMILY = {"flash-next": "flash-next", "27b": "27b", "svl": "svl", "ornith": "ornith",
           "hy4flash": "hy4flash", "inkling2-mini": "inkling2-mini",
-          "nemochonk": "nemochonk"}
+          "nemochonk": "nemochonk",
+          "muse-glimmer": "muse-glimmer"}
 # launch.py-only checkpoints: no recipe folder of the kind CHECKPOINTS names (no models/<dir>/
 # serve shims, one checksum list per pack instead: models/hy4flash/checkpoint.sha256 for the FP8 Engram pack and
 # checkpoint-bf16.sha256 for the BF16 one). merlin serve / list / verify / pull / doctor take it by name through
@@ -72,6 +73,7 @@ FAMILY = {"flash-next": "flash-next", "27b": "27b", "svl": "svl", "ornith": "orn
 LAUNCH_ONLY_CHECKPOINTS: dict[str, tuple[str, ...]] = {
     "hy4flash": ("hy4flash",),
     "nemochonk": ("nemochonk",),  # a Mistral-format folder, no recipe directory
+    "muse-glimmer": ("muse-glimmer",),
 }
 
 # Family constants: values no profile or checkpoint has ever varied (the engine's CLI contract per family).
@@ -145,6 +147,7 @@ B27_GENERATION = FN_GENERATION
 # Ornith 1.5: sampling comes from the checkpoint's generation_config (T 0.6 / top_p 0.95 / top_k 20); only the penalties are set
 ORN_GENERATION = '{"presence_penalty":0.0,"repetition_penalty":1.0}'
 ORN_KERNEL_CONFIG = '{"reuse_gdn_prefill_warmup":true,"persist_triton_autotune":true}'
+ORN_KERNEL_CONFIG_NOT_SM86 = '{"reuse_gdn_prefill_warmup":true}'  # the engine refuses persisted autotune off sm_86
 # Flash-Next host memory: the ~48 GiB n-gram table + ~4.2 GiB pinned embeddings per server.
 FN_RAM_QUALIFIED_KB = 96468992  # 92 GiB MemTotal floor for the qualified 96 GB class, allowing kernel reservations
 FN_RAM_FLOOR_KB = 72351744  # ~69 GiB resident floor (its PLE-table term is the FP8 one: preflight.FN_PLE_TABLE_GIB)
@@ -210,6 +213,9 @@ FN_MTP_ONLY_ENV = ("VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD", "VLLM_MERLIN_DRAFT_HEAD_K
 # offload off never needs the engine's sources; a CPU test keeps the two equal.
 COLD_EXPERTS_OFF = ("", "0")
 QWEN3_LITERAL_SPANS = "MERLIN_QWEN3_LITERAL_SPANS"  # Qwen3 parser literal spans (default on); the parser reads it
+# Qwen4 parser: calls count only after </think> (engine default off); on for Qwen4-35B-A3B and both of its variants
+QWEN4_CALLS_AFTER_THINK = "MERLIN_QWEN4_CALLS_AFTER_THINK"
+QWEN4_CALLS_AFTER_THINK_ON = frozenset({"qwen4-35b-a3b", "qwen4-35b-a3b-abliterated", "qwen4-35b-a3b-thinkingcap"})
 # DEBUG ONLY host-tier fault injection: fail the first N restore / demotion transfers per rank so a fault-injection
 # test can drive the failed-transfer path (vllm/merlin/kv_host_tier_faults.py). Never for serving: passed only when nonzero and
 # only with the tier on, with a loud note.
@@ -366,6 +372,7 @@ class Plan:
     caller_env: dict[str, str] = field(default_factory=dict)  # the environment as the caller gave it
     engram: str | None = None  # Hy4 Flash: the Engram table variant served (fp8 or bf16, the ENGRAM knob)
     numa: list[str] = field(default_factory=list)  # ``numactl --interleave=all`` on a multi-node host (see numa_decision)
+    off_recipe: list[str] = field(default_factory=list)  # extra flags that replace a value the row was qualified with
 
     @property
     def family(self) -> str:
@@ -562,18 +569,19 @@ RETIRED_KNOBS = {  # read by nothing; a value in the environment is a stale shel
     "VLLM_E2_MAMBA_RETAIN_CHECKPOINT": "checkpoint retention is always on",
     "VLLM_MROPE_CACHE_1X": "the 1x M-RoPE cache is automatic for images",
     "VLLM_SPEC_DRAFT_UNDER_TARGET_TOPK": "removed in Merlin 3.0.1; it was off by default and measured slower",
+    "MERLIN_QWEN4_TAIL_GRAPH": "removed in Merlin 3.0.3.2; it was off by default and gave no measured gain",
 }
 # MERLIN_ engine opt-outs that merlin serve / setup must not strip (the engine validates the value itself).
 FN_ENGINE_PASSTHROUGH = (
     "MERLIN_QWEN4_HC_FUSED", "MERLIN_QWEN4_HC_PREFILL_FUSED", "MERLIN_SM86_SKINNY_GEMM", "MERLIN_QWEN4_GDN_BA_OVERLAP", "MERLIN_QWEN4_MOE_ALIGN_FUSED", "MERLIN_QWEN4_QSA_SPARSE_PREFILL", "MERLIN_QWEN4_QSA_GROUPED_LOGICAL_ORDER", "MERLIN_DFLASH_NO_BLOCK_DROP", "MERLIN_SAMPLED_VERIFY_EXACT_MASK",
     "MERLIN_QWEN4_GDN_W8_SMALLM",  # qwen4-gdn-w8-smallm
+    "MERLIN_HUMMING_FULL_K", "MERLIN_HUMMING_EP_INDEXED",  # humming-p0-guards
     "MERLIN_FA2_TRITON_SPLITKV", "MERLIN_DFLASH_SM86_LINEAR",
     "MERLIN_QWEN4_SUFFIX_DRAFT", "MERLIN_QWEN4_SUFFIX_WIDE", "MERLIN_QWEN4_DFLASH_ADAPTIVE_W",
     "MERLIN_QWEN4_QSA_V_HEADROOM",  # qwen4-qsa-v-headroom
     "MERLIN_QWEN4_HC_SM8X_DOWN", "MERLIN_QWEN4_HC_SM8X_SMALL_M",  # qwen4-hc-sm8x (opt-in)
     "MERLIN_QWEN4_PLE_GPU_READY",  # qwen4-ple-gpu-ready
     "MERLIN_QWEN4_SPARSE_VERIFY_LOGITS",  # qwen4-sparse-verify
-    "MERLIN_QWEN4_TAIL_GRAPH",  # q4-tail-graph
     # qwen4-qsa-prefill-split / qwen4-qsa-prefill-fused-topk
     "MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT", "MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT_MIN_LEN", "MERLIN_QWEN4_QSA_INDEXER_FUSED_TOPK",
     "MERLIN_QWEN4_QSA_INDEXER_DIGEST_DIR",  # selection digests for the identity check
@@ -585,6 +593,7 @@ FN_ENGINE_PASSTHROUGH = (
     "MERLIN_PCIE_IPC_TUNE_BUS_IDS",  # pcie-ipc-tune-bus-ids (GitHub PR #20): tune-file keying, default 0
     # gh26 (GitHub PR #26): spec-decode kernels without batch-size specialisation
     "MERLIN_SPEC_JIT_NOSPEC",
+    "MERLIN_KV_PROMPT_TAIL_TOKENS",  # kv-prompt-tail: second kept prefix-cache end point, default 0; the Muse rows set it
     "MERLIN_DFLASH_PREFILL_WINDOW",  # dflash-prefill-window: drafter prefill pruning, default 1; 0 = opt-out / A/B arm
     # gh27 (GitHub PR #27): PLE short-conv kernels without state_idx_stride specialisation
     "MERLIN_QWEN4_PLE_CONV_NOSPEC",
@@ -608,56 +617,29 @@ FN_ENGINE_PASSTHROUGH = (
 # dropped on top of MERLIN_* and FN_UNSET so a stale export cannot change a qualified profile.
 FN_RESET_EXTRA = ("VLLM_DRAFT_BOUNDED_PLAN", "VLLM_MERLIN_VISION_PEAK", "VLLM_GDN_BA_AUX_STREAM", "VLLM_E2_GUARD_TRANSPORT")
 
-# script-guard-serve: the server-wide Latin-script guard (vllm/merlin/script_guard_mask.py). A row, or its registry
-# file, may carry ``script_guard_default`` ("off" | "latin"); a row without one gets SCRIPT_GUARD_ROW_DEFAULT. It is exported
-# as MERLIN_SCRIPT_GUARD on every lane unless the caller exports MERLIN_SCRIPT_GUARD itself (the caller wins, off included).
-# ON BY DEFAULT since 3.0.3.0 (the language-drift check passed): every serve row serves "latin" (scope all = thinking + answer, the
-# engine's default scope) so an English user never gets stray CJK; export MERLIN_SCRIPT_GUARD=off for the whole server.
-# A request may still opt out (vllm_xargs merlin_script: "off") or in (merlin_script: "latin"): the request word beats the
-# server word in the engine.
+# Script guard: off unless the user exports MERLIN_SCRIPT_GUARD=latin, which masks CJK, Hiragana, Katakana and Hangul
+# tokens on the whole server. A request may turn it on or off for itself with vllm_xargs merlin_script: "latin" | "off".
 SCRIPT_GUARD_ENV = "MERLIN_SCRIPT_GUARD"
-SCRIPT_GUARD_ROW_FIELD = R.SCRIPT_GUARD_FIELD
-SCRIPT_GUARD_ROW_DEFAULT = "latin"  # on by default in 3.0.3.0; "off" here would restore the pre-3.0.3.0 behaviour
-SCRIPT_GUARD_DEFAULTS = R.SCRIPT_GUARD_WORDS  # the words a row may carry
 SCRIPT_GUARD_OFF_WORDS = ("0", "off", "none", "false")  # the engine's explicit-off words
 SCRIPT_GUARD_ON_WORDS = ("1", "latin")
 
 
-def script_guard_word(reg: dict, p: dict) -> str:
-    """The row's script-guard default: its own ``script_guard_default``, else its registry file's, else the launcher's."""
-    return p.get(SCRIPT_GUARD_ROW_FIELD) or reg.get(SCRIPT_GUARD_ROW_FIELD) or SCRIPT_GUARD_ROW_DEFAULT
-
-
-def _script_guard_final(reg: dict, p: dict, environ: dict[str, str], plan: "Plan") -> None:
-    """Set MERLIN_SCRIPT_GUARD in the plan env on every lane: the caller's export verbatim (checked, so a typo fails
-    here and not on every request), else the row's word, else the launcher's default (latin since 3.0.3.0; a row word of
-    "off" leaves it unset, which is the engine's off). Names the guard in a note when it is on."""
-    raw = environ.get(SCRIPT_GUARD_ENV)
-    if raw is not None and raw.strip():
-        norm = raw.strip().lower()
-        if norm not in SCRIPT_GUARD_OFF_WORDS + SCRIPT_GUARD_ON_WORDS:
-            raise ConfigRefusal(
-                f"{SCRIPT_GUARD_ENV}={raw!r} is not a script guard word: use latin (or 1) to mask CJK, Hiragana, Katakana "
-                "and Hangul tokens, or off (0, none, false) to leave them unmasked")
-        plan.env[SCRIPT_GUARD_ENV] = raw
-        source = f"from your {SCRIPT_GUARD_ENV}"
-    else:
-        word = script_guard_word(reg, p)
-        if word not in SCRIPT_GUARD_DEFAULTS:
-            raise ConfigRefusal(f"{p['id']}: {SCRIPT_GUARD_ROW_FIELD} must be one of {', '.join(SCRIPT_GUARD_DEFAULTS)}, "
-                                f"not {word!r}")
-        if word == "off":
-            plan.env.pop(SCRIPT_GUARD_ENV, None)  # unset is the engine's off: the plan stays what it was before this knob
-        else:
-            plan.env[SCRIPT_GUARD_ENV] = word
-        norm = word
-        own = p.get(SCRIPT_GUARD_ROW_FIELD) or reg.get(SCRIPT_GUARD_ROW_FIELD)
-        source = f"the {p['id']} row's {SCRIPT_GUARD_ROW_FIELD}" if own else "the 3.0.3.0 default"
+def _script_guard_final(environ: dict[str, str], plan: "Plan") -> None:
+    """The caller's MERLIN_SCRIPT_GUARD on every lane, checked here so a typo fails at start-up; unset is off."""
+    raw = environ.get(SCRIPT_GUARD_ENV, "")
+    norm = raw.strip().lower()
+    if not norm:
+        plan.env.pop(SCRIPT_GUARD_ENV, None)
+        return
+    if norm not in SCRIPT_GUARD_OFF_WORDS + SCRIPT_GUARD_ON_WORDS:
+        raise ConfigRefusal(
+            f"{SCRIPT_GUARD_ENV}={raw!r} is not a script guard word: use latin (or 1) to mask CJK, Hiragana, Katakana "
+            "and Hangul tokens, or off (0, none, false) to leave them unmasked")
+    plan.env[SCRIPT_GUARD_ENV] = raw
     if norm in SCRIPT_GUARD_ON_WORDS:
         plan.notes.append(
-            f"note: script guard ON ({SCRIPT_GUARD_ENV}=latin, {source}): CJK, Hiragana, Katakana and Hangul tokens are "
-            "masked in the thinking and the answer. Opt out per request with vllm_xargs {\"merlin_script\": \"off\"}, or for "
-            f"the whole server with {SCRIPT_GUARD_ENV}=off")
+            f"note: script guard ON ({SCRIPT_GUARD_ENV}=latin): CJK, Hiragana, Katakana and Hangul tokens are masked in the "
+            "thinking and the answer. Turn it off for one request with vllm_xargs {\"merlin_script\": \"off\"}")
 
 
 def distributed_ports(port: str) -> tuple[int, int]:
@@ -1129,10 +1111,18 @@ def _use_ckpt_template(env: dict[str, str], ckpt: str, notes: list[str]) -> bool
                      "but it ships no chat template: keeping the recipe's chat template and sampling defaults "
                      f"(USE_CKPT_TEMPLATE=1 forces the checkpoint's; see {QWEN4_DOC})")
         return False
-    notes.append(f"note: {ckpt} is a Qwen 4 checkpoint this release does not recognise ({_config_names(cfg).strip()}): "
-                 "serving its own chat template and generation_config (USE_CKPT_TEMPLATE=0 keeps the recipe's); "
-                 "the reasoning/tool parsers stay the recipe's unless REASONING_PARSER / TOOL_CALL_PARSER are set "
-                 f"(see {QWEN4_DOC})")
+    head = (f"{ckpt} is a Qwen 4 checkpoint this release does not recognise ({_config_names(cfg).strip()}): "
+            "serving its own chat template and generation_config (USE_CKPT_TEMPLATE=0 keeps the recipe's)")
+    if env.get("REASONING_PARSER") and env.get("TOOL_CALL_PARSER"):
+        notes.append(f"note: {head}; the reasoning/tool parsers are the ones REASONING_PARSER / TOOL_CALL_PARSER name "
+                     f"(see {QWEN4_DOC})")
+        return True
+    # The recipe's parsers are Qwen3's and read Qwen3's switch (enable_thinking). A Qwen 4 template turns
+    # thinking off with ``thinking`` or reasoning_effort, which they do not read: said as a warning, with its effect.
+    notes.append(f"warning: {head}, but the reasoning/tool parsers stay the recipe's (Qwen3's) unless REASONING_PARSER / "
+                 "TOOL_CALL_PARSER are set. They do not read a Qwen 4 template's thinking switch: a request that turns "
+                 "thinking off with thinking=false gets its whole answer back as reasoning, with no content. If the "
+                 f"template is Qwen 4's, set REASONING_PARSER=qwen4 TOOL_CALL_PARSER=qwen4 (see {QWEN4_DOC})")
     return True
 
 
@@ -1264,6 +1254,7 @@ def default_checkpoint(model: str, profile: dict[str, Any]) -> str:
         "hy4flash": "hy4flash",
         "inkling2-mini": "inkling2-mini",
         "nemochonk": "nemochonk",
+        "muse-glimmer": "muse-glimmer",
     }[model]
 
 
@@ -1370,6 +1361,8 @@ def build(
         plan = nemochonk_lane.build(sys.modules[__name__], reg, p, checkpoint, ckpt, env, extra, repo)
     elif model == "hy4flash":
         plan = _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo)
+    elif model == "muse-glimmer":
+        plan = _build_muse_glimmer(reg, p, checkpoint, ckpt, env, extra, repo)
     else:
         plan = _build_svl(reg, p, checkpoint, ckpt, env, extra, repo)
     _kv_disk_tier_final(model, p, environ, plan)  # (KVD-5)
@@ -1397,8 +1390,9 @@ def build(
         plan.notes.append(untested)
     plan.notes.extend(ce_notes)
     plan.env.pop(SWARM_ENV, None)  # a launcher knob, not the engine's
-    _script_guard_final(reg, p, environ, plan)  # script-guard-serve: every lane, after each builder's own env strip
+    _script_guard_final(environ, plan)  # script-guard-serve: every lane, after each builder's own env strip
     _merge_speculative_config(plan)
+    _refuse_lossy_acceptance(plan)
     _fn_prefill_runs_final(plan)  # after the merge: the speculative config the engine will read
     plan.args += ["--sse-keep-alive-interval", str(SSE_KEEP_ALIVE_S)]
     try:
@@ -1420,7 +1414,9 @@ def build(
     if numa.note:
         plan.notes.append(numa.note)
     cfg = _read_config(plan.ckpt)
-    refusal = moe_rotation_refusal(cfg, environ, _flag_values(plan.args + plan.extra))
+    refusal = int5_experts_refusal(cfg) or moe_rotation_refusal(cfg, environ, _flag_values(plan.args + plan.extra))
+    if not refusal and _moe_rotation_record(cfg) is not None:
+        refusal = rotated_config_refusal(MOE_ROT_KEY, plan.args + plan.extra)
     if refusal:
         raise ConfigRefusal(refusal)
     try:
@@ -1429,6 +1425,18 @@ def build(
         raise ConfigRefusal(f"MoE rotation pack check failed for {plan.ckpt}: {exc}. "
                             "Restore the config, build files and expert shards from the same build.") from None
     if note:
+        plan.notes.append(note)
+    try:
+        note = packcheck.check_dense_rotation(Path(plan.ckpt), cfg or {})
+        refusal = None
+        if packcheck.dense_rotation_record(cfg or {}) is not None:
+            refusal = rotated_config_refusal(packcheck.DENSE_ROT_KEY, plan.args + plan.extra)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ConfigRefusal(f"dense rotation pack check failed for {plan.ckpt}: {exc}. "
+                            "Restore config.json and QUANT-NOTE.json from the same build.") from None
+    if refusal:
+        raise ConfigRefusal(refusal)
+    if note and packcheck.muse_pack_gap(cfg or {}):  # the pack that ships is known by its config and checksums
         plan.notes.append(note)
     return plan
 
@@ -1446,6 +1454,20 @@ def _moe_rotation_record(cfg: dict[str, Any] | None) -> Any:
         qc = c.get("quantization_config") if isinstance(c, dict) else None
         if isinstance(qc, dict) and MOE_ROT_KEY in qc:
             return qc[MOE_ROT_KEY]
+    return None
+
+
+def int5_experts_refusal(cfg: dict[str, Any] | None) -> str | None:
+    """The refusal text for a Qwen4 pack with INT5 experts; None for every other pack."""
+    for c in (cfg or {}, (cfg or {}).get("text_config") or {}):
+        qc = c.get("quantization_config") if isinstance(c, dict) else None
+        groups = qc.get("config_groups") if isinstance(qc, dict) else None
+        if not isinstance(groups, dict) or not str((cfg or {}).get("model_type", "")).startswith("qwen4_moe"):
+            continue
+        for name, group in groups.items():
+            if isinstance(group, dict) and (group.get("weights") or {}).get("num_bits") == 5:
+                return (f"config.json quantization_config.config_groups.{name} has INT5 weights; this version serves "
+                        "Qwen4 packs with INT4 experts only")
     return None
 
 
@@ -1476,6 +1498,48 @@ def moe_rotation_refusal(cfg: dict[str, Any] | None, environ: dict[str, str], fl
         return (f"tensor parallel {tp}: this rotated pack's post-SwiGLU block {post.get('block')} was built for "
                 f"TP <= {tp_max} ({MOE_ROT_KEY}.post.tp_max); serve it at TP <= {tp_max} or use a pack rotated with "
                 "a smaller block")
+    return None
+
+
+def _names_quant_config(value: str) -> bool:
+    """Whether a JSON argument has a quantization_config key at any depth."""
+    def has_key(v: Any) -> bool:
+        if isinstance(v, dict):
+            return "quantization_config" in v or any(map(has_key, v.values()))
+        return isinstance(v, list) and any(map(has_key, v))
+
+    try:
+        return has_key(json.loads(value))
+    except ValueError:
+        return False  # not JSON
+
+
+def rotated_config_refusal(key: str, args: list[str]) -> str | None:
+    """The refusal text when a rotated pack is launched with a flag that can replace the config its rotation record
+    ``key`` is in: --hf-config-path, --hf-overrides on quantization_config (both also shortened, as argparse allows), or
+    a --config file, which can set either. The engine reads the record from the replaced config, finds none, and serves
+    the rotated weights without the rotation: wrong output, no error.
+
+    Arguments are read one by one, not as flag and value: the engine takes dotted options out of the line first, so a
+    value can belong to a flag further left. With an --hf-overrides present, that JSON key in any free-standing argument
+    refuses."""
+    # the engine splits -OX into --optimization-level X, and X can be a flag
+    args = [(a[3:] if a[2] == "=" else a[2:]) if a.startswith("-O") and a != "-O" else a for a in args]
+    if any(a.partition("=")[0] == "--config" for a in args):
+        return (f"extra --config: a config file can replace the config that holds this rotated pack's {key} record; "
+                "pass its flags on the command line")
+    flags = [flag for a in args for flag in _flag_values([a])]
+    overrides = [f for f in flags if f.startswith("--hf-o")]
+    # the engine reads a trailing + as "a list"
+    bad = [f for f in overrides if "quantization_config" in f.replace("-", "_").rstrip("+").split(".")]
+    values = [a for a in args if not a.startswith("-")]
+    values += [a.partition("=")[2] for a in args if any(f.startswith("--hf-o") for f in _flag_values([a]))]
+    if overrides and any(map(_names_quant_config, values)):
+        bad += overrides
+    bad += [f for f in flags if f.startswith("--hf-c")]
+    if bad:
+        return (f"{bad[0]} can replace the config that holds this rotated pack's {key} record; the output would be "
+                "wrong without it. Remove the flag")
     return None
 
 
@@ -1520,6 +1584,24 @@ def _dotted_value(raw: str) -> Any:
         return int(raw.strip())
     except ValueError:
         return raw
+
+
+class SpecKeyClash(ConfigRefusal):
+    """One speculative setting given twice, in two spellings with two values."""
+
+
+def _spec_keys(given: dict[str, Any]) -> dict[str, Any]:
+    """``given`` with its top-level keys spelled as the engine reads them: it turns dashes into underscores
+    (vllm/engine/arg_utils.py ``create_speculative_config``), so a check on the underscore spelling alone would miss
+    ``rejection-sample-method``."""
+    out: dict[str, Any] = {}
+    for key, value in given.items():
+        name = key.replace("-", "_")
+        if name in out and out[name] != value:
+            raise SpecKeyClash(f"--speculative-config gives {name} twice with different values ({out[name]!r} and "
+                               f"{value!r}); keep one")
+        out[name] = value
+    return out
 
 
 def _merge_speculative_config(plan: Plan) -> None:
@@ -1574,6 +1656,7 @@ def _merge_speculative_config(plan: Plan) -> None:
         except ValueError as e:
             raise ConfigRefusal(f"{flag} must be a valid JSON object ({e}); "
                                 "use SPEC_K / --spec for launcher settings") from None
+        user = _spec_keys(user)
         if "method" in user and user["method"] != spec["method"]:
             raise ConfigRefusal(f"{flag} cannot change method from {spec['method']!r} to {user['method']!r}; "
                                 "use SPEC_K / --spec for launcher settings")
@@ -1588,6 +1671,34 @@ def _merge_speculative_config(plan: Plan) -> None:
         spec.update(user)
     plan.args[pos] = json.dumps(spec, separators=(",", ":"))
     plan.extra = extra
+
+
+# Acceptance rules that change what the model says (vllm/config/speculative.py): FLy accepts tokens the model would
+# not have sampled, 'synthetic' accepts by a fixed rate. Both are for measurements with `vllm serve`.
+LOSSY_ACCEPTANCE = ("fly", "synthetic")
+
+
+def _refuse_lossy_acceptance(plan: Plan) -> None:
+    """Refuse a draft acceptance rule that does not keep the model's own output distribution."""
+    alias = next((a.partition("=")[0] for a in plan.extra if _speculative_config_alias(a)), None)
+    if alias:
+        raise ConfigRefusal(f"extra {alias}: an abbreviation the engine reads as --speculative-config, which the launcher "
+                            "does not merge or check; spell it --speculative-config")
+    spec: dict[str, Any] = {}
+    if "--speculative-config" in plan.args:  # extras are already merged into it
+        spec = json.loads(plan.args[plan.args.index("--speculative-config") + 1])
+    else:
+        try:
+            spec = _extra_speculative_config(plan.extra) or {}
+        except SpecKeyClash:
+            raise
+        except ConfigRefusal:
+            return  # not a JSON object: the engine refuses it
+    method = spec.get("rejection_sample_method")
+    if method in LOSSY_ACCEPTANCE:
+        raise ConfigRefusal(f"rejection_sample_method {method!r} changes the model's output, so merlin serve does not "
+                            "run it: drop it (the default 'standard' is exact) or use 'block'; for a measurement, "
+                            "start the engine with vllm serve")
 
 
 # vLLM flags a launcher knob owns: an extra copy after `--` wins (vLLM keeps the last) but skips the knob's checks.
@@ -1623,12 +1734,22 @@ def _flag_values(args: list[str]) -> dict[str, str]:
     return out
 
 
+# The recipe values a row's label (tested, in testing, untested) was given for: memory geometry, layout and the
+# graphs captured. An extra flag that replaces one is named beside the label in the launch banner.
+QUALIFIED_FLAGS = frozenset({
+    "--kv-cache-memory-bytes", "--kv-cache-dtype", "--gpu-memory-utilization", "--block-size", "--max-num-seqs",
+    "--max-model-len", "--max-num-batched-tokens", "--long-prefill-token-threshold", "--tensor-parallel-size",
+    "--pipeline-parallel-size", "--enable-expert-parallel", "--compilation-config", "--quantization"})
+
+
 def _note_extra_overrides(plan: Plan) -> None:
     """Note every extra flag that overrides a value the recipe set. The launch is unchanged: an extra
     --max-model-len is how a YaRN launch is often written, so this informs rather than refuses."""
     recipe = _flag_values(plan.args)
     for flag, value in _flag_values(plan.extra).items():
         if flag in recipe and recipe[flag] != value:
+            if flag in QUALIFIED_FLAGS:
+                plan.off_recipe.append(flag)
             knob = KNOB_FOR_FLAG.get(flag)
             plan.notes.append(f"note: extra {flag} {value} overrides the recipe's {recipe[flag]}"
                               + (f"; {knob}={value} sets it with the launcher's checks" if knob else ""))
@@ -1697,7 +1818,7 @@ def _max_pixels_27b(v: str) -> None:
 # it was qualified with) gets it only when asked for: ``merlin serve --swarm`` / ``SWARM=1``. An exported SEQS wins.
 # ---------------------------------------------------------------------------------------------------------------
 SWARM_ENV = "SWARM"
-CAP_NOTE_PREFIXES = ("note: concurrency ", "WARNING: concurrency ", "WARNING: SEQS=")  # what _session_cap writes
+CAP_NOTE_PREFIXES = ("note: concurrency ", "WARNING: concurrency ", "WARNING: SEQS=", "WARNING: --max-num-seqs ")  # what _session_cap writes
 
 
 def is_cap_note(note: str) -> bool:
@@ -1740,6 +1861,8 @@ def swarm_dflash2_ok(p: dict) -> bool:
     A Flash-Next row needs a tested block; a row without a swarm cap or a DFlash2 swarm block stays refused."""
     if swarm_dflash2_tested(p):
         return True
+    if p["id"].startswith("muse-glimmer-"):  # DFlash2 is the lane's only drafter
+        return bool(swarm_gate(p))
     return (p.get("checkpoint") in QWEN4_CHECKPOINTS and bool(swarm_dflash2_gate(p)) and bool(swarm_gate(p))
             and bool(((p.get("serve") or {}).get("qwen4_dflash2") or {}).get("kv_cache_memory")))
 
@@ -1752,8 +1875,8 @@ def _swarm_spec(p: dict, env: dict[str, str]) -> str:
 def swarm_dflash2_untested_note(p: dict) -> str | None:
     """The warning a DFlash2 swarm launch carries on a row whose DFlash2 swarm block no qualification run has covered; None
     when it is tested."""
-    if swarm_dflash2_tested(p) or not swarm_dflash2_ok(p):
-        return None
+    if swarm_dflash2_tested(p) or not swarm_dflash2_ok(p) or not swarm_dflash2_gate(p):
+        return None  # a row without a DFlash2 block of its own says so in the cap's note (Muse Glimmer)
     gate = swarm_dflash2_gate(p)
     return (f"WARNING: --swarm with SPEC=dflash2 on {p['id']}: {UNTESTED_SWARM} on this row; the DFlash2 swarm pin "
             f"({int(gate['kv_cache_memory']):,} B, serve.{_dflash2_geo_key(p)}.swarm status {gate.get('status')}) is an "
@@ -1798,10 +1921,17 @@ def swarm_dflash2_refusal(p: dict) -> str:
 def swarm_gate(p: dict) -> dict | None:
     """The row's swarm cap block (``max_num_seqs``, ``min_gib_per_rank``), or None when the row has no qualified swarm cap
     (none, or a provisional one: unmeasured on its family)."""
+    if str(p.get("id", "")).startswith("muse-glimmer-") and not muse_swarm(str(p["id"])):
+        return None
     gate = p["serve"].get("kv_tier_seqs") or None
     if gate and gate.get("status") == R.SWARM_PROVISIONAL:
         return None
     return gate
+
+
+def swarm_size_basis(p: dict) -> str:
+    """How the swarm cap got its KV RAM cache size: a Muse Glimmer row's is calculated until a run covers it."""
+    return "calculated for" if p["id"].startswith("muse-glimmer-") and not swarm_tested(p) else "tested at"
 
 
 def swarm_provisional(p: dict) -> bool:
@@ -1836,6 +1966,11 @@ def _swarm_provisional_names() -> set[str]:
 
 def swarm_not_qualified(pid: str) -> str:
     """The refusal for --swarm on a row (or model) with no qualified swarm cap, naming only the rows that have one."""
+    if pid.startswith("muse-glimmer"):
+        if not muse_swarm(pid):
+            return f"--swarm (SWARM=1): swarm mode is {muse_swarm_not_yet()}. Drop --swarm to serve {pid} at its default cap"
+        return (f"--swarm (SWARM=1): {pid} has no swarm cap: its KV pool holds fewer than 32 sessions, or was not "
+                "calculated yet. Drop --swarm to serve it at its default cap")
     groups: dict[tuple[int, int], list[str]] = {}
     for r, cap, need, ranks in swarm_rows():
         groups.setdefault((cap, need * ranks), []).append(r)
@@ -1858,7 +1993,7 @@ def swarm_cache_refusal(p: dict, gib: int) -> str:
     cap, need = int(gate["max_num_seqs"]), int(gate["min_gib_per_rank"])
     have = f"{gib} GiB per rank = {gib * ranks}g on {ranks} ranks" if gib else "the cache off (0 GiB per rank)"
     return (f"--swarm (SWARM=1): the {cap}-session cap needs the KV RAM cache at {need} GiB per rank = "
-            f"{need * ranks}g on {ranks} ranks (the size it was tested at), and this launch has {have}; the cache is not raised for you. Give "
+            f"{need * ranks}g on {ranks} ranks (the size it was {swarm_size_basis(p)}), and this launch has {have}; the cache is not raised for you. Give "
             f"--kv-ram-cache {need * ranks}g or more ({FN_KV_HOST_TIER}={need} or more for a direct launch), or drop "
             f"--swarm: the default cap is {p['serve']['max_num_seqs']}")
 
@@ -1893,7 +2028,7 @@ def _swarm_prepare(p: dict, env: dict[str, str]) -> str | None:
     if not raw:
         env[FN_KV_HOST_TIER] = str(need)
         return (f"note: --swarm: the KV RAM cache was not set, so it is {need} GiB per rank = {need * ranks}g on {ranks} "
-                f"ranks, the size the {cap}-session cap was tested at (--kv-ram-cache SIZE sets another size, at least "
+                f"ranks, the size the {cap}-session cap was {swarm_size_basis(p)} (--kv-ram-cache SIZE sets another size, at least "
                 f"{need * ranks}g)")
     if raw.isascii() and raw.isdigit() and len(raw) < 6 and int(raw) < need:
         raise ConfigRefusal(swarm_cache_refusal(p, int(raw)))
@@ -1913,9 +2048,10 @@ def swarm_launch_status(p: dict, spec: str | None = None) -> tuple[str, str]:
     return (R.LABEL_TESTED if tested else "untested"), first
 
 
-def cap_report(p: dict, swarm: bool, seqs: str, gib: int, spec: str | None = None) -> tuple[str, list[str]]:
+def cap_report(p: dict, swarm: bool, seqs: str, gib: int, spec: str | None = None,
+               extra_flag: bool = False) -> tuple[str, list[str]]:
     """The session cap that applies on this row and the notes saying which and why (default / swarm / SEQS).
-    ``seqs`` is the exported SEQS ("" when unset), ``gib`` the KV RAM cache in GiB per rank (0 = off), ``spec`` the
+    ``seqs`` is the exported SEQS ("" when unset), or with ``extra_flag`` the --max-num-seqs given after ``--``, ``gib`` the KV RAM cache in GiB per rank (0 = off), ``spec`` the
     launch's drafter (None = the row's default, ``_swarm_spec``). A Qwen4-35B-A3B swarm launch drafting with DFlash2 takes
     its tested/untested status from the DFlash2 swarm block (``swarm_dflash2_tested``), not the MTP tier
     (``kv_tier_seqs.status``). Pure; the launcher prints the notes at boot, ``merlin serve --dry-run`` and setup show them."""
@@ -1928,34 +2064,37 @@ def cap_report(p: dict, swarm: bool, seqs: str, gib: int, spec: str | None = Non
     df2 = p.get("checkpoint") in QWEN4_CHECKPOINTS and (spec or _swarm_spec(p, {})).strip() == "dflash2"
     tested = swarm_dflash2_tested(p) if df2 else swarm_tested(p)
     n = _small_whole(seqs.strip())
+    asked = "--max-num-seqs after --" if extra_flag else "exported SEQS"
     if swarm:
         if n is not None:
             if n > cap:
-                return str(cap), [f"WARNING: concurrency {n} (exported SEQS wins over --swarm's {cap}): above even the swarm "
+                return str(cap), [f"WARNING: concurrency {n} ({asked} wins over --swarm's {cap}): above even the swarm "
                                   f"cap, the most that was tested; the default cap is {row}"]
-            return str(cap), [f"note: concurrency {n} (exported SEQS wins over --swarm's {cap}; the default cap "
+            return str(cap), [f"note: concurrency {n} ({asked} wins over --swarm's {cap}; the default cap "
                               f"is {row})"]
-        cache = (f"{gib} GiB per rank = {gib * ranks}g on {ranks} ranks, the size the cap was tested at" if gib == need
-                 else f"{gib} GiB per rank = {gib * ranks}g on {ranks} ranks, above the {need * ranks}g the cap was tested at")
+        cache = (f"{gib} GiB per rank = {gib * ranks}g on {ranks} ranks, the size the cap was {swarm_size_basis(p)}" if gib == need
+                 else f"{gib} GiB per rank = {gib * ranks}g on {ranks} ranks, above the {need * ranks}g the cap was {swarm_size_basis(p)}")
         return str(cap), [f"WARNING: concurrency {cap} (--swarm, experimental):{'' if tested else ' ' + UNTESTED_SWARM + ' on this row;'} "
                           f"the default cap is {row}; the KV RAM cache is {cache}"]
     if n is not None:
         if n > row:
             how = (f"{cap} is qualified only with --swarm (the KV RAM cache at {size} or more, experimental)" if tested else
                    f"{cap} is available only with --swarm ({UNTESTED_SWARM} on this row; the KV RAM cache at {size} or more, experimental)")
-            return str(row), [f"WARNING: SEQS={n} is above the default cap {row}; {how}"]
+            word = f"--max-num-seqs {n}" if extra_flag else f"SEQS={n}"
+            return str(row), [f"WARNING: {word} is above the default cap {row}; {how}"]
         return str(row), []
     cache = f"; the KV RAM cache ({gib} GiB per rank) does not raise it" if gib else ""
     return str(row), [f"note: concurrency {row} (default{cache}); --swarm raises it to {cap} (experimental"
                       f"{'' if tested else '; ' + UNTESTED_SWARM + ' on this row'}; needs the KV RAM cache at {size} or more)"]
 
 
-def _session_cap(p: dict, environ_in: dict[str, str], notes: list[str]) -> str:
+def _session_cap(p: dict, environ_in: dict[str, str], notes: list[str], extra: list[str] | None = None) -> str:
     """The row's sequence cap: its profile's ``max_num_seqs``, or the swarm cap (``kv_tier_seqs``) under SWARM=1. The KV RAM
     cache never changes it. An exported SEQS wins either way (``_shape_knobs`` applies it); the notes say which cap
-    applies and why."""
-    cap, said = cap_report(p, swarm_requested(environ_in), environ_in.get("SEQS") or "", _tier_gib(environ_in),
-                           _swarm_spec(p, environ_in))
+    applies and why. A --max-num-seqs in ``extra`` (the flags after ``--``) wins over both, so the notes state that one."""
+    flag = _flag_values(extra or []).get("--max-num-seqs")
+    cap, said = cap_report(p, swarm_requested(environ_in), (environ_in.get("SEQS") or "") if flag is None else flag,
+                           _tier_gib(environ_in), _swarm_spec(p, environ_in), extra_flag=flag is not None)
     notes.extend(said)
     return cap
 
@@ -2184,6 +2323,8 @@ def _qwen4_hcsp_default(p: dict, environ_in: dict[str, str], extra: list[str], s
         return
     if any(x.split("=")[0] in ("--enable-hc-sp", "--enable-dbo", "--ubatch-size", "--compilation-config", "-cc") for x in extra):
         return  # the engine refuses the first three beside the switch; a caller's capture sizes may reach the threshold
+    if environ_in.get("VLLM_BATCH_INVARIANT", "0").strip() not in ("", "0"):
+        return  # the engine refuses the switch beside batch-invariant mode
     raw = (environ_in.get(HCSP_MIN_TOKENS) or str(HCSP_DEFAULT_MIN_TOKENS)).strip()
     if not raw.isdigit() or chunk is None or int(chunk) < int(raw) or decode_step >= int(raw):
         return
@@ -2568,8 +2709,8 @@ def _extra_speculative_config(extra: list[str]) -> dict | None:
         if not isinstance(obj, dict):
             raise ConfigRefusal(f"extra --speculative-config {raw!r} is not a JSON object: the prefill runs' step budget "
                                 f"cannot be sized from it; {FN_PREFILL_RUNS_ADVICE}")
-        spec.update(obj)
-    spec.update(dotted)
+        spec.update(_spec_keys(obj))
+    spec.update(_spec_keys(dotted))
     return spec
 
 
@@ -3144,7 +3285,7 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     runs = _fn_prefill_runs(env, environ_in, extra, chunk, block,
                             _flash_next_min_block(lay["tp"], fp8, lookup_k if spec_method == "none" else engine_k, ckpt_cfg), notes,
                             lpt)
-    seqs, maxlen = _shape_knobs(env, _session_cap(_q4_dflash2_seats(p, q4dfl, spec_method), environ_in, notes),
+    seqs, maxlen = _shape_knobs(env, _session_cap(_q4_dflash2_seats(p, q4dfl, spec_method), environ_in, notes, extra),
                                 str(srv.get("max_model_len", base["max_model_len"])), 1, notes)  # (a 1M row)
     _qwen4_hcsp_default(p, environ_in, extra, spec_method, chunk, int(seqs) * (1 + engine_k), notes)  # qwen4-hcsp-prefill default
     # topology mode (the selector itself runs in the host phase)
@@ -3287,6 +3428,15 @@ def _build_flash_next(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         raise ConfigRefusal(f"{QWEN3_LITERAL_SPANS}={spans!r}: use 1 (on, the default) or 0 (off)")
     if spans:
         env[QWEN3_LITERAL_SPANS] = spans
+    # The Qwen4 parser's rule for a call written while thinking: the caller's
+    # 0 or 1 passes through on every row, blank takes the row's default, anything else fails before the boot.
+    after_think = (environ_in.get(QWEN4_CALLS_AFTER_THINK) or "").strip()
+    if after_think not in ("", "0", "1"):
+        raise ConfigRefusal(f"{QWEN4_CALLS_AFTER_THINK}={after_think!r}: use 1 (on) or 0 (off)")
+    if not after_think and p.get("checkpoint") in QWEN4_CALLS_AFTER_THINK_ON:
+        after_think = "1"
+    if after_think:
+        env[QWEN4_CALLS_AFTER_THINK] = after_think
     # The dense Marlin config is forwarded only when a table is given.
     dense_cfg = (environ_in.get("MERLIN_MARLIN_DENSE_CFG") or "").strip()
     if dense_cfg:
@@ -3747,7 +3897,7 @@ def _build_27b(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     kvf = [] if kv_bytes == "auto" else ["--kv-cache-memory-bytes", kv_bytes]
     chunk = _int_knob(env, "CHUNK", True, str(srv["max_num_batched_tokens"]), 2)
     block = _int_knob(env, "BLOCK_SIZE", True, str(srv["block_size"]) if "block_size" in srv else None, 2)
-    seqs, maxlen = _shape_knobs(env, _session_cap(p, environ_in, notes), str(L["max_model_len"]), 2, notes)
+    seqs, maxlen = _shape_knobs(env, _session_cap(p, environ_in, notes, extra), str(L["max_model_len"]), 2, notes)
     capture = _seqs_capture(capture, seqs, str(srv["max_num_seqs"]), int(spec_k))
     args = [
         "--served-model-name", served,
@@ -4033,7 +4183,8 @@ def _build_ornith(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         "--enable-prefix-caching", "--prefix-match-unit", str(srv["prefix_match_unit"]),
         "--enable-prompt-tokens-details", "--no-enable-flashinfer-autotune",
         *tool_args, *reasoning_args,
-        *_generation_override(env, ORN_GENERATION, notes), "--kernel-config", ORN_KERNEL_CONFIG,
+        *_generation_override(env, ORN_GENERATION, notes), "--kernel-config",
+        ORN_KERNEL_CONFIG if p["match"]["arch"] == ["sm_86"] else ORN_KERNEL_CONFIG_NOT_SM86,
         "--mamba-backend", "triton", "--shutdown-timeout", "60",
     ]
     if p["layout"].get("ep"):
@@ -4523,7 +4674,7 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # This does not enable Flash-Next's prefill runs or change the DCP chunk budget.
     lpt = _int_knob(env, "LPT", False, str(srv.get("long_prefill_token_threshold", 0)), 2)
     # Report the candidate cap only on tier boots.
-    cap = _session_cap(p, environ_in, notes) if tier_gib else str(srv["max_num_seqs"])
+    cap = _session_cap(p, environ_in, notes, extra) if tier_gib else str(srv["max_num_seqs"])
     seqs, maxlen = _shape_knobs(env, cap, str(srv["max_model_len"]), 2, notes)
     capture = _seqs_capture(L["capture_sizes"], seqs, str(srv["max_num_seqs"]), 0)
     # The row's list is sized spec-off: cover SEQS x (K
@@ -4776,6 +4927,533 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         plan.notes.append(f"topo: note: AUTO_TOPO skipped for {p['id']} (cards={cards}, P2P={p2p_mode})")
     # build() applies _fn_prefill_runs_final after the speculative-config merge:
     # when runs are enabled, CHUNK and nonzero LPT must meet its 256-token floor.
+    plan.caller_env = environ_in
+    return plan
+
+
+# The effort of a request that names none: low, medium, high or xhigh (the chat template's own default). The model page's
+# "Reasoning effort" names it too.
+MUSE_REASONING_EFFORT = "medium"
+# --kv-ram-cache and --swarm on Muse Glimmer: each is offered on the rows its own test on the cards passed on, and
+# refused on every other row. --swarm needs the cache and a row with a swarm cap.
+MUSE_KV_RAM_CACHE_ROWS = ("muse-glimmer-2x3090", "muse-glimmer-quad-3090")
+MUSE_SWARM_ROWS = ()
+# True offers --kv-ram-cache and --swarm on every row (the tests of the rows that are not offered yet set it).
+MUSE_KV_RAM_CACHE = False
+MUSE_NOT_YET = "not offered on Muse Glimmer yet: it has not been tested on a GPU with this model"
+
+
+def muse_kv_ram_cache(pid: str) -> bool:
+    """True when the row ``pid`` offers the KV RAM cache."""
+    return MUSE_KV_RAM_CACHE or pid in MUSE_KV_RAM_CACHE_ROWS
+
+
+def muse_swarm(pid: str) -> bool:
+    """True when the row ``pid`` offers swarm mode, where it has a cap."""
+    return MUSE_KV_RAM_CACHE or pid in MUSE_SWARM_ROWS
+
+
+def muse_swarm_not_yet() -> str:
+    """Why a Muse Glimmer row that does not offer swarm mode refuses it."""
+    if MUSE_SWARM_ROWS:
+        return f"not offered on this Muse Glimmer profile, only on {', '.join(MUSE_SWARM_ROWS)}"
+    return "not offered on Muse Glimmer yet"
+
+
+def _muse_pack(ckpt: str, own_pool: bool) -> bool:
+    """True when ``ckpt`` is the Muse Glimmer pack the rows are sized for. Another one is refused unless the caller sets the
+    KV pool himself: heavier weights run the cards out of memory after minutes of loading."""
+    cfg = _read_json(Path(ckpt) / "config.json")
+    if not isinstance(cfg, dict):
+        return False  # nothing to read: the engine says so itself
+    if lost := packcheck.muse_lost_rotation(cfg):
+        raise ConfigRefusal(f"{ckpt}: {lost}. Without it the pack loads and answers wrongly. Restore config.json "
+                            "(`merlin verify` checks every file)")
+    gap = packcheck.muse_pack_gap(cfg)
+    if gap and not own_pool:
+        raise ConfigRefusal(f"{ckpt} is not the pack {packcheck.MUSE_PACK_NAME} that the Muse Glimmer profiles are sized for: {gap}. "
+                            "Serve that pack, or set the KV pool yourself (KV_BYTES=<bytes per card>)")
+    return gap is None
+
+
+def muse_drafter_stray(where: Path) -> str | None:
+    """The sentence for a mask_embedding.pt in the drafter's folder. The pinned drafter has none, its checksum list doesn't name
+    it, and the engine loads any it finds over the drafter's own mask token (qwen3_dflash._read_mask_embedding)."""
+    stray = where / "mask_embedding.pt"
+    return f"{stray} doesn't belong to the DFlash2 drafter, and the engine would load it. Delete that file" if stray.exists() else None
+
+
+def _hub_snapshot(repo_id: str, revision: str, env: dict[str, str]) -> Path:
+    """The folder of Hugging Face's cache that an offline engine reads ``repo_id`` from, whether it exists or not: the commit
+    that refs/<revision> names, or ``revision`` itself when it is a commit. Reads the disk only, never the network."""
+    user = env.get("HOME") or os.path.expanduser("~")
+    home = env.get("HF_HOME") or os.path.join(env.get("XDG_CACHE_HOME") or os.path.join(user, ".cache"), "huggingface")
+    hub = env.get("HF_HUB_CACHE") or env.get("HUGGINGFACE_HUB_CACHE") or os.path.join(home, "hub")
+    if hub == "~" or hub.startswith("~/"):
+        hub = user + hub[1:]
+    cache = Path(hub) / ("models--" + repo_id.replace("/", "--"))
+    try:
+        commit = revision if re.fullmatch(r"[0-9a-f]{40}", revision) else (cache / "refs" / revision).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        commit = ""
+    return cache / "snapshots" / (commit or revision)
+
+
+def _muse_drafter_files(drafter: str, repo_id: str, env: dict[str, str], cwd: str, revision: str = "main") -> list[tuple[str, str]]:
+    """The drafter's files a start needs, each with the sentence for a missing one (Plan.files, checked before the engine).
+    ``repo_id`` instead of a folder is the drafter in Hugging Face's cache: the engine starts offline and finds it only there."""
+    where = Path(_abs(drafter, cwd))
+    if drafter == repo_id and not where.is_dir():
+        where = _hub_snapshot(repo_id, revision, env)
+        said = f"the DFlash2 drafter {repo_id} is not on this machine"
+    else:
+        said = f"no DFlash2 drafter in {where}"
+    if stray := muse_drafter_stray(where):
+        raise ConfigRefusal(stray)
+    fix = ("`merlin pull muse-glimmer --models-dir <folder of the pack>` or ./setup.sh --model muse-glimmer downloads it beside the pack; "
+           "DFLASH2_MODEL=<folder> names another place, SPEC=none serves without a drafter")
+    return [(str(where / name), f"{said} ({name} missing). {fix}") for name in ("config.json", "model.safetensors")]
+
+
+def _muse_step_tokens(chunk: str, extra: list[str]) -> int:
+    """The step budget the engine gets: CHUNK, or the --max-num-batched-tokens after ``--`` that goes before it (also
+    shortened, as argparse reads it, and as 8k or 8K). 0 for a value the engine refuses."""
+    flag, words = "--max-num-batched-tokens", []
+    for arg in extra:
+        name, eq, value = arg.partition("=")
+        name = name.replace("_", "-")
+        words.append(flag + eq + value if name.startswith("--max-num-b") and flag.startswith(name) else arg)
+    given = _flag_values(words).get(flag)
+    return (_small_whole(chunk) if given is None else _engine_int(given, True)) or 0
+
+
+def _muse_speed_switches(env: dict[str, str], p: dict, setup: Any, notes: list[str]) -> int:
+    """The row's speed switches (tools/merlin/muse_speed.py) and the caller's, into ``env``. Returns the MiB per card of their
+    CUDA graphs and buffers that the row's pin has no room for."""
+    import muse_speed as V
+
+    row = p["serve"].get("speed_switches") or {}
+    caller = {name: env.pop(var) for name, var in V.VARIABLES.items() if env.get(var) is not None}
+    try:
+        on, dropped = V.resolve(row, caller, setup)
+    except ValueError as e:
+        raise ConfigRefusal(f"{e}. Nothing started") from None
+    notes += [f"note: {d}" for d in dropped]
+    env.update({V.VARIABLES[n]: v for n, v in on.items()})  # off = unset, as a start that never heard of the switch
+    if (caller.get("DRAFT_WINDOW") or "").strip() == "0" and "SHORT_DRAFT" in on:
+        env[V.VARIABLES["DRAFT_WINDOW"]] = "0"  # beside SHORT_DRAFT the engine tells 0 from unset
+    if on:
+        notes.append("note: speed switches on: " + " ".join(f"{V.VARIABLES[n]}={v}" for n, v in on.items()))
+    return max(0, V.graph_mib(on, setup.chunk) - V.graph_mib(row))
+
+
+def _muse_int8_activations(env: dict[str, str], ckpt: str, notes: list[str], shipped: bool = False) -> None:
+    """INT8 instead of 16-bit activations, by part of the model. ``MUSE_INT8_ACT`` = off, mlp or all; unset, the pack that
+    ships (``shipped``) runs muse_speed.INT8_ACTIVATIONS and any other none. MERLIN_MUSE_INT8_ACT_MLP / _ATTN / _HEAD = 0 or 1
+    decide for one part. A pack whose weights can't take them is refused here, before the engine reads 20 GB to say the same."""
+    import muse_speed as V
+
+    word = (env.pop("MUSE_INT8_ACT", None) or "").strip().lower()
+    if word and word not in V.INT8_PARTS:
+        raise ConfigRefusal(f"MUSE_INT8_ACT must be off, mlp or all (got {word!r})")
+    parts = V.INT8_PARTS[word or (V.INT8_ACTIVATIONS if shipped else "off")]
+    if parts and not word:
+        notes.append(f"note: INT8 activations in the {', '.join(parts)} (the default for this pack; MUSE_INT8_ACT=off runs 16-bit ones)")
+    cfg = _read_json(Path(ckpt) / "config.json")
+    for name, (part, _) in packcheck.MUSE_INT8_SWITCHES.items():
+        raw = (env.pop(name, None) or "").strip()  # off = unset, as a start that never heard of the switch
+        if not raw and part in parts:
+            if not word:
+                env[name] = "1"
+                continue
+            raw = "1"
+        if raw not in ("", "0", "1"):
+            raise ConfigRefusal(f"{name} must be 0 or 1 (got {raw!r})")
+        if raw != "1":
+            continue
+        if isinstance(cfg, dict):
+            gap = packcheck.muse_int8_act_gap(cfg, name)
+            if gap:
+                raise ConfigRefusal(f"{name}=1 (INT8 activations in the {part}) needs symmetric INT4 or INT8 weights in groups "
+                                    f"of 128, and {gap} ({ckpt}). Drop {name} or serve a pack that has them")
+        else:
+            notes.append(f"note: {name}=1: no config.json to read in {ckpt}, so the engine decides at start whether the pack "
+                         "can do it")
+        env[name] = "1"
+        notes.append(f"note: {name}=1: the {part} runs INT8 activations (experimental: changes the answers slightly; a "
+                     "missing kernel stops the start)")
+
+
+# Video defaults and pre-launch decoder check
+MUSE_VIDEO_LIMIT_DEFAULT = 1
+MUSE_VIDEO_FRAMES_DEFAULT = 32
+MUSE_VIDEO_DECODE_BYTES_DEFAULT = "1073741824"  # 32 x 4K RGB (796,262,400 B) + ~8 x 8-MP images; refuses 8K
+MUSE_VIDEO_DOWNLOAD_MB_DEFAULT = "1024"  # 5-min 4K up to ~28 Mbit/s
+MUSE_VIDEO_FETCH_TIMEOUT_DEFAULT = "120"  # seconds per attempt (vLLM default 30)
+# A "clip" can be a playlist text that names other files: FFmpeg then reads those from the server's disk. With an empty
+# protocol list it opens nothing beside the bytes it was given.
+MUSE_VIDEO_CAPTURE_OPTIONS = "protocol_whitelist;none"
+MUSE_VIDEO_DECODE_TIMEOUT_DEFAULT = "300"  # seconds to read one clip; 5 min in 4K took up to 21 s alone, eight run at once
+
+
+def _muse_video_settings(env: dict[str, str], notes: list[str], spare: int | None = 0) -> tuple[int, list[str], str]:
+    """Resolve Muse Glimmer video settings (VIDEOS_PER_PROMPT, VIDEO_MAX_FRAMES) and media env defaults.
+
+    Uses flat ``{"num_frames": N, "return_metadata": true}`` in ``--mm-processor-kwargs``: transformers 5.20.2
+    ignores nested ``videos_kwargs`` in ``ProcessorMixin.from_pretrained`` (leaving the 600-frame / 76,800-token
+    startup cap) and requires ``return_metadata=True`` in ``MuseGlimmerProcessor.replace_video_token``.
+    ``spare``: bytes per card the caller's own pool leaves below the row's; None when it isn't known here.
+    """
+    raw_videos = _knob(env, "VIDEOS_PER_PROMPT", str(MUSE_VIDEO_LIMIT_DEFAULT), True).strip()
+    videos = _small_whole(raw_videos)
+    if videos is None:
+        raise ConfigRefusal(f"VIDEOS_PER_PROMPT must be a non-negative integer on muse-glimmer, got {raw_videos!r}")
+    if videos == 0:
+        notes.append("note: VIDEOS_PER_PROMPT=0: video input is off")
+        return 0, [], "video off"
+
+    raw_frames = _knob(env, "VIDEO_MAX_FRAMES", str(MUSE_VIDEO_FRAMES_DEFAULT), True).strip()
+    frames = _small_whole(raw_frames)
+    if frames is None or frames < 2:
+        raise ConfigRefusal(f"VIDEO_MAX_FRAMES must be an integer >= 2 on muse-glimmer, got {raw_frames!r}")
+    if videos > MUSE_VIDEO_LIMIT_DEFAULT:
+        notes.append(f"note: VIDEOS_PER_PROMPT={videos}: more than 1 clip per request raises host RAM and encoder load")
+    if frames > MUSE_VIDEO_FRAMES_DEFAULT:
+        tokens = -(-frames // 2) * 256
+        need = (tokens - 4096) * 6656 * 2
+        more = f"VIDEO_MAX_FRAMES={frames}: the encoder keeps {tokens:,} tokens per clip instead of 4,096, at least " \
+               f"{-(-need >> 20)} MiB more on each card"
+        if spare is not None and spare < need:  # the row's pool leaves room for 32 frames, no more
+            raise ConfigRefusal(f"{more}, and the KV pool leaves no room for that. Set a pool that is smaller than the profile's by "
+                                f"at least that much (KV_BYTES=<bytes per card>), or at most {MUSE_VIDEO_FRAMES_DEFAULT} frames")
+        notes.append(f"note: {more}; KV_BYTES has to leave room for it")
+    if frames % 2:
+        notes.append(
+            f"note: VIDEO_MAX_FRAMES={frames} is odd: two frames make one picture, the last frame is a picture of its own"
+        )
+
+    env["VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"] = _knob(
+        env, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", MUSE_VIDEO_DECODE_BYTES_DEFAULT, True
+    )
+    env["VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB"] = _knob(
+        env, "VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB", MUSE_VIDEO_DOWNLOAD_MB_DEFAULT, True
+    )
+    env["VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB"] = _knob(
+        env, "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB", MUSE_VIDEO_DOWNLOAD_MB_DEFAULT, True
+    )
+    env["VLLM_VIDEO_FETCH_TIMEOUT"] = _knob(
+        env, "VLLM_VIDEO_FETCH_TIMEOUT", MUSE_VIDEO_FETCH_TIMEOUT_DEFAULT, True
+    )
+    env["MERLIN_VIDEO_DECODE_TIMEOUT"] = _knob(
+        env, "MERLIN_VIDEO_DECODE_TIMEOUT", MUSE_VIDEO_DECODE_TIMEOUT_DEFAULT, True
+    )
+    # A protocol list from the caller's environment would open the server's files to every request again: always none.
+    options = [o for o in env.get("OPENCV_FFMPEG_CAPTURE_OPTIONS", "").split("|")
+               if o.strip() and o.split(";", 1)[0].strip() != "protocol_whitelist"]
+    env["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "|".join([*options, MUSE_VIDEO_CAPTURE_OPTIONS])
+
+    mm_args = [
+        "--mm-processor-kwargs",
+        json.dumps({"num_frames": frames, "return_metadata": True}, separators=(",", ":")),
+        "--media-io-kwargs",
+        json.dumps({"video": {"num_frames": frames}}, separators=(",", ":")),  # no fps: a short clip uses all of them
+    ]
+    note = (
+        f"video on ({videos} per request, up to {frames} frames, "
+        f"{env['VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES']} B decode cap, "
+        f"{env['VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB']} MiB download cap)"
+    )
+    return videos, mm_args, note
+
+
+def muse_check_video_decoder(plan: Plan) -> None:
+    """Verify the selected video decoder imports in ``plan.venv`` before launching the engine."""
+    merged = _flag_values([*plan.args, *plan.extra])
+    try:
+        limit = json.loads(merged.get("--limit-mm-per-prompt") or "")
+    except ValueError:
+        return
+    if not isinstance(limit, dict):
+        return
+    try:
+        video_limit = int(limit.get("video") or 0)
+    except (TypeError, ValueError):
+        return
+    if video_limit <= 0:
+        return
+
+    backend = (plan.env.get("VLLM_VIDEO_LOADER_BACKEND") or "opencv").strip().lower()
+    raw_io = merged.get("--media-io-kwargs") or ""
+    try:
+        io_cfg = json.loads(raw_io) if raw_io else {}
+    except ValueError:
+        io_cfg = {}
+    if isinstance(io_cfg, dict) and isinstance(io_cfg.get("video"), dict):
+        vcfg = io_cfg["video"]
+        backend = str(vcfg.get("video_backend") or vcfg.get("backend") or backend).strip().lower()
+
+    if backend == "opencv":
+        mod = "cv2"
+        fix = "install opencv-python-headless in that environment or start with VIDEOS_PER_PROMPT=0 to disable video"
+    elif backend == "torchcodec":
+        mod = "torchcodec"
+        fix = "install torchcodec with system FFmpeg or use VLLM_VIDEO_LOADER_BACKEND=opencv (or VIDEOS_PER_PROMPT=0)"
+    else:
+        return
+
+    cp = _venv_python(plan.venv, f"import {mod}")
+    if cp.returncode != 0:
+        raise LaunchError(
+            f"Video decoding ({backend}) requires `{mod}`, which failed to import in {plan.venv}; {fix}.",
+            1,
+        )
+
+
+def _build_muse_glimmer(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
+    """Muse Glimmer 1.5 (MuseGlimmerForConditionalGeneration): dense 52L
+    transformer with FP8 KV, 1M ctx, host-RAM BF16 embed_tokens, 524 MiB 8-MP
+    image floor policy, and pure-BF16 DFlash2 K=15 default drafter."""
+    environ_in = dict(env)
+    notes: list[str] = []
+    L = reg["launch"]
+    srv = p["serve"]
+    lay = p["layout"]
+    cwd = os.getcwd()
+    tp, pp = int(lay["tp"]), int(lay["pp"])
+    partition_list = lay.get("partition") or []
+    partition = (env.get("PP_PARTITION") or "").strip() or (
+        ",".join(map(str, partition_list)) if partition_list else ""
+    )
+    served = _knob(env, "SERVED", L["served"], True)
+    host = _knob(env, "HOST", "127.0.0.1", True)
+    port = _knob(env, "PORT", str(L["port"]), True)
+    maxlen = _knob(env, "MAXLEN", str(srv["max_model_len"]), True)
+    # --swarm: the row's swarm cap and its smaller pin (serve.kv_tier_seqs)
+    seqs = _knob(env, "SEQS", _session_cap(p, environ_in, notes) if swarm_gate(p) else str(srv["max_num_seqs"]), True)
+    chunk = _knob(env, "CHUNK", str(srv["max_num_batched_tokens"]), True)
+    if _small_whole(seqs) is None or not int(seqs):
+        raise ConfigRefusal(f"SEQS must be a whole number from 1 on (got '{seqs[:40]}')")
+    lpt = _int_knob(env, "LPT", True, str(srv.get("long_prefill_token_threshold", 0)), 2)
+    swarm_pin = swarm_gate(p)["kv_cache_memory"] if swarm_requested(environ_in) and swarm_gate(p) else None
+    kv_bytes = _knob(env, "KV_BYTES", str(swarm_pin or srv["kv_cache_memory"]), True)
+    own_pool = bool((environ_in.get("KV_BYTES") or "").strip()) or "--kv-cache-memory-bytes" in _flag_values(extra)
+    shipped = _muse_pack(ckpt, own_pool)
+    if swarm_pin and not (environ_in.get("KV_BYTES") or "").strip():
+        notes.append(f"note: --swarm: KV pin {swarm_pin} B (the row's swarm pin; {srv['kv_cache_memory']} B without --swarm)")
+    block = _knob(env, "BLOCK_SIZE", str(srv["block_size"]), True)
+    venv = _abs(_knob(env, "VENV", f"{repo.as_posix()}/venv", True), cwd)  # as every lane: <checkout>/venv
+    if "VENV" in env:
+        env["VENV"] = venv
+    cache_root = _knob(env, "CACHE_ROOT", str(Path(cwd) / ".merlin-cache"), False)
+    eager = (env.get("EAGER") or "").strip()
+
+    spec = (env.get("SPEC") or "").strip().lower() or str(
+        srv.get("default_spec", "dflash2")
+    )
+    if spec not in ("dflash2", "none"):
+        raise ConfigRefusal(
+            f"SPEC={spec!r}: muse-glimmer supports 'dflash2' (default) or 'none'"
+        )
+    spec_k = _small_whole(_knob(env, "SPEC_K", str(srv.get("spec_k", 15)), True))
+    drafter = (
+        env.get("DFLASH2_MODEL") or srv.get("drafter") or L.get("drafter") or ""
+    ).strip()
+    if spec == "dflash2" and (spec_k is None or spec_k < 1):
+        raise ConfigRefusal(f"SPEC_K must be a positive integer on muse-glimmer, got {spec_k!r}")
+    # One step verifies SEQS x (K + 1) rows (8 x 16 = 128). Above the top capture size it runs without a CUDA graph.
+    capture = R.capture_sizes_for(int(seqs), int(spec_k) if spec == "dflash2" else 0)
+
+    # The interconnect settings of the other RTX 3090 lanes. Without them NCCL stages every all-reduce through host
+    # memory, and vLLM's own all-reduce (it reads the peer card, slow over PCIe) takes the messages below 8 MiB.
+    p2p_mode = _knob(env, "P2P", "off" if p["match"]["p2p"] == "any" else p["match"]["p2p"], True)
+    ipc_ar = _knob(env, "MUSE_IPC_AR", "1", True)
+    if p2p_mode not in ("on", "off") or ipc_ar not in ("0", "1"):
+        raise ConfigRefusal(f"P2P must be on or off and MUSE_IPC_AR 0 or 1 (got {p2p_mode!r}, {ipc_ar!r})")
+    comm_inherited = _clear_comm_env(env)
+    env["VLLM_SKIP_P2P_CHECK"] = "1"
+    if p2p_mode == "on":
+        env["NCCL_P2P_LEVEL"], env["NCCL_PROTO"] = "SYS", "Simple"
+        if ipc_ar == "1":
+            env["VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"] = "1"
+    else:
+        env["NCCL_P2P_DISABLE"] = "1"
+    comm_note = _comm_note(comm_inherited, env, p2p_mode)
+    if comm_note:
+        notes.append(comm_note)
+
+    draft_kv = (env.get("MUSE_DRAFT_KV") or "").strip()
+    if draft_kv not in ("", "bf16"):
+        raise ConfigRefusal(f"MUSE_DRAFT_KV must be bf16 or unset (got {draft_kv!r})")
+    import muse_speed as V
+
+    overlap_min = _small_whole((env.get("MERLIN_MUSE_PREFILL_OVERLAP_MIN_TOKENS") or "").strip() or "1024")
+    more_graphs = _muse_speed_switches(env, p, V.Setup(
+        arch=p["match"]["arch"][0], tp=tp, pp=pp, p2p=p2p_mode == "on", drafter=spec == "dflash2",
+        spec_k=int(spec_k or 0), draft_kv=draft_kv or "fp8", chunk=_muse_step_tokens(chunk, extra), overlap_min=overlap_min or 0,
+        rot_backend=(env.get("MERLIN_MOE_ROT_BACKEND") or "").strip() or "auto"), notes)
+    if more_graphs and not own_pool:
+        import muse_rows as M
+
+        row_block = max(M.block_bytes(tuple(lay.get("partition") or (M.LAYERS,)), tp))
+        blocks = (int(kv_bytes) - (more_graphs << 20)) // row_block
+        longest = M.context_of(blocks, tp, pp)
+        if not longest:
+            raise ConfigRefusal(f"{p['id']}: these cards have no room for the CUDA graphs and buffers of the speed switches beside a KV pool. "
+                                "Drop the switches, or set the pool yourself (KV_BYTES=<bytes per card>)")
+        kv_bytes = str(blocks * row_block)
+        notes.append(f"note: KV pin {kv_bytes} B, {more_graphs} MiB less for the CUDA graphs and buffers of these speed switches")
+        if not (environ_in.get("MAXLEN") or "").strip() and int(maxlen) > longest:
+            maxlen = str(longest)
+            notes.append(f"note: context {maxlen} tokens: a longer one doesn't fit that pool")
+
+    # The KV RAM cache (merlin serve --kv-ram-cache), off by default: checked as on the other families.
+    tier = (environ_in.get(FN_KV_HOST_TIER) or "").strip()
+    tier_gib = _whole_knob(FN_KV_HOST_TIER, tier, tier.isascii() and tier.isdigit(),
+                           "a whole number of GiB per rank (0 = off)") if tier else 0
+    if tier_gib:
+        if not muse_kv_ram_cache(p["id"]):
+            raise ConfigRefusal(f"--kv-ram-cache ({FN_KV_HOST_TIER}={tier_gib}): the KV RAM cache is {MUSE_NOT_YET}. Drop it; the "
+                                "prefix cache on the cards works without it")
+        _restore_unit_gate("muse-glimmer", p, tier_gib, spec=spec)
+        # The cache copies everything at once, so up to about 1.6 pools it mostly keeps what the cards already hold (measured on
+        # two RTX 3090: 8 GiB per card beside a pool of 7.6 gave back 1 of 5 texts, 16 GiB all 5): said, not refused.
+        need = int(kv_bytes) * 8 // 5 if kv_bytes.isdigit() and "--kv-cache-memory-bytes" not in _flag_values(extra) else 0
+        if tier_gib << 30 < need:
+            helps = int(p["match"]["cards"]) * -(-need >> 30)
+            notes.append(f"note: --kv-ram-cache: {tier_gib} GiB per card beside a KV pool of {int(kv_bytes) / 2**30:.1f} GiB per card "
+                         f"mostly keeps what the cards already hold. It helps from about {helps}g")
+        env[FN_KV_HOST_TIER] = str(tier_gib)
+        # Two GPU pages can hold the same tokens, for example after the same prompt twice at once. Without this rule each of the
+        # two is due for RAM again as soon as the other one was copied, over and over. 0 turns it off.
+        shadow = _knob(env, "MERLIN_KV_TIER_TWIN_SHADOW", "1", True)
+        if shadow not in ("0", "1"):
+            raise ConfigRefusal(f"MERLIN_KV_TIER_TWIN_SHADOW must be 1 (default with the KV RAM cache) or 0 (off), got {shadow!r}")
+        env["MERLIN_KV_TIER_TWIN_SHADOW"] = shadow
+    else:
+        env.pop(FN_KV_HOST_TIER, None)
+    _kv_tier_gates(environ_in, env)
+    census_note = _kv_tier_census(environ_in, env)
+    if census_note:
+        notes.append(census_note)
+
+    env["VLLM_CACHE_ROOT"] = cache_root
+    env["TRITON_CACHE_DIR"] = f"{cache_root}/triton"
+    master, dist = distributed_ports(port)
+    env["MASTER_PORT"], env["VLLM_PORT"] = str(master), str(dist)
+    env["VLLM_NO_USAGE_STATS"] = _knob(env, "VLLM_NO_USAGE_STATS", "1", True)
+    env["DO_NOT_TRACK"] = _knob(env, "DO_NOT_TRACK", "1", True)
+    # Set, not left to the default: unset puts Muse's embedding table in host RAM, but the drafter's two selector
+    # tables (197 MiB on every card) follow only an explicit 1.
+    env["VLLM_HOST_EMBED_TABLE"] = _knob(env, "VLLM_HOST_EMBED_TABLE", "1", True)
+    # Another question on the same text hits the prefix cache (vllm/merlin/kv_prompt_tail.py). All rows.
+    env["MERLIN_KV_PROMPT_TAIL_TOKENS"] = _knob(
+        env, "MERLIN_KV_PROMPT_TAIL_TOKENS", str(L.get("prompt_tail_tokens", 0)), True)
+    _muse_int8_activations(env, ckpt, notes, shipped)
+    # With pipeline stages 8 answers may run as 7 and 1. The cap evens them out: on four RTX 3090 65.3 -> 60.1 ms per step
+    # at 8 requests, nothing changed at 1 and 4, no memory (measured in one start). 0 turns it off.
+    if pp > 1:
+        balance = _knob(env, "VLLM_MERLIN_PP_DECODE_BALANCE", "1", True)
+        if balance not in ("0", "1"):
+            raise ConfigRefusal(f"VLLM_MERLIN_PP_DECODE_BALANCE must be 1 (default with pipeline stages) or 0 (off), got {balance!r}")
+        env["VLLM_MERLIN_PP_DECODE_BALANCE"] = balance
+    env["HF_HUB_OFFLINE"] = _knob(env, "HF_HUB_OFFLINE", "1", True)
+    if partition:
+        env["VLLM_PP_LAYER_PARTITION"] = partition
+    else:
+        env.pop("VLLM_PP_LAYER_PARTITION", None)
+    tree = env.get("TREE") or None
+    if tree:
+        env["PYTHONPATH"] = tree + (
+            ":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+        )
+
+    own_pin = _flag_values(extra).get("--kv-cache-memory-bytes", kv_bytes)  # the flag wins, as in vLLM
+    spare = 0 if not own_pool else int(srv["kv_cache_memory"]) - int(own_pin) if own_pin.isdigit() else None
+    videos, video_mm_args, video_note = _muse_video_settings(env, notes, spare)
+    reasoning_args, tool_args = _parsers(
+        env, L["reasoning_parser"], L["tool_call_parser"], notes
+    )
+    args = [
+        "--served-model-name", served,
+        "--tensor-parallel-size", str(tp),
+        "--pipeline-parallel-size", str(pp),
+        "--max-model-len", maxlen,
+        "--max-num-seqs", seqs,
+        "--max-num-batched-tokens", chunk,
+        "--gpu-memory-utilization", "0.96",
+        "--kv-cache-memory-bytes", kv_bytes,
+        "--kv-cache-dtype", srv["kv_cache_dtype"],
+        "--block-size", block,
+        "--disable-custom-all-reduce",
+        # As on every vision lane. Video defaults to 1 clip/req with 32 frames (4,096 tokens max, matching one 8-MP
+        # image); without the num_frames cap the engine profiles a 76,800-token video at start and runs out of memory
+        # on 24 GB cards. No pixel cap here: Muse's image processor ignores size.longest_edge and caps at
+        # max_image_tokens (4,096 in the checkpoint; an 8-MP image is scaled down to it).
+        "--limit-mm-per-prompt", json.dumps({"image": 42, "video": videos}, separators=(",", ":")),
+        "--mm-processor-cache-gb", "0",
+        *video_mm_args,
+        "--enable-prompt-tokens-details",
+        *tool_args,
+        *reasoning_args,
+        "--default-chat-template-kwargs", json.dumps({"reasoning_effort": MUSE_REASONING_EFFORT}, separators=(",", ":")),
+        "--shutdown-timeout", "60",
+    ]
+    if spec == "dflash2":
+        # vLLM's SpeculativeConfig expects method="dflash" for both DFlash and DFlash2 drafters.
+        spec_cfg: dict[str, Any] = {
+            "method": "dflash",
+            "model": drafter,
+            "num_speculative_tokens": spec_k,
+        }
+        # Unset, the drafter inherits the target's FP8 KV; on RTX 30-series cards that leaves only FlashInfer, whose
+        # non-causal path has no full CUDA graph, so the drafter runs eagerly. bf16 is what the Qwen4 lane serves.
+        if draft_kv:
+            spec_cfg["kv_cache_dtype"] = "auto"
+        args += ["--speculative-config", json.dumps(spec_cfg, separators=(",", ":"))]
+    if eager == "1":
+        args.append("--enforce-eager")
+    else:
+        args += [
+            "--compilation-config",
+            '{"cudagraph_capture_sizes":[' + ",".join(map(str, capture)) + "]}",
+        ]
+    if lpt is not None and int(lpt) > 0:
+        args += ["--long-prefill-token-threshold", lpt]
+    args += ["--host", host, "--port", port]
+    import muse_rows as M
+
+    how = ("calculated, nothing was read on these cards" if p["id"] not in M.READ or swarm_pin or more_graphs else
+           "read under load on these cards with these speed switches" if V.PINS.get(p["id"]) else
+           "a start value: read under load on these cards with the pack before" if p["id"] in M.LOADED_PINS else
+           "from the memory read on these cards with the pack before")
+    pool = f" ({how})" if not own_pool else " (KV_BYTES)"
+    notes.append(
+        f"note: {p['id']} is " + ("tested on RTX 3090; " if p["status"] == "tested" else "untested (engine_truth_pending: true); ") +
+        f"FP8 KV {kv_bytes} B per card{pool}, host-RAM embed_tokens, 524 MiB 8-MP image floor, {video_note}, "
+        + (f"BF16 DFlash2 K={spec_k} ({drafter})" if spec == "dflash2" else "spec decode off")
+    )
+    try:
+        revision = (_extra_speculative_config(extra) or {}).get("revision")
+    except ConfigRefusal:
+        revision = None  # not a JSON object: _merge_speculative_config refuses it
+    repo_id = srv.get("drafter") or L.get("drafter") or ""
+    plan = Plan(
+        "muse-glimmer",
+        checkpoint,
+        p,
+        ckpt,
+        env,
+        args,
+        extra,
+        repo,
+        venv,
+        tree,
+        cache_root,
+        R.label_text(reg, p),
+        p2p_mode,
+        notes=notes,
+        files=_muse_drafter_files(drafter, repo_id, environ_in, cwd, str(revision or "main")) if spec == "dflash2" else [],
+    )
     plan.caller_env = environ_in
     return plan
 
@@ -5527,7 +6205,9 @@ def banner(plan: Plan) -> None:
     env = plan.env
     host, port = effective_host_port(plan.args, plan.extra)
     print(
-        f"merlin launch: {plan.checkpoint} profile {plan.profile.get('variant_of') or plan.profile['id']} [{plan.status}] "
+        f"merlin launch: {plan.checkpoint} profile {plan.profile.get('variant_of') or plan.profile['id']} [{plan.status}"
+        # The label is the row's; say when extra flags serve another recipe
+        + (f"; not this launch: extra {', '.join(plan.off_recipe)} replaced the row's value" if plan.off_recipe else "") + "] "
         f"cards {env.get('CUDA_VISIBLE_DEVICES', '<unset>')} -> http://{host}:{port}; VENV={plan.venv} "
         f"TREE={plan.tree or '(installed engine)'} CACHE_ROOT={plan.cache_root}"
         + (f" SCALES={env['VLLM_QSA_KV_SCALES']}" if env.get("VLLM_QSA_KV_SCALES") else ""),
@@ -5917,12 +6597,57 @@ def ple_dtype_ok(cfg: dict) -> bool:
     return text.get("ple_embedding_dtype") == "float8_e4m3fn"
 
 
+def check_default_p2p(plan: Plan, probe: Callable[[list[int]], tuple[str, list[int]]] | None = None) -> None:
+    """Look at the cards before a Flash-Next start takes P2P=on from the row's default. merlin serve reads the cards and
+    passes P2P itself; a direct start (a launcher shim, launch.py) reached this default unchecked.
+
+    - A card that the driver reports peer access for but whose BAR1 is under 1 GiB: refused, NCCL hangs at warmup.
+    - No peer access, or only between some pairs (stock GeForce driver, WSL, containers): a warning. The start works:
+      the PCIe IPC all-reduce checks peer access and falls back, and NCCL uses shared memory on such a pair.
+
+    An explicit P2P=... is the caller's choice and is never probed; an unreadable driver view starts as before."""
+    if plan.family != "flash-next" or plan.p2p_mode != "on" or (plan.caller_env.get("P2P") or "").strip():
+        return
+    raw = plan.env.get("CUDA_VISIBLE_DEVICES") or ""
+    cards = [x.strip() for x in raw.split(",") if x.strip()]
+    if any(x.startswith("GPU-") for x in cards):  # nvidia-smi's matrix is by index; CUDA takes a UUID's first digits too
+        listed = [x.split(", ") for x in (_smi(["--query-gpu=index,uuid", "--format=csv,noheader"]) or "").splitlines()]
+        cards = [next((r[0] for r in listed if len(r) == 2 and r[1].startswith(x)), x) for x in cards]
+    try:
+        gpus = [int(x) for x in cards]
+    except ValueError:
+        return  # a card the driver does not list by that name (or a MIG slice)
+    if len(gpus) < 2:
+        return
+    state, small = (probe or _probe_default_p2p)(gpus)
+    row = plan.profile["id"]
+    modes = (plan.profile.get("interconnect") or {}).get("modes") or {}
+    if small:
+        ways = []
+        if "off" in modes:
+            ways.append("P2P=off serves it with NCCL over shared memory")
+        if "ipc" in modes:
+            ways.append("P2P=ipc needs peer access and 1 GiB of BAR1 inside each tensor-parallel group only")
+        ways.append("P2P=on starts it as it is, if NCCL's P2P is known to work on this host")
+        raise ConfigRefusal(
+            f"{row} defaults to P2P=on, and the driver reports peer access for GPU(s) {', '.join(map(str, small))} "
+            f"although their BAR1 is under {PEER_BAR1_MIN_MIB} MiB: NCCL hangs at warmup on such a pair. "
+            + "; ".join(ways) + ". merlin serve reads the cards and chooses the row and mode itself.")
+    if state in ("off", "partial"):
+        lacking = "no peer access" if state == "off" else "peer access between some pairs only"
+        print(f"WARNING: {row} defaults to P2P=on, but the driver reports {lacking} among GPUs {raw} (nvidia-smi topo "
+              "-p2p r). It starts, slower: pairs without it go through shared memory. "
+              + ("P2P=off is the row's mode for such a host; " if "off" in modes else "")
+              + "merlin serve reads the cards and chooses the row and mode itself.", file=sys.stderr)
+
+
 def host_phase(plan: Plan) -> None:
     """Every check that touches the host; raises LaunchError instead of starting."""
     for n in plan.notes:
         print(n, file=sys.stderr)
     _flash_next_engine_source(plan)
     banner(plan)
+    check_default_p2p(plan)
     warn_retired(plan.caller_env)
     wsl_pin_memory(plan.env, plan.family)
     env, venv = plan.env, plan.venv
@@ -5976,7 +6701,9 @@ def host_phase(plan: Plan) -> None:
         for w in _hy4_memory_warnings(plan.engram or HY4_ENGRAM_DEFAULT,
                                       store=env.get("VLLM_E2_PLE_STORE", "ram")):
             print(w, file=sys.stderr)
-    if fam in ("svl", "ornith", "hy4flash", "inkling2-mini", "nemochonk"):
+    if fam == "muse-glimmer":
+        muse_check_video_decoder(plan)
+    if fam in ("svl", "ornith", "hy4flash", "inkling2-mini", "nemochonk", "muse-glimmer"):
         os.makedirs(env["VLLM_CACHE_ROOT"], exist_ok=True)
         os.makedirs(env["TRITON_CACHE_DIR"], exist_ok=True)
 
@@ -6130,6 +6857,8 @@ def print_hook(plan: Plan) -> None:
     _say("EXEC_ARGV_PREFIX:" + "".join(f" [{w}]" for w in plan.prefix))
     if plan.numa:  # only on a multi-node host (numa_decision); the line is absent otherwise
         _say("NUMA_PREFIX:" + "".join(f" [{w}]" for w in plan.numa))
+    if plan.extra:  # the exec appends these after ARGV, and the last copy wins
+        _say("EXTRA_ARGV:" + "".join(f" [{w}]" for w in plan.extra))
     _say("ARGV:")
     for a in plan.args:
         _say(a)
@@ -6693,6 +7422,8 @@ def identify_checkpoint(
     mt = " ".join(names)
     if "hy_v4_flash" in names or any(n.startswith("hyv4flash") for n in names):  # Hy4 Flash (hy_v4_flash, HYV4Flash*)
         return "hy4flash", notes
+    if "muse_glimmer" in names or any(n.startswith("museglimmer") for n in names):
+        return "muse-glimmer", notes
     if "nemotron" in mt.lower():
         return "nemotron-super-vl", notes
     if "qwen3_5_moe" in mt.lower():
@@ -6820,7 +7551,22 @@ def peer_access(gpus: list[int], topo: str | None, memory: str | None) -> str:
 def _probe_peer_access(gpus: list[int]) -> str:
     """The driver's peer access among ``gpus`` (on / off / partial / unknown), read as preflight reads it: nvidia-smi
     topo -p2p r, with BAR1 under 1 GiB counting as no peer."""
-    return peer_access(gpus, _smi(["topo", "-p2p", "r"]), _smi(["-q", "-d", "MEMORY"]))
+    topo = _smi(["topo", "-p2p", "r"])
+    if topo is None:  # missing, failing or hanging (30 s): no second call
+        return "unknown"
+    return peer_access(gpus, topo, _smi(["-q", "-d", "MEMORY"]))
+
+
+def _probe_default_p2p(gpus: list[int]) -> tuple[str, list[int]]:
+    """What check_default_p2p needs: the driver's own peer access among ``gpus`` (on / off / partial / unknown, BAR1 not
+    counted) and the cards it reports a peer for although their BAR1 is under 1 GiB."""
+    topo = _smi(["topo", "-p2p", "r"])
+    pairs = _p2p_ok_pairs(topo) if topo else None
+    if pairs is None:
+        return "unknown", []
+    peers = {g for pair in pairs if set(pair) <= set(gpus) for g in pair}
+    small = _small_bar1(_smi(["-q", "-d", "MEMORY"]) or "") if peers else set()
+    return peer_access(gpus, topo, None), sorted(peers & small)
 
 
 def select_p2p_twin(profile_id: str, environ: dict[str, str],
@@ -6858,7 +7604,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ap.add_argument(
         "--model",
-        choices=("flash-next", "27b", "svl", "ornith", "hy4flash", "inkling2-mini", "nemochonk"),
+        choices=("flash-next", "27b", "svl", "ornith", "hy4flash", "inkling2-mini", "nemochonk", "muse-glimmer"),
         help="registry (default: the profile's)",
     )
     ap.add_argument("--profile", required=True, help="profile id (tools/merlin/profiles/*.json)")
@@ -6880,6 +7626,7 @@ def main(argv: list[str] | None = None) -> int:
                         else "hy4flash" if a.profile.startswith("hy4flash-")
                         else "inkling2-mini" if a.profile.startswith("inkling2-mini-")
                         else "nemochonk" if a.profile.startswith("nemochonk-")
+                        else "muse-glimmer" if a.profile.startswith("muse-glimmer-")
                         else "flash-next")
     # <checkpoint-dir> positional, or MODEL= from the environment (then every argument is an extra vllm arg)
     if rest and not rest[0].startswith("-"):

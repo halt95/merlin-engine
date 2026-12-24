@@ -127,7 +127,10 @@ def vocab_parallel_argmax(
     start = get_tensor_model_parallel_rank() * logits.shape[1]
     pair = local_argmax_pair(logits, start, vocab_size)
     if get_tensor_model_parallel_world_size() == 1 and nan_mode == NAN_LEGACY:
-        return pair[:, 1].long()
+        # A row with a whole all-NaN block carries a packed (negative) ID;
+        # legacy mode ignores the block, so strip it as the combine does.
+        index = pair[:, 1]
+        return torch.where(index < 0, index & _ID_MASK, index).long()
     pairs = pair
     if get_tensor_model_parallel_world_size() > 1:
         pairs = tensor_model_parallel_all_gather(pair, dim=-1)

@@ -1,6 +1,6 @@
 {
   "_comment": "Download sizes setup.sh shows when the Hugging Face API is unreachable (bytes; 2026-10-20; ornith1.5 and nemotron-super-vl 2026-10-22: the whole Hub repository at the pinned revision, from the Hugging Face API). pending_publication (optional, per checkpoint or ple_variants pack): marks a repository that is not public yet, so there is no revision to pin and setup serves only a local copy (--models-dir). ple_variants (optional, per checkpoint): the extra PLE packs of a Qwen 4 checkpoint, each a branch of the checkpoint's one repository with its own revision (the Hy4 Flash BF16 Engram pack is laid out the same way: main is FP8, the ple-bf16 branch is BF16). checkpoints: the whole HF repository at the listed revision, except the Qwen 4 packs (qwen4-35b-a3b and qwen4-35b-a3b-abliterated, and their ple_variants), whose files and bytes are those of the pack's shipped checksum list (the model card README.md, its assets and .gitattributes are not counted). packages: the Linux x86_64 / CPython 3.13 artifacts of release/requirements-0.35.lock (PyPI file sizes). wheel: release/merlin-wheel.sha256's wheel. venv_factor: installed size over download size, an estimate for the disk check. drafters: the speculative drafter setup.sh --spec dflash2 fetches (the whole Hub repository at the pinned revision, 2026-10-23, from the Hugging Face API; dflash2_qwen4 (RadixArk/Qwen4-35B-A3B-Dflash2): bytes 790,333,844 is the whole revision (4 files, with the model card and .gitattributes), and the two files the checksum list checks and serving reads, model.safetensors and config.json, total 790,328,424 B; its checksum list is models/qwen4-35b-a3b/dflash2.sha256).",
-  "wheel": {"bytes": 136322129},
+  "wheel": {"bytes": 136417972},
   "packages": {"count": 224, "bytes": 4003530439},
   "venv_factor": 3,
   "checkpoints": {
@@ -18,11 +18,13 @@
       "ple_variants": {"bf16": {"repo": "halt95/Qwen4-35B-A3B-abliterated-W4A16-Merlin", "branch": "ple-bf16", "revision": "3740ed6a292798a5465a898827665f75abb4b3c3", "files": 85, "bytes": 65907374029}}},
     "qwen4-35b-a3b-thinkingcap": {"repo": "halt95/ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin", "revision": "b0036abd1448af3e7cbcdcb9dba625d664616e79", "files": 82, "bytes": 45403025715,
       "ple_variants": {"bf16": {"repo": "halt95/ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin", "branch": "ple-bf16", "revision": "fd517e6969a76e990a3912760e3d487f48f61c00", "files": 81, "bytes": 65883483886}}},
-    "nemochonk": {"repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "files": 10, "bytes": 63329304190, "revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2"}
+    "nemochonk": {"repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "files": 10, "bytes": 63329304190, "revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2"},
+    "muse-glimmer": {"repo": "halt95/Muse-Glimmer-1.5-30B-W4A16-Merlin", "files": 27, "bytes": 20233378345, "revision": "9ebcc376a9613ccd119f42a112f05c3116d3c8f9"}
   },
   "drafters": {
     "dflash2": {"repo": "incoai/Qwen3.8-Flash-Next-DFlash2", "files": 6, "bytes": 1206437758, "revision": "a22a1744e85c17364dcc54a6a420af7135d4c7f6"},
-    "dflash2_qwen4": {"repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "files": 4, "bytes": 790333844, "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"}
+    "dflash2_qwen4": {"repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "files": 4, "bytes": 790333844, "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"},
+    "dflash2_muse": {"repo": "meta-models/Muse-Glimmer-1.5-30B-assistant", "files": 6, "bytes": 5544365263, "revision": "f8417c127ef82fd30337acd210ea2a89c9f9f65c"}
   },
   "ple_packs": {
     "int6": {"_comment": "The Flash-Next family's one INT6 g32 PLE pack (8 shards + ple-int6-pack.json; models/flash-next/ple-int6-pack.sha256), laid over the FP8 checkpoint of each qualified member by setup (tools/merlin/ple_pack.py; flash-next and swift1.5; swift1.5-huihui is not qualified). Public on Hugging Face since 2026-11-02; the pinned revision carries the re-emitted manifest (ple-int6-pack.json, 34,695 bytes; the 8 shards are unchanged). files/bytes: 41,600,199,680 table bytes; 41,600,274,991 with headers and the manifest.", "family": "flash-next", "repo": "halt95/Qwen3.8-Flash-Next-PLE-INT6-Merlin", "files": 9, "bytes": 41600274991, "revision": "2a64e5e457f5dba28d88019fbb7bf687eb2d7410"}

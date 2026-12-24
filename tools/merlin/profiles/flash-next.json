@@ -158,10 +158,6 @@
       "like": "quad-3090",
       "why": "carried to the Swift rows on 2026-12-02 from the tested P2P row; not measured without P2P, so Flash-Next does not have it"
      },
-     "serve.prefix_cache_retention_interval": {
-      "like": "quad-3090",
-      "why": "carried to the Swift rows on 2026-12-02 from the tested P2P row; not measured without P2P, so Flash-Next does not have it"
-     },
      "serve.dflash2": {
       "like": "quad-3090",
       "why": "carried to the Swift rows on 2026-12-02 from the tested P2P row; not measured without P2P, so Flash-Next does not have it (SPEC=dflash2 only)"
@@ -400,10 +396,6 @@
     },
     "quad-3090-nop2p": {
      "env": {
-      "like": "quad-3090",
-      "why": "carried to the Swift rows on 2026-12-02 from the tested P2P row; not measured without P2P, so Flash-Next does not have it"
-     },
-     "serve.prefix_cache_retention_interval": {
       "like": "quad-3090",
       "why": "carried to the Swift rows on 2026-12-02 from the tested P2P row; not measured without P2P, so Flash-Next does not have it"
      },
@@ -896,7 +888,7 @@
     "Design point 3 x 262K / 6 x 131K resident; --max-num-seqs 8 is the admission cap and stays 8.",
     "Layer partition 25,23 is capacity-optimal: 26/22 drops the pool to 857,585 (5 x 131K) and 24/24 to 739,100. It stays 25,23.",
     "Four-card draft head on (VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1, VLLM_MERLIN_DRAFT_HEAD_KERNEL=1): measured on this row (4 x RTX 3090) with the same tokens, unchanged draft acceptance and the same pool (924,993). Export either word =0 to turn it off. This row only; no other Flash-Next row was measured.",
-    "Restore points every 16,384 tokens (serve.prefix_cache_retention_interval, launcher word --prefix-cache-retention-interval 16384): measured on this row (4 x RTX 3090) with the same tokens (identity SAME), flat append-turn TTFT, 0.00 % pool loss, and edited-turn TTFT at ~125K context 18.67 s -> 2.09 s. This row only; no other Flash-Next row was measured. A BLOCK_SIZE that does not divide 16,384 drops the word with a note."
+    "Restore points every 16,384 tokens (serve.prefix_cache_retention_interval, launcher word --prefix-cache-retention-interval 16384): measured on this row (4 x RTX 3090) with the same tokens (identity SAME), flat append-turn TTFT, 0.00 % pool loss, and edited-turn TTFT at ~125K context 18.67 s -> 2.09 s. Also measured on fn-quad-3090-nop2p; no other Flash-Next row was measured. A BLOCK_SIZE that does not divide 16,384 drops the word with a note."
    ],
    "acceptance": "None: this row is the tested one.",
    "env": {
@@ -932,6 +924,7 @@
     "max_num_batched_tokens": 1024,
     "kv_cache_dtype": "fp8_e4m3",
     "kv_cache_memory": 4095737856,
+    "prefix_cache_retention_interval": 16384,
     "capture_sizes": [
      1,
      2,
@@ -1014,6 +1007,7 @@
     "Same layout, partition and pin as fn-quad-3090: NCCL moves the TP and PP traffic through host memory.",
     "Expect lower prefill than the P2P host (about 4,000 against 5,410 tok/s at 50K on that host, which also had x8 links and two NUMA nodes).",
     "Labelled untested: no 3.0.1 run of this row without P2P has covered the needles and the 8 MP image. It ran in the 2026-10-19 measurement below and was boot-checked with --swarm on 4 x RTX 3090 without P2P on 2026-11-01.",
+    "Restore points every 16,384 tokens (serve.prefix_cache_retention_interval, launcher word --prefix-cache-retention-interval 16384): measured on this row on 2026-12-02 (4 x RTX 3090, P2P off) with the same tokens (15 of 15), flat append-turn TTFT, 0.00 % pool loss, and edited-turn TTFT at ~121K context 20.28 s -> 2.30 s. A BLOCK_SIZE that does not divide 16,384 drops the word with a note.",
     "The no-P2P default: it keeps the full 924,993-token pool and the faster decode. fn-quad-3090-nop2p-pp4 is the named prefill alternative (--profile fn-quad-3090-nop2p-pp4): measured on the reference host with P2P off, c1 prefill +47-53 % and real-text c1 decode -14 % against this row (112.0 vs 130.1 tok/s), pool 906,581 tokens."
    ],
    "acceptance": "A Merlin 3.x run of this row on a 4 x RTX 3090 host with P2P off that adds the needles and the 8 MP smoke to the 2026-10-19 comparison numbers (pool, prefill, decode)."

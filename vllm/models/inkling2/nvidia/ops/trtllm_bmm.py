@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """TRT-LLM-gen batched expert GEMMs (FlashInfer cubins) for the Inkling2 MoE.
 
 The GEMMs read expert-sorted activation rows whose expert segments are padded

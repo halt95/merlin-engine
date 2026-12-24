@@ -66,7 +66,10 @@ from collections.abc import Callable
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 AllGather = Callable[[torch.Tensor], torch.Tensor]
 """``[rows, k]`` int64 on this rank -> ``[N, rows, k]`` (rank-major)."""
@@ -124,6 +127,78 @@ def local_logits_width(width: int, world: int, interleave: int) -> int:
     if world <= 1:
         return width
     return -(-width // (world * interleave)) * interleave
+
+
+def prefill_width(max_seqlen_k: int, world: int, interleave: int) -> int:
+    """Logits columns of a prefill row over ``max_seqlen_k`` global keys, the
+    same on every rank. Off: the global count, whose columns past the rank's
+    share are only written with -inf, while ``merlin_persistent_topk`` sizes
+    its cooperative group (one 24,824-column CTA each on sm_86) from the row
+    stride: at 1M columns one row at a time fits 82 SMs, at 512K three. With
+    ``MERLIN_NEMOCHONK_IDX_LOCAL_WIDTH=1``: this rank's share (a short
+    request's share rounded up to whole interleave groups can pass its global
+    count, which bounds it too). The ids are the same."""
+    import vllm.envs as envs
+
+    if world > 1 and envs.MERLIN_NEMOCHONK_IDX_LOCAL_WIDTH:
+        return min(max_seqlen_k, local_logits_width(max_seqlen_k, world, interleave))
+    return max_seqlen_k
+
+
+def prefill_logits_bytes(rows: int, width: int, max_seqlen_k: int, cap: int) -> int:
+    """Bytes to allocate for ``rows`` logits rows of ``width`` local columns:
+    the next power of two, so a growing prompt asks for few different sizes.
+
+    With exact sizes each chunk of a long prompt needs a slightly larger buffer
+    than the last one, which no cached block fits: the caching allocator adds a
+    device segment per chunk until the size reaches ``cap`` and keeps them all.
+    Half-width rows take twice as many chunks to get there (measured: 584 MiB
+    less free memory). Never more than ``cap`` or the full-width rows
+    of the same chunk, which is what the switch off allocates."""
+    need = rows * width * 4
+    if need <= 0:
+        return 0
+    return max(need, min(1 << (need - 1).bit_length(), rows * max_seqlen_k * 4, cap))
+
+
+def replan_query_slices(
+    specs: list[tuple[slice, slice]],
+    seq_lens_cpu: torch.Tensor,
+    request_offset: int,
+    max_logits_bytes: int,
+    world: int,
+    interleave: int,
+) -> list[tuple[slice, slice]]:
+    """The planner's (requests, query rows) chunks with the row-split ones (one
+    long request each) re-cut for ``prefill_width`` columns. Request packing,
+    which the key-gather workspace bounds, stays as planned."""
+    from vllm.v1.attention.backends.mla.indexer import dense_logits_rows
+
+    out: list[tuple[slice, slice]] = []
+    i = 0
+    while i < len(specs):
+        req = specs[i][0]
+        j = i + 1
+        while j < len(specs) and specs[j][0] == req:
+            j += 1
+        if j - i == 1:
+            out.append(specs[i])
+        else:
+            assert req.stop - req.start == 1, "only single requests are row-split"
+            keys = int(seq_lens_cpu[req.start - request_offset])
+            width = prefill_width(keys, world, interleave)
+            rows = dense_logits_rows(width, max_logits_bytes)
+            total = specs[j - 1][1].stop
+            # No arguments: info_once repeats a message for each new set of them.
+            logger.info_once(
+                "NemoChonk sm_8x indexer prefill: logits rows as wide as this "
+                "rank's share of the context"
+            )
+            out += [
+                (req, slice(q, min(q + rows, total))) for q in range(0, total, rows)
+            ]
+        i = j
+    return out
 
 
 def encode_key(score_key: torch.Tensor, global_ids: torch.Tensor) -> torch.Tensor:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 from __future__ import annotations
 
@@ -29,7 +30,10 @@ from vllm.utils.system_utils import (
     kill_process_tree,
     set_process_title,
 )
-from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
+from vllm.v1.engine.utils import (
+    exit_1_on_engine_failure,
+    get_engine_process_shutdown_timeout,
+)
 
 from .launcher import NoSignalServer
 from .utils.server_utils import get_uvicorn_log_config
@@ -264,10 +268,13 @@ def _run_vllm_dp_server(child_args: argparse.Namespace) -> None:
     name = f"APIServer_DP{child_args.data_parallel_rank}"
     set_process_title(name)
     decorate_logs(name)
-    if envs.VLLM_USE_RUST_FRONTEND and envs.VLLM_RUST_FRONTEND_PATH:
-        _run_rust_vllm_dp_server(child_args)
-    else:
-        _run_python_vllm_dp_server(child_args)
+    # This process does not go through
+    # `vllm serve`, so its engine core's failure is turned into exit code 1 here.
+    with exit_1_on_engine_failure():
+        if envs.VLLM_USE_RUST_FRONTEND and envs.VLLM_RUST_FRONTEND_PATH:
+            _run_rust_vllm_dp_server(child_args)
+        else:
+            _run_python_vllm_dp_server(child_args)
 
 
 class DPSupervisor:
@@ -283,6 +290,11 @@ class DPSupervisor:
         self._processes: list[BaseProcess] = []
         self._shutdown_event = asyncio.Event()
         self._shutdown_signal = signal.SIGTERM
+        # (name, exit code) of servers
+        # that ended with an error.
+        self.server_failures: list[tuple[str, int]] = []
+        self._was_ready = False
+        self._stop_requested = False
 
     @property
     def is_ready(self) -> bool:
@@ -389,6 +401,7 @@ class DPSupervisor:
         if self._shutdown_event.is_set():
             return
 
+        self._stop_requested = True
         self._shutdown_signal = signal.Signals(signum)
         logger.info(
             "DPSupervisor received %s, shutting down.",
@@ -448,6 +461,7 @@ class DPSupervisor:
                     # where shutdown is set, THEN the probe returns true.
                     if not self._shutdown_event.is_set():
                         self._is_ready = True
+                        self._was_ready = True
                 elif self._is_ready:
                     # Once ready, any failure in the probe means vLLM is dead.
                     num_unhealthy = sum(1 for r in results if r is not True)
@@ -517,6 +531,23 @@ class DPSupervisor:
                 with contextlib.suppress(asyncio.CancelledError):
                     await probe_task
 
+    def _record_server_failures(self, ended_before: list[BaseProcess]) -> None:
+        """Note servers that ended with an error, before this process kills the
+        ones that are left."""
+        if self._stop_requested and not self._was_ready:
+            # The stop interrupted their start-up (KeyboardInterrupt, exit 1).
+            return
+        for process in self._processes:
+            code = getattr(process, "exitcode", None)
+            if code in (None, 0):
+                continue
+            if process not in ended_before and code in (
+                -signal.SIGTERM,
+                -signal.SIGKILL,
+            ):
+                continue  # ended by the stop itself
+            self.server_failures.append((process.name, code))
+
     async def _shutdown_children(self) -> None:
         """Terminate the vLLM DP servers."""
         process_timeout = get_engine_process_shutdown_timeout(
@@ -524,6 +555,7 @@ class DPSupervisor:
         )
         assert process_timeout is not None
         timeout = process_timeout + CHILD_EXIT_GRACE_S
+        ended_before = [p for p in self._processes if not p.is_alive()]
 
         try:
             logger.info(
@@ -545,6 +577,7 @@ class DPSupervisor:
                 logger.warning("Shutdown await cancelled")
                 raise
         finally:
+            self._record_server_failures(ended_before)
             for process in self._processes:
                 pid = process.pid
                 if not process.is_alive() or pid is None:
@@ -565,4 +598,11 @@ class DPSupervisor:
 
 def run_dp_supervisor(args: argparse.Namespace) -> None:
     configure_logging_from_args(args)
-    uvloop.run(DPSupervisor(args).run())
+    supervisor = DPSupervisor(args)
+    uvloop.run(supervisor.run())
+    if supervisor.server_failures:
+        logger.error(
+            "Exiting with code 1: vLLM DP Server ended with an error: %s",
+            ", ".join(f"{name} ({code})" for name, code in supervisor.server_failures),
+        )
+        raise SystemExit(1)

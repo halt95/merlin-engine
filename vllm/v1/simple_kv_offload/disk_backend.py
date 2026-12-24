@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Disk I/O backend for GPU<->NVMe block transfers via pinned staging buffers.
 
 Uses separate IO threads for store and load so that loads (latency-critical)
@@ -247,7 +248,8 @@ class DiskBackend:
             if wait_event is not None:
                 stream.wait_event(wait_event)
             self._do_store(src_blocks, dst_blocks, stream)
-            event = torch.Event()
+            # Releases the GIL (see _do_store).
+            event = torch.cuda.Event()
             event.record(stream)
             events_list.append((event_idx, event))
 
@@ -281,7 +283,8 @@ class DiskBackend:
             if wait_event is not None:
                 stream.wait_event(wait_event)
             self._do_load(src_blocks, dst_blocks, stream)
-            event = torch.Event()
+            # Releases the GIL (see _do_store).
+            event = torch.cuda.Event()
             event.record(stream)
             events_list.append((event_idx, event))
 
@@ -305,7 +308,9 @@ class DiskBackend:
                 self._writev_slot(buf_slot, prev[1])
 
             copy_blocks([gpu_blk], [buf_slot], self._store_params)
-            ev = torch.Event()
+            # torch.cuda.Event releases the GIL in
+            # record and synchronize; the generic torch.Event holds it.
+            ev = torch.cuda.Event()
             ev.record(stream)
             pending[buf_slot] = (ev, disk_slot * self._total_block_bytes)
 
@@ -334,7 +339,8 @@ class DiskBackend:
             self._readv_slot(buf_slot, disk_slot * self._total_block_bytes)
 
             copy_blocks([buf_slot], [gpu_blk], self._load_params)
-            ev = torch.Event()
+            # Releases the GIL (see _do_store).
+            ev = torch.cuda.Event()
             ev.record(stream)
             prev_dma_events[buf_slot] = ev
 

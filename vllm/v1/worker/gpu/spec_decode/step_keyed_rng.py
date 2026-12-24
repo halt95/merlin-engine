@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Step-keyed random draws for block verification.
 
-Default (upstream #61161, restored after the 3.0.3.0 audit, finding 8): block
+Default (upstream #61161, restored in 3.0.3.0): block
 verification already keys each acceptance draw by ``spec_step_seed(seed, row)``
 plus position, and a cached draft's noise by its draft step, so a re-verified
 position gets a fresh draw. (row, position) maps one-to-one to the round's

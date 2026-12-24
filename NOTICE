@@ -1,4 +1,4 @@
-NOTICE — Merlin 3.0.3.1
+NOTICE — Merlin 3.0.3.2
 Copyright 2026 halt95 (Merlin modifications)
 
 Upstream attribution
@@ -36,6 +36,7 @@ Changed upstream paths include:
   vllm/envs.py
   vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
   vllm/model_executor/layers/vocab_parallel_embedding.py
+  vllm/model_executor/models/muse_glimmer.py
   vllm/models/qwen4_exp/nvidia/model.py
   vllm/models/qwen4_exp/nvidia/mtp.py
   vllm/models/qwen4_exp/nvidia/ple_layer.py
@@ -90,10 +91,28 @@ base and compare:
   git diff --name-status --no-renames 4cc0dd4cb9 HEAD
   git diff 4cc0dd4cb9 HEAD -- <path>
 
-For the published release, use the merlin-v3.0.3.1 tag in place of HEAD. Source
+For the published release, use the merlin-v3.0.3.2 tag in place of HEAD. Source
 files retain their applicable notices. Each modified upstream file, including
-CMakeLists.txt and the modified csrc/ files, carries the line "Modified by the Merlin
-project; see NOTICE." This central record supplements those notices.
+CMakeLists.txt, carries the line "Modified by the Merlin project; see NOTICE.", except the
+following, which the Merlin project has also modified and which are named here instead:
+  SECURITY.md
+  csrc/cpu/spec_decode_utils.cpp
+  csrc/ops.h
+  rust/src/chat/src/backend/hf.rs
+  rust/src/chat/src/error.rs
+  rust/src/chat/src/multimodal.rs
+  rust/src/chat/src/multimodal/models.rs
+  rust/src/chat/src/multimodal/tensor.rs
+  rust/src/chat/src/parser/unified.rs
+  rust/src/chat/src/renderer/inkling/inkling2.rs
+  rust/src/chat/src/renderer/inkling/inkling2/tests.rs
+  rust/src/chat/src/renderer/inkling/mod.rs
+  rust/src/chat/src/renderer/selection.rs
+  rust/src/parser/src/output_grammar.rs
+  rust/src/parser/src/unified/inkling.rs
+  setup.py
+  tools/pre_commit/test_tethering_allowlist.txt
+This central record supplements those notices.
 
 Adapted third-party kernel code
 -------------------------------
@@ -177,6 +196,9 @@ forlayo (the small-M W8A16 GDN GEMM kernel, GitHub #18, 3.0.3.1); brandon-nuttal
 measurements and bench cards of 3.0.3.1, GitHub #43 and GitHub #44.
 The RadixArk Qwen4-35B-A3B-Dflash2 drafter is licensed Apache-2.0 (LICENSE added to its Hugging Face repository on 2026-12-07, commit e2d573467f835d61d460885e34eb2b0fdd52f187; the download pin cb9d9b2187 predates that commit and has byte-identical serving files) and is not shipped; setup and `merlin pull` fetch it at a pinned revision by default on every Qwen4-35B-A3B row, the abliterated and ThinkingCap lanes included, and `--spec mtp` opts out.
 
+Muse Glimmer (3.0.3.2): the switches for uniform verify, adaptive width, suffix drafts and the
+chunked prefill all-reduce follow brandon-nuttall's GitHub #66.
+
 FlashInfer and templates
 ------------------------
 FlashInfer (https://github.com/flashinfer-ai/flashinfer), Apache-2.0, is an
@@ -217,6 +239,7 @@ under models/<model>/licenses/ for its terms and provenance:
   models/qwen4-35b-a3b/licenses/    Apache-2.0 (Qwen4-35B-A3B)
   models/qwen4-35b-a3b-abliterated/licenses/  Apache-2.0 (Qwen4-35B-A3B-abliterated, huihui-ai)
   models/qwen4-35b-a3b-thinkingcap/licenses/  Apache-2.0 (ThinkingCap-Qwen4-35B-A3B, BottleCap AI)
+  models/muse-glimmer/licenses/     Apache-2.0 and Meta's Muse Glimmer Usage Policy
 
 Built with Qwen: the Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B,
 ThinkingCap, Ornith 1.5, Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated and ThinkingCap-Qwen4-35B-A3B recipes serve checkpoints derived from Qwen models by the Qwen team
@@ -230,6 +253,16 @@ models/thinkingcap/licenses/ThinkingCap-NOTICE and
 models/thinkingcap/licenses/LICENSE-PolyForm-Small-Business-1.0.0.txt.
 The Qwen materials within that checkpoint retain their Apache-2.0 terms.
 ThinkingCap-Qwen4-35B-A3B (models/qwen4-35b-a3b-thinkingcap/) is licensed Apache-2.0.
+
+Muse Glimmer 1.5 30B (Meta, https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) is licensed
+Apache-2.0. Merlin serves a modified version of it, halt95/Muse-Glimmer-1.5-30B-W4A16-Merlin: the
+feed-forward and attention projection weights and the output head are quantised to INT4 and stored in
+a rotated basis, and config.json is changed. Its DFlash2 drafter
+(https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant, Meta, Apache-2.0) is used
+unchanged. Neither is included in this repository or in the wheel; setup and `merlin pull` download
+both. Meta's Muse Glimmer Usage Policy applies to the use of the model and states that it is not
+intended for individuals under the age of 18: models/muse-glimmer/licenses/USAGE_POLICY.md. Merlin
+and this pack are not made, endorsed or supported by Meta.
 
 NemoChonk Nano 95B-A7B Preview (Mistral AI) is not distributed with Merlin; users download it from
 https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview. Its weights use the Mistral 5 Ecosystem

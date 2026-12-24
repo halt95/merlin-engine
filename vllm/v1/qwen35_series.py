@@ -28,6 +28,12 @@ def is_dense_qwen35(architecture: str | None) -> bool:
 # FULL-graph MTP verify path (and only that path; see uniform_verify_active).
 QWEN35_MOE_ARCHS = qwen35_family.moe_archs()
 
+# Muse Glimmer 1.5 takes the same path when
+# MERLIN_MUSE_UNIFORM_VERIFY=1. Same idea as public pull request 66 of halt95/merlin-engine.
+MUSE_GLIMMER_ARCHS = frozenset(
+    {"MuseGlimmerForCausalLM", "MuseGlimmerForConditionalGeneration"}
+)
+
 
 _UNRESOLVED_WARNED = False
 _UV_LOGGED = False
@@ -78,21 +84,58 @@ def series_active(vllm_config, device=None) -> bool:
     return _executes_on_sm86(device)
 
 
+def report_no_sync_draft(vllm_config, device, shared: bool, bounded: bool) -> None:
+    """Say so when VLLM_DRAFT_SEQ_LENS_NOSYNC or VLLM_DRAFT_BOUNDED_PLAN is set but
+    the MTP drafter cannot use it. ``shared``: the no-sync state exists; ``bounded``:
+    the bounded plan is on. A default nobody set is not reported."""
+    from vllm import envs
+    from vllm.logger import init_logger
+    from vllm.merlin.stand_down import asked, stand_down
+
+    for word, on, runs in (
+        ("VLLM_DRAFT_SEQ_LENS_NOSYNC", envs.VLLM_DRAFT_SEQ_LENS_NOSYNC, shared),
+        ("VLLM_DRAFT_BOUNDED_PLAN", envs.VLLM_DRAFT_BOUNDED_PLAN, bounded),
+    ):
+        if not on or runs or not asked(word):
+            continue
+        if not series_active(vllm_config, device=device):
+            reason = "it is for the dense Qwen3.5 / Qwen3.8 models on sm_86 (RTX 3090)"
+        elif not shared:
+            reason = "the FlashInfer attention backend could not be loaded"
+        else:
+            reason = "more than two steps run at once (PP or a deeper async queue)"
+        stand_down(
+            init_logger(__name__), word, reason, "a length read from the GPU per draft step"
+        )
+
+
 def uniform_verify_active(vllm_config, device=None) -> bool:
     """Gate of the FULL-graph MTP verify path (uniform multi-token FlashInfer decode).
 
     The 27B series as before, plus Qwen3.5 MoE on sm_86 when MERLIN_MOE_UNIFORM_VERIFY=1
-    (opt-in; off by default). Only the spec-as-decode / uniform-batch sites ask this;
+    and Muse Glimmer on sm_86 when MERLIN_MUSE_UNIFORM_VERIFY=1 (both opt-in; off by
+    default). Only the spec-as-decode / uniform-batch sites ask this;
     every other series patch stays dense-only via series_active().
     """
     if series_active(vllm_config, device=device):
         return True
     model_config = getattr(vllm_config, "model_config", None)
-    if model_config is None or model_config.architecture not in QWEN35_MOE_ARCHS:
+    if model_config is None:
         return False
     import vllm.envs as envs
 
-    if not envs.MERLIN_MOE_UNIFORM_VERIFY:
+    # Each family has its own switch
+    if model_config.architecture in QWEN35_MOE_ARCHS:
+        label, on = "MERLIN_MOE_UNIFORM_VERIFY=1: FULL-graph MTP", (
+            envs.MERLIN_MOE_UNIFORM_VERIFY
+        )
+    elif model_config.architecture in MUSE_GLIMMER_ARCHS:
+        label, on = "MERLIN_MUSE_UNIFORM_VERIFY=1: FULL-graph DFlash2", (
+            envs.MERLIN_MUSE_UNIFORM_VERIFY
+        )
+    else:
+        return False
+    if not on:
         return False
     active = _executes_on_sm86(device)
     global _UV_LOGGED
@@ -101,12 +144,28 @@ def uniform_verify_active(vllm_config, device=None) -> bool:
         from vllm.logger import init_logger
 
         init_logger(__name__).info(
-            "MERLIN_MOE_UNIFORM_VERIFY=1: FULL-graph MTP verify %s",
+            "%s verify %s",
+            label,
             "active"
             if active
             else "OFF (sm_86 only; device is not sm_86 or unresolved)",
         )
     return active
+
+
+def target_seq_lens_active(vllm_config, device=None) -> bool:
+    """Gate of VLLM_TARGET_SEQ_LENS_ASYNC: the 27B series, plus Muse Glimmer where its
+    verify is a uniform decode batch (MERLIN_MUSE_UNIFORM_VERIFY=1 on sm_86). Every
+    attention group of the step reads the same exact lengths, so the sliding-window
+    groups need nothing of their own."""
+    if series_active(vllm_config, device=device):
+        return True
+    model_config = getattr(vllm_config, "model_config", None)
+    return (
+        model_config is not None
+        and model_config.architecture in MUSE_GLIMMER_ARCHS
+        and uniform_verify_active(vllm_config, device=device)
+    )
 
 
 def _executes_on_sm86(device=None) -> bool:

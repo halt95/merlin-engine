@@ -52,6 +52,10 @@ class NemoDraftHead(FourCardDraftHead):
     # E1 (default off): c1 splits the BF16 target and MTP heads over both PP
     # stages at a singleton batch. Set by MERLIN_NEMOCHONK_C1_HEAD=1 (strict 0/1).
     c1 = False
+    # True when MERLIN_NEMOCHONK_W8A16_LM_HEAD=1: target stays local on PP1 and
+    # both stages skip the c1 target-head exchange while keeping step_samples
+    # and every draft exchange paired.
+    target_w8a16 = False
     # False on steps where no request samples a token it needs (mid-prefill).
     step_samples = True
 
@@ -60,21 +64,93 @@ class NemoDraftHead(FourCardDraftHead):
         import vllm.envs as envs
 
         self.c1 = bool(envs.MERLIN_NEMOCHONK_C1_HEAD)  # strict 0/1, default off
+        self.target_w8a16 = bool(envs.MERLIN_NEMOCHONK_W8A16_LM_HEAD)
 
     def bind_target(self, runner):
         if not self.is_last:
             return
+        from vllm.merlin.nemochonk.w8a16_trunk import (
+            BF16_DRAFT_SOURCE_ATTR,
+            BF16_DRAFT_SOURCE_FP_ATTR,
+            DRAFT_SOURCE_WEIGHT_ATTR,
+            is_w8a16_linear_module,
+        )
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            UnquantizedEmbeddingMethod,
+        )
+
         model = getattr(runner.model, "language_model", runner.model)
         lp = model.logits_processor
         if (
             runner.batch_sharder is None
-            or model.lm_head is not self.speculator.model.lm_head
             or lp.head_dtype != torch.float32
             or lp.org_vocab_size != self.vocab_size
             or lp.logits_as_input
             or lp.soft_cap is not None
             or lp.scale != 1.0
         ):
+            raise ValueError("E1 requires the shared MTP head and plain FP32 target")
+        target_head = model.lm_head
+        draft_model = self.speculator.model
+        draft_head = draft_model.lm_head
+        if self.target_w8a16:
+            if not is_w8a16_linear_module(target_head):
+                raise ValueError(
+                    "E1 with MERLIN_NEMOCHONK_W8A16_LM_HEAD=1 requires a W8A16 "
+                    "target lm_head"
+                )
+            if draft_head is target_head:
+                raise ValueError(
+                    "E1 with INT8 target requires an independent BF16 draft head"
+                )
+            if not getattr(draft_model, "has_own_lm_head", False):
+                raise ValueError("E1 with INT8 target requires has_own_lm_head=True")
+            qm = getattr(draft_head, "quant_method", None)
+            if not isinstance(qm, UnquantizedEmbeddingMethod):
+                raise ValueError(
+                    "E1 with INT8 target requires an unquantized BF16 draft head"
+                )
+            draft_weight = getattr(draft_head, "weight", None)
+            if (
+                not isinstance(draft_weight, torch.Tensor)
+                or draft_weight.is_meta
+                or draft_weight.dtype != torch.bfloat16
+                or not draft_weight.is_contiguous()
+            ):
+                raise ValueError(
+                    "E1 with INT8 target requires a contiguous BF16 draft head weight"
+                )
+            split = getattr(self, "split", None)
+            hidden_size = getattr(self, "hidden_size", None)
+            if split is not None and hidden_size is not None:
+                expected_shape = (split.per_partition, hidden_size)
+            else:
+                expected_shape = (
+                    target_head.output_size_per_partition,
+                    target_head.input_size_per_partition,
+                )
+            if tuple(draft_weight.shape) != expected_shape:
+                raise ValueError(
+                    f"E1 draft head shape {tuple(draft_weight.shape)} != "
+                    f"{expected_shape}"
+                )
+            target_src = getattr(target_head, BF16_DRAFT_SOURCE_ATTR, None)
+            draft_src = getattr(draft_head, DRAFT_SOURCE_WEIGHT_ATTR, None)
+            target_fp = getattr(target_head, BF16_DRAFT_SOURCE_FP_ATTR, None)
+            if (
+                not target_src
+                or target_src != draft_src
+                or not isinstance(target_fp, torch.Tensor)
+                or not torch.equal(_fingerprint(draft_weight).cpu(), target_fp.cpu())
+            ):
+                raise ValueError(
+                    "E1 draft head does not match the target's preserved source weight"
+                )
+            logger.info(
+                "NemoChonk E1 enabled, INT8 W8A16 target head with own BF16 MTP head"
+            )
+            return
+        if is_w8a16_linear_module(target_head) or target_head is not draft_head:
             raise ValueError("E1 requires the shared MTP head and plain FP32 target")
         logger.info("NemoChonk E1 enabled, shared BF16 target and MTP quarters")
 
@@ -104,8 +180,24 @@ class NemoDraftHead(FourCardDraftHead):
         return local, peer
 
     def target_local(self, states):
+        if self.target_w8a16:
+            raise RuntimeError(
+                "NemoChonk split target_local cannot run with W8A16 INT8 target lm_head"
+            )
         # TP shard order, before the stock previous-owner exchange.
         return torch.cat(self.quarters(states), dim=1)
+
+    def _pair_comm(self, pp, device):
+        # The PP group already holds a PyNccl communicator over the same two
+        # ranks in the same order. Hidden states and the token relay go through
+        # torch's own groups, so nothing else uses it; a second one would only
+        # cost device memory on the stage that limits the KV pool.
+        comm = getattr(pp.device_communicator, "pynccl_comm", None)
+        if comm is None:
+            return super()._pair_comm(pp, device)
+        if comm.world_size != 2 or comm.rank != (LAST if self.is_last else STAGE0):
+            raise RuntimeError("NemoChonk split head needs the two-rank PP pair")
+        return comm
 
     def graph_desc(self, desc, graph_spec_tokens=None):
         # FULL graphs end before the head. Padded rows stay inside the body.

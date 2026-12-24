@@ -34,9 +34,9 @@ from typing import Any
 SPEC_K = 3
 ADAPTIVE_LOW_K = 2
 ADAPTIVE_HIGH_K_MAX_BATCH = 2
-# False until PPHandler's fixed-width sampled-token broadcast (pp_utils._sample_len)
-# carries a batch sampled at the lower K; kept equal to the launcher's constant.
-ADAPTIVE_MTP_PP_SUPPORTED: bool = False
+# Most pipeline stages the schedule is admitted with: the sampled-token relay
+# (vllm/merlin/pp_sampled_width.py) is tested with two. Equal to the launcher's.
+ADAPTIVE_MTP_MAX_PP = 2
 SEATS_CAP = 16
 KV_DTYPE = "fp8_ds_mla"
 DRAFT_SAMPLE = "probabilistic"
@@ -309,14 +309,12 @@ def check_nemochonk_dynamic_sd(
         )
     if (
         pipeline_parallel_size is not None
-        and pipeline_parallel_size > 1
-        and not ADAPTIVE_MTP_PP_SUPPORTED
+        and pipeline_parallel_size > ADAPTIVE_MTP_MAX_PP
     ):
         raise NotImplementedError(
-            "NemoChonk: adaptive MTP depth is refused with pipeline "
-            f"parallelism (pipeline_parallel_size={pipeline_parallel_size}): a "
-            f"batch sampled at K={ADAPTIVE_LOW_K} is narrower than the sampled-"
-            f"token broadcast the other stage receives; use fixed K={SPEC_K}"
+            "NemoChonk: adaptive MTP depth is refused with more than "
+            f"{ADAPTIVE_MTP_MAX_PP} pipeline stages (pipeline_parallel_size="
+            f"{pipeline_parallel_size}): not tested there; use fixed K={SPEC_K}"
         )
     if (
         _is_strict_int(max_num_seqs)

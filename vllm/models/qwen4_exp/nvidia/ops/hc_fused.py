@@ -279,28 +279,41 @@ def hc_fused_eligible(module: torch.nn.Module) -> bool:
     from vllm.merlin.qwen4_decode_step import official_qwen4_process
     from vllm.merlin.stock_gemm import is_stock_unquantized_gemm
 
+    if not envs.MERLIN_QWEN4_HC_FUSED:
+        return False
     up = module.input_mix_weight_up
-    return bool(
-        envs.MERLIN_QWEN4_HC_FUSED
-        # Official Qwen 4 only: Flash-Next (qwen4_exp) keeps the 3.0.2.4 chain.
-        # (None = no vLLM config set, i.e. a unit test building the layer.)
-        and official_qwen4_process() is not False
-        and current_platform.is_cuda()
-        and not envs.VLLM_BATCH_INVARIANT
-        # The sm90 CuTe down+SiLU route keeps its own path.
-        and not (module.use_combine and module._use_hc_down_silu)
-        # The probe compares against exactly this GEMM (F.linear; 0.35's CUDA
-        # stock is cuda_unquantized_gemm, not default_unquantized_gemm).
-        and is_stock_unquantized_gemm(
-            getattr(up.quant_method, "_gemm_impl", None), up.weight
+    reason = None
+    # Official Qwen 4 only: Flash-Next (qwen4_exp) keeps the 3.0.2.4 chain.
+    # (None = no vLLM config set, i.e. a unit test building the layer.)
+    if official_qwen4_process() is False:
+        reason = "it is for the official Qwen 4 models"
+    elif not current_platform.is_cuda():
+        reason = "it needs a CUDA card"
+    elif envs.VLLM_BATCH_INVARIANT:
+        reason = "batch-invariant mode is on"
+    # The sm90 CuTe down+SiLU route keeps its own path.
+    elif module.use_combine and module._use_hc_down_silu:
+        reason = "this card runs the native down + SiLU kernel"
+    # The probe compares against exactly this GEMM (F.linear; 0.35's CUDA
+    # stock is cuda_unquantized_gemm, not default_unquantized_gemm).
+    elif not is_stock_unquantized_gemm(
+        getattr(up.quant_method, "_gemm_impl", None), up.weight
+    ):
+        reason = "the up projection is quantized or runs another GEMM"
+    elif not hc_fused_shape_ok(
+        module.hc_lowrank, module.hyper_hidden_size, module.hc_count, up.weight.dtype
+    ):
+        reason = "the layer's shape or dtype is not covered"
+    if reason is None:
+        return True
+    from vllm.logger import init_logger
+    from vllm.merlin.stand_down import asked, stand_down
+
+    if asked("MERLIN_QWEN4_HC_FUSED"):  # on by default where it applies
+        stand_down(
+            init_logger(__name__), "MERLIN_QWEN4_HC_FUSED", reason, "the unfused HC chain"
         )
-        and hc_fused_shape_ok(
-            module.hc_lowrank,
-            module.hyper_hidden_size,
-            module.hc_count,
-            up.weight.dtype,
-        )
-    )
+    return False
 
 
 def hc_fused_pre(

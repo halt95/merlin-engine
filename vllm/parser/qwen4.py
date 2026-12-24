@@ -17,12 +17,17 @@ Merlin parser engine.
   text, so a parameter value that quotes a call (a heredoc, a doc) cannot end
   the call early or forge a nested one (qwen4-toolparse;
   upstream vllm-project/vllm#73349 and #73109).
+- With MERLIN_QWEN4_CALLS_AFTER_THINK=1 only `</think>` ends the reasoning, as in
+  the checkpoint's own parser: a `<tool_call>` written while thinking is
+  reasoning text, never a call. Off (the default), it ends the reasoning and
+  opens a call ().
 """
 
 import dataclasses
 import functools
 from typing import TYPE_CHECKING
 
+import vllm.envs as envs
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine_config import (
     ParserEngineConfig,
@@ -123,7 +128,9 @@ def _qwen4_arg_value_extender(raw_args: str):
 
 
 @functools.cache
-def qwen4_config(thinking: bool) -> ParserEngineConfig:
+def qwen4_config(
+    thinking: bool, calls_after_think: bool = False
+) -> ParserEngineConfig:
     config = qwen3_config(
         thinking,
         name=Qwen4Parser.CONFIG_NAME,
@@ -144,6 +151,11 @@ def qwen4_config(thinking: bool) -> ParserEngineConfig:
         ParserState.TOOL_PREAMBLE,
         (EventType.TOOL_CALL_END, EventType.TOOL_CALL_START),
     )
+    # Nothing in the reasoning is
+    # a call. The reasoning-end tokens are derived from these transitions, so
+    # the tool-call grammar waits for `</think>` too.
+    if calls_after_think:
+        del transitions[(ParserState.REASONING, "TOOL_START")]
     return dataclasses.replace(
         config,
         transitions=transitions,
@@ -168,7 +180,11 @@ class Qwen4Parser(Qwen3Parser):
         thinking = qwen4_thinking(chat_kwargs)
         chat_kwargs["enable_thinking"] = thinking
         kwargs["chat_template_kwargs"] = chat_kwargs
-        kwargs.setdefault("parser_engine_config", qwen4_config(thinking))
+        kwargs.setdefault(
+            "parser_engine_config",
+            # both settings are part of the cache key
+            qwen4_config(thinking, envs.MERLIN_QWEN4_CALLS_AFTER_THINK),
+        )
         super().__init__(tokenizer, tools, **kwargs)
 
     def adjust_request(

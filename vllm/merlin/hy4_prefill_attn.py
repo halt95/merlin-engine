@@ -43,7 +43,9 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.merlin.hy4_kernels import _decode_e4m3, _sparse_outputs, sparse_mla
+from vllm.merlin.stand_down import stand_down
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
@@ -52,6 +54,8 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
     triton_filter_and_convert_dcp_index,
 )
+
+logger = init_logger(__name__)
 
 LOG2E = tl.constexpr(1.4426950408889634)
 LN2 = tl.constexpr(0.6931471805599453)
@@ -1464,6 +1468,13 @@ def _run_stock_slice(
         lse[start:end].copy_(sub_lse)
 
 
+def _stock(reason: str, part: str = "") -> None:
+    """No call of this layer kind can take the fast path. ``part`` names the
+    layer kind when the other layers of the model still take it."""
+    word = "MERLIN_HY4_PREFILL_ATTN" + (f" ({part})" if part else "")
+    stand_down(logger, word, reason, "the stock prefill attention")
+
+
 def prefill_forward_mqa(
     impl,
     q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -1481,13 +1492,13 @@ def prefill_forward_mqa(
     ``SparseMLACommonImpl.forward_mqa``.
     """
     if isinstance(getattr(impl, "index_group", None), HiSparseMLAIndexGroup):
-        return None
+        return _stock("the layer uses HiSparse", "HiSparse layers")
     if isinstance(q, tuple):
         q = torch.cat(q, dim=-1)
     if q.ndim != 3 or q.shape[2] != HEAD_DIM or not q.is_cuda or not kv_cache.is_cuda:
-        return None
+        return _stock(f"it needs CUDA queries of head size {HEAD_DIM}")
     if torch.version.hip is not None:
-        return None
+        return _stock("it is not built for ROCm")
 
     num_tokens, heads, _ = q.shape
     num_reqs = int(attn_metadata.num_reqs)
@@ -1505,7 +1516,7 @@ def prefill_forward_mqa(
         or qsl_cpu_t.is_cuda
         or seq_cpu_t.is_cuda
     ):
-        return None
+        return _stock("the attention metadata has no CPU copy of the request spans")
 
     spans = plan_request_spans(
         qsl_cpu_t.tolist(),
@@ -1526,7 +1537,9 @@ def prefill_forward_mqa(
     block_size = int(attn_metadata.block_size)
 
     if is_swa and dcp_world_size > 1:
-        return None
+        return _stock(
+            "it does not cover sliding-window layers under DCP", "sliding-window layers"
+        )
 
     # Union ranges go to the sparse prefill
     # fallback instead of dsa_prefill_union (switch + MERLIN_HY4_SPARSE_PREFILL).

@@ -31,7 +31,10 @@ from flashinfer.utils import (
 )
 from typing_extensions import override
 
-from vllm.v1.qwen35_series import series_active
+from vllm.v1.qwen35_series import (
+    series_active,
+    target_seq_lens_active,
+)
 from vllm.v1.qwen35_series import uniform_verify_active
 from vllm import _custom_ops as custom_ops
 from vllm import envs
@@ -185,6 +188,9 @@ _TARGET_SEQ_LENS = {
     "verified": 0,
     "mismatch": 0,
     "fence_waits": 0,
+    # Builds that found the GPU out of work: the
+    # drafts ended before the CPU had planned, so planning still costs GPU time
+    "gpu_idle": 0,
 }
 
 
@@ -192,9 +198,9 @@ def _tsl_log_counters(reason: str) -> None:
     t = _TARGET_SEQ_LENS
     logger.info(
         "target seq_lens async (%s): used %d, no-handle %d, ineligible %d, stale %d, "
-        "verified %d (mismatch %d), plan-fence waits %d",
+        "verified %d (mismatch %d), plan-fence waits %d, GPU idle at %d",
         reason, t["used"], t["no_handle"], t["ineligible"], t["stale"], t["verified"],
-        t["mismatch"], t["fence_waits"])
+        t["mismatch"], t["fence_waits"], t["gpu_idle"])
 
 
 # Pinned host staging ring for FlashInfer plans on draft wrappers (see _bp_ring_after_plan).
@@ -1285,9 +1291,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             envs.VLLM_DRAFT_BOUNDED_PLAN
         )
         self._bp_fired = False
-        # VLLM_TARGET_SEQ_LENS_ASYNC (same family/device gate as the other series patches);
-        # cleared for good on a VERIFY mismatch.
-        self._tsl_ok = self._qwen35_series and bool(envs.VLLM_TARGET_SEQ_LENS_ASYNC)
+        # VLLM_TARGET_SEQ_LENS_ASYNC; cleared for good on a VERIFY mismatch.
+        # The 27B series or Muse Glimmer
+        self._tsl_ok = bool(envs.VLLM_TARGET_SEQ_LENS_ASYNC) and target_seq_lens_active(
+            vllm_config, device=device
+        )
         self._tsl_fired = False
         self.cache_config = vllm_config.cache_config
         self.model_config = vllm_config.model_config
@@ -2034,7 +2042,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     logger.info,
                 )
             # plan cache (27B series) only on dense Qwen3.5 / sm_86 wrappers
-            decode_wrapper._vllm_plan_cache_ok = self._qwen35_series
+            # Or where the target plans without the sync
+            decode_wrapper._vllm_plan_cache_ok = self._qwen35_series or self._tsl_ok
 
             # save the decode wrapper
             if use_cudagraph:
@@ -2376,6 +2385,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             t["stale"] += 1
             return None
         t["used"] += 1
+        if not self._qwen35_series and torch.cuda.current_stream().query():
+            t["gpu_idle"] += 1
         if not self._tsl_fired:
             self._tsl_fired = True
             logger.info(

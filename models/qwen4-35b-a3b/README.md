@@ -32,7 +32,7 @@ Merlin's own rotated-GPTQ W4A16 recipe (published methods: GPTQ, YAQA, QuaRot an
 | FP8 PLE table (default) | 42.3 GiB | about 19 GiB | nothing |
 | BF16 PLE table | 61.4 GiB | about 38 GiB | `--ple bf16` (pull), `PLE_TABLE=bf16` (serve) |
 
-Setup asks for 69 GiB (FP8) or about 88 GiB (BF16) of free RAM; `merlin serve` itself needs about 40 or 59 GiB. If setup refuses, use `merlin pull` then `merlin serve`, or `--ple-store disk`. The BF16 build on 2× (3.0.3.0): 252.3 tok/s one stream against 277.7 with the FP8 table, GSM8K-300 293 against 295.
+Setup and `merlin serve` ask for about 40 GiB (FP8) or 59 GiB (BF16) of free RAM, computed from Flash-Next's measured floor with this table; not measured for Qwen4. The BF16 build on 2× (3.0.3.0): 252.3 tok/s one stream against 277.7 with the FP8 table, GSM8K-300 293 against 295.
 
 ## Profiles
 

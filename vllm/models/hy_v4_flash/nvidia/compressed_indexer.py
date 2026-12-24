@@ -142,6 +142,16 @@ class FlashCompressedIndexer(nn.Module):
 
         self.reuse_pool_cast = bool(read_registered("MERLIN_HY4_INDEXER_CAST_REUSE"))
         self.ratio = config.compressed_indexer_compress_ratio
+        if _INDEXER_FAST2 and self.ratio != 4:
+            from vllm.logger import init_logger
+            from vllm.merlin.stand_down import stand_down
+
+            stand_down(
+                init_logger(__name__),
+                "MERLIN_HY4_INDEXER_FAST2",
+                f"it pools 4 tokens per group, this model {self.ratio}",
+                "the stock pooling",
+            )
         self.group_budget = config.compressed_indexer_group_topk - 1
         self.num_heads = config.compressed_indexer_num_attention_heads
         if not 1 <= self.num_heads <= 64:

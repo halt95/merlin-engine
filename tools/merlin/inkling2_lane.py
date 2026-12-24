@@ -514,7 +514,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     args += ["--compilation-config", json.dumps({
         "cudagraph_capture_sizes": L.R.capture_sizes_for(int(seqs), 7 if draft else 0),
     })]
-    notes.append(f"Concurrency {seqs}; default {s['max_num_seqs']}; cap {row_cap}; swarm cap 24 is {'tested' if gate.get('status') == 'tested' else 'untested'}")
+    notes.append(f"Concurrency {L._flag_values(extra).get('--max-num-seqs', seqs)}; default {s['max_num_seqs']}; cap {row_cap}; swarm cap 24 is {'tested' if gate.get('status') == 'tested' else 'untested'}")
     plan = L.Plan(
         MODEL, checkpoint, p, ckpt, env, args, extra, repo, venv, tree, cache,
         L.R.label_text(reg, p), mode, notes=notes, caller_env=original,

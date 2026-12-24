@@ -4,6 +4,10 @@
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
+from vllm.merlin.kv_prompt_tail import (
+    prompt_tail_boundary,
+    prompt_tail_tokens,
+)
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -189,6 +193,8 @@ class KVCacheCoordinator(ABC):
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
+        # Default-off second kept end point.
+        self._prompt_tail_tokens = prompt_tail_tokens(kv_cache_config.kv_cache_groups)
         # Default-off Inkling allocation fast paths.
         from vllm.merlin.kv_alloc_fast import AllocFastState
 
@@ -462,6 +468,15 @@ class KVCacheCoordinator(ABC):
             boundaries += kv_host_tier_answer.decode_boundaries(
                 self.block_pool, request, num_cacheable_tokens
             )
+        # The tier's records below keep
+        # the boundaries without it.
+        kept = boundaries
+        if self._prompt_tail_tokens:
+            kept += (
+                prompt_tail_boundary(
+                    request.num_prompt_tokens, self._prompt_tail_tokens
+                ),
+            )
         for manager in self.single_type_managers:
             if not manager.enable_caching:
                 continue
@@ -469,7 +484,7 @@ class KVCacheCoordinator(ABC):
                 request,
                 num_cacheable_tokens,
                 retention_interval=self.retention_interval,
-                replay_boundaries=boundaries,
+                replay_boundaries=kept,
             )
         # Record both reachable tails while their
         # table/checkpoint references still exist. Hashing alone does not

@@ -14,6 +14,7 @@ import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
 # Deferred writer's producing step and row identities.
 from vllm.merlin.kv_commit_acks import DeferredCommitAck
+from vllm.merlin.pp_sampled_width import StageWidthCheck, mismatch_text, pad_to_wire
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -77,6 +78,9 @@ class PPHandler:
     for the broadcast so it does not serialize on the wire with the
     inter-stage hidden-state p2p send/recv ops.
     """
+
+    # Set by the runner under a dynamic K.
+    width_check: StageWidthCheck | None = None
 
     def __init__(
         self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
@@ -236,6 +240,9 @@ class PPHandler:
         """Consume the entry from pp_size steps ago and wait for its recv event,
         then filter out entries whose request was freed since `receive`.
         """
+
+        if self.width_check is not None:
+            self.width_check.poll()
         if not self.queue:
             return None
         slot = self.queue.popleft()
@@ -355,13 +362,23 @@ class PPHandler:
             sampled_tokens = torch.empty(
                 num_reqs, sample_len, dtype=torch.int64, device=self.device
             )
-            combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
+            # A third row carries the widths.
+            combined = torch.empty(
+                2 if self.width_check is None else 3,
+                num_reqs,
+                dtype=torch.int32,
+                device=self.device,
+            )
             torch.distributed.broadcast(
                 sampled_tokens, src=self.last_rank, group=self.broadcast_group
             )
             torch.distributed.broadcast(
                 combined, src=self.last_rank, group=self.broadcast_group
             )
+            # Ahead of the head and the drafts,
+            # which never arrive if the last stage failed.
+            if self.width_check is not None:
+                self.width_check.expect(combined[2], input_batch, self.broadcast_stream)
             draft_tokens = None
             # Counts-only receive event (None unless
             # split receives are on)
@@ -380,7 +397,7 @@ class PPHandler:
                     draft_tokens, src=self.last_rank, group=self.broadcast_group
                 )
             event = self.broadcast_stream.record_event()
-            num_sampled, num_rejected = combined.unbind(dim=0)
+            num_sampled, num_rejected = combined[:2].unbind(dim=0)
             # Must record_stream since these were allocated on broadcast stream but
             # later used on the main stream.
             sampled_tokens.record_stream(self.main_stream)
@@ -407,31 +424,51 @@ class PPHandler:
         num_sampled: torch.Tensor,
         num_rejected: torch.Tensor,
         input_batch: InputBatch,
-    ) -> None:
+    ) -> torch.Tensor:
+        """Returns the sampled tokens at the broadcast width."""
         assert self.is_last_rank
         if compute_need_sampled_mask(input_batch) is None:
             # No request needs sampled outputs for a subsequent decode step.
             self.sampled_tokens_broadcast = False
-            return
+            return sampled_token_ids
 
         assert sampled_token_ids.dtype == torch.int64
         self.sampled_tokens_broadcast = True
+        # A batch sampled at a lower K, or
+        # whose drafts were all cut at max_model_len, is narrower than the width
+        # the other stages receive. With the check on, a mismatch still
+        # completes their receives, marked, before it raises here.
+        width = self._sample_len(input_batch)
+        wire = pad_to_wire(sampled_token_ids, width, input_batch)
+        error = None
+        if wire is None:
+            error = mismatch_text(sampled_token_ids, width, input_batch)
+            if self.width_check is None:
+                raise RuntimeError(error)
+            wire = sampled_token_ids.new_zeros(input_batch.num_reqs, width)
 
         if current_platform.is_xpu():
             self.main_stream.synchronize()
 
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
-            # receive() allocates the same width on the other ranks.
-            assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
             torch.distributed.broadcast(
-                sampled_token_ids.contiguous(),
+                wire.contiguous(),
                 src=self.last_rank,
                 group=self.broadcast_group,
             )
             combined = torch.stack((num_sampled, num_rejected), dim=0)
+
+            if self.width_check is not None:
+                combined = self.width_check.attach(
+                    combined, input_batch, error is not None
+                )
             torch.distributed.broadcast(
                 combined, src=self.last_rank, group=self.broadcast_group
             )
-            for tensor in (sampled_token_ids, num_sampled, num_rejected):
+            for tensor in (wire, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)
+
+        if error is not None:
+            raise RuntimeError(error)
+        return wire

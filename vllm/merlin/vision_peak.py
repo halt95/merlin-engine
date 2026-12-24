@@ -36,6 +36,8 @@ import einops
 import torch
 from torch import nn
 
+from vllm.merlin.stand_down import stand_down
+
 logger = logging.getLogger(__name__)
 
 # Process-local count of tower calls that took this path.
@@ -210,11 +212,19 @@ def maybe_low_peak_vision(
     if (
         not envs.VLLM_MERLIN_VISION_PEAK
         or grid_thw is None
-        or encoder_metadata is not None
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
-        or not supported(tower)
     ):
+        return None
+    reason = None
+    if encoder_metadata is not None:
+        reason = "the image encoder runs from CUDA graphs"
+    elif not supported(tower):
+        reason = "the vision tower is not the plain Qwen3-VL one"
+    if reason is not None:
+        stand_down(
+            logger, "VLLM_MERLIN_VISION_PEAK", reason, "the stock vision forward"
+        )
         return None
     low_peak_vision_calls += 1
     if low_peak_vision_calls == 1:

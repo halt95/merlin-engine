@@ -414,17 +414,36 @@ def pull_transport_cpu_offload_default() -> bool:
     return False
 
 
-#: Architectures whose Engram tables live in the model's own pinned host
-#: storage (EngramConfig cpu_offload=True) and never use the PLE pull
-#: transport, so the double-offload guard below does not apply to them.
-ENGRAM_OWN_HOST_ARCHS = frozenset({"HYV4FlashForCausalLM"})
-
-
 def engram_pull_guard_applies(model_config) -> bool:
-    """Whether ``verify_engram_against_pull`` guards this model's Engram."""
+    """Whether ``verify_engram_against_pull`` guards this model's Engram.
+
+    Only the Flash-Next family reads its PLE table through the pull transport.
+    Other Engram models (DeepSeek V4.1, Hy4 Flash) keep their tables in the
+    model's own storage, so an explicit ``cpu_offload=True`` and the old
+    ``VLLM_PLE_CPU_OFFLOAD`` name are no double offload for them.
+    """
     if model_config is None:
         return True
-    return getattr(model_config, "architecture", None) not in ENGRAM_OWN_HOST_ARCHS
+    from vllm import flashnext_family
+
+    return getattr(model_config, "architecture", None) in (
+        flashnext_family.target_archs()
+    )
+
+
+def note_upstream_uva_env_without_pull(model_config) -> None:
+    """Say that ``VLLM_PLE_CPU_OFFLOAD`` does nothing for a model outside the
+    Flash-Next family, instead of failing its start."""
+    raw = os.environ.get(UPSTREAM_UVA_ENV)
+    if raw is None:
+        return
+    logger.warning(
+        "%s=%s has no effect for %s: this engine reads Engram host offload "
+        "only from --engram-config '{\"cpu_offload\": true|false}'.",
+        UPSTREAM_UVA_ENV,
+        raw,
+        getattr(model_config, "architecture", None),
+    )
 
 
 def verify_engram_against_pull(engram_config) -> None:

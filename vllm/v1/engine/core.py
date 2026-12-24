@@ -42,6 +42,7 @@ from vllm.logger import configure_logging, init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
 from vllm.merlin import kv_host_tier
+from vllm.merlin.envs import read_registered
 from vllm.multimodal.cache import (
     MultiModalCacheMissError,
     engine_receiver_cache_from_config,
@@ -227,6 +228,30 @@ class _TeardownSignalGuard:
         self._done.set()
 
 
+# What a stopped executor raises: the EXECUTOR_FAILED input and any later RPC, and
+# a step that was waiting on a queue when the queues were shut down.
+_STOPPED_EXECUTOR_ERRORS = ("Executor failed.", "cancelled")
+
+
+def _caused_by_signal_stop(engine_core, error: Exception) -> bool:
+    """Whether `error` only says that the executor has stopped, and it stopped
+    because the shutdown signal that the engine core received also reached its
+    workers, and they exited cleanly. Any other error is a fault of its own."""
+    executor = getattr(engine_core, "model_executor", None)
+    return (
+        bool(getattr(executor, "stopped_by_signal", False))
+        and type(error) is RuntimeError
+        and str(error) in _STOPPED_EXECUTOR_ERRORS
+    )
+
+
+def _shutdown_worker_failures(engine_core) -> list[tuple[str, int | None]]:
+    """(name, exit code) of workers that ended with an error; filled by the
+    executor's worker monitor and shutdown."""
+    executor = getattr(engine_core, "model_executor", None)
+    return list(getattr(executor, "shutdown_worker_failures", ()))
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -260,6 +285,13 @@ class EngineCore:
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
+
+        # The model's files as they are before the
+        # workers read them.
+        if read_registered("MERLIN_KV_DISK_TIER_GIB"):
+            from vllm.merlin import kv_disk_tier
+
+            kv_disk_tier.note_files_before_load(vllm_config)
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -728,6 +760,10 @@ class EngineCore:
             # interested in dumping info when the exception is due to an
             # error from execute_model itself.
 
+            # The step was cut by the
+            # shutdown signal, not by a fault: nothing to dump.
+            if _caused_by_signal_stop(self, err):
+                raise err
             # NOTE: This method is exception-free
             dump_engine_exception(
                 self.vllm_config, scheduler_output, self.scheduler.make_stats()
@@ -1567,6 +1603,11 @@ class EngineCoreProc(EngineCore):
                 executor_fail_callback,
                 internal_dp_balancing,
             )
+            # Lets the worker monitor tell a
+            # worker that left on the shutdown signal from one that died.
+            self.model_executor.shutdown_requested = (
+                lambda: self.shutdown_state != EngineShutdownState.RUNNING
+            )
 
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (
@@ -1820,6 +1861,7 @@ class EngineCoreProc(EngineCore):
         # teardown finishes.
         shutdown_complete = kwargs.pop("shutdown_complete", None)
         requested_exit = False
+        fatal = False
         try:
             parallel_config: ParallelConfig = vllm_config.parallel_config
             data_parallel = parallel_config.data_parallel_size > 1 or dp_rank > 0
@@ -1941,6 +1983,27 @@ class EngineCoreProc(EngineCore):
             # executor) registered their compile caches in this process.
             from vllm.merlin import compile_cache_guard
 
+            # The shutdown signal reached the
+            # workers directly (Ctrl-C, or a signal to the process group) and
+            # they exited cleanly before this process stopped stepping. If what
+            # the busy loop raised is that stop, this is a requested exit; any
+            # other error stays fatal, signal or not.
+            if (
+                engine_core is not None
+                and shutdown_requested
+                and _caused_by_signal_stop(engine_core, e)
+            ):
+                dropped = engine_core.scheduler.get_num_unfinished_requests()
+                log = logger.warning if dropped else logger.info
+                log(
+                    "[shutdown] EngineCore: workers exited on the shutdown "
+                    "signal; stopping without them (unfinished requests "
+                    "dropped: %d)",
+                    dropped,
+                )
+                requested_exit = True
+                return
+            fatal = True
             compile_cache_guard.record_fault(e, "engine-core")
             if engine_core is None:
                 logger.exception("EngineCore failed to start.")
@@ -1954,11 +2017,17 @@ class EngineCoreProc(EngineCore):
             signal.signal(signal.SIGINT, teardown_guard)
             if signal_callback is not None:
                 signal_callback.stop()
+            worker_failures: list[tuple[str, int | None]] = []
             try:
                 if engine_core is not None:
                     engine_core.shutdown()
+                    worker_failures = _shutdown_worker_failures(engine_core)
                 # Failures above leave this clear.
-                if requested_exit and shutdown_complete is not None:
+                if (
+                    requested_exit
+                    and not worker_failures
+                    and shutdown_complete is not None
+                ):
                     shutdown_complete.set()
             finally:
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -1972,6 +2041,16 @@ class EngineCoreProc(EngineCore):
                     # Freeze the surviving graph to skip another slow cyclic-GC
                     # scan during finalization; process exit reclaims it.
                     gc.freeze()
+            # A worker that ended with
+            # an error makes this process exit non-zero.
+            # A fatal error is already on its way out with its own status.
+            if worker_failures and not fatal:
+                logger.error(
+                    "[shutdown] EngineCore: exiting with code 1; workers ended "
+                    "with an error: %s",
+                    ", ".join(f"{name} ({code})" for name, code in worker_failures),
+                )
+                raise SystemExit(1)
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
