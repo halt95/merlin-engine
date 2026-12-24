@@ -7,6 +7,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import VllmConfig, get_layers_from_vllm_config, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -28,6 +29,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
 from vllm.v1.worker.gpu.cp_utils import cp_local_slot
+from vllm.v1.worker.gpu.cudagraph_utils import has_compiled_submodule
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -42,6 +44,32 @@ from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 logger = init_logger(__name__)
+
+
+def _select_draft_cudagraph_mode(
+    cudagraph_mode: CUDAGraphMode,
+    *,
+    context_kv_only: bool,
+    supports_full: bool,
+    piecewise_capture_available: bool,
+) -> CUDAGraphMode:
+    """Resolve the DFlash draft query CUDA-graph mode.
+
+    FULL needs uniform-batch attention support. If the incoming mode permits
+    piecewise compilation, use PIECEWISE only when the draft has a live compiled
+    submodule and breakable CUDA graphs are off. A FULL-only request falls back
+    to eager rather than manufacturing PIECEWISE graphs.
+    """
+    if context_kv_only:
+        return CUDAGraphMode.NONE
+    if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL and supports_full:
+        return CUDAGraphMode.FULL_DECODE_ONLY
+    if (
+        cudagraph_mode.requires_piecewise_compilation()
+        and piecewise_capture_available
+    ):
+        return CUDAGraphMode.PIECEWISE
+    return CUDAGraphMode.NONE
 
 
 class DFlashSpeculator(DraftModelSpeculator):
@@ -175,23 +203,46 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.attn_cg_support.min_cg_support.value
             >= AttentionCGSupport.UNIFORM_BATCH.value
         )
+        piecewise_capture_available = (
+            not is_breakable_cudagraph_enabled(self.vllm_config.compilation_config)
+            and has_compiled_submodule(self.model)
+        )
+        selected_mode = _select_draft_cudagraph_mode(
+            cudagraph_mode,
+            context_kv_only=self.context_kv_only,
+            supports_full=supports_full,
+            piecewise_capture_available=piecewise_capture_available,
+        )
         if wants_full and not supports_full:
+            if selected_mode == CUDAGraphMode.PIECEWISE:
+                logger.info(
+                    "%s draft attention (%s) does not support full CUDA graphs; "
+                    "using piecewise CUDA graphs.",
+                    self._speculator_name,
+                    self.attn_cg_support.min_cg_attn_backend,
+                )
+            elif selected_mode == CUDAGraphMode.NONE:
+                logger.warning(
+                    "%s draft attention (%s) does not support full CUDA graphs; "
+                    "running the draft eagerly.",
+                    self._speculator_name,
+                    self.attn_cg_support.min_cg_attn_backend,
+                )
+        elif (
+            cudagraph_mode.requires_piecewise_compilation()
+            and selected_mode == CUDAGraphMode.NONE
+            and not self.context_kv_only
+        ):
             logger.warning(
-                "%s draft attention (%s) does not support full CUDA graphs; "
-                "running the draft eagerly.",
+                "%s draft cannot use piecewise CUDA graphs (requires a compiled "
+                "draft module with breakable CUDA graphs off); running eagerly.",
                 self._speculator_name,
-                self.attn_cg_support.min_cg_attn_backend,
             )
-        # PIECEWISE cudagraphs are not supported for dflash.
-        if wants_full and supports_full:
-            cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-        else:
-            cudagraph_mode = CUDAGraphMode.NONE
 
         self.query_cudagraph_manager = DFlashCudaGraphManager(
             self.vllm_config,
             self.device,
-            cudagraph_mode,
+            selected_mode,
             decode_query_lens=self._query_graph_lens(),
         )
 
