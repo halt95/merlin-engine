@@ -171,14 +171,25 @@ def nemochonk_tier_refusal(vllm_config: "VllmConfig") -> str | None:
     if spec is None:
         why.append("needs the MTP drafter (SPEC=mtp; SPEC=none is not qualified)")
     else:
-        if getattr(spec, "method", None) != "mtp":
-            why.append(f"needs speculative method mtp (got {spec.method!r})")
-        if getattr(spec, "num_speculative_tokens_per_batch_size", None) is not None:
-            why.append("needs a fixed K (adaptive MTP depth is not tested with it)")
-        if getattr(spec, "num_speculative_tokens", None) != NEMOCHONK_TIER_SPEC_K:
+        from vllm.merlin.nemochonk.adaptive_mtp import (
+            ADAPTIVE_MTP_MAX_PP,
+            nemochonk_mtp_spec_refusal,
+        )
+
+        sched = getattr(vllm_config, "scheduler_config", None)
+        max_seqs = getattr(sched, "max_num_seqs", None)
+        spec_why = nemochonk_mtp_spec_refusal(
+            spec, max_num_seqs=max_seqs, require_spec=True
+        )
+        if spec_why is not None:
+            why.append(spec_why)
+        elif (
+            getattr(spec, "num_speculative_tokens_per_batch_size", None) is not None
+            and pp > ADAPTIVE_MTP_MAX_PP
+        ):
             why.append(
-                f"needs num_speculative_tokens {NEMOCHONK_TIER_SPEC_K} (got "
-                f"{spec.num_speculative_tokens})"
+                f"adaptive MTP depth is refused with PP={pp} "
+                f"(max PP={ADAPTIVE_MTP_MAX_PP}; use fixed K={NEMOCHONK_TIER_SPEC_K})"
             )
         draft_tp = getattr(spec, "draft_tensor_parallel_size", None)
         if draft_tp not in (None, tp):

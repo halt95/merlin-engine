@@ -1828,6 +1828,8 @@ def _plan_kv_ram_cache(plan: Callable[[dict[str, str] | None], list[Plan]], tota
     # knobs that need the tier on are left out of the tier-off layout pass and checked in the sized pass below
     # (the NVMe KV cache knobs too: the disk level needs the RAM level, so it is checked in the sized pass)
     needs_tier = {k: env.pop(k) for k in (*L.FN_KV_HOST_TIER_NEEDS_ON, *KD.KNOWN) if k in env}
+    if swarm and "ADAPTIVE_MTP" in env:
+        needs_tier["ADAPTIVE_MTP"] = env.pop("ADAPTIVE_MTP")
     plans = plan(env)
     ranks = [len(p.cards) for p in plans]
     spec_req = (env.get("SPEC") or "").strip() or None  # GitHub #49: the drafter sizes the restore unit
