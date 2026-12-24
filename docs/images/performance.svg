@@ -390,6 +390,6 @@
 <text x="997.0" y="2837.0" font-size="21" font-weight="700" fill="#ffffff">7,925</text>
 <path d="M880.0,2845.0 H930.0 Q935.0,2845.0 935.0,2850.0 V2860.0 Q935.0,2865.0 930.0,2865.0 H880.0 Z" fill="#ead9ff"/>
 <text x="945.0" y="2862.0" font-size="21" font-weight="700" fill="#ffffff">4,072</text>
-<text x="56" y="2958" font-size="18" fill="#9aa4bf">Decode at 4K / 130K / 262K / 1M; prefill at 10K / 100K / 262K / 1M (Qwen4 lanes, Muse Glimmer, NemoChonk: 32K / 130K / 262K / 1M). Thinking on, 220 W.</text>
+<text x="56" y="2958" font-size="16" fill="#9aa4bf">Decode at 4K / 130K / 262K / 1M; prefill at 10K / 100K / 262K / 1M (Qwen4 lanes, Muse Glimmer, NemoChonk: 32K / 130K / 262K / 1M). Thinking on, 220 W.</text>
 </g>
 </svg>

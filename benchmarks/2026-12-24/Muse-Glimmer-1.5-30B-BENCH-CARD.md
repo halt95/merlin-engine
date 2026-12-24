@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B — Merlin 3.0.3.2 bench card
 
-> Measured 2026-12-23 on 2 × and 4 × RTX 3090 (220 W, P2P, PCIe Gen4, vLLM 0.35.0) at the shipped defaults: DFlash2, FP8 KV, effort `medium`, 8 seats, 2,048-token prefill chunks. The pack is the [rotated 4-bit pack](https://huggingface.co/halt95/Muse-Glimmer-1.5-30B-W4A16-Merlin) of [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0; 4-bit MLP, attention and output head, INT8 activations in the MLP, attention and output head, FP8 KV). Cells are medians. The two-card cells at 262K and 1M, the cold first tokens, the 10 coding agents and the picture times come from the build before the last fix to image memory; repeats at 32K, 130K and with pictures on the release engine agree within 0.6 % per step and 1.6 % to the first token. All other cells come from the release engine, before a last change to how replies are split into thinking and answer. New lane in 3.0.3.2, so there is no earlier card. [Model page](../../models/muse-glimmer/README.md).
+> Measured 2026-12-23 and 2026-12-24 (UTC) on 2 × and 4 × RTX 3090 (220 W, P2P, PCIe Gen4, vLLM 0.35.0) at the shipped defaults: DFlash2, FP8 KV, effort `medium`, 8 seats, 2,048-token prefill chunks. The pack is the [rotated 4-bit pack](https://huggingface.co/halt95/Muse-Glimmer-1.5-30B-W4A16-Merlin) of [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0; 4-bit MLP, attention and output head, INT8 activations in the MLP, attention and output head, FP8 KV). Cells are medians. The two-card cells at 262K and 1M, the cold first tokens, the 10 coding agents and the picture times come from the build before the last fix to image memory; repeats at 32K, 130K and with pictures on the release engine agree within 0.6 % per step and 1.6 % to the first token. All other cells come from the release engine, before a last change to how replies are split into thinking and answer. New lane in 3.0.3.2, so there is no earlier card. [Model page](../../models/muse-glimmer/README.md).
 
 ## 1. Single-stream decode
 
@@ -100,7 +100,7 @@ Generated 8 MP images with a number to read; lowest free room per card (total mi
 | 2 × RTX 3090 (TP2) | 2.197 (4,096 × 2,048); 2.189 (4,992 × 1,664) | 850 | pass |
 | 4 × RTX 3090 (TP2 × PP2) | 1.997 (4,096 × 2,048); 1.983 (4,992 × 1,664) | 730 | pass |
 
-Over nine sends each on two and four cards, the number was read right 8 times at 4,096 × 2,048 and 3 times at 4,992 × 1,664; every picture is scaled to about 3.2 megapixels.
+On two cards the number was read right in 8 of 9 sends at 4,096 × 2,048 and 3 of 9 at 4,992 × 1,664, on four cards in 3 of 3 and 1 of 3; every picture is scaled to about 3.2 megapixels.
 
 ## 8. Other layouts
 

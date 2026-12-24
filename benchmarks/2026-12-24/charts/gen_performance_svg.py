@@ -142,7 +142,7 @@ svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewB
 <text x="56" y="76" font-size="36" font-weight="700" fill="#ffffff">Decode and cold prefill speed, 4K to 262K and 1M</text>
 {"".join(legend)}<text x="{DX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Decode, one stream (tok/s)</text>
 <text x="{PX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Cold prefill (tok/s)</text>
-{"".join(grid)}{"".join(out)}<text x="56" y="{H - 22}" font-size="18" fill="#9aa4bf">Decode at 4K / 130K / 262K / 1M; prefill at 10K / 100K / 262K / 1M (Qwen4 lanes, Muse Glimmer, NemoChonk: 32K / 130K / 262K / 1M). Thinking on, 220 W.</text>
+{"".join(grid)}{"".join(out)}<text x="56" y="{H - 22}" font-size="16" fill="#9aa4bf">Decode at 4K / 130K / 262K / 1M; prefill at 10K / 100K / 262K / 1M (Qwen4 lanes, Muse Glimmer, NemoChonk: 32K / 130K / 262K / 1M). Thinking on, 220 W.</text>
 </g>
 </svg>
 '''

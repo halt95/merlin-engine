@@ -50,7 +50,7 @@ Known limits:
 
 ## Swarm
 
-`--swarm` raises the number of concurrent sessions where the model page lists a swarm cap, with the KV RAM cache switched on at its tested size (48g unless you give a larger `--kv-ram-cache`; a smaller one is refused). Flash-Next on four cards goes from 8 to 24 sessions and the Qwen3.8-27B quad rows from 24 to 32; Qwen4-35B-A3B goes from 24 to 32 on its two- and four-card rows with DFlash2. Muse Glimmer does not offer `--swarm` yet. Rows without a cap refuse `--swarm`. Experimental: on Flash-Next with DFlash2 it costs about 5 % at one stream, so use it for eight streams or more; on Inkling 2 Mini it was tested on four cards and stalled on two.
+`--swarm` raises the number of concurrent sessions where the model page lists a swarm cap, with the KV RAM cache switched on at its tested size (48g unless you give a larger `--kv-ram-cache`; a smaller one is refused). Flash-Next on four cards goes from 8 to 24 sessions and the Qwen3.8-27B quad rows from 24 to 32; Qwen4-35B-A3B goes from 24 to 32 on its two- and four-card rows with DFlash2. Muse Glimmer does not offer `--swarm` yet. Rows without a cap refuse `--swarm`. Experimental: on Flash-Next with DFlash2 it costs about 5 % at one stream, so use it for eight streams or more; on Inkling 2 Mini it was tested on four cards, and on two it runs to the end with pauses.
 
 ## Lookup drafting
 

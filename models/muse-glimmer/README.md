@@ -31,7 +31,7 @@ venv/bin/merlin serve muse-glimmer "$HOME/models/muse-glimmer"
 
 Pack: [`halt95/Muse-Glimmer-1.5-30B-W4A16-Merlin`](https://huggingface.co/halt95/Muse-Glimmer-1.5-30B-W4A16-Merlin), revision `9ebcc376a9613ccd119f42a112f05c3116d3c8f9`.
 
-With eight clips sent at once, five-minute ones among them, the server's own processes used up to 13.3 GiB of host RAM on two RTX 3090 and 16.6 GiB on four, not counting the embedding tables in shared memory (about 8 GiB on two, 15 on four).
+With eight clips sent at once, five-minute ones among them, the server's own processes used up to 13.4 GiB of host RAM on two RTX 3090 and 16.4 GiB on four, not counting the embedding tables in shared memory (about 8 GiB on two, 15 on four).
 
 Calibration: 256 text rows (934,088 tokens, 55 with tool calls), selected from a pool built from public datasets (chat, code, tool calling, maths, JSON output, news summaries). Most rows carry earlier dialogue turns from those datasets; the last reply in each row is written by the BF16 Qwen4-35B-A3B model. Rendered with Muse Glimmer's chat template. No images.
 
@@ -94,7 +94,7 @@ At `high` and `xhigh` the model can copy a long, disjointed text into its reason
 
 An image is scaled down to at most 4,096 tokens, about 3.2 megapixels.
 
-Video is on: one clip per request, no sound. The model gets up to 16 pictures spread evenly over the clip (10 seconds: one about every 0.6 seconds; five minutes: one about every 19 seconds), so quicker changes blur into each other. Each picture is scaled to about 588 × 336, whatever the clip's size: send a screenshot for small print. A clip takes about 4,400 tokens. The first token came after 2.4 s for short 720p clips, 4.5 s for 10 seconds in 4K and 4 to 21 s for five minutes in 4K, depending on the cards and the file's size; a clip that is broken or over 1 GiB (as a file or decoded), or a second one in the same request, is refused with a message (400), and `VIDEOS_PER_PROMPT=0` turns video off. A clip may be up to 1 GiB (`VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB`, `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB`) and can hold about 2 GiB of host RAM while it is read; with the default reader (OpenCV) each pass over a clip is limited to about 300 seconds (`MERLIN_VIDEO_DECODE_TIMEOUT`), and a single decoding step can run past that. Lower these, or turn video off, when clients you don't trust can reach the server; the address of a clip is fetched as that of a picture, see [Setup](../../docs/SETUP.md).
+Video is on: one clip per request, no sound. The model gets up to 16 pictures spread evenly over the clip (10 seconds: one about every 0.6 seconds; five minutes: one about every 19 seconds), so quicker changes blur into each other. Each picture is scaled to about 588 × 336, whatever the clip's size: send a screenshot for small print. A clip takes about 4,400 tokens. The first token came after 2.1 to 2.7 s for a short 720p clip, 4.5 s for 10 seconds in 4K and 4 to 21 s for five minutes in 4K, depending on the cards and the file's size; a clip that is broken or over 1 GiB (as a file or decoded), or a second one in the same request, is refused with a message (400), and `VIDEOS_PER_PROMPT=0` turns video off. A clip may be up to 1 GiB (`VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB`, `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB`) and can hold about 2 GiB of host RAM while it is read; with the default reader (OpenCV) each pass over a clip is limited to about 300 seconds (`MERLIN_VIDEO_DECODE_TIMEOUT`), and a single decoding step can run past that. Lower these, or turn video off, when clients you don't trust can reach the server; the address of a clip is fetched as that of a picture, see [Setup](../../docs/SETUP.md).
 
 ## Figures
 
@@ -106,7 +106,7 @@ Two and four RTX 3090 at 220 W, default profiles, 2026-12-23 ([bench card](../..
 | Eight requests, total decode | 886.6 | 975.0 |
 | Cold time to first token, 32K prompt | 9.195 s | 5.328 s |
 | KV pool, tokens | 2,360,018 | 7,860,528 |
-| First start, compiles its kernels | 6.3 min | 6.8 min |
+| First start, compiles its kernels | 6.3 to 7.3 min | 6.8 min |
 | Later starts | 3 min | about 3 min |
 
 Long new prompts delay everyone: with up to ten requests at once, long prompts and pictures among them, the longest wait for a first token was 20 seconds in 25 minutes on two cards and 14 seconds on four; follow-up questions took about one second at the median.

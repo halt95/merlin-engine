@@ -1,6 +1,6 @@
 # Merlin hardware: tested setups
 
-Merlin 3.0.3.2, vLLM 0.35 base. The setups below were run and checked on the reference host: 4 x RTX 3090 24 GB at 220 W, PCIe Gen4 x16, P2P over the open-kernel-module patch, 96 GiB RAM. Each model's bench card has the measured figures. The table lists Flash-Next, Qwen4-35B-A3B, ThinkingCap-Qwen4-35B-A3B, NemoChonk Nano 95B-A7B, Qwen3.8-27B, Nemotron Super VL and Ornith 1.5; the tested rows of Swift 1.5, Swift 1.5-Huihui, Hy4 Flash and Inkling 2 Mini are in [hardware-profiles.md](hardware-profiles.md).
+Merlin 3.0.3.2, vLLM 0.35 base. The setups below were run and checked on the reference host: 4 x RTX 3090 24 GB at 220 W, PCIe Gen4 x16, P2P over the open-kernel-module patch, 96 GiB RAM (152 GiB for Muse Glimmer 1.5). Each model's bench card has the measured figures. The table lists Flash-Next, Qwen4-35B-A3B, ThinkingCap-Qwen4-35B-A3B, NemoChonk Nano 95B-A7B, Muse Glimmer 1.5 30B, Qwen3.8-27B, Nemotron Super VL and Ornith 1.5; the tested rows of Swift 1.5, Swift 1.5-Huihui, Hy4 Flash and Inkling 2 Mini are in [hardware-profiles.md](hardware-profiles.md).
 
 Every other GPU, layout and profile, with its calculated KV pool and its status (tested, testing, untested or community-validated), is in [hardware-profiles.md](hardware-profiles.md).
 
