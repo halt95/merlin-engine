@@ -31,7 +31,11 @@ import os
 import torch
 
 from vllm.merlin.nemochonk.sparse_mqa_sm86 import MMA_TY
-from vllm.merlin.nemochonk.e4m3 import e4m3_to_f32_sw, f32_to_e4m3
+from vllm.merlin.nemochonk.e4m3 import (
+    e4m3_to_f16_scaled_sw,
+    e4m3_to_f32_sw,
+    f32_to_e4m3,
+)
 from vllm.triton_utils import tl, triton
 
 _INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
@@ -41,6 +45,7 @@ INDEX_ROW_BYTES = INDEX_HEAD_DIM + 4
 FP8_MAX = 448.0
 DEFAULT_AMAX_FLOOR = 1e-10
 _BLOCK_N = 64
+_RAGGED_BLOCK_N = 128
 
 
 @triton.jit
@@ -155,9 +160,14 @@ def indexer_q_quant_sm86(
 
 
 @triton.jit
-def _score_tile(q_bf, w, k_codes, k_scale, mask_n, MMA: tl.constexpr):
+def _score_tile(
+    q_bf, w, k_codes, k_scale, mask_n, MMA: tl.constexpr, USE_F16: tl.constexpr = False
+):
     """[BLOCK_H, D] q (MMA dtype), [BLOCK_H] fp32 w, [BLOCK_N, D] codes -> [BLOCK_N]."""
-    k_bf = e4m3_to_f32_sw(k_codes).to(MMA)
+    if USE_F16:
+        k_bf = e4m3_to_f16_scaled_sw(k_codes)
+    else:
+        k_bf = e4m3_to_f32_sw(k_codes).to(MMA)
     s = tl.dot(q_bf, tl.trans(k_bf))  # [BLOCK_H, BLOCK_N] fp32
     s = tl.maximum(s, 0.0) * w[:, None]
     score = tl.sum(s, axis=0) * k_scale
@@ -183,6 +193,7 @@ def _ragged_logits_kernel(
     D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MMA: tl.constexpr,
+    USE_F16: tl.constexpr = False,
 ):
     m = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
@@ -218,7 +229,7 @@ _INTERP_BLOCK_M = 16
 _STACK_BLOCK_M = 16  # box 12-18: 6.0x rows1 at 128K/1M, 8.4x at 8K; 32 no better
 
 
-@triton.jit(do_not_specialize=["num_rows", "max_len", "rows_key", "len_key"])
+@triton.jit(do_not_specialize=["out_stride", "num_rows", "max_len", "rows_key", "len_key"])
 def _ragged_logits_tiled_kernel(
     q_ptr,
     w_ptr,
@@ -240,6 +251,7 @@ def _ragged_logits_tiled_kernel(
     BLOCK_M: tl.constexpr,
     STACK: tl.constexpr,
     HSUM: tl.constexpr,
+    USE_F16: tl.constexpr = False,
 ):
     """One program per (BLOCK_M query rows, key tile). The key tile is loaded
     and E4M3-decoded once for the rows that share the block's first start
@@ -278,14 +290,22 @@ def _ragged_logits_tiled_kernel(
         mask_sh = n_sh < e_sh
         codes = tl.load(k_ptr + n_sh.to(tl.int64)[:, None] * D + dd[None, :], mask=mask_sh[:, None], other=0)
         ksc_sh = tl.load(kscale_ptr + n_sh, mask=mask_sh, other=0.0)
-        k_bf = e4m3_to_f32_sw(codes).to(MMA)
+        if USE_F16:
+            k_bf = e4m3_to_f16_scaled_sw(codes)
+        else:
+            k_bf = e4m3_to_f32_sw(codes).to(MMA)
         if STACK and uniform:
             QR: tl.constexpr = BLOCK_M * H
             qr = tl.arange(0, QR)
             qmask = (m0 + qr // H) < num_rows
-            q = e4m3_to_f32_sw(tl.load(q_ptr + (m0 * H + qr)[:, None] * D + dd[None, :], mask=qmask[:, None], other=0))
+            q_codes = tl.load(q_ptr + (m0 * H + qr)[:, None] * D + dd[None, :], mask=qmask[:, None], other=0)
             w = tl.load(w_ptr + m0 * H + qr, mask=qmask, other=0.0)
-            s = tl.dot(q.to(MMA), tl.trans(k_bf))  # [4 * BLOCK_M, BLOCK_N] fp32
+            if USE_F16:
+                q_op = e4m3_to_f16_scaled_sw(q_codes)
+                w = w * 65536.0
+            else:
+                q_op = e4m3_to_f32_sw(q_codes).to(MMA)
+            s = tl.dot(q_op, tl.trans(k_bf))  # [4 * BLOCK_M, BLOCK_N] fp32
             s = tl.maximum(s, 0.0) * w[:, None]
             # [BLOCK_M, 4, N] -> [BLOCK_M, N, hi, lo] with head = 2 * hi + lo.
             s = tl.permute(tl.reshape(s, [BLOCK_M, 2, 2, BLOCK_N]), (0, 3, 1, 2))
@@ -314,16 +334,19 @@ def _ragged_logits_tiled_kernel(
                     n = start + col
                     mask_n = n < end
                     if tile * BLOCK_N < end - start:
-                        q = e4m3_to_f32_sw(
-                            tl.load(q_ptr + (m * H + hh[:, None]) * D + dd[None, :], mask=hh[:, None] < H, other=0)
-                        )
+                        q_codes = tl.load(q_ptr + (m * H + hh[:, None]) * D + dd[None, :], mask=hh[:, None] < H, other=0)
                         w = tl.load(w_ptr + m * H + hh, mask=hh < H, other=0.0)
+                        if USE_F16:
+                            q_op = e4m3_to_f16_scaled_sw(q_codes)
+                            w = w * 65536.0
+                        else:
+                            q_op = e4m3_to_f32_sw(q_codes).to(MMA)
                         if start == s0:
-                            score = _score_decoded(q.to(MMA), w, k_bf, ksc_sh, mask_n)
+                            score = _score_decoded(q_op, w, k_bf, ksc_sh, mask_n)
                         else:
                             own = tl.load(k_ptr + n.to(tl.int64)[:, None] * D + dd[None, :], mask=mask_n[:, None], other=0)
                             ksc = tl.load(kscale_ptr + n, mask=mask_n, other=0.0)
-                            score = _score_tile(q.to(MMA), w, own, ksc, mask_n, MMA)
+                            score = _score_tile(q_op, w, own, ksc, mask_n, MMA, USE_F16)
                     else:
                         score = ninf
                     tl.store(out_ptr + m * out_stride + col, score, mask=col < max_len)
@@ -414,17 +437,30 @@ def _mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, 
         q.contiguous(), weights.contiguous(), k, ksc, cu_seqlen_ks, cu_seqlen_ke,
         out, out.stride(0), m, max_seqlen_k,
     )  # fmt: skip
-    meta = dict(H=h, BLOCK_H=block_h, D=d, BLOCK_N=_BLOCK_N, MMA=MMA_TY, STACK=stack, HSUM=hsum)
+    use_f16 = bool(stack and not _INTERPRET and q.is_cuda)
+    block_n = _RAGGED_BLOCK_N if use_f16 else _BLOCK_N
+    meta = dict(
+        H=h,
+        BLOCK_H=block_h,
+        D=d,
+        BLOCK_N=block_n,
+        MMA=MMA_TY,
+        STACK=stack,
+        HSUM=hsum,
+        USE_F16=use_f16,
+    )
     if stack and not block_m and not _INTERPRET:
         block_m = _STACK_BLOCK_M
     if block_m or _INTERPRET or not q.is_cuda:
         bm = block_m or _INTERP_BLOCK_M
-        grid = (triton.cdiv(m, bm), triton.cdiv(max_seqlen_k, _BLOCK_N))
-        _ragged_logits_tiled_kernel[grid](*args, *_tune_keys(m, max_seqlen_k), BLOCK_M=bm, num_warps=4, **meta)
+        grid = (triton.cdiv(m, bm), triton.cdiv(max_seqlen_k, block_n))
+        _ragged_logits_tiled_kernel[grid](
+            *args, *_tune_keys(m, max_seqlen_k), BLOCK_M=bm, num_warps=4, num_stages=1, **meta
+        )
         return out
 
     def grid(meta):
-        return (triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(max_seqlen_k, _BLOCK_N))
+        return (triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(max_seqlen_k, block_n))
 
     _ragged_tiled_tuned[grid](*args, *_tune_keys(m, max_seqlen_k), **meta)
     return out
@@ -460,6 +496,7 @@ def _paged_logits_kernel(
     D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MMA: tl.constexpr,
+    USE_F16: tl.constexpr = False,
 ):
     """One program per (request, tile slot). The slot walks the request's
     key tiles `slot, slot + nprog, ...` up to its longest row (device
@@ -489,7 +526,10 @@ def _paged_logits_kernel(
         base = cache_ptr + blk * block_stride
         codes = tl.load(base[:, None] + off[:, None] * D + dd[None, :], mask=mask_req[:, None], other=0)
         ksc = tl.load((base + block_size * D + off * 4).to(tl.pointer_type(tl.float32)), mask=mask_req, other=0.0)
-        k_bf = e4m3_to_f32_sw(codes).to(MMA)
+        if USE_F16:
+            k_bf = e4m3_to_f16_scaled_sw(codes)
+        else:
+            k_bf = e4m3_to_f32_sw(codes).to(MMA)
         for j in tl.static_range(NEXT_N):
             row = req * NEXT_N + j
             if lens_per_row:
@@ -497,18 +537,21 @@ def _paged_logits_kernel(
             else:
                 length = tl.load(lens_ptr + req) - NEXT_N + j + 1
             mask_n = col < length
-            q = e4m3_to_f32_sw(
-                tl.load(q_ptr + (row * H + hh[:, None]) * D + dd[None, :], mask=hh[:, None] < H, other=0)
-            )
+            q_codes = tl.load(q_ptr + (row * H + hh[:, None]) * D + dd[None, :], mask=hh[:, None] < H, other=0)
             w = tl.load(w_ptr + row * H + hh, mask=hh < H, other=0.0)
-            score = _score_decoded(q.to(MMA), w, k_bf, ksc, mask_n)
+            if USE_F16:
+                q_op = e4m3_to_f16_scaled_sw(q_codes)
+                w = w * 65536.0
+            else:
+                q_op = e4m3_to_f32_sw(q_codes).to(MMA)
+            score = _score_decoded(q_op, w, k_bf, ksc, mask_n)
             tl.store(out_ptr + row * out_stride + col, score, mask=col < max_len)
 
 
 # Tile slots per request in the decode grid. A slot loops over the tiles of
 # its request, so this only bounds parallelism per request (1M keys = 16384
 # tiles of 64: 32 per slot); it keeps the grid of a 1M-wide capture small.
-PAGED_SLOTS_PER_REQ = 512
+PAGED_SLOTS_PER_REQ = 1024
 
 
 def paged_logits_width(max_seq_len: int | None, max_model_len: int) -> int:
@@ -565,12 +608,13 @@ def fp8_paged_mqa_logits_sm86(
     if rows == 0 or max_model_len == 0:
         return out
     per_row = context_lens.dim() == 2
+    use_f16 = not _INTERPRET and q.is_cuda
     _paged_logits_kernel[paged_logits_grid(b, width)](
         q.contiguous(), weights.contiguous(), kv_cache, kv_cache.stride(0), kv_cache.shape[1],
         context_lens.contiguous(), per_row, block_tables, block_tables.stride(0),
         out, out.stride(0), width,
         NEXT_N=next_n, H=h, BLOCK_H=max(16, triton.next_power_of_2(h)), D=d,
-        BLOCK_N=_BLOCK_N, MMA=MMA_TY, num_warps=4,
+        BLOCK_N=_BLOCK_N, MMA=MMA_TY, USE_F16=use_f16, num_warps=4, num_stages=3,
     )  # fmt: skip
     return out
 

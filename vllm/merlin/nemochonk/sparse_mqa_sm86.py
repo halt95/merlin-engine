@@ -43,7 +43,7 @@ _MIN_TOPK_PER_SPLIT = 128
 _MIN_TOPK_PER_EXTRA_SPLIT = 256
 # sm_86 defaults (see module docstring); keyword-overridable per call.
 DEFAULT_BLOCK_N = 32
-DEFAULT_NUM_STAGES = 1
+DEFAULT_NUM_STAGES = 2
 # MMA operand type: BF16 on the GPU. Triton's CPU interpreter computes BF16
 # tl.dot wrongly (Triton 3.8 + numpy 2.4: garbage), so interpreted tests
 # multiply the same BF16-exact values in fp32.
@@ -146,7 +146,7 @@ def _online_softmax_update(qk, mask_h, mask_kv, e_max, e_sum):
     return p, re_scale, n_e_max, e_sum
 
 
-@triton.jit(do_not_specialize=["seq_kv", "h_q", "index_topk", "sm_scale_log2"])
+@triton.jit(do_not_specialize=["topk_length_ptr", "seq_kv", "h_q", "index_topk", "sm_scale_log2"])
 def _sparse_mqa_sm86_kernel(
     q_ptr,
     kv_ptr,
