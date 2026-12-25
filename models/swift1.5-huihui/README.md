@@ -1,4 +1,4 @@
-# Swift1.5-Huihui · Merlin 3.0.3.2
+# Swift1.5-Huihui · Merlin 3.0.3.3
 
 The abliterated Swift 1.5 W4A16 checkpoint on the Merlin engine (vLLM 0.35.0), intended to reduce refusals.
 

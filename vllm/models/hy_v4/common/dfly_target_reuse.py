@@ -174,9 +174,16 @@ class HYV4DFlyTargetReuse:
         index_layer_ids = list(self.index_layers)
         first = next(iter(self.index_layers.values())).topk_indices_buffer
         assert first is not None
-        # Each request's last K + 1 target
-        # rows only (the source row is one of them; dfly_snapshot.py)
-        self.snapshot_width = draft.model.query_width
+        # hy41-dfly21 - each request's last
+        # K + 1 target rows (the source row is query_end - num_rejected - 1 with
+        # num_rejected <= K, even when sample_from_anchor sets query_width = K).
+        spec = vllm_config.speculative_config
+        min_snapshot_width = (
+            spec.num_speculative_tokens + 1
+            if spec is not None and spec.num_speculative_tokens is not None
+            else draft.model.query_width
+        )
+        self.snapshot_width = max(draft.model.query_width, min_snapshot_width)
         self.snapshots = torch.full(
             (
                 len(index_layer_ids),

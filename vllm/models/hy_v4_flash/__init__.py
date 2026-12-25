@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """HYV4 Flash model entry points; configuration imports remain GPU-independent.
 
 NVIDIA and ROCm implementations live in `nvidia/` and `amd/`, with
@@ -14,8 +15,15 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .common.vl_model import HYV4FlashVLForConditionalGeneration
     from .nvidia.model import HYV4FlashForCausalLM
+    from .nvidia.vl_model import HYV4FlashForConditionalGeneration
 
-__all__ = ["HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"]
+# HYV4FlashForConditionalGeneration is Merlin's image
+# lane: the text model plus a resident tower on the last PP stage.
+__all__ = [
+    "HYV4FlashForCausalLM",
+    "HYV4FlashVLForConditionalGeneration",
+    "HYV4FlashForConditionalGeneration",
+]
 
 
 def platform_module(name: str) -> ModuleType:
@@ -40,6 +48,8 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     if name == "HYV4FlashVLForConditionalGeneration":
         module = import_module(".common.vl_model", __name__)
+    elif name == "HYV4FlashForConditionalGeneration":
+        module = import_module(".nvidia.vl_model", __name__)
     else:
         module = platform_module("model")
     model_cls = getattr(module, name)

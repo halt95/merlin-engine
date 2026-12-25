@@ -469,6 +469,13 @@ if TYPE_CHECKING:
     # and protected). Runtime-only: scheduler-side write-back
     # selection and admission. AOT: no. CAPTURE: no.
     MERLIN_KV_TIER_TWIN_SHADOW: bool = False
+    # Host eviction under EVICT_DUPLICATES_FIRST, among units used once: 1 = on
+    # (the default), newest first after the first reuse, so the head of a flood
+    # larger than the host cache is still there when it returns; 0 = oldest first,
+    # so a new session keeps its copy among prompts that never come back (the
+    # launcher sets it for Muse Glimmer). Runtime-only: scheduler-side host
+    # eviction order. AOT: no. CAPTURE: no.
+    MERLIN_KV_TIER_SCAN_NEWEST_FIRST: bool = True
     # Host-tier index tuning, both default off. ADMISSION_INDEX:
     # build the shared-prefix admission index (``AdmissionPrefixIndex``); off,
     # admission runs the reference finders. GC_FREEZE: once the scheduler's
@@ -1247,6 +1254,13 @@ if TYPE_CHECKING:
     # (bitwise equal on all 256 codes) in every Hy4 Triton kernel. Default off
     # (on in the hy4flash-quad-3090 profile); strict 0/1, on-only compile factor.
     MERLIN_HY4_E4M3_FOLD: bool = False
+    # 1 = the short FP8 E4M3 decode in the Hy4 Triton
+    # kernels, by way of FP16 (bitwise equal on all 254 finite codes; wins over
+    # MERLIN_HY4_E4M3_FOLD). Default off; strict 0/1, on-only compile factor.
+    MERLIN_HY4_E4M3_U16: bool = False
+    # 1 = two bytes per read in the prefill unpack and the tiled scorer (the scorer's sums
+    # change order). Strict 0/1, default off, on-only compile factor.
+    MERLIN_HY4_PREFILL_U16: bool = False
     # 1 = also tune/prepare the LatentMoE latent
     # width on the FlashInfer PCIe IPC all-reduce (the early latent reduce stops
     # falling back to NCCL); unset/blank/0 = stock.
@@ -1824,6 +1838,7 @@ def host_embed_archs() -> tuple[str, ...]:
         # Host embedding table
         "MuseGlimmerForCausalLM",
         "MuseGlimmerForConditionalGeneration",
+        "HYV4FlashForConditionalGeneration",
     )
 
 
@@ -2469,6 +2484,12 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     "MERLIN_HY4_E4M3_FOLD": lambda: _e2_strict_switch(
         "MERLIN_HY4_E4M3_FOLD", default=False
     ),
+    "MERLIN_HY4_E4M3_U16": lambda: _e2_strict_switch(
+        "MERLIN_HY4_E4M3_U16", default=False
+    ),
+    "MERLIN_HY4_PREFILL_U16": lambda: _e2_strict_switch(
+        "MERLIN_HY4_PREFILL_U16", default=False
+    ),
 
     "MERLIN_LATENT_IPC": lambda: os.getenv("MERLIN_LATENT_IPC", None),
     "MERLIN_HY4_PAIR_REDUCE": lambda: _e2_strict_switch("MERLIN_HY4_PAIR_REDUCE"),
@@ -2700,6 +2721,10 @@ MERLIN_ENV: dict[str, Callable[[], Any]] = {
     # Read in vllm/v1/core/kv_tier_state.py (BlockTierState.twin_shadow).
     "MERLIN_KV_TIER_TWIN_SHADOW": lambda: _e2_strict_switch(
         "MERLIN_KV_TIER_TWIN_SHADOW", default=False
+    ),
+    # Read in vllm/merlin/kv_host_tier_units.py (UnitTable).
+    "MERLIN_KV_TIER_SCAN_NEWEST_FIRST": lambda: _e2_strict_switch(
+        "MERLIN_KV_TIER_SCAN_NEWEST_FIRST", default=True
     ),
     # Read in vllm/merlin/kv_host_tier_index.py (TierIndexHub construction).
     "MERLIN_KV_TIER_ADMISSION_INDEX": lambda: _e2_strict_switch(
@@ -3110,6 +3135,8 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_HY4_SPARSE_DECODE_GRAPHS",  # on-only compile factor, below
     "MERLIN_HY4_SPARSE_PREFILL",  # on-only compile factor, below
     "MERLIN_HY4_E4M3_FOLD",  # on-only compile factor, below
+    "MERLIN_HY4_E4M3_U16",  # on-only compile factor, below
+    "MERLIN_HY4_PREFILL_U16",  # on-only compile factor, below
     # AOT: no -- eager tower path only. CAPTURE: no -- encoder graphs keep the plain
     # path.
     "VLLM_MERLIN_VISION_ROTARY_INPLACE",
@@ -3258,6 +3285,8 @@ MERLIN_IGNORED: frozenset[str] = frozenset(
     "MERLIN_KV_HOST_TIER__EVICT_DUPLICATES_FIRST",
     # Twin shadow: scheduler-side write-back selection and admission only.
     "MERLIN_KV_TIER_TWIN_SHADOW",
+    # Scheduler-side host eviction order only (units used once).
+    "MERLIN_KV_TIER_SCAN_NEWEST_FIRST",
     # Host-tier admission index and GC freeze: scheduler-side Python only.
     "MERLIN_KV_TIER_ADMISSION_INDEX",
     "MERLIN_KV_TIER_GC_FREEZE",
@@ -3592,6 +3621,8 @@ def add_merlin_compile_factors(factors: dict[str, object]) -> None:
         "MERLIN_HY4_SPARSE_DECODE_GRAPHS",
         "MERLIN_HY4_SPARSE_PREFILL",
         "MERLIN_HY4_E4M3_FOLD",
+        "MERLIN_HY4_E4M3_U16",
+        "MERLIN_HY4_PREFILL_U16",
     ):
         if MERLIN_ENV[name]():
             factors[name] = True

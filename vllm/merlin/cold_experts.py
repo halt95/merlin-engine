@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import logging
 import math
+import weakref
 from dataclasses import dataclass
 
 import torch
@@ -80,7 +81,11 @@ _DRAFT_SUBMODULE_PREFIXES = ("mtp", "draft_model")
 
 _REG: dict[int, "ColdSplit"] = {}
 _ROWS: dict[tuple, torch.Tensor] = {}
-_STATE = {"hint_tokens": 0, "captured": False, "ignored_warned": False}
+_STATE = {"hint_tokens": 0, "captured": False, "ignored_warned": False, "staged_params": 0}
+_PROFILE_CACHE: dict[tuple[str | None, str | None, str | None], P.Settings | None] = {}
+_ACTIVE_SESSIONS: weakref.WeakKeyDictionary[torch.nn.Module, "_AttachSession"] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class _Split:
@@ -492,7 +497,9 @@ def reset_runtime_state() -> None:
 def clear() -> None:
     _REG.clear()
     _ROWS.clear()
-    _STATE.update(hint_tokens=0, captured=False, ignored_warned=False)
+    _PROFILE_CACHE.clear()
+    _ACTIVE_SESSIONS.clear()
+    _STATE.update(hint_tokens=0, captured=False, ignored_warned=False, staged_params=0)
     _ADAPTIVE.update(steps=0, settings="unset", epoch=0)
 
     _MOVED.update(host=None, event=None, logged=None, step=0, reported=False)
@@ -589,10 +596,147 @@ def _is_cuda_param(t: torch.Tensor) -> bool:
     return t.device.type == "cuda"
 
 
+def _cached_settings(environ=None) -> P.Settings | None:
+    """Cached ``P.settings_from_env`` for per-layer construction checks."""
+    import os
+
+    env = os.environ if environ is None else environ
+    key = (
+        env.get(P.ENV_PROFILE),
+        env.get(P.ENV_LAYERS),
+        env.get(P.ENV_HOT_FRAC),
+    )
+    if key in _PROFILE_CACHE:
+        return _PROFILE_CACHE[key]
+    st = P.settings_from_env(environ)
+    _PROFILE_CACHE[key] = st
+    return st
+
+
+def should_stage_packed_weights_on_cpu(
+    layer_name: str | None,
+    *,
+    is_marlin: bool,
+    symmetric: bool,
+    has_bias: bool,
+    enable_eplb: bool,
+    global_num_experts: int,
+    environ=None,
+) -> bool:
+    """True when ``create_weights`` should stage a cold layer's packed weights on CPU.
+
+    Default OFF (``MERLIN_COLD_EXPERTS`` unset, blank, or ``0``): returns False after
+    one env lookup with zero file I/O. When ON and allocating on CUDA, staging cold
+    layers' ``w13_weight_packed`` / ``w2_weight_packed`` on CPU keeps them off the GPU
+    during ``create_model`` and ``load_weights``; ``process_weights_after_loading``
+    then promotes, repacks, and splits one cold layer at a time so at most one full
+    cold layer ever resides on GPU simultaneously.
+    """
+    if P.profile_path(environ) is None:
+        return False
+    if torch.get_default_device().type != "cuda":
+        return False
+    if not is_marlin or not symmetric or has_bias or enable_eplb:
+        return False
+    if _current_model_tag() in _DRAFT_MODEL_TAGS:
+        return False
+    if not layer_name or layer_name.split(".", 1)[0] in _DRAFT_SUBMODULE_PREFIXES:
+        return False
+    layer = _layer_index(layer_name)
+    if layer is None:
+        return False
+    try:
+        from vllm.model_executor.utils import is_weights_pre_processed
+
+        if is_weights_pre_processed():
+            return False
+    except Exception:
+        pass
+    try:
+        from vllm.model_executor.model_loader.reload.direct import (
+            direct_reload_enabled,
+        )
+
+        if direct_reload_enabled():
+            return False
+    except Exception:
+        pass
+    try:
+        st = _cached_settings(environ)
+    except Exception:
+        # Defer profile parse/validation errors to attach() so error behavior is unchanged.
+        return False
+    if st is None or int(st.profile["num_experts"]) != int(global_num_experts):
+        return False
+    return layer in st.layers
+
+
+def note_cpu_staged(count: int = 2) -> None:
+    """Record that ``count`` packed parameters were staged on CPU for incremental split."""
+    _STATE["staged_params"] += int(count)
+
+
+def _promote_cpu_staged_params(
+    module: torch.nn.Module, target_device: torch.device | None
+) -> int:
+    """Move any CPU-staged packed parameters under ``module`` onto ``target_device``."""
+    if _STATE["staged_params"] <= 0:
+        return 0
+    moved = 0
+    for _pname, p in module.named_parameters(recurse=True):
+        if getattr(p, "_merlin_cold_cpu_staged", False):
+            if (
+                target_device is not None
+                and target_device.type != "cpu"
+                and p.device != target_device
+            ):
+                old = p.data
+                p.data = old.to(target_device)
+                del old
+            delattr(p, "_merlin_cold_cpu_staged")
+            _STATE["staged_params"] = max(0, _STATE["staged_params"] - 1)
+            moved += 1
+    return moved
+
+
+def _gather_hot_from_host(
+    host: torch.Tensor, hot_local: list[int], device: torch.device
+) -> torch.Tensor:
+    """Copy ``hot_local`` rows from host master into a fresh contiguous GPU tensor.
+
+    Coalesces consecutive row indices into contiguous H2D slices so uniform/monotonic
+    rankings issue a single DMA and arbitrary rankings issue minimal launches, with
+    zero temporary host or GPU copy.
+    """
+    out = torch.empty((len(hot_local), *host.shape[1:]), dtype=host.dtype, device=device)
+    i = 0
+    n = len(hot_local)
+    while i < n:
+        start_src = hot_local[i]
+        j = i + 1
+        while j < n and hot_local[j] == start_src + (j - i):
+            j += 1
+        out[i:j].copy_(host[start_src : start_src + (j - i)], non_blocking=True)
+        i = j
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.current_stream(device).synchronize()
+    return out
+
+
+def _release_cuda_cache(device: torch.device) -> None:
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def split_layer(name: str, layer: int, params: dict, expert_map, global_experts: int,
                 ranking: list[int], hot_frac: float, pin_and_view=_pin_and_view) -> ColdSplit:
     """Split one layer's parameters in place (``params``: name -> nn.Parameter) and
-    register it. ``pin_and_view`` is injectable for the CPU tests."""
+    register it. ``pin_and_view`` is injectable for the CPU tests.
+
+    Offloads the full GPU ``w13`` / ``w2`` masters to pinned host RAM and frees
+    their GPU storage *before* allocating the GPU hot copies, so the card never
+    holds ``1.0 + hot_frac`` copies of the packed weights at once.
+    """
     w13, w2 = params[WEIGHT_NAMES[0]], params[WEIGHT_NAMES[1]]
     s13, s2 = params[SCALE_NAMES[0]], params[SCALE_NAMES[1]]
     if expert_map is None:
@@ -605,11 +749,7 @@ def split_layer(name: str, layer: int, params: dict, expert_map, global_experts:
     if plan.n_local != w13.shape[0]:
         raise RuntimeError(f"cold experts {name}: {plan.n_local} local experts, master has {w13.shape[0]} rows")
     dev = w13.device
-    idx = torch.tensor(plan.hot_local, dtype=torch.long, device=dev)
-    if plan.n_hot:
-        hot = [t.data.index_select(0, idx).contiguous() for t in (w13, w2, s13, s2)]
-    else:
-        hot = [None] * 4
+    # Move full packed masters to pinned host RAM and release their GPU storage first.
     hosts: list[torch.Tensor | None] = []
     for p in (w13, w2):
         old = p.data
@@ -622,6 +762,29 @@ def split_layer(name: str, layer: int, params: dict, expert_map, global_experts:
             hosts.append(None)
         p._merlin_cold_split = True
         del old
+    _release_cuda_cache(dev)
+    if plan.n_hot:
+        hot_w: list[torch.Tensor] = []
+        idx: torch.Tensor | None = None
+        for p, host in ((w13, hosts[0]), (w2, hosts[1])):
+            if host is not None:
+                hot_w.append(_gather_hot_from_host(host, plan.hot_local, dev))
+            elif p.data.device == dev:
+                if idx is None:
+                    idx = torch.tensor(plan.hot_local, dtype=torch.long, device=dev)
+                hot_w.append(p.data.index_select(0, idx).contiguous())
+            else:
+                hot_w.append(_gather_hot_from_host(p.data, plan.hot_local, dev))
+        if idx is None:
+            idx = torch.tensor(plan.hot_local, dtype=torch.long, device=dev)
+        hot = [
+            hot_w[0],
+            hot_w[1],
+            s13.data.index_select(0, idx).contiguous(),
+            s2.data.index_select(0, idx).contiguous(),
+        ]
+    else:
+        hot = [None] * 4
     hot_map = torch.tensor(plan.hot_map, dtype=torch.int32, device=dev)
     cold_map = torch.tensor(plan.cold_map, dtype=torch.int32, device=dev)
     s = ColdSplit(name, layer, plan, w13.data, w2.data, s13.data, s2.data, *hot, hot_map, cold_map,
@@ -645,64 +808,60 @@ def split_layer(name: str, layer: int, params: dict, expert_map, global_experts:
     return s
 
 
-def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=None) -> int:
-    """After weight load and repack: split the profile's layers on this rank.
-    Returns the number of layers split (0 when off). Raises on a bad profile, a
-    refused layer, or a checkpoint mismatch."""
+def _inkling_host_layers(model: torch.nn.Module):
+    if getattr(model, "text_config", None) is None:
+        return None
+    from vllm.config import get_current_vllm_config_or_none
 
-    # Inkling owns packed buffers and bypasses fused_marlin_moe. Reuse the
-    # UVA placement primitive, with its original unsplit GEMMs.
-    if getattr(model, "text_config", None) is not None:
-        from vllm.config import get_current_vllm_config_or_none
+    cfg = get_current_vllm_config_or_none()
+    options = getattr(cfg, "additional_config", None) or {}
+    return options.get("inkling2_host_expert_layers")
 
-        cfg = get_current_vllm_config_or_none()
-        options = getattr(cfg, "additional_config", None) or {}
-        layers = options.get("inkling2_host_expert_layers")
-        if layers is not None:
-            if P.profile_path(environ) is not None:
-                raise ValueError("Inkling host layers cannot combine with MERLIN_COLD_EXPERTS")
-            from vllm.merlin.inkling2_host_experts import attach
-            return attach(model, layers)
-    st = P.settings_from_env(environ)
-    if st is None:
-        ignored = P.ignored_overrides(environ)
-        # Once per engine: the first model of the process (target, not drafter), on the first rank only.
-        if ignored and not _STATE["ignored_warned"] and _first_rank():
-            _STATE["ignored_warned"] = True
-            logger.warning("cold experts: %s set but %s is off (unset, blank or 0): ignored",
-                           " and ".join(ignored), P.ENV_PROFILE)
-        return 0
-    skip_reason = _draft_skip_reason(model)
-    if skip_reason is not None:
-        logger.info(
-            "cold experts: skipping drafter %s (%s); offload applies to target MoE modules only",
-            type(model).__name__,
-            skip_reason,
-        )
-        return 0
-    status = P.check_checkpoint(st.profile, checkpoint_dir)
-    if status != "ok":
-        logger.warning("cold experts: profile %s is %s for this checkpoint (%s)", st.path,
-                       "a placeholder, not tied to a checkpoint" if status == "placeholder"
-                       else "unverified: no local config.json", checkpoint_dir)
-    E = int(st.profile["num_experts"])
-    wanted = set(st.layers)
-    done: list[ColdSplit] = []
-    for name, mod in model.named_modules():
+
+class _AttachSession:
+    """Per-model incremental split state across ``process_weights_after_loading``."""
+
+    def __init__(self, st: P.Settings, environ=None) -> None:
+        self.st = st
+        self.environ = environ
+        self.expected_experts = int(st.profile["num_experts"])
+        self.wanted = set(st.layers)
+        self.done: list[ColdSplit] = []
+        self.skipped_drafts: set[str] = set()
+
+    def prepare_module(
+        self,
+        name: str,
+        mod: torch.nn.Module,
+        target_device: torch.device | None,
+    ) -> int:
+        """Promote any CPU-staged packed weights on ``mod`` to ``target_device``."""
+        return _promote_cpu_staged_params(mod, target_device)
+
+    def maybe_split_module(
+        self,
+        name: str,
+        mod: torch.nn.Module,
+        *,
+        pin_and_view=_pin_and_view,
+    ) -> ColdSplit | None:
+        """Split ``mod`` in place if it is a wanted, not-yet-split MoE layer."""
         own = dict(mod.named_parameters(recurse=False))
         if not all(k in own for k in WEIGHT_NAMES + SCALE_NAMES):
-            continue
+            return None
         if name.split(".", 1)[0] in _DRAFT_SUBMODULE_PREFIXES:
-            logger.info(
-                "cold experts: skipping draft submodule %s; offload applies to target MoE modules only",
-                name,
-            )
-            continue
+            if name not in self.skipped_drafts:
+                self.skipped_drafts.add(name)
+                logger.info(
+                    "cold experts: skipping draft submodule %s; offload applies to target MoE modules only",
+                    name,
+                )
+            return None
         layer = _layer_index(name)
-        if layer is None or layer not in wanted:
-            continue
+        if layer is None or layer not in self.wanted:
+            return None
         if getattr(own[WEIGHT_NAMES[0]], "_merlin_cold_split", False):
-            continue  # a second post-load pass over the same weights
+            return None  # already split (incremental pass or second post-load pass)
         # Router-side names are not per-expert tensors
         extra = [k for k in own if k not in ROUTER_SIDE and any(m in k for m in EXTRA_MARKERS)]
         if extra:
@@ -716,12 +875,102 @@ def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=No
             raise RuntimeError(f"cold experts: {name} is already UVA-offloaded (--cpu-offload-params)")
         if not _is_cuda_param(own[WEIGHT_NAMES[0]]):
             raise RuntimeError(f"cold experts: {name} is not on a CUDA device")
-        G = int(getattr(mod, "global_num_experts", E))
-        if G != E:
-            raise RuntimeError(f"cold experts: {name} has {G} experts, the profile {E}")
-        s = split_layer(name, layer, own, getattr(mod, "expert_map", None), G,
-                        st.profile["ranking"][str(layer)], st.hot_frac)
-        done.append(s)
+        G = int(getattr(mod, "global_num_experts", self.expected_experts))
+        if G != self.expected_experts:
+            raise RuntimeError(f"cold experts: {name} has {G} experts, the profile {self.expected_experts}")
+        s = split_layer(
+            name,
+            layer,
+            own,
+            getattr(mod, "expert_map", None),
+            G,
+            self.st.profile["ranking"][str(layer)],
+            self.st.hot_frac,
+            pin_and_view=pin_and_view,
+        )
+        self.done.append(s)
+        return s
+
+
+def begin_attach(
+    model: torch.nn.Module,
+    checkpoint_dir: str | None = None,
+    target_device: torch.device | None = None,
+    environ=None,
+) -> _AttachSession | None:
+    """Start an incremental cold-expert split session for ``process_weights_after_loading``.
+
+    Returns None when cold experts are off, for Inkling host-layer models, or for
+    speculative drafters (restoring any CPU-staged params to ``target_device``).
+    Otherwise validates the profile/checkpoint once and registers the session so
+    ``attach`` at the end of ``process_weights_after_loading`` completes it.
+    """
+    if _inkling_host_layers(model) is not None:
+        _promote_cpu_staged_params(model, target_device)
+        return None
+    if P.profile_path(environ) is None:
+        _promote_cpu_staged_params(model, target_device)
+        return None
+    if _draft_skip_reason(model) is not None:
+        _promote_cpu_staged_params(model, target_device)
+        return None
+    st = P.settings_from_env(environ)
+    if st is None:
+        _promote_cpu_staged_params(model, target_device)
+        return None
+    status = P.check_checkpoint(st.profile, checkpoint_dir)
+    if status != "ok":
+        logger.warning("cold experts: profile %s is %s for this checkpoint (%s)", st.path,
+                       "a placeholder, not tied to a checkpoint" if status == "placeholder"
+                       else "unverified: no local config.json", checkpoint_dir)
+    session = _AttachSession(st, environ=environ)
+    if environ is None:
+        _ACTIVE_SESSIONS[model] = session
+    return session
+
+
+def attach(model: torch.nn.Module, checkpoint_dir: str | None = None, environ=None) -> int:
+    """After weight load and repack: split the profile's layers on this rank.
+    Returns the number of layers split (0 when off). Raises on a bad profile, a
+    refused layer, or a checkpoint mismatch."""
+
+    # Inkling owns packed buffers and bypasses fused_marlin_moe. Reuse the
+    # UVA placement primitive, with its original unsplit GEMMs.
+    layers = _inkling_host_layers(model)
+    if layers is not None:
+        if P.profile_path(environ) is not None:
+            raise ValueError("Inkling host layers cannot combine with MERLIN_COLD_EXPERTS")
+        from vllm.merlin.inkling2_host_experts import attach
+        return attach(model, layers)
+    session = _ACTIVE_SESSIONS.pop(model, None) if environ is None else None
+    if session is None:
+        st = P.settings_from_env(environ)
+        if st is None:
+            ignored = P.ignored_overrides(environ)
+            # Once per engine: the first model of the process (target, not drafter), on the first rank only.
+            if ignored and not _STATE["ignored_warned"] and _first_rank():
+                _STATE["ignored_warned"] = True
+                logger.warning("cold experts: %s set but %s is off (unset, blank or 0): ignored",
+                               " and ".join(ignored), P.ENV_PROFILE)
+            return 0
+        skip_reason = _draft_skip_reason(model)
+        if skip_reason is not None:
+            logger.info(
+                "cold experts: skipping drafter %s (%s); offload applies to target MoE modules only",
+                type(model).__name__,
+                skip_reason,
+            )
+            return 0
+        status = P.check_checkpoint(st.profile, checkpoint_dir)
+        if status != "ok":
+            logger.warning("cold experts: profile %s is %s for this checkpoint (%s)", st.path,
+                           "a placeholder, not tied to a checkpoint" if status == "placeholder"
+                           else "unverified: no local config.json", checkpoint_dir)
+        session = _AttachSession(st, environ=environ)
+    st = session.st
+    for name, mod in model.named_modules():
+        session.maybe_split_module(name, mod)
+    done = session.done
     if done:
         _STATE["hint_tokens"] = max(_STATE["hint_tokens"], _hint_tokens())
         _cold_stage.preallocate_for_splits(done, environ)

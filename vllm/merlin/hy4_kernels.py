@@ -55,6 +55,24 @@ def _decode_e4m3_folded(raw):
     return tl.where(mag == 127, (sign | 0x7FC00000).to(tl.float32, bitcast=True), value)
 
 
+# The same value by way of FP16: an E4M3 code moved to the FP16 bit positions is the value
+# / 256 (subnormals included), and the hardware widens FP16 to FP32. Bitwise equal to _decode_e4m3_stock on all 254 finite
+# codes; the two NaN codes give +-480, and the KV encoder saturates and never writes them. The load stays one byte wide:
+# Triton orders the additions of a dot product by the width of the load behind it, so a wider load gives other last bits.
+@triton.jit
+def _decode_e4m3_short(raw):
+    t = raw.to(tl.uint16) << 7
+    half = (t + (t & 0x4000)).to(tl.float16, bitcast=True)
+    return half.to(tl.float32) * 256.0
+
+
+def e4m3_short_enabled() -> bool:
+    """MERLIN_HY4_E4M3_U16 (strict 0/1, default 0), read once at import."""
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered("MERLIN_HY4_E4M3_U16"))
+
+
 def e4m3_fold_enabled() -> bool:
     """MERLIN_HY4_E4M3_FOLD (strict 0/1, default 0), read once at import."""
     from vllm.merlin.envs import read_registered
@@ -65,6 +83,8 @@ def e4m3_fold_enabled() -> bool:
 # Bound once at import, before any kernel that calls it compiles; every
 # @triton.jit caller (here and hy4_prefill_attn) resolves this global.
 _decode_e4m3 = _decode_e4m3_folded if e4m3_fold_enabled() else _decode_e4m3_stock
+if e4m3_short_enabled():
+    _decode_e4m3 = _decode_e4m3_short
 
 
 # (GitHub PR #40 by brandon-nuttall) -

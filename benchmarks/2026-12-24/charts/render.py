@@ -1,4 +1,4 @@
-"""Renders the 3.0.3.2 context chart (cold prefill and single-stream decode, one shared x-axis) of Muse Glimmer 1.5 30B.
+"""Renders the context charts (cold prefill and single-stream decode, one shared x-axis) of Muse Glimmer 1.5 30B (3.0.3.2) and Hy4.1 Flash (3.0.3.3).
     python benchmarks/2026-12-24/charts/build_data.py && python benchmarks/2026-12-24/charts/render.py
 Needs matplotlib and Pillow. Style: the release charts (common.py). Writes PROVENANCE.tsv for every plotted point."""
 import sys
@@ -17,6 +17,12 @@ SPECS = [
         "note": NOTE + "\nDecode: median of 3 sends; 130K and deeper: decode ladder",
         "series": [{"data": "muse-glimmer-2x", "label": "2× TP2", "color": "teal"},
                    {"data": "muse-glimmer-quad", "label": "4× TP2×PP2", "color": "orange"}]}),
+    (HERE.parent / "hy4.1-flash-merlin-3.0.3.3-ctx-pp-tg-itl.png", {
+        "title": "Hy4.1 Flash · Merlin 3.0.3.3", "depths": 4,
+        "subtitle": "4× RTX 3090 (TP2×PP2), 220 W, DFly2.1",
+        "note": NOTE + "\nDecode: median of 3 sends, decode ladder; 262K: exactly 261,888 tokens, 128 out",
+        "series": [{"data": "hy4.1-flash-quad", "label": "thinking on", "color": "teal"},
+                   {"data": "hy4.1-flash-quad-off", "label": "thinking off (decode only)", "color": "orange"}]}),
 ]
 data = load_dir(HERE / "data")
 lines = []

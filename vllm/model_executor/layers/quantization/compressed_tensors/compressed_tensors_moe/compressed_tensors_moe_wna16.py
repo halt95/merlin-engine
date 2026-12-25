@@ -59,6 +59,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
         layer_name: str | None = None,
     ):
         super().__init__(moe)
+        self.layer_name = layer_name
         self.weight_quant = weight_quant
         self.input_quant = input_quant
         # Extract properties from weight_quant
@@ -211,6 +212,28 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
                 self.moe.intermediate_size_per_partition_unpadded,
             )
 
+        # Stage profiled cold layers'
+        # packed weights in CPU RAM during create_model / load_weights so
+        # post-load processing repacks and splits one cold layer at a time.
+        from vllm.merlin import cold_experts
+
+        stage_on_cpu = cold_experts.should_stage_packed_weights_on_cpu(
+            self.layer_name or getattr(layer, "layer_name", None),
+            is_marlin=(self.wna16_backend == WNA16MoEBackend.MARLIN),
+            symmetric=bool(self.symmetric),
+            has_bias=bool(self.moe.has_bias),
+            enable_eplb=bool(
+                getattr(self.moe.moe_parallel_config, "enable_eplb", False)
+            ),
+            global_num_experts=int(
+                extra_weight_attrs.get(
+                    "global_num_experts",
+                    getattr(self.moe, "num_experts", num_experts),
+                )
+            ),
+        )
+        packed_device = "cpu" if stage_on_cpu else None
+
         w13_weight = torch.nn.Parameter(
             torch.empty(
                 *self.get_weight_shape(
@@ -220,9 +243,12 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
                     intermediate_size_per_partition,
                 ),
                 dtype=torch.int32,
+                device=packed_device,
             ),
             requires_grad=False,
         )
+        if stage_on_cpu:
+            w13_weight._merlin_cold_cpu_staged = True
         layer.register_parameter("w13_weight_packed", w13_weight)
         set_weight_attrs(w13_weight, extra_weight_attrs)
 
@@ -235,9 +261,13 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
                     intermediate_size_per_partition,
                 ),
                 dtype=torch.int32,
+                device=packed_device,
             ),
             requires_grad=False,
         )
+        if stage_on_cpu:
+            w2_weight._merlin_cold_cpu_staged = True
+            cold_experts.note_cpu_staged(2)
         layer.register_parameter("w2_weight_packed", w2_weight)
         set_weight_attrs(w2_weight, extra_weight_attrs)
 

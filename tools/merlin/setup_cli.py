@@ -44,6 +44,7 @@ from typing import Any, Callable, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fi_prebuild as FP  # noqa: E402
+import hy41_lane as H41
 import hy4_setup as H  # noqa: E402
 import kv_disk as KD  # noqa: E402
 import launch as L  # noqa: E402
@@ -76,6 +77,7 @@ MENU_LAST = ("qwen4-35b-a3b", "qwen4-35b-a3b-abliterated", "qwen4-35b-a3b-thinki
 CHOICES = [m for m in MODELS if m not in MENU_LAST] + [H.MODEL] + [m for m in MODELS if m in MENU_LAST]
 CHOICES.append(NCS.MODEL)  # NemoChonk (nemochonk_setup.py): Mistral AI's checkpoint, last so every other menu number stays
 CHOICES.append(MS.MODEL)  # Muse Glimmer (muse_setup.py), after it for the same reason
+CHOICES.append(H41.CHECKPOINT)  # Hy4.1 Flash, last so every other menu number stays
 LANES = {NCS.MODEL: NCS, MS.MODEL: MS}  # models whose questions, checks and downloads are their own module's
 FAMILY = {k: v[0] for k, v in L.CHECKPOINTS.items()}
 RECIPE = {k: v[1] for k, v in L.CHECKPOINTS.items()}
@@ -301,13 +303,13 @@ def tier_family(model: str | None) -> bool:
 def yarn_family(model: str | None) -> bool:
     """The models the setup context menu (native 262K, YaRN x1.5 / x2 / x4 sizes) describes: the swarm families except Inkling 2
     Mini and Muse Glimmer, which serve 1M natively and take --context rather than a YaRN menu."""
-    return swarm_family(model) and FAMILY.get(model) not in ("inkling2-mini", "muse-glimmer")
+    return swarm_family(model) and model != NCS.MODEL and FAMILY.get(model) not in ("inkling2-mini", "muse-glimmer")
 
 
 def swarm_family(model: str | None) -> bool:
     """The models --swarm applies to: the families that carry a swarm cap: Flash-Next, the 27B, Hy4 Flash and Inkling 2 Mini (whose
     TP2 / TP4 3090 caps are untested, accepted and experimental; every other Inkling row refuses --swarm while its cap is provisional)."""
-    return model == H.MODEL or (bool(model) and FAMILY.get(model) in S.SWARM_FAMILIES)
+    return model == NCS.MODEL or H41.is_hy4(model) or (bool(model) and FAMILY.get(model) in S.SWARM_FAMILIES)
 
 
 def is_variant(ple: str | None) -> bool:
@@ -598,6 +600,9 @@ def uv_cache_dir() -> Path:
 PER_MODEL = ("models_dir", "port", "tp", "instances", "ple_table", "ple_store", "kv_ram_cache_gib", "spec", "swarm", "context")
 
 
+PICTURE_ANSWERS = ("vision", "max_pixels")  # Hy4's two, saved only when given
+
+
 @dataclass
 class Answers:
     model: str | None = None
@@ -619,6 +624,8 @@ class Answers:
     swarm: bool | None = None  # Flash-Next, 27B: --swarm, the row's tested high-concurrency cap (False = the default cap; else None)
 
     context: int | None = None  # tokens; None keeps the native/default context
+    vision: bool | None = None  # Hy4: --vision / --no-vision; None = the row's default
+    max_pixels: str | None = None  # Hy4: MAX_PIXELS as exported when setup ran
     kv_bytes: str | None = None  # Inkling 2 Mini --context over 262,144: the row's 1M KV pin (serve_plan sets it; never saved)
     # This run only, never saved: --reuse-from DIR, --no-reuse, whether --models-dir was given,
     # and the folder the target moved away from (it held the other PLE pack)
@@ -657,10 +664,14 @@ def normalize_fn(a: Answers) -> Answers:
     if fn_family(a.model):
         a.ple_table = a.ple_table or PLE_DEFAULT
         a.ple_store = a.ple_store or "ram"
-        a.spec = a.spec or SPEC_DEFAULT
+        a.spec = a.spec if a.spec in S.SPEC_CHOICES else SPEC_DEFAULT
     else:
-        a.ple_table = a.ple_store = a.spec = None
-    a.kv_ram_cache_gib = (a.kv_ram_cache_gib or 0) if tier_family(a.model) else None
+        a.ple_table = a.ple_store = None
+        a.spec = "off" if a.spec == "off" and H41.is_hy4(a.model) else None
+    if H41.is_hy4(a.model):
+        a.kv_ram_cache_gib = a.kv_ram_cache_gib or None  # off is None: hy4_main still takes an exported cache or --swarm's
+    else:
+        a.kv_ram_cache_gib = (a.kv_ram_cache_gib or 0) if tier_family(a.model) else None
     a.swarm = bool(a.swarm) if swarm_family(a.model) else None
     return a
 
@@ -711,12 +722,15 @@ def build_parser() -> argparse.ArgumentParser:
                     "default no, on rows that have a swarm cap; --no-swarm turns a saved one off. An exported SEQS still wins over every cap")
     ap.add_argument("--swarm=24", dest="swarm", action="store_const", const=24,
                     default=argparse.SUPPRESS, help="Inkling: untested 24-session swarm cap")
-    ap.add_argument("--spec", choices=S.SPEC_CHOICES, help="Flash-Next: the drafter, mtp (default; bigger pool: 5 x 131K or "
+    ap.add_argument("--spec", choices=(*S.SPEC_CHOICES, "off"), help="Hy4 Flash and Hy4.1 Flash: off = serve without the drafter. Flash-Next: the drafter, mtp (default; bigger pool: 5 x 131K or "
                     f"3 x 262K) or dflash2 ({S.dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; downloads {S.DFLASH2_REPO}; Qwen4-35B-A3B: "
                     f"{S.QWEN4_DFLASH2_REPO}, the default on every row (--spec mtp keeps the MTP head), measured on the reference host; see models/qwen4-35b-a3b/README.md)")
     ap.add_argument("--engram", choices=list(H.ENGRAMS), default=None,
                     help=f"hy4flash: the Engram tables, fp8 (~{H.ENGRAM_FP8_GIB:.0f} GiB pinned in host RAM, the default) or "
                     f"bf16 (~{H.ENGRAM_BF16_GIB:.0f} GiB, ~{H.ram_need_gib(0, 'bf16'):.0f} GiB host RAM available): one pack each")
+    ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None,
+                    help="hy4flash / hy4.1flash on 4 x RTX 3090: take pictures (--vision) or text only (--no-vision); the same as "
+                    "VISION=1 / 0 for launch.py. Saved, as is an exported MAX_PIXELS. Not with --swarm or the KV RAM cache")
     ap.add_argument("--from-source", action="store_true", help="compile the engine instead of taking the release wheel")
     ap.add_argument("--no-start", action="store_true", help="install and download, then stop before `merlin serve`")
     ap.add_argument("--no-prebuild", action="store_true", help="do not build the GPU kernels the first start needs in the background (the first start builds them itself)")
@@ -754,13 +768,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise SetupError(f"--host {args.host!r}: give an IP address (127.0.0.1 or 0.0.0.0)", 2)
     if args.port is not None and not 1 <= args.port <= 65535:
         raise SetupError(f"--port {args.port}: 1..65535", 2)
+    if args.context == 1:
+        raise SetupError(f"--context 1: {ONE_TOKEN_CONTEXT}", 2)
     if args.tp is not None and args.tp < 1 or args.instances is not None and args.instances < 1:
         raise SetupError("--tp and --instances take whole numbers >= 1", 2)
     # The Engram pack is a Hy4 Flash choice only
-    if args.engram is not None and args.model != H.MODEL:
+    if args.model == H41.CHECKPOINT and args.engram not in (None, *H41.ENGRAMS):
+        raise SetupError(f"--engram {args.engram}: {H41.TITLE} has FP8 Engram tables only", 2)
+    if args.engram is not None and not H41.is_hy4(args.model):
         raise SetupError(f"--engram {args.engram}: applies to {H.MODEL} only (--model {H.MODEL}"
                          + (f", not {args.model})" if args.model else "; the model was not named)"), 2)
-    bad_flags = hy4_flag_problem(args) if args.model == H.MODEL else (
+    bad_flags = hy4_flag_problem(args) if H41.is_hy4(args.model) else (
         LANES[args.model].flag_problem(args, NCS.kv_disk_flags(args)) if args.model in LANES else None)
     if bad_flags:
         raise SetupError(bad_flags, 2)
@@ -781,7 +799,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise SetupError(f"--ple int6 applies to the Flash-Next family only, not {args.model}", 2)
     if args.model and args.ple == "bf16" and not qwen4_model(args.model):
         raise SetupError(f"--ple bf16 applies to the Qwen 4 pack ({', '.join(sorted(L.QWEN4_CHECKPOINTS))}) only, not {args.model}", 2)
-    if args.model and not fn_family(args.model) and args.model != H.MODEL and args.ple_store == "disk":
+    if args.model and not fn_family(args.model) and not H41.is_hy4(args.model) and args.ple_store == "disk":
         raise SetupError(f"--ple-store disk applies to the Flash-Next family and {H.MODEL} only, not {args.model}", 2)
     try:  # (KVD-5)
         KD.refuse_parked(os.environ)  # fused NVMe restore and GDN compaction knobs are parked
@@ -792,7 +810,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                 raise KD.KvDiskError("--kv-disk-cache needs the KV RAM cache; --kv-ram-cache 0 turns it off")
     except KD.KvDiskError as e:
         raise SetupError(str(e).removesuffix(" Nothing started."), 2) from None
-    no_tier = args.model and args.model not in (H.MODEL, *LANES) and not tier_family(args.model)
+    no_tier = args.model and args.model not in (*H41.CHECKPOINTS, *LANES) and not tier_family(args.model)
     if no_tier and args.kv_ram_cache_gib:
         raise SetupError(f"--kv-ram-cache applies to the Flash-Next family, the 27B, Ornith 1.5, Inkling 2 Mini and "
                          f"Hy4 Flash only, not {args.model}", 2)
@@ -842,7 +860,7 @@ def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
                     b["models_dir"] = block["models_dir"]
                 for k in ("port", "tp", "instances", "context"):
                     v = block.get(k)
-                    if isinstance(v, int) and not isinstance(v, bool) and v >= 1 and (k != "port" or v <= 65535):
+                    if isinstance(v, int) and not isinstance(v, bool) and v >= (2 if k == "context" else 1) and (k != "port" or v <= 65535):
                         b[k] = v
                 if m == MS.MODEL:  # its layout and swarm answers outlast another model
                     if isinstance(block.get("profile"), str):
@@ -855,11 +873,18 @@ def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
                     b["ple_store"] = block["ple_store"]
                 if fn_family(m) and block.get("spec") in S.SPEC_CHOICES:
                     b["spec"] = block["spec"]
+                if H41.is_hy4(m) and block.get("spec") == "off":  # their one drafter choice
+                    b["spec"] = "off"
                 v = block.get("kv_ram_cache_gib")
-                if tier_family(m) and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                if (tier_family(m) or H41.is_hy4(m)) and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
                     b["kv_ram_cache_gib"] = v
                 if swarm_family(m) and isinstance(block.get("swarm"), bool):
                     b["swarm"] = block["swarm"]
+                if H41.is_hy4(m):
+                    if isinstance(block.get("vision"), bool):
+                        b["vision"] = block["vision"]
+                    if isinstance(block.get("max_pixels"), str) and block["max_pixels"].isascii() and block["max_pixels"].isdigit():
+                        b["max_pixels"] = block["max_pixels"]
                 out["models"][m] = b
     return out
 
@@ -872,8 +897,10 @@ def merge_answers(saved: dict[str, Any] | None, args: argparse.Namespace, key: s
     block = s["models"].get(model, {}) if model else {}
     a = Answers(model=model, host=s.get("host", "127.0.0.1"), from_source=s.get("from_source", False), cc=s.get("cc"), cxx=s.get("cxx"))
     a.api_key = key
-    for k in PER_MODEL:
+    for k in (*PER_MODEL, *PICTURE_ANSWERS):
         setattr(a, k, block.get(k))
+    if getattr(args, "vision", None) is not None:
+        a.vision = args.vision
     for k in ("models_dir", "host", "api_key", "port", "tp", "instances", "ple_table", "ple_store", "kv_ram_cache_gib", "spec", "swarm", "context"):
         v = getattr(args, k)
         if v is not None:
@@ -905,7 +932,8 @@ def kv_disk_argv(args: argparse.Namespace) -> list[str]:
 
 
 def saved_block(a: Answers) -> dict[str, Any]:
-    return {k: getattr(a, k) for k in PER_MODEL}
+    pictures = {k: getattr(a, k) for k in PICTURE_ANSWERS if getattr(a, k) is not None}
+    return {**{k: getattr(a, k) for k in PER_MODEL}, **pictures}
 
 
 def save_answers(path: Path, saved: dict[str, Any] | None, a: Answers) -> dict[str, Any]:
@@ -1516,8 +1544,9 @@ def default_port(model: str) -> int:
 
 
 def served_name(model: str) -> str:
-    if model == H.MODEL:
-        return H.registry()["launch"]["served"]
+    if H41.is_hy4(model):
+        shape = H.registry(model)["launch"]
+        return shape.get("checkpoints", {}).get(model, {}).get("served", shape["served"])
     if model in LANES:
         return LANES[model].served()
     reg = S._load(model)
@@ -3302,7 +3331,7 @@ def ask_questions(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Names
 
     if want("model"):
         a = _ask_model(a, inv, ui, args, table, saved)
-        if a.model in (H.MODEL, *LANES):
+        if a.model in (*H41.CHECKPOINTS, *LANES):
             return a
     if want("layout"):
         a = _ask_layout(a, inv, ui, args, repo)
@@ -3320,10 +3349,7 @@ def ask_questions(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Names
     if want("access"):
         a = _ask_access(a, ui, args, key_path)
     if want("port") and args.port is None:
-        p = ui.ask("Port", str(a.port or default_port(a.model)))
-        if not (p.isascii() and p.isdigit() and len(p) <= 5) or not 1 <= int(p) <= 65535:
-            raise SetupError(f"port {p!r}: 1..65535", 2)
-        a.port = int(p)
+        a.port = _read_port(ui, str(a.port or default_port(a.model)))
     if want("context"):
         a = _ask_context(a, inv, ui, args, repo)
     if ui.yes:
@@ -3423,13 +3449,31 @@ def _ask_context(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namesp
     return _read_context(a, ui)
 
 
+ONE_TOKEN_CONTEXT = "a context of 1 token holds no prompt and no reply; give at least 2"
+
+
+def _read_port(ui: Asker, default: str) -> int:
+    while True:  # a typo asks again; piped answers that have run out give the default
+        p = ui.ask("Port", default)
+        if p.isascii() and p.isdigit() and len(p) <= 5 and 1 <= int(p) <= 65535:
+            return int(p)
+        ui.say(f"  port {p!r}: 1..65535")
+
+
 def _read_context(a: Answers, ui: Asker) -> Answers:
-    value = ui.ask("Context (native, tokens, or binary k/m)", str(a.context) if a.context else "native")
-    try:
-        a.context = None if value == "native" else L.C.parse_size(value)
-    except ValueError as e:
-        raise SetupError(str(e), 2) from None
-    return a
+    default = str(a.context) if a.context else "native"
+    while True:  # as the port
+        value = ui.ask("Context (native, tokens, or binary k/m)", default)
+        try:
+            context = None if value == "native" else L.C.parse_size(value)
+        except ValueError as e:
+            ui.say(f"  {e}")
+            continue
+        if context == 1:
+            ui.say(f"  {ONE_TOKEN_CONTEXT}")
+            continue
+        a.context = context
+        return a
 
 
 def qwen4_served_length(plan: S.Plan) -> int:
@@ -3612,9 +3656,10 @@ def _ask_model(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespac
         ui.section("Model", "(Enter = recommended)")
         sizes = {m: gib(table["checkpoints"][m].get("bytes")) if table["checkpoints"][m].get("bytes") else "" for m in MODELS}
         sizes[H.MODEL] = gib(H.PACK_BYTES)
+        sizes[H41.CHECKPOINT] = gib(H.pack_bytes(model=H41.CHECKPOINT)) if H.pack_bytes(model=H41.CHECKPOINT) else ""
         for m in LANES:
             sizes[m] = gib(table["checkpoints"].get(m, {}).get("bytes"))
-        titles = {**TITLE, H.MODEL: H.TITLE, **{m: lane.TITLE for m, lane in LANES.items()}}
+        titles = {**TITLE, H.MODEL: H.TITLE, H41.CHECKPOINT: H.TITLE.replace("Hy4 Flash", H41.TITLE), **{m: lane.TITLE for m, lane in LANES.items()}}
         nw, sw = max(map(len, CHOICES)), max(map(len, sizes.values()))
         iw = len(f"{len(CHOICES)})")
         for i, m in enumerate(CHOICES, 1):
@@ -3636,9 +3681,11 @@ def _ask_model(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespac
                 v = getattr(args, k)
                 setattr(a, k, block.get(k) if v is None else v)
             a = reconcile_ple_store(a, args, ui)  # the new block's saved NVMe answer is not kept either
+            a.vision = block.get("vision") if args.vision is None else args.vision
+            a.max_pixels = block.get("max_pixels")
     else:
         ui.row("Model", f"{a.model} (--model)")
-    if a.model in (H.MODEL, *LANES):  # its row, checks and questions are hy4_main's / nemochonk_setup's
+    if a.model in (*H41.CHECKPOINTS, *LANES):  # its row, checks and questions are hy4_main's / nemochonk_setup's
         return a
     if _choose(a.model, inv) is None:
         ui.note("NOTE", f"no {a.model} layout fits this hardware ("
@@ -3755,7 +3802,7 @@ def review_answers(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Name
             return a
         before = a.model
         a = ask_questions(a, inv, ui, args, repo, table, saved, key_path, only={pick})
-        if a.model in (H.MODEL, *LANES):  # hy4_main / nemochonk_setup ask their own folder, access and port
+        if a.model in (*H41.CHECKPOINTS, *LANES):  # hy4_main / nemochonk_setup ask their own folder, access and port
             return a
         if pick == "model" and a.model != before:
             a = ask_questions(a, inv, ui, args, repo, table, saved, key_path, only={"layout", "drafter", "swarm", "context", "folder", "port"})
@@ -4047,7 +4094,9 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     table = sizes_table(repo)
     saved = read_json(merlin_dir / SETUP_JSON)
     a = merge_answers(saved, args, args.api_key or read_key(key_path))
-    if args.pull_only and a.model == H.MODEL:
+    if args.model or not args.reconfigure:  # a menu choice is checked after the questions
+        spec_off_check(args, a.model)
+    if args.pull_only and H41.is_hy4(a.model):
         return hy4_pull_main(args, a, repo, ui)
     if args.pull_only and a.model in LANES and args.model == a.model:
         return LANES[a.model].pull_main(sys.modules[__name__], args, a, repo, table, ui)
@@ -4076,7 +4125,9 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         ui.row("  compiler", f"{a.cc} / {a.cxx} (remembered in .merlin/setup.json)", 10)
 
     resume = not args.reconfigure and not bad_host  # a bare ./setup.sh serves the model saved last
-    if a.model == H.MODEL and (args.model == H.MODEL or resume):
+    if args.vision is not None and a.model and (args.model == a.model or resume):
+        _vision_flag_applies(a.model)
+    if H41.is_hy4(a.model) and (args.model == a.model or resume):
         return hy4_main(args, a, inv, ui, repo, table, key_path, run, env)
     if a.model in LANES and (args.model == a.model or resume):
         return LANES[a.model].setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
@@ -4094,13 +4145,17 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
                         "serve without an API key")
     if bad_host or not answers_complete(a, saved) or args.reconfigure:
         a = ask_questions(a, inv, ui, args, repo, table, saved, key_path)
-        if a.model == H.MODEL:  # chosen from the menu
+        spec_off_check(args, a.model)
+        if args.vision is not None:
+            _vision_flag_applies(a.model)
+        if H41.is_hy4(a.model):  # chosen from the menu
             return hy4_main(args, a, inv, ui, repo, table, key_path, run, env)
         if a.model in LANES:
             return LANES[a.model].setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
         if not ui.yes:
             a = review_answers(a, inv, ui, args, repo, table, saved, key_path)
-            if a.model == H.MODEL:  # changed to it in the review
+            spec_off_check(args, a.model)
+            if H41.is_hy4(a.model):  # changed to it in the review
                 return hy4_main(args, a, inv, ui, repo, table, key_path, run, env)
             if a.model in LANES:
                 return LANES[a.model].setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
@@ -4278,24 +4333,88 @@ HY4_NOT_FLAGS = (
 )
 
 
+def _hy4_model(model: str) -> dict[str, str]:
+    """hy4_setup's ``model`` argument, named only for the checkpoint that is not its default."""
+    return {} if model == H.MODEL else {"model": model}
+
+
+def spec_off_check(args: argparse.Namespace, model: str | None) -> None:
+    """``--spec off`` is Hy4 Flash's and Hy4.1 Flash's: refuse it for any other model."""
+    if args.spec == "off" and model and not H41.is_hy4(model):
+        raise SetupError(f"--spec off applies to Hy4 Flash and Hy4.1 Flash only, not {model}", 2)
+
+
 def hy4_flag_problem(args: argparse.Namespace) -> str | None:
     """The flags that do not apply to Hy4 Flash (its row is picked from the card count
     and served as it is)."""
-    given = [flag for k, flag in HY4_NOT_FLAGS if getattr(args, k, None) is not None]
+    given = [flag for k, flag in HY4_NOT_FLAGS
+             if getattr(args, k, None) is not None and not (k == "spec" and args.spec == "off")]
     if not given:
         return None
+    model = args.model if H41.is_hy4(args.model) else H.MODEL
     return (
-        f"{', '.join(given)}: not for {H.MODEL}, whose row follows the card count "
-        f"({H.supported_text()}) and is served as the profile has it; --models-dir, "
-        "--host, --api-key, --port, --engram, --ple-store and --kv-ram-cache apply "
+        f"{', '.join(given)}: not for {model}, whose row follows the card count "
+        f"({H.supported_text(H.registry(model))}) and is served as the profile has it; --models-dir, "
+        f"--host, --api-key, --port, {'' if model == H41.CHECKPOINT else '--engram, '}--ple-store and --kv-ram-cache apply "
         "(--swarm serves 16 sessions on the 4 x 3090 TP2 x PP2 row, untested; the TP4 and "
         "8 x 3090 rows refuse it while their swarm caps are provisional)"
     )
 
 
+def _vision_flag_applies(model: str) -> None:
+    """--vision / --no-vision are Hy4's."""
+    if not H41.is_hy4(model):
+        raise SetupError(f"--vision / --no-vision: for hy4flash and hy4.1flash only, not {model} (its pictures follow its "
+                         "row; see its model page)", 2)
+
+
+HY4_VISION_QUESTION = ("Pictures: yes or no? More experts then sit in host RAM: text is up to 15 % slower with "
+                       "eight requests at once. (y/n)")
+
+
+def hy4_pictures(
+    a: Answers, args: argparse.Namespace, ui: Asker, prof: dict[str, Any], env: dict[str, str], tier: int
+) -> None:
+    """settle a.vision and a.max_pixels: --vision, else an exported VISION, else the saved
+    answer, else (first run and --reconfigure) the question. None leaves the row's default. Refuses what the launcher would."""
+    serve = prof["serve"]
+    exported = (env.get(L.HY4_VISION_ENV) or "").strip()
+    if args.vision is None and exported:
+        if exported not in ("0", "1"):
+            raise SetupError(f"{L.HY4_VISION_ENV} must be 1 (pictures on) or 0 (text only), got {exported[:40]!r}", 2)
+        a.vision = exported == "1"
+    in_the_way = "--swarm" if a.swarm else "the KV RAM cache (--kv-ram-cache)" if tier else ""
+    if "vision" not in serve:
+        if a.vision:
+            raise SetupError(f"pictures: {prof['id']} takes text only (the 4 x RTX 3090 row takes pictures); run with "
+                             "--no-vision", 2)
+    elif (not ui.yes and args.vision is None and not exported and not in_the_way
+          and (a.vision is None or args.reconfigure)):
+        default = serve["vision"] if a.vision is None else a.vision
+        a.vision = ui.ask(HY4_VISION_QUESTION, "y" if default else "n", ["y", "n", "yes", "no"]) in ("y", "yes")
+    if a.vision and in_the_way:
+        raise SetupError(f"pictures don't go together with {in_the_way}: run with --no-vision, or without "
+                         f"{'--swarm (--no-swarm)' if a.swarm else 'the cache (--kv-ram-cache 0)'}", 2)
+    pixels = (env.get("MAX_PIXELS") or "").strip()
+    if pixels:
+        fits = pixels.isascii() and pixels.isdigit() and len(pixels) <= 10 and L.HY4_MIN_MAX_PIXELS <= int(pixels) <= L.HY4_MAX_PIXELS
+        if not fits and (a.vision or serve.get("vision") and a.vision is None):
+            raise SetupError(f"MAX_PIXELS must be {L.HY4_MIN_MAX_PIXELS} to {L.HY4_MAX_PIXELS} pixels (got {pixels[:40]!r})", 2)
+        if fits:
+            a.max_pixels = pixels
+
+
+def hy4_picture_env(a: Answers) -> dict[str, str]:
+    """what the answers tell launch.py."""
+    out = {} if a.vision is None else {L.HY4_VISION_ENV: "1" if a.vision else "0"}
+    if a.max_pixels:
+        out["MAX_PIXELS"] = a.max_pixels
+    return out
+
+
 def hy4_words(
     a: Answers, repo: Path, profile_id: str, tier_per_rank: int, engram: str = H.ENGRAM_DEFAULT,
-    store: str = "ram",
+    store: str = "ram", knobs: dict[str, str] | None = None,
 ) -> list[str]:
     """The launcher command's shell words (environment first; the key is read from its
     file, never printed)."""
@@ -4305,6 +4424,8 @@ def hy4_words(
         pre.append(f"{L.FN_KV_HOST_TIER}={tier_per_rank}")
     if a.swarm:
         pre.append(f"{L.SWARM_ENV}=1")
+    pre += [f"{k}={v}" for k, v in hy4_picture_env(a).items()]
+    pre += [f"{k}={shlex.quote(v)}" for k, v in (knobs or {}).items()]
     argv = H.launcher_argv(repo, profile_id, a.base_dir())
     return with_key(a, repo, pre + [shlex.quote(x) for x in argv])
 
@@ -4332,10 +4453,17 @@ def hy4_main(
         L._hy4_validate_kv_tier(env)
     except L.LaunchError as e:
         raise SetupError(str(e), e.code) from None
-    a.swarm = args.swarm if args.swarm is not None else L.swarm_requested(env)
+    # the flag, else an exported SWARM, else the saved answer: a bare ./setup.sh keeps --swarm
+    if args.swarm is None and (env.get(L.SWARM_ENV) or "").strip():
+        a.swarm = L.swarm_requested(env)
+    a.swarm = bool(a.swarm)
     merlin_dir = repo / ".merlin"
-    reg = H.registry()
-    a.model = H.MODEL
+    model = a.model if H41.is_hy4(a.model) else H.MODEL  # the version asked for or saved
+    if model == H41.CHECKPOINT and getattr(args, "engram", None) not in (None, *H41.ENGRAMS):
+        raise SetupError(f"--engram {args.engram}: {H41.TITLE} has FP8 Engram tables only", 2)
+    title = H41.title(model)
+    reg = H.registry(model)
+    a.model = model
     if args.models_dir is None and not ui.yes:
         a.models_dir = ui.ask(
             "Models folder (an existing verified download is reused)",
@@ -4343,11 +4471,7 @@ def hy4_main(
         )
     a = _ask_access(a, ui, args, key_path)
     if args.port is None and not ui.yes:
-        p = ui.ask("Port", str(a.port or reg["launch"]["port"]))
-        ok = p.isascii() and p.isdigit() and len(p) <= 5 and 1 <= int(p) <= 65535
-        if not ok:
-            raise SetupError(f"port {p!r}: 1..65535", 2)
-        a.port = int(p)
+        a.port = _read_port(ui, str(a.port or reg["launch"]["port"]))
     a.port = a.port or int(reg["launch"]["port"])
     dest = a.base_dir()
     # The pack: FP8 Engram tables unless --engram bf16
@@ -4355,11 +4479,11 @@ def hy4_main(
     # --ple-store disk maps the Engram tables from the pack's
     # files instead of pinning them (launch.py PLE_STORE); never asked, the default is ram
     store = getattr(args, "ple_store", None) or "ram"
-    hf_repo, hf_revision = H.hub_source(engram)
-    pack = H.pack_bytes(engram)
+    hf_repo, hf_revision = H.hub_source(engram, model)
+    pack = H.pack_bytes(engram, model)
 
     ui.gap()
-    ui.row("Model", f"{H.MODEL} - {H.TITLE}")
+    ui.row("Model", f"{model} - {H.TITLE.replace('Hy4 Flash', title)}")
     ui.row("Engram", f"{engram.upper()} tables (--engram {engram}"
            + (", the default)" if engram == H.ENGRAM_DEFAULT else ")")
            + ("; on disk (--ple-store disk, experimental)" if store == "disk" else ""))
@@ -4367,7 +4491,7 @@ def hy4_main(
     if choice.profile is None:
         report_problems([Problem("FAIL", "row", choice.why, "")], ui)
         ui.gap()
-        ui.say("setup: Hy4 Flash has no row for this hardware; nothing was downloaded.")
+        ui.say(f"setup: {title} has no row for this hardware; nothing was downloaded.")
         return 3
     prof = choice.profile
     n_ranks = H.ranks(prof)
@@ -4382,7 +4506,7 @@ def hy4_main(
     problems: list[Problem] = []
     # GiB per server, split over the row's ranks (whole GiB per rank)
     tier_total = args.kv_ram_cache_gib
-    if tier_total is None:
+    if tier_total is None and not (env.get(L.FN_KV_HOST_TIER) or "").strip():  # an exported size goes before the saved one
         tier_total = a.kv_ram_cache_gib
     tier_env = {L.SWARM_ENV: "1" if a.swarm else "0"}
     if tier_total is not None:
@@ -4406,6 +4530,9 @@ def hy4_main(
                 "a larger --kv-ram-cache, or 0 (off)",
             )
         )
+    hy4_pictures(a, args, ui, prof, env, per_rank)
+    pictures_on = prof["serve"].get("vision") is True if a.vision is None else a.vision
+    ui.row("Pictures", L.hy4_pictures_line(prof["serve"], pictures_on).removeprefix("pictures: "))
     have, what = ram_budget(inv)
     checks = (
         H.ram_check(have, what, per_rank * n_ranks, len(inv.gpus), engram, store),
@@ -4415,7 +4542,7 @@ def hy4_main(
     for c in checks:
         if c:
             problems.append(Problem(*c))
-    conflict = H.folder_conflict(dest)
+    conflict = H.folder_conflict(dest, model)
     if conflict:
         problems.append(
             Problem(
@@ -4426,11 +4553,16 @@ def hy4_main(
             )
         )
     if hf_repo:
-        verified = H.marker_current(dest, hf_repo, hf_revision, engram)
+        verified = H.marker_current(dest, hf_repo, hf_revision, engram, model)
     else:
-        verified = H.marker_current(dest, engram=engram)
+        verified = H.marker_current(dest, engram=engram, model=model)
     # a marker an earlier release wrote counts only when it stamped this release's list
-    verified = verified and H.marker_matches_list(dest, engram)
+    verified = verified and H.marker_matches_list(dest, engram, **_hy4_model(model))
+    # Before publishing there is no list: a folder that holds the pack is served unverified
+    local = model == H41.CHECKPOINT and hf_repo is None and not conflict and H.local_pack(dest, model)
+    if local:
+        problems.append(Problem("WARN", "checkpoint", f"{dest} is used as it is: there is no checksum list for the "
+                                f"{title} pack yet, so nothing is verified", ""))
     commit = head_commit(repo, run)
     plan = DownloadPlan()
     engine_items(plan, a, repo, read_json(merlin_dir / STATE_JSON), commit, table)
@@ -4440,16 +4572,18 @@ def hy4_main(
         "(X-Linked-Etag / X-Linked-Size on a no-redirect HEAD); a shard without them "
         "is refused"
     )
-    what_ck = f"checkpoint {H.MODEL}"
+    what_ck = f"checkpoint {model}"
     if verified:
         plan.items.append(
             Download(what_ck, str(dest), 0, "models", "present and verified")
         )
+    elif local:
+        plan.items.append(Download(what_ck, str(dest), 0, "models", "local folder, not verified"))
     elif hf_repo is None:
         plan.items.append(
             Download(
                 what_ck,
-                "not published yet (its repository is named at release)",
+                "not published yet" + ("" if model == H41.CHECKPOINT else " (its repository is named at release)"),
                 remaining,
                 "models",
                 check_note,
@@ -4460,6 +4594,7 @@ def hy4_main(
                 Problem(
                     "FAIL",
                     "checkpoint",
+                    H41.UNPUBLISHED if model == H41.CHECKPOINT else
                     f"the Hy4 Flash {engram.upper()} Engram pack is not published yet: "
                     "this setup names no "
                     f"repository to download it from, and {dest} holds no copy it "
@@ -4475,9 +4610,9 @@ def hy4_main(
         src = f"hub {hf_repo}{rev} -> {dest}"
         plan.items.append(Download(what_ck, src, remaining, "models", check_note))
         plan.need_checkpoint = True
-    if not verified and remaining:
+    if not verified and not local and remaining:
         plan.disk.append(
-            DiskNeed(dest, remaining, f"the rest of the {H.MODEL} checkpoint")
+            DiskNeed(dest, remaining, f"the rest of the {model} checkpoint")
         )
     dirty = git_problem(repo, run, env) if plan.need_install else None
     if dirty:
@@ -4487,7 +4622,17 @@ def hy4_main(
     lenv = H.launch_env(a.host, a.port, a.api_key, per_rank, engram, store)
     if a.swarm:
         lenv[L.SWARM_ENV] = "1"
-    run_env = H.launcher_environ({**lenv, "MERLIN_HOME": str(repo)}, env)
+    # The drafter: --spec off (saved; --reconfigure turns it back on) is the launcher's DFLY=0,
+    # and Hy4.1's SPEC_K (1 to 7, default 3) reaches the start
+    if args.reconfigure and args.spec is None:
+        a.spec = None
+    knobs = {"DFLY": "0"} if a.spec == "off" else {}
+    if model == H41.CHECKPOINT and (env.get("SPEC_K") or "").strip():
+        knobs["SPEC_K"] = env["SPEC_K"].strip()
+    if a.spec == "off":
+        ui.row("Drafter", "off (--spec off; ./setup.sh --reconfigure turns it back on)")
+    lenv.update(hy4_picture_env(a))
+    run_env = H.launcher_environ({**lenv, **knobs, "MERLIN_HOME": str(repo)}, env)
     lplan = None
     try:
         lplan = H.launcher_plan(repo, prof["id"], dest, run_env)
@@ -4498,8 +4643,8 @@ def hy4_main(
     ui.gap()
     ui.say(render_plan(plan, args.dry_run, ui.color, ui.width).rstrip("\n"))
     prebuild_row(ui, args, repo, run_env, inv, [])
-    ui.section("Serve", "(launch.py --profile; merlin serve hy4flash starts the same row)")
-    for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram, store), ui.width):
+    ui.section("Serve", f"(launch.py --profile; merlin serve {model} starts the same row)")
+    for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram, store, knobs), ui.width):
         ui.say(line)
     notes: list[str] = []
     if lplan is not None:
@@ -4514,8 +4659,12 @@ def hy4_main(
             n.split(": ", 1)[1] if n.split(": ", 1)[0] in levels and ": " in n else n
             for n in lplan.notes
         ]
-    notes += H.serve_hints(lplan is not None and H.dfly_on(lplan), engram, store)
-    if hf_repo is None and not verified:
+    notes += H.serve_hints(lplan is not None and H.dfly_on(lplan), engram, store, model, off=a.spec == "off")
+    if local:
+        notes.append(f"the {title} pack is not published yet; {dest} is served as it is, not verified")
+    elif hf_repo is None and not verified and model == H41.CHECKPOINT:
+        notes.append(H41.UNPUBLISHED)
+    elif hf_repo is None and not verified:
         notes.append(
             "the pack's Hugging Face repository is named at release; until then setup "
             f"checks this host and plans the {gib(pack)} download, and serves "
@@ -4571,7 +4720,7 @@ def hy4_main(
             )
     prebuild = start_prebuild(args, repo, run_env, inv, [], ui)  # unknown lane: the two modules every lane showed
     try:
-        if not verified or args.rehash:
+        if not local and (not verified or args.rehash):
             if hf_repo is None:
                 raise SetupError(
                     f"{dest}: the Hy4 Flash {engram.upper()} Engram pack is not published "
@@ -4580,13 +4729,20 @@ def hy4_main(
                 )
             ui.section("Checkpoint", f"{hf_repo} -> {dest}")
             try:
-                H.pull(dest, hf_repo, hf_revision, rehash=args.rehash, say=ui.say, engram=engram)
+                H.pull(dest, hf_repo, hf_revision, rehash=args.rehash, say=ui.say, engram=engram, **_hy4_model(model))
             except (H.HubError, OSError) as e:
                 raise SetupError(
-                    f"{H.MODEL} download: {e}; finished files stay, ./setup.sh again "
+                    f"{model} download: {e}; finished files stay, ./setup.sh again "
                     "continues",
                     1,
                 ) from None
+        if a.vision and (dest / "config.json").is_file():  # the pack as it is now on disk
+            from hy4_vision import validate_pack
+
+            try:
+                validate_pack(dest)
+            except ValueError as e:
+                raise SetupError(f"pictures: {e} ({dest}); ./setup.sh --no-vision serves this pack with text only", 1) from None
         if args.no_start:
             FP.finish(prebuild, ui.say)  # no server to start: the modules are ready when setup ends
         else:
@@ -4597,7 +4753,7 @@ def hy4_main(
     if args.no_start:
         ui.gap()
         ui.say("Done. Start it with:")
-        for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram, store), ui.width):
+        for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram, store, knobs), ui.width):
             ui.say(line)
         return 0
     print_endpoint(a, ui, key_path)
@@ -4614,29 +4770,33 @@ def hy4_pull_main(args: argparse.Namespace, a: Answers, repo: Path, ui: Asker) -
     bad = hy4_flag_problem(args)
     if bad:
         raise SetupError(bad, 2)
+    model = a.model if H41.is_hy4(a.model) else H.MODEL
     engram = getattr(args, "engram", None) or H.ENGRAM_DEFAULT
-    hf_repo, hf_revision = H.hub_source(engram)
+    if model == H41.CHECKPOINT and engram not in H41.ENGRAMS:
+        raise SetupError(f"--engram {engram}: {H41.TITLE} has FP8 Engram tables only", 2)
+    hf_repo, hf_revision = H.hub_source(engram, model)
     dest = a.base_dir()
-    ui.say(ui.style(f"Merlin {release_version(repo)} pull") + f": {H.MODEL} ({engram.upper()} Engram pack) -> {dest}")
-    conflict = H.folder_conflict(dest)
+    ui.say(ui.style(f"Merlin {release_version(repo)} pull") + f": {model} ({engram.upper()} Engram pack) -> {dest}")
+    conflict = H.folder_conflict(dest, model)
     if conflict:
         report_problems([Problem("FAIL", "folder", f"{dest} {conflict}; nothing is downloaded over another checkpoint",
                                  "choose another folder (--models-dir)")], ui)
         return 1
     if hf_repo is None:
-        report_problems([Problem("FAIL", "checkpoint", f"the Hy4 Flash {engram.upper()} Engram pack is not published yet: "
+        report_problems([Problem("FAIL", "checkpoint", H41.UNPUBLISHED if model == H41.CHECKPOINT else
+                                 f"the Hy4 Flash {engram.upper()} Engram pack is not published yet: "
                                  "this release names no repository to download it from",
                                  "a release that names the pack's repository")], ui)
         return 1
-    verified = H.marker_current(dest, hf_repo, hf_revision, engram) and H.marker_matches_list(dest, engram)
-    remaining = 0 if verified else max(0, H.pack_bytes(engram) - H.present_bytes(dest))
+    verified = H.marker_current(dest, hf_repo, hf_revision, engram, model) and H.marker_matches_list(dest, engram, **_hy4_model(model))
+    remaining = 0 if verified else max(0, H.pack_bytes(engram, model) - H.present_bytes(dest))
     plan = DownloadPlan()
     src = f"hub {hf_repo} --revision {hf_revision} -> {dest}" if hf_revision else f"hub {hf_repo} (no pinned revision) -> {dest}"
-    plan.items.append(Download(f"checkpoint {H.MODEL}", src if not verified else str(dest), remaining, "models",
+    plan.items.append(Download(f"checkpoint {model}", src if not verified else str(dest), remaining, "models",
                                "present and verified" if verified else
                                "every LFS file checked against the sha256 and size the hub states; a shard without them is refused"))
     if remaining:
-        plan.disk.append(DiskNeed(dest, remaining, f"the rest of the {H.MODEL} checkpoint"))
+        plan.disk.append(DiskNeed(dest, remaining, f"the rest of the {model} checkpoint"))
     failed = report_problems(disk_problems(plan), ui)
     ui.gap()
     ui.say(render_plan(plan, args.dry_run, ui.color, ui.width).rstrip("\n"))
@@ -4650,9 +4810,9 @@ def hy4_pull_main(args: argparse.Namespace, a: Answers, repo: Path, ui: Asker) -
         ui.say("pull: stopped; nothing downloaded.")
         return 1
     try:
-        H.pull(dest, hf_repo, hf_revision, rehash=args.rehash, say=ui.say, engram=engram)
+        H.pull(dest, hf_repo, hf_revision, rehash=args.rehash, say=ui.say, engram=engram, **_hy4_model(model))
     except (H.HubError, OSError) as e:
-        raise SetupError(f"{H.MODEL} download: {e}; finished files stay, merlin pull {H.MODEL} again resumes", 1) from None
+        raise SetupError(f"{model} download: {e}; finished files stay, merlin pull {model} again resumes", 1) from None
     ui.gap()
     ui.say("Done.")
     return 0

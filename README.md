@@ -16,16 +16,17 @@
 
 <br>
 
-Merlin is a [vLLM](https://github.com/vllm-project/vllm) fork tuned for NVIDIA Ampere and Ada GPUs. It serves fourteen open
+Merlin is a [vLLM](https://github.com/vllm-project/vllm) fork tuned for NVIDIA Ampere and Ada GPUs. It serves fifteen open
 models at long context (262K, up to 1M) on one to four RTX 3090s, behind one OpenAI-compatible API with vision, reasoning
 and tool calling. One install, one command, pre-tuned profiles for the GPUs it finds.
 
-**New in [3.0.3.2](docs/CHANGELOG.md#merlin-3032)** (2026-12-24, vLLM 0.35.0):
+**New in [3.0.3.3](docs/CHANGELOG.md#merlin-3033)** (2026-12-25, vLLM 0.35.0):
 
-- Muse Glimmer 1.5 30B (Meta): two or four RTX 3090 with vision (images and video), DFlash2 and a 1M context.
-- The script guard is off by default; `MERLIN_SCRIPT_GUARD=latin` turns it on.
-- A tool call that is only mentioned while the model is thinking no longer runs (Flash-Next, Swift1.5, Swift1.5-Huihui, Qwen3.8-27B, ThinkingCap 27B, Ornith 1.5, Qwen4-35B-A3B and its abliterated and ThinkingCap packs).
-- Fixes for the KV caches on NVMe and in RAM, server shutdown, the launcher and sampling; a larger NemoChonk KV pool.
+- Hy4.1 Flash (Tencent): 220B on four RTX 3090 with the DFly2.1 drafter and a 262K context.
+- **Images on Hy4.1 Flash and Hy4 Flash,** as an option: `VISION=1`, off by default. Up to 8 megapixels per picture; text is then slower (about 4 % with one request, about 10 % with eight at once). Not together with `--swarm` or the KV RAM cache.
+- **Hy4.1 Flash `--swarm`:** 16 concurrent requests instead of 8, backed by the KV RAM cache (experimental).
+- **Muse Glimmer `--swarm`:** 32 concurrent requests on four RTX 3090, backed by the KV RAM cache (experimental). It sets the cache to `96g` and uses a smaller KV pool (6,491,646 tokens). It serves more requests at once, hardly more per second.
+- **NemoChonk `--swarm`:** 24 concurrent requests on four RTX 3090 (experimental). It switches on the KV RAM cache at 32g and uses a slightly smaller KV pool (about 3.33 million tokens).
 
 ## Quick start
 
@@ -54,6 +55,7 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 | [ThinkingCap](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin) | 27B dense | 2 / 4 | `27b-thinkingcap` | [page](models/thinkingcap/README.md) |
 | [Nemotron 3.5 Super VL](https://huggingface.co/halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin) | 120B-A12B MoE | 4 | `nemotron-super-vl` | [page](models/nemotron-super-vl/README.md) |
 | [Ornith 1.5](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) | 122B-A10B MoE | 4 | `ornith1.5` | [page](models/ornith1.5/README.md) |
+| [Hy4.1 Flash](https://huggingface.co/halt95/Hy4.1-flash-W4A16-Merlin) | 220B-A12B MoE | 4 | `hy4.1flash` | [page](models/hy4.1flash/README.md) |
 | [Hy4 Flash](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) | 220B-A12B MoE | 4 | `hy4flash` | [page](models/hy4flash/README.md) |
 | [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | MoE | 1 / 2 / 4 | `inkling2-mini` | [page](models/inkling2-mini/README.md) |
 | [NemoChonk Nano 95B-A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 95B-A7B MoE | 4 | `nemochonk` | [page](models/nemochonk/README.md) |
@@ -91,6 +93,10 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 - 4× RTX 3090: 105 / 152 tok/s one stream, 444 / 522 tok/s 8 at once, 1M / 262K context.
 - Bench cards: [Nemotron 3.5 Super VL](benchmarks/2026-11-12/Super-VL-BENCH-CARD.md) · [Ornith 1.5](benchmarks/2026-11-21/Ornith-1.5-BENCH-CARD.md)
 
+**Hy4.1 Flash** (DFly2.1)
+- 4× RTX 3090: 133.2 tok/s one stream, 404.2 tok/s 8 at once, 262K context.
+- Bench card: [Hy4.1 Flash](benchmarks/2026-12-24/Hy4.1-Flash-BENCH-CARD.md)
+
 **Hy4 Flash**
 - 4× RTX 3090: 112 tok/s one stream, 254 tok/s 8 at once, 262K context.
 - Bench card: [Hy4 Flash](benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md)
@@ -101,7 +107,7 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 - 4× RTX 3090: 367 tok/s one stream, 1,153 tok/s 8 at once, 1M context.
 - Bench cards: [Inkling 2 Mini 1×](benchmarks/2026-11-27/Inkling-2-Mini-BENCH-CARD.md) · [Inkling 2 Mini 2×](benchmarks/2026-11-27/Inkling-2-Mini-TP2-BENCH-CARD.md) · [Inkling 2 Mini 4×](benchmarks/2026-11-27/Inkling-2-Mini-TP4-BENCH-CARD.md)
 
-<sub>RTX 3090 at 220 W with P2P. One stream at a ~4K prompt, thinking on; 8 at once is the summed decode of eight concurrent 4K requests (Qwen4's 24 at once: 24 concurrent 4K prompts); context is the longest served. Figures are from the linked bench cards (ThinkingCap-Qwen4-35B-A3B and NemoChonk: the [3.0.3.1 cards](benchmarks/2026-12-21/README.md), except NemoChonk's KV pool, which is 3.0.3.2's; Muse Glimmer: the [3.0.3.2 card](benchmarks/2026-12-24/README.md); Qwen4: the [3.0.3.0 cards](benchmarks/2026-12-14/README.md)); Flash-Next, 27B and Hy4 are from earlier cards. One-stream cells are medians of a few prompts.</sub>
+<sub>RTX 3090 at 220 W with P2P. One stream at a ~4K prompt, thinking on; 8 at once is the summed decode of eight concurrent 4K requests (Qwen4's 24 at once: 24 concurrent 4K prompts; Hy4.1 Flash: eight 16K conversations); context is the longest served. Figures are from the linked bench cards (ThinkingCap-Qwen4-35B-A3B and NemoChonk: the [3.0.3.1 cards](benchmarks/2026-12-21/README.md), except NemoChonk's KV pool, which is 3.0.3.2's; Muse Glimmer: the [3.0.3.2 card](benchmarks/2026-12-24/README.md); Hy4.1 Flash: the [3.0.3.3 card](benchmarks/2026-12-24/Hy4.1-Flash-BENCH-CARD.md); Qwen4: the [3.0.3.0 cards](benchmarks/2026-12-14/README.md)); Flash-Next, 27B and Hy4 Flash are from earlier cards. One-stream cells are medians of a few prompts.</sub>
 
 ## Features
 
@@ -111,22 +117,22 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 - **Speculative decoding on by default:** DFlash2 on the Qwen4-35B-A3B lanes (default, abliterated and ThinkingCap), with lookup drafting for repeated text, and on Muse Glimmer; MTP on the Flash-Next and 27B families and NemoChonk.
 - **KV RAM cache:** evicted prefixes stay in host RAM and are restored on the next turn.
 - **Swarm mode:** a higher session cap, backed by the KV RAM cache.
-- **Vision, reasoning and tool calling** on every model, plus video on Muse Glimmer. Hy4 Flash runs without vision so far.
+- **Vision, reasoning and tool calling** on every model, plus video on Muse Glimmer. On Hy4.1 Flash and Hy4 Flash images are [off until switched on](docs/how-to-serve.md#pictures-on-hy4-flash-and-hy41-flash).
 - **One command:** `merlin serve <model>` picks the layout for your GPUs.
 
 Every option: [How to serve](docs/how-to-serve.md) · [CHANGELOG](docs/CHANGELOG.md).
 
 ## Performance
 
-<img src="docs/images/performance.svg" alt="Single-stream decode and cold prefill speed from 4K to 262K context, and 1M where measured: the Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated and ThinkingCap-Qwen4-35B-A3B lanes and Muse Glimmer 1.5 (2x and 4x RTX 3090), the other model families, and NemoChonk Nano 95B-A7B (4x RTX 3090)" width="100%">
+<img src="docs/images/performance.svg" alt="Single-stream decode and cold prefill speed from 4K to 262K context, and 1M where measured: the Qwen4-35B-A3B, Qwen4-35B-A3B-abliterated and ThinkingCap-Qwen4-35B-A3B lanes and Muse Glimmer 1.5 (2x and 4x RTX 3090), Hy4.1 Flash (4x RTX 3090), the other model families, and NemoChonk Nano 95B-A7B (4x RTX 3090)" width="100%">
 
-**Bench cards** (the newest is 3.0.3.2; the other figures on this page come from these cards): [3.0.3.2](benchmarks/2026-12-24/README.md) ([Muse Glimmer 1.5](benchmarks/2026-12-24/Muse-Glimmer-1.5-30B-BENCH-CARD.md)) · [3.0.3.1](benchmarks/2026-12-21/README.md) ([ThinkingCap-Qwen4-35B-A3B](benchmarks/2026-12-21/ThinkingCap-Qwen4-35B-A3B-BENCH-CARD.md), [NemoChonk Nano 95B-A7B](benchmarks/2026-12-21/NemoChonk-Nano-95B-A7B-BENCH-CARD.md)) · [3.0.3.0](benchmarks/2026-12-14/README.md) ([Qwen4-35B-A3B](benchmarks/2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md), [Qwen4-35B-A3B-abliterated](benchmarks/2026-12-14/Qwen4-35B-A3B-abliterated-BENCH-CARD.md)) · [3.0.2.5](benchmarks/2026-12-06/README.md) · [3.0.2.4](benchmarks/2026-12-04/README.md) · [3.0.2.3](benchmarks/2026-11-27/README.md) · [3.0.2.2](benchmarks/2026-11-21/README.md) · [3.0.2.1](benchmarks/2026-11-12/README.md)
+**Bench cards** (the newest is 3.0.3.3; the other figures on this page come from these cards): [3.0.3.3](benchmarks/2026-12-24/README.md) ([Hy4.1 Flash](benchmarks/2026-12-24/Hy4.1-Flash-BENCH-CARD.md)) · [3.0.3.2](benchmarks/2026-12-24/README.md) ([Muse Glimmer 1.5](benchmarks/2026-12-24/Muse-Glimmer-1.5-30B-BENCH-CARD.md)) · [3.0.3.1](benchmarks/2026-12-21/README.md) ([ThinkingCap-Qwen4-35B-A3B](benchmarks/2026-12-21/ThinkingCap-Qwen4-35B-A3B-BENCH-CARD.md), [NemoChonk Nano 95B-A7B](benchmarks/2026-12-21/NemoChonk-Nano-95B-A7B-BENCH-CARD.md)) · [3.0.3.0](benchmarks/2026-12-14/README.md) ([Qwen4-35B-A3B](benchmarks/2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md), [Qwen4-35B-A3B-abliterated](benchmarks/2026-12-14/Qwen4-35B-A3B-abliterated-BENCH-CARD.md)) · [3.0.2.5](benchmarks/2026-12-06/README.md) · [3.0.2.4](benchmarks/2026-12-04/README.md) · [3.0.2.3](benchmarks/2026-11-27/README.md) · [3.0.2.2](benchmarks/2026-11-21/README.md) · [3.0.2.1](benchmarks/2026-11-12/README.md)
 
 ## Hardware
 
 | GPUs | Status |
 |---|---|
-| 4× RTX 3090 | 🟢 Tested · 🟡 Hy4 Flash, Inkling 2 Mini testing |
+| 4× RTX 3090 | 🟢 Tested · 🟡 Hy4.1 Flash, Hy4 Flash, Inkling 2 Mini testing |
 | 2× RTX 3090 | 🟢 Tested · 🟡 Inkling 2 Mini testing |
 | 1× RTX 3090 | 🟢 Tested · 🟡 Inkling 2 Mini testing |
 | 4× RTX 3090 without P2P | 🟠 Partly tested |
@@ -134,7 +140,7 @@ Every option: [How to serve](docs/how-to-serve.md) · [CHANGELOG](docs/CHANGELOG
 | 8× RTX 3090, 48 GB Ada, A100, A30, 20 GB cards | ⚫ Profiles only |
 
 Detail per model and layout: [hardware](docs/merlin/hardware-matrix.md) · [all profiles](docs/merlin/hardware-profiles.md). P2P ([aikitoria's driver](https://github.com/aikitoria/open-gpu-kernel-modules))
-and [gpu-unlock](docs/merlin/hardware-matrix.md#optional-host-upgrade-gpu-unlock-geforce-ga102) are optional, except for the Qwen4-35B-A3B lanes (the abliterated and ThinkingCap ones included), whose 2x and 4x RTX 3090 rows need P2P, and for Muse Glimmer's 2x and 4x RTX 3090 rows. Only the quad no-P2P rows run without it (Muse Glimmer's is calculated, not run), and two cards without P2P have no profile for either ([Qwen4 page](models/qwen4-35b-a3b/README.md)).
+and [gpu-unlock](docs/merlin/hardware-matrix.md#optional-host-upgrade-gpu-unlock-geforce-ga102) are optional. The tested 2x and 4x RTX 3090 profiles of Qwen4-35B-A3B (the abliterated and ThinkingCap packs included) and Muse Glimmer use P2P; without it, setup picks a separate profile for two or four cards, which is slower and untested ([Qwen4 page](models/qwen4-35b-a3b/README.md)). Hy4.1 Flash on four cards without P2P gets a profile of its own too, untested.
 
 ## Requirements
 
@@ -153,6 +159,7 @@ and [gpu-unlock](docs/merlin/hardware-matrix.md#optional-host-upgrade-gpu-unlock
 | Qwen3.8-27B, ThinkingCap | — | 16 GiB |
 | Nemotron 3.5 Super VL | — | 68 GiB |
 | Ornith 1.5 | — | 66 GiB |
+| Hy4.1 Flash | 140 GiB | 142 GiB |
 | Hy4 Flash | 140 GiB | 142 GiB |
 | Inkling 2 Mini | — | 19 GiB |
 | NemoChonk Nano 95B-A7B | 18.5 GiB | 59 GiB |
@@ -167,7 +174,7 @@ The Checkpoint column is the model download alone. A fresh install also needs ab
 ## Credits
 
 **Models:** [Qwen](https://huggingface.co/Qwen) · [UkisAI](https://huggingface.co/ukisai/Swift1.5-Qwen3.8-Flash-Next) · [huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated) · BottleCap AI ([27B](https://huggingface.co/bottlecapai/ThinkingCap-Qwen3.8-27B), [Qwen4](https://huggingface.co/bottlecapai/ThinkingCap-Qwen4-35B-A3B)) ·
-[NVIDIA](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16) · [Tencent](https://huggingface.co/tencent/Hy4-flash) · [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [ornith-ai](https://huggingface.co/ornith-ai/Ornith-1.5-122B) · [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+[NVIDIA](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16) · Tencent ([Hy4.1](https://huggingface.co/tencent/Hy4.1-flash), [Hy4](https://huggingface.co/tencent/Hy4-flash)) · [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [ornith-ai](https://huggingface.co/ornith-ai/Ornith-1.5-122B) · [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
 
 Built on [vLLM](https://github.com/vllm-project/vllm) and the open-source work listed in [CREDITS.md](CREDITS.md).
 

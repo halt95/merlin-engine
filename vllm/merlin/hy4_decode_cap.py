@@ -21,13 +21,10 @@ PATH_WORDS = {
     "pair_reduce": "MERLIN_HY4_PAIR_REDUCE",
     "router_down_overlap": "MERLIN_HY4_ROUTER_DOWN_OVERLAP",
 }
-# Logged at INFO. By design: a step outside the row cap, or a packed shape the
-# boot did not prepare. Known on shipped rows, so no news at every start: the
-# rows with four cards per stage hold 4 Engram heads each and the kernel takes
-# 8 or 16; the row without P2P prepares no packed shapes at all.
-QUIET_REASONS = frozenset(
-    {"m_out_of_range", "packed_shape_not_prepared", "heads_per_rank"}
-)
+# Logged at INFO, by design: a step outside the row cap, or a packed shape that
+# is not among those the boot prepared. A switch that never runs on a row (no
+# packed shape prepared at all, Engram heads the kernel does not take) warns.
+QUIET_REASONS = frozenset({"m_out_of_range", "packed_shape_not_prepared"})
 
 _STAND_DOWN_SEEN: set[tuple[str, str]] = set()
 

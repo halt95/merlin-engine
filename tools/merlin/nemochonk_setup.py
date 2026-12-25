@@ -40,7 +40,7 @@ LICENCE = ("NemoChonk's weights are Mistral AI's, under the Mistral 5 Ecosystem 
            + " (also LICENSE.md in the downloaded folder). Downloading the weights means accepting those terms.")
 # Flags that do not apply: the row is the one merlin serve picks for these cards, served as its profile has it
 NOT_FLAGS = (("tp", "--tp"), ("instances", "--instances"), ("ple", "--ple"), ("ple_store", "--ple-store"),
-             ("spec", "--spec"), ("context", "--context"), ("swarm", "--swarm"), ("engram", "--engram"),
+             ("spec", "--spec"), ("context", "--context"), ("engram", "--engram"),
              ("reuse_from", "--reuse-from"))
 
 
@@ -215,6 +215,8 @@ def serve_argv(a: Any, repo: Path, tier_total: int) -> list[str]:
     argv = [str(repo / "venv" / "bin" / "python"), str(repo / "merlin_cli.py"), "serve", MODEL, str(a.base_dir())]
     if tier_total:
         argv += ["--kv-ram-cache", f"{tier_total}g"]
+    if getattr(a, "swarm", False):
+        argv.append("--swarm")
     return argv
 
 
@@ -323,8 +325,15 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
     ui.row("Folder", str(dest))
     ui.row("Access", f"{a.host}:{a.port}" + (" (API key in .merlin/api-key)" if a.api_key else ""))
 
-    tier_total = args.kv_ram_cache_gib if args.kv_ram_cache_gib is not None else 0
+    a.swarm = bool(a.swarm) and args.kv_ram_cache_gib != 0  # the flag or the saved answer; --kv-ram-cache 0 turns it off
+    gate = L.swarm_gate(prof) if a.swarm else None
+    if a.swarm and not gate:
+        raise sc.SetupError(L.swarm_not_qualified(prof["id"]), 2)
+    swarm_gib = int(gate["min_gib_per_rank"]) * n_ranks if gate else 0  # the cache the swarm cap comes with
+    tier_total = args.kv_ram_cache_gib if args.kv_ram_cache_gib is not None else swarm_gib
     problems: list[Any] = []
+    if tier_total < swarm_gib:
+        problems.append(sc.Problem("FAIL", "swarm", L.swarm_cache_refusal(prof, tier_total // n_ranks), f"--kv-ram-cache {swarm_gib}g"))
     have, what = sc.ram_budget(inv)
     for c in (tier_check(prof, tier_total, n_ranks), ram_check(have, what, prof, tier_total // n_ranks)):
         if c:
@@ -358,6 +367,8 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
         ui.say(line)
     notes = [n.removeprefix("note: ") for n in plan_s.notes]
     notes.append(NC.TESTED_NOTICE)
+    if gate:
+        notes.append(f"--swarm: {gate['max_num_seqs']} requests at once instead of {prof['serve']['max_num_seqs']}, experimental")
     if tier_total:
         notes.append(f"--kv-ram-cache {tier_total}g: the NemoChonk KV RAM cache is experimental (RAM level only, DCP=2 on "
                      f"{NC.KV_TIER_ROW})")

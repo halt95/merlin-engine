@@ -44,6 +44,8 @@ import ple_store as PS  # noqa: E402
 import packcheck  # noqa: E402
 import registry as R  # noqa: E402
 import context_size as C  # noqa: E402
+import hy41_lane as H41  # noqa: E402
+import muse_rows  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -72,6 +74,7 @@ FAMILY = {"flash-next": "flash-next", "27b": "27b", "svl": "svl", "ornith": "orn
 # Only the family is read.
 LAUNCH_ONLY_CHECKPOINTS: dict[str, tuple[str, ...]] = {
     "hy4flash": ("hy4flash",),
+    "hy4.1flash": ("hy4flash",),  # the same family and rows' settings, its own pack
     "nemochonk": ("nemochonk",),  # a Mistral-format folder, no recipe directory
     "muse-glimmer": ("muse-glimmer",),
 }
@@ -1244,6 +1247,26 @@ def load_profile(
     return reg, p
 
 
+def _hy41_checks(p: dict, checkpoint: str, ckpt, environ: dict, repo: Path) -> None:
+    """refuse the other Hy4 Flash version's pack or expert list, and Hy4.1's missing BF16 table
+    pack."""
+    problem = H41.pack_problem(_read_config(ckpt) if ckpt else None, checkpoint, ckpt)
+    if problem:
+        raise ConfigRefusal(problem)
+    if checkpoint == H41.CHECKPOINT and (environ.get(HY4_ENGRAM_ENV) or "").strip().lower() not in ("", *H41.ENGRAMS):
+        raise ConfigRefusal(f"{H41.TITLE} has FP8 Engram tables only: {HY4_ENGRAM_ENV}=bf16 (--engram bf16) is not offered")
+    if checkpoint == H41.CHECKPOINT and ckpt and hy4_ckpt_engram(ckpt) == "bf16":  # Tencent's own BF16 folder
+        raise ConfigRefusal(f"{ckpt} has BF16 Engram tables, and {H41.TITLE} is served with FP8 tables only: convert it "
+                            f"(tools/merlin/hy41_testpack.py) or use our pack {H41.FOLDER}")
+    knobs, _ = _row_cold_experts(p, environ, repo)
+    path = (knobs.get(FN_COLD_EXPERTS[0]) or "").strip()
+    if path in COLD_EXPERTS_OFF:
+        return
+    refusal = H41.expert_list_problem(path, checkpoint)
+    if refusal:
+        raise ConfigRefusal(refusal)
+
+
 def default_checkpoint(model: str, profile: dict[str, Any]) -> str:
     if model == "flash-next":
         return profile.get("checkpoint") or "flash-next"
@@ -1251,7 +1274,7 @@ def default_checkpoint(model: str, profile: dict[str, Any]) -> str:
         "27b": "27b",
         "svl": "nemotron-super-vl",
         "ornith": "ornith1.5",
-        "hy4flash": "hy4flash",
+        "hy4flash": H41.of_row(profile),
         "inkling2-mini": "inkling2-mini",
         "nemochonk": "nemochonk",
         "muse-glimmer": "muse-glimmer",
@@ -1291,6 +1314,8 @@ def build(
         raise ConfigRefusal(f"checkpoint {checkpoint!r} does not belong to the {model} registry")
     if model == "flash-next" and (p.get("checkpoint") or "flash-next") != checkpoint:
         raise ConfigRefusal(f"profile {profile_id} serves {p.get('checkpoint') or 'flash-next'}, not {checkpoint}")
+    if model == "hy4flash" and H41.of_row(p) != checkpoint:
+        raise ConfigRefusal(f"profile {profile_id} serves {H41.of_row(p)}, not {checkpoint}")
     env = dict(environ)
     env.pop(EMULATE_VRAM_CLASS, None)  # merlin serve's hardware matching only: never reaches the engine
     extra = list(extra or [])
@@ -1301,19 +1326,23 @@ def build(
             if len(flag) > 2 and flag.startswith("--") and name.startswith(flag):
                 raise ConfigRefusal(f"{name} is unsupported by Merlin: tokenizer initialization is required "
                                     "to validate prompt token IDs; remove this flag from the extra arguments")
+    vision_notes: list[str] = []
+    vision = False
     if model == "hy4flash":
+        _hy41_checks(p, checkpoint, ckpt, environ, repo)
         _hy4_validate_kv_tier(env)
+        vision = _hy4_vision(p, environ, env, ckpt, vision_notes, extra)
     # --swarm (SWARM=1): checked before any builder runs, on every family; sets the KV RAM cache when unset
     swarm_note = _swarm_prepare(p, env) if swarm_requested(env) else None
     # The other families pass the caller's MERLIN_ exports to the engine as they are, the cold-expert knobs included:
     # read them with the Flash-Next rules (off = unset, blank or 0, with leftover overrides ignored and noted; a profile
     # must parse and match this checkpoint's config.json) so a Flash-Next profile fails here, not at weight load.
-    ce_notes: list[str] = []
+    ce_notes: list[str] = vision_notes
     if model != "flash-next":
         # A hy4flash row's env cold-expert default (the TP4 DIAG
         # row) applies unless the caller sets MERLIN_COLD_EXPERTS, as on the Flash-Next rows
         ce_knobs, ce_row_note = (
-            _row_cold_experts(p, environ, repo) if model == "hy4flash" else (environ, None)
+            _row_cold_experts(p, environ, repo, vision) if model == "hy4flash" else (environ, None)
         )
         _cold_experts_env(ce_knobs, env, ce_notes, ckpt, repo)
         if ce_row_note and env.get(FN_COLD_EXPERTS[0]):
@@ -1943,8 +1972,7 @@ def swarm_provisional(p: dict) -> bool:
 def swarm_rows() -> list[tuple[str, int, int, int]]:
     """(profile id, swarm cap, GiB per rank of KV RAM cache it needs, ranks) of every row with a qualified swarm cap."""
     out = []
-    # Hy4's rows are listed here once one carries a qualified cap; every Hy4 row is provisional, so none shows yet.
-    for model in ("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash"):
+    for model in ("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash", "nemochonk"):
         for p in R.load_registry(model)["profiles"]:
             gate = swarm_gate(p)
             if gate:
@@ -1955,7 +1983,7 @@ def swarm_rows() -> list[tuple[str, int, int, int]]:
 def _swarm_provisional_names() -> set[str]:
     """Profile ids with a provisional swarm cap, and the models whose every swarm cap is provisional."""
     names: set[str] = set()
-    for model in ("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash"):
+    for model in ("flash-next", "27b", "svl", "ornith", "inkling2-mini", "hy4flash", "nemochonk"):
         gated = [p for p in R.load_registry(model)["profiles"] if p["serve"].get("kv_tier_seqs")]
         prov = {p["id"] for p in gated if swarm_provisional(p)}
         names |= prov
@@ -1981,8 +2009,9 @@ def swarm_not_qualified(pid: str) -> str:
     else:
         why = f"{pid} has no qualified swarm cap"
     if pid.startswith("nemochonk-"):
-        why += (" (NemoChonk's KV RAM cache is qualified at the row's default cap only; "
-                "--kv-ram-cache SIZE without --swarm turns it on)")
+        if not any(r[0].startswith("nemochonk-") for r in swarm_rows()):  # the row's swarm block is still provisional
+            return f"--swarm (SWARM=1): --swarm is not offered for NemoChonk yet. Drop --swarm to serve {pid} at its default cap"
+        why += " (NemoChonk has --swarm on nemochonk-pp2tp2-3090 only: four RTX 3090 24 GB with P2P)"
     return (f"--swarm (SWARM=1): {why}. Rows that have one: {rows}. Drop --swarm to serve "
             f"{pid} at its default cap, or choose one of those rows (--profile / --tp)")
 
@@ -2196,7 +2225,7 @@ def _guard_mode(env: dict[str, str]) -> None:
 
 FN_FAMILY_NAMES = "flash-next, swift1.5, swift1.5-huihui, qwen4-35b-a3b, qwen4-35b-a3b-abliterated, qwen4-35b-a3b-thinkingcap"
 # the drafter a model outside that family runs instead (the refusals name it; MTP head unless listed)
-OWN_DRAFTER = {"inkling2-mini": "its DSpark drafter", "hy4flash": "its DFly2 drafter"}
+OWN_DRAFTER = {"inkling2-mini": "its DSpark drafter", "hy4flash": "its DFly2 drafter", "hy4.1flash": "its DFly2.1 drafter"}
 
 
 def own_drafter(name: str | None) -> str:
@@ -2969,13 +2998,13 @@ def _row_hy4_speed_defaults(p: dict, environ_in: dict, env: dict, notes: list[st
     """a hy4flash row's speed-flag defaults
     (registry ROW_HY4_SPEED): each applies unless the caller exports
     the name; a non-blank caller value wins, so NAME=0 opts out of one flag. The
-    row's MERLIN_COLD_EXPERTS_ADAPTIVE applies only with the cold-expert offload on
-    (it moves the offload's hot rows; without one it has nothing to do). The row's capacity words
+    row's MERLIN_COLD_EXPERTS_ADAPTIVE and MERLIN_COLD_STAGE apply only with the cold-expert offload on
+    (they work on the offload's experts; without one they have nothing to do). The row's capacity words
     (registry ROW_HY4_CAPACITY, the 1M opt-in row) apply the same way."""
     for k, v in R.row_env(p).items():
         if k not in R.ROW_HY4_SPEED + R.ROW_HY4_CAPACITY:
             continue
-        if k == "MERLIN_COLD_EXPERTS_ADAPTIVE" and not env.get(FN_COLD_EXPERTS[0]) and k not in environ_in:
+        if k in ("MERLIN_COLD_EXPERTS_ADAPTIVE", FN_COLD_STAGE[0]) and not env.get(FN_COLD_EXPERTS[0]) and k not in environ_in:
             continue
         mine = (environ_in.get(k) or "").strip()
         if mine and mine != v:
@@ -3018,11 +3047,27 @@ def _row_hy4_speed_defaults(p: dict, environ_in: dict, env: dict, notes: list[st
         env[indexer_ipc] = "0"
 
 
-def _row_cold_experts(p: dict, environ_in: dict, repo: Path) -> tuple[dict, str | None]:
+def _row_cold_experts(p: dict, environ_in: dict, repo: Path, vision: bool = False) -> tuple[dict, str | None]:
     """The cold-expert knobs for ``_cold_experts_env``: the caller's, over the row's ``env`` defaults (the row's profile
     is relative to the repo). A caller's MERLIN_COLD_EXPERTS replaces the row's profile, and blank or 0 turns the offload
-    off; a caller's non-blank layer / hot-fraction value replaces the row's. Returns (knobs, origin note or None)."""
+    off; a caller's non-blank layer / hot-fraction value replaces the row's. With pictures on the split is HY4_VISION_COLD
+    for every list, the caller's included: the list gives the order only. Returns (knobs, origin note or None)."""
     row = {k: v for k, v in R.row_env(p).items() if k in FN_COLD_EXPERTS}
+    own = (environ_in.get(FN_COLD_EXPERTS[0]) or "").strip()
+    if vision and own not in COLD_EXPERTS_OFF:  # the caller's list, the vision split
+        knobs = dict(environ_in)
+        for k, v in HY4_VISION_COLD.items():
+            knobs[k] = (environ_in.get(k) or "").strip() or v
+        data = H41.expert_list(own)
+        ranking = data.get("ranking") if data else None
+        if isinstance(ranking, dict):  # an unreadable list is the engine checker's to name
+            split = [x.strip() for x in knobs[FN_COLD_EXPERTS[1]].split(",") if x.strip()]
+            missing = [x for x in split if x not in ranking]
+            if missing:
+                raise ConfigRefusal(f"{FN_COLD_EXPERTS[0]}: {own} has no expert order for layer {', '.join(missing)}, which "
+                                    f"the split with pictures needs (layers {knobs[FN_COLD_EXPERTS[1]]}); give a list that "
+                                    "ranks them, unset it for the row's own, or serve with VISION=0")
+        return knobs, None
     if not row.get(FN_COLD_EXPERTS[0]) or FN_COLD_EXPERTS[0] in environ_in:
         return environ_in, None  # no row default, or the caller decides (a path, or blank / 0 = off)
     # The row's profile from ``repo``, else from this
@@ -3034,6 +3079,8 @@ def _row_cold_experts(p: dict, environ_in: dict, repo: Path) -> tuple[dict, str 
         alt = rel[: -len(".json")] + "-bf16.json"
         if (Path(repo) / alt).is_file() or (REPO / alt).is_file():
             rel = alt
+    if vision:  # the tower's room; a caller's own value still wins below
+        row.update(HY4_VISION_COLD)
     where = Path(repo) / rel
     knobs = {FN_COLD_EXPERTS[0]: str(where if where.is_file() else REPO / rel)}
     for k in FN_COLD_EXPERTS[1:]:
@@ -4208,6 +4255,18 @@ HY4_LAYERS = 42  # HYV4FlashConfig.num_hidden_layers; PP_PARTITION must sum to i
 HY4_ENGRAM_CONFIG = '{"cpu_offload":true,"dp_shared_memory":false}'
 # the text lane of a checkpoint naming the VL class
 HY4_ARCH_OVERRIDE = '{"architectures":["HYV4FlashForCausalLM"]}'
+# Pictures: the text model plus a resident, TP-sharded tower on the last
+# PP stage. ONE place says what a row does with pictures, its serve.vision: absent = the row has none, false = it takes
+# them with VISION=1, true = on unless VISION=0 (_hy4_vision).
+HY4_VISION_ARCH_OVERRIDE = '{"architectures":["HYV4FlashForConditionalGeneration"]}'
+HY4_VISION_ENV = "VISION"
+HY4_VISION_ON = "_MERLIN_HY4_VISION"  # launcher-internal marker, never reaches the plan env
+# The tower takes the room of 975 MiB of experts per card of the last stage: with pictures on this split
+# replaces the row's (measured on 4 x RTX 3090 at the row's KV pin: 696 / 696 / 792 / 792 MiB least free).
+HY4_VISION_COLD = {"MERLIN_COLD_EXPERTS_LAYERS": "25,26,27,28,30,32,33,34", "MERLIN_COLD_EXPERTS_HOT_FRAC": "0.625"}
+HY4_IMAGES_PER_PROMPT = 42  # as on every vision lane
+HY4_ENCODER_CACHE_TOKENS = 4096  # the engine raises it to one picture of the largest size
+HY4_MIN_MAX_PIXELS, HY4_MAX_PIXELS = 262144, 8388608  # the engine's default is the upper one (vision_utils.IMAGE_PIXELS)
 # DFly2 is on by default: the drafter's weights ship in
 # the target checkpoint (BF16 draft head; no int8 drafter variant), K from SPEC_K within
 # the engine's range (DFlyConfig resolve_num_speculative_tokens). DFLY=0 turns it off.
@@ -4224,6 +4283,10 @@ HY4_UNALIASED_CAP_MB = "16"  # the quad row's cap before the prefill workspace (
 # template accepts only no_think / high, and the hy_v4 reasoning parser defaults to
 # high (vllm/reasoning/hy_v4_reasoning_parser.py DEFAULT_REASONING_EFFORT).
 HY4_REASONING_EFFORT = "high"
+# Tencent recommends temperature 0.9 and top_p 1, with nothing that cuts the tail. The model gives single Chinese words a
+# small chance in English text, and over a few thousand tokens one gets drawn. min_p leaves out every token with less
+# than a tenth of the best token's probability; the pack's own temperature and top_p stay. A request's own value wins.
+HY4_GENERATION = '{"min_p":0.1}'
 HY4_DFLY_K_RANGE = (1, 16)  # the engine's num_speculative_tokens range for method dfly
 # The static cold-expert offload on hy4flash
 # (vllm/merlin/cold_experts.py): MERLIN_COLD_EXPERTS + _LAYERS / _HOT_FRAC as on
@@ -4261,13 +4324,23 @@ HY4_RAM_AVAIL_MIN_GIB = 140.0
 HY4_ENGINE_PROCS_GIB = 18.0
 
 
+# GiB of host RAM the offloaded experts hold, as measured. The KV RAM cache is set
+# up after the weights are loaded, so with it the need is the larger of the start-up figure and tables + engine processes +
+# experts + cache, not their sum. Read on 4 x RTX 3090 with experts of eight
+# layers in host RAM: 100 GiB for the whole server (three layers: 85). None would add the cache on top of the start-up figure.
+HY4_COLD_HOST_GIB: float | None = 23.0
+
+
 def hy4_ram_need_gib(engram: str = HY4_ENGRAM_DEFAULT, tier_total_gib: int = 0) -> float:
     """Host RAM a hy4flash server needs available for the ``engram`` variant: the measured
     FP8 need moved by the tables' size difference (never under tables + engine
     processes), plus the KV RAM cache when asked."""
     tables = HY4_ENGRAM_GIB[engram]
     measured = HY4_RAM_AVAIL_MIN_GIB + tables - HY4_ENGRAM_GIB[HY4_ENGRAM_DEFAULT]
-    return max(measured, tables + HY4_ENGINE_PROCS_GIB) + tier_total_gib
+    start = max(measured, tables + HY4_ENGINE_PROCS_GIB)
+    if HY4_COLD_HOST_GIB is None or not tier_total_gib:
+        return start + tier_total_gib
+    return max(start, tables + HY4_ENGINE_PROCS_GIB + HY4_COLD_HOST_GIB + tier_total_gib)
 
 
 # Inspect metadata, never load table payloads.
@@ -4468,6 +4541,66 @@ def hy4_cold_freed_bytes(n_layers: int, hot_frac: float, local_experts: int, chu
     return n_layers * (cold * HY4_EXPERT_PACKED_BYTES - hot * HY4_EXPERT_SCALE_BYTES) - rows
 
 
+def hy4_pictures_line(serve: dict, on: bool) -> str:
+    """one line for start messages, merlin serve and doctor: whether pictures are on and how to
+    switch them. ``serve`` is the row's serve block; not part of any start plan."""
+    if on:
+        return "pictures: on (VISION=0 serves text only)"
+    if "vision" in serve:
+        return "pictures: off, text only; VISION=1 switches them on (./setup.sh --vision)"
+    return "pictures: off, this row takes text only (the 4 x RTX 3090 row takes pictures)"
+
+
+def _hy4_vision(p: dict, environ_in: dict, env: dict, ckpt, notes: list[str], extra: list[str]) -> bool:
+    """whether this start takes pictures: the row's ``serve.vision``, or VISION=1 / 0 from the
+    caller. A row without the key takes none. Where they don't fit, the row's own default stands down to text with a
+    WARNING and VISION=1 is refused. Sets the HY4_VISION_ON marker for the builder."""
+    env.pop(HY4_VISION_ENV, None)  # a launcher knob, not the engine's
+    env.pop(HY4_VISION_ON, None)
+    raw = (environ_in.get(HY4_VISION_ENV) or "").strip()
+    if raw not in ("", "0", "1"):
+        raise ConfigRefusal(f"{HY4_VISION_ENV} must be 1 (pictures on) or 0 (text only), got {raw[:40]!r}")
+    srv, lay = p["serve"], p["layout"]
+    if "vision" not in srv:
+        if raw == "1":
+            raise ConfigRefusal(f"{HY4_VISION_ENV}=1: pictures can't be turned on: {p['id']} takes text only "
+                                "(the 4 x RTX 3090 row takes pictures)")
+        return False
+    if raw == "0" or not (raw or srv["vision"]):
+        if raw and srv.get("vision"):
+            notes.append(f"note: {HY4_VISION_ENV}=0: text only")
+        return False
+    why = None
+    flags = _flag_values(extra)  # the same two limits when they come as vLLM flags
+    maxlen, seqs = (_small_whole(flags.get(flag) or (environ_in.get(k) or "").strip() or str(srv[row]))
+                    for k, row, flag in (("MAXLEN", "max_model_len", "--max-model-len"),
+                                         ("SEQS", "max_num_seqs", "--max-num-seqs")))
+    if (int(lay["tp"]), int(lay["pp"]), p["match"]["p2p"]) != (2, 2, "on"):
+        why = "they need the layout of four cards with P2P on (TP2 x PP2)"
+    elif swarm_requested(environ_in) or (environ_in.get(FN_KV_HOST_TIER) or "0").strip() not in ("", "0"):
+        why = "they don't fit beside --swarm or the KV RAM cache"
+    elif seqs is None or seqs > 8:
+        why = "they fit with at most 8 sessions (SEQS)"
+    elif maxlen is None or maxlen > 262144:
+        why = "they fit up to 262,144 tokens of context (MAXLEN)"
+    elif (environ_in.get(FN_COLD_EXPERTS[0], "on") or "").strip() in COLD_EXPERTS_OFF:
+        why = f"they need experts in host RAM ({FN_COLD_EXPERTS[0]} is off)"
+    elif ckpt and (Path(ckpt) / "config.json").is_file():
+        from hy4_vision import validate_pack
+
+        try:
+            notes += validate_pack(Path(ckpt))
+        except ValueError as error:
+            why = str(error)
+    if why:
+        if raw == "1":
+            raise ConfigRefusal(f"{HY4_VISION_ENV}=1: pictures can't be turned on: {why}")
+        notes.append(f"WARNING: pictures are off, this server takes text only: {why}")
+        return False
+    env[HY4_VISION_ON] = "1"
+    return True
+
+
 def _hy4_validate_kv_tier(env: dict[str, str]) -> None:
     """Validate the host-tier size and swarm spelling before sizing the row."""
     swarm_requested(env)
@@ -4550,6 +4683,7 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     An extra --speculative-config merges into the lane's
     (_merge_speculative_config: no method or K change)."""
     ws_dropped = env.pop(HY4_WS_DROPPED, None) == "1"  # the launcher dropped the row's prefill workspace
+    vision = env.pop(HY4_VISION_ON, None) == "1"
     environ_in = dict(env)
     notes: list[str] = []
     L = reg["launch"]
@@ -4563,7 +4697,7 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     dfly_raw = (environ_in.get("DFLY") or "").strip()
     if dfly_raw not in ("", "0", "1"):
         raise ConfigRefusal(
-            f"DFLY must be 1 (DFly2 on, the default) or 0 (off), got {dfly_raw!r}"
+            f"DFLY must be 1 ({H41.drafter(checkpoint)} on, the default) or 0 (off), got {dfly_raw!r}"
         )
     alias = next(
         (a.partition("=")[0] for a in extra if _speculative_config_alias(a)), None
@@ -4596,7 +4730,8 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     tier_gib = int((environ_in.get(FN_KV_HOST_TIER) or "0").strip() or "0")
     if tier_gib:
         if not p["serve"].get("kv_tier_seqs"):
-            tier_rows = ", ".join(q["id"] for q in reg["profiles"] if q["serve"].get("kv_tier_seqs"))
+            tier_rows = ", ".join(q["id"] for q in reg["profiles"]
+                                  if q["serve"].get("kv_tier_seqs") and H41.of_row(q) == checkpoint)
             raise ConfigRefusal(
                 f"{FN_KV_HOST_TIER}={tier_gib}: the host-RAM KV tier is not available on {p['id']} "
                 f"(the row carries no KV tier cap, kv_tier_seqs). Set it to 0 or unset it, or use a Hy4 row "
@@ -4611,14 +4746,14 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     spec_k_set = (environ_in.get("SPEC_K") or "") != ""
     if dfly_raw == "0" and (spec_k_set or user_spec):
         raise ConfigRefusal(
-            "DFLY=0 turns DFly2 off: drop SPEC_K and --speculative-config, "
+            f"DFLY=0 turns {H41.drafter(checkpoint)} off: drop SPEC_K and --speculative-config, "
             "or unset DFLY",
         )
     dfly = dfly_raw != "0"
     dfly_k = 0
     if dfly:
         k_raw = _knob(env, "SPEC_K", str(HY4_DFLY_K), True)
-        lo, hi = HY4_DFLY_K_RANGE
+        lo, hi = H41.DFLY_K_RANGE if checkpoint == H41.CHECKPOINT else HY4_DFLY_K_RANGE
         dfly_k = _small_whole(k_raw) if len(k_raw) < 6 else None
         if dfly_k is None or not lo <= dfly_k <= hi:
             shown = (
@@ -4627,8 +4762,8 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
                 else f"{k_raw[:20]}...({len(k_raw)} characters)"
             )
             raise ConfigRefusal(
-                f"SPEC_K must be a whole number from {lo} to {hi} on hy4flash "
-                f"(the DFly2 draft length; {HY4_DFLY_K} is the default), "
+                f"SPEC_K must be a whole number from {lo} to {hi} on {checkpoint} "
+                f"(the {H41.drafter(checkpoint)} draft length; {HY4_DFLY_K} is the default), "
                 f"got {shown!r}",
             )
         # the merge after the build refuses a K change and a malformed object; name
@@ -4641,8 +4776,8 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
             method = given.get("method", "dfly")
             if method != "dfly":
                 raise ConfigRefusal(
-                    f"--speculative-config method {method!r}: hy4flash drafts with "
-                    "DFly2 only (method 'dfly', on by default; the engine refuses any "
+                    f"--speculative-config method {method!r}: {checkpoint} drafts with "
+                    f"{H41.drafter(checkpoint)} only (method 'dfly', on by default; the engine refuses any "
                     "other method). Drop the method, or DFLY=0 for no drafter",
                 )
     _kv_tier_gates(environ_in, env)
@@ -4663,12 +4798,16 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     )
     port = _knob(env, "PORT", str(L["port"]), True)
     host = _knob(env, "HOST", "127.0.0.1", True)
-    served = _knob(env, "SERVED", L["served"], True)
+    served = _knob(env, "SERVED", L.get("checkpoints", {}).get(checkpoint, {}).get("served", L["served"]), True)
     venv = _abs(_knob(env, "VENV", f"{root}/venv", True), cwd)
     if "VENV" in env:
         env["VENV"] = venv
     cache_root = _knob(env, "CACHE_ROOT", f"{root}/.vllm-cache", True)
-    kv_bytes = _knob(env, "KV_BYTES", str(srv["kv_cache_memory"]), True)
+    # 16 sessions need more working memory on the last stage: a row may give --swarm its own pin
+    swarm_pin = (swarm_gate(p) or {}).get("kv_cache_memory") if swarm_requested(environ_in) else None
+    kv_bytes = _knob(env, "KV_BYTES", str(swarm_pin or srv["kv_cache_memory"]), True)
+    if swarm_pin and not (environ_in.get("KV_BYTES") or "").strip():
+        notes.append(f"note: --swarm: KV pin {swarm_pin} B (the row's swarm pin; {srv['kv_cache_memory']} B without --swarm)")
     chunk = _int_knob(env, "CHUNK", True, str(srv["max_num_batched_tokens"]), 2)
     # Per-row long-prefill cap; unset/blank uses the row, LPT=0 disables it.
     # This does not enable Flash-Next's prefill runs or change the DCP chunk budget.
@@ -4793,7 +4932,7 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     # The quad row's 64 MiB cap is sound only with the aliased workspace
     # (zero extra VRAM). When the launcher dropped the inherited workspace (its prerequisites are off) and the caller
     # named no cap, the quad row keeps the 16 MiB cap it had before the workspace.
-    if ws_dropped and not mine and not row_cap and p["id"] == HY4_QUAD_ROW:
+    if ws_dropped and not mine and not row_cap and p["id"] in (HY4_QUAD_ROW, H41.ROW_PREFIX + "quad-3090"):
         row_cap = HY4_UNALIASED_CAP_MB
         notes.append(f"note: {HY4_LOGITS_CAP_ENV}={row_cap} on the {p['id']} row: the prefill workspace is off, so the "
                      f"cap goes back to {row_cap} MiB (the {HY4_LOGITS_CAP_MB} MiB cap needs the workspace's aliasing)")
@@ -4826,10 +4965,25 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         env["PYTHONPATH"] = tree + (
             ":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
         )
+    vision_args: list[str] = []
+    if vision:
+        vision_args = [
+            "--mm-encoder-tp-mode", "weights",
+            "--limit-mm-per-prompt", f'{{"image":{HY4_IMAGES_PER_PROMPT},"video":0}}', "--mm-processor-cache-gb", "0",
+            "--encoder-cache-size", str(HY4_ENCODER_CACHE_TOKENS),
+        ]
+        max_pixels = _knob(env, "MAX_PIXELS", "", True)
+        if max_pixels:
+            if len(max_pixels) > 10 or not HY4_MIN_MAX_PIXELS <= (_small_whole(max_pixels) or 0) <= HY4_MAX_PIXELS:
+                raise ConfigRefusal(f"MAX_PIXELS must be {HY4_MIN_MAX_PIXELS} to {HY4_MAX_PIXELS} pixels (got {max_pixels[:40]!r})")
+            vision_args += ["--mm-processor-kwargs", f'{{"max_pixels":{max_pixels}}}']
+        notes.append(f"note: pictures on, up to {int(max_pixels or HY4_MAX_PIXELS) / 1e6:.1f} megapixels, {HY4_IMAGES_PER_PROMPT} "
+                     f"per prompt; more experts sit in host RAM for them: text is up to 15 % slower with eight requests at once")
     reasoning_args, tool_args = _parsers(env, "hy_v4", "hy_v4", notes)
     args = [
         "--served-model-name", served,
-        "--hf-overrides", HY4_ARCH_OVERRIDE,
+        "--hf-overrides", HY4_VISION_ARCH_OVERRIDE if vision else HY4_ARCH_OVERRIDE,
+        *vision_args,
         "--tensor-parallel-size", str(tp), "--pipeline-parallel-size", str(pp),
         "--decode-context-parallel-size", str(dcp),
         "--cp-kv-cache-interleave-size", str(interleave),
@@ -4844,7 +4998,7 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         "--engram-config", HY4_ENGRAM_CONFIG,
         "--enable-prompt-tokens-details",
         *tool_args, *reasoning_args,
-        *_generation_override(env, "", notes),
+        *_generation_override(env, HY4_GENERATION, notes),
         "--default-chat-template-kwargs",
         json.dumps(
             {"reasoning_effort": HY4_REASONING_EFFORT}, separators=(",", ":")
@@ -4892,7 +5046,7 @@ def _build_hy4flash(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         fit = f"{p['id']} is untested on hardware (KV pool is an estimate); "
     else:
         fit = f"{p['id']}: {p['capacity']['basis']} "
-    draft = f"DFly2 on, K={dfly_k}" if dfly else "DFly2 off"
+    draft = f"{H41.drafter(checkpoint)} on, K={dfly_k}" if dfly else f"{H41.drafter(checkpoint)} off"
     notes.append(f"note: {fit}{draft}")
     plan = Plan(
         "hy4flash",
@@ -4937,10 +5091,10 @@ MUSE_REASONING_EFFORT = "medium"
 # --kv-ram-cache and --swarm on Muse Glimmer: each is offered on the rows its own test on the cards passed on, and
 # refused on every other row. --swarm needs the cache and a row with a swarm cap.
 MUSE_KV_RAM_CACHE_ROWS = ("muse-glimmer-2x3090", "muse-glimmer-quad-3090")
-MUSE_SWARM_ROWS = ()
+MUSE_SWARM_ROWS = tuple(muse_rows.SWARM_TESTED)
 # True offers --kv-ram-cache and --swarm on every row (the tests of the rows that are not offered yet set it).
 MUSE_KV_RAM_CACHE = False
-MUSE_NOT_YET = "not offered on Muse Glimmer yet: it has not been tested on a GPU with this model"
+MUSE_NOT_YET = "not offered on Muse Glimmer yet with this profile"
 
 
 def muse_kv_ram_cache(pid: str) -> bool:
@@ -5214,6 +5368,9 @@ def _build_muse_glimmer(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Pla
     transformer with FP8 KV, 1M ctx, host-RAM BF16 embed_tokens, 524 MiB 8-MP
     image floor policy, and pure-BF16 DFlash2 K=15 default drafter."""
     environ_in = dict(env)
+    for name in ("SEQS", "LPT"):  # "+8" is a whole number too
+        if env.get(name, "").startswith("+") and _digits(env[name][1:]):
+            env[name] = env[name][1:]
     notes: list[str] = []
     L = reg["launch"]
     srv = p["serve"]
@@ -5329,6 +5486,12 @@ def _build_muse_glimmer(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Pla
         if shadow not in ("0", "1"):
             raise ConfigRefusal(f"MERLIN_KV_TIER_TWIN_SHADOW must be 1 (default with the KV RAM cache) or 0 (off), got {shadow!r}")
         env["MERLIN_KV_TIER_TWIN_SHADOW"] = shadow
+        # Texts used once leave RAM oldest first. The engine's default keeps the oldest of them once one text has come back,
+        # so with a full cache a new session was gone before its second turn (2 of 32 found with --swarm). 1 brings that back.
+        newest = _knob(env, "MERLIN_KV_TIER_SCAN_NEWEST_FIRST", "0", True)
+        if newest not in ("0", "1"):
+            raise ConfigRefusal(f"MERLIN_KV_TIER_SCAN_NEWEST_FIRST must be 0 (default with the KV RAM cache) or 1, got {newest!r}")
+        env["MERLIN_KV_TIER_SCAN_NEWEST_FIRST"] = newest
     else:
         env.pop(FN_KV_HOST_TIER, None)
     _kv_tier_gates(environ_in, env)
@@ -5406,7 +5569,7 @@ def _build_muse_glimmer(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Pla
             "num_speculative_tokens": spec_k,
         }
         # Unset, the drafter inherits the target's FP8 KV; on RTX 30-series cards that leaves only FlashInfer, whose
-        # non-causal path has no full CUDA graph, so the drafter runs eagerly. bf16 is what the Qwen4 lane serves.
+        # non-causal path has no full CUDA graph, so the drafter gets partial ones. bf16 is what the Qwen4 lane serves.
         if draft_kv:
             spec_cfg["kv_cache_dtype"] = "auto"
         args += ["--speculative-config", json.dumps(spec_cfg, separators=(",", ":"))]
@@ -5422,7 +5585,8 @@ def _build_muse_glimmer(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Pla
     args += ["--host", host, "--port", port]
     import muse_rows as M
 
-    how = ("calculated, nothing was read on these cards" if p["id"] not in M.READ or swarm_pin or more_graphs else
+    how = ("the swarm pin, measured on these cards with 32 sessions" if swarm_pin and swarm_tested(p) and not more_graphs else
+           "calculated, nothing was read on these cards" if p["id"] not in M.READ or swarm_pin or more_graphs else
            "read under load on these cards with these speed switches" if V.PINS.get(p["id"]) else
            "a start value: read under load on these cards with the pack before" if p["id"] in M.LOADED_PINS else
            "from the memory read on these cards with the pack before")
@@ -6645,6 +6809,8 @@ def host_phase(plan: Plan) -> None:
     """Every check that touches the host; raises LaunchError instead of starting."""
     for n in plan.notes:
         print(n, file=sys.stderr)
+    if plan.model == "hy4flash":
+        print(hy4_pictures_line(plan.profile["serve"], "--mm-encoder-tp-mode" in plan.args), file=sys.stderr)
     _flash_next_engine_source(plan)
     banner(plan)
     check_default_p2p(plan)
@@ -7421,7 +7587,10 @@ def identify_checkpoint(
     names = {aliases.get(n, n).lower() for n in names}
     mt = " ".join(names)
     if "hy_v4_flash" in names or any(n.startswith("hyv4flash") for n in names):  # Hy4 Flash (hy_v4_flash, HYV4Flash*)
-        return "hy4flash", notes
+        version = H41.pack_version(cfg)  # 4.0 and 4.1 differ in their drafter settings only
+        if version == "unknown":
+            raise ConfigRefusal(H41.pack_problem(cfg, H41.BASE, ckpt))
+        return version or "hy4flash", notes
     if "muse_glimmer" in names or any(n.startswith("museglimmer") for n in names):
         return "muse-glimmer", notes
     if "nemotron" in mt.lower():
@@ -7623,7 +7792,7 @@ def main(argv: list[str] | None = None) -> int:
     model = a.model or ("27b" if a.profile.startswith("27b-") else "svl" if a.profile.startswith("svl-")
                         else "ornith" if a.profile.startswith("ornith-")
 
-                        else "hy4flash" if a.profile.startswith("hy4flash-")
+                        else "hy4flash" if a.profile.startswith(("hy4flash-", H41.ROW_PREFIX))
                         else "inkling2-mini" if a.profile.startswith("inkling2-mini-")
                         else "nemochonk" if a.profile.startswith("nemochonk-")
                         else "muse-glimmer" if a.profile.startswith("muse-glimmer-")

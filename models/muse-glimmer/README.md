@@ -4,7 +4,7 @@ Meta's 30B multimodal model ([`meta-models/Muse-Glimmer-1.5-30B`](https://huggin
 
 Merlin serves it in its own [4-bit pack](https://huggingface.co/halt95/Muse-Glimmer-1.5-30B-W4A16-Merlin) (rotated GPTQ: MLP, attention and output head), with the embedding table in host RAM. The files are 4-bit; Merlin calculates the MLP, attention and output head with INT8 activations by default, and quality was measured that way.
 
-- **Hardware:** two or four RTX 3090 with CUDA peer-to-peer (`nvidia-smi topo -p2p r` shows `OK`), Linux x86_64. One 24 GB card has no profile. Four 3090s without peer-to-peer have a calculated profile only. Profiles for other cards carry calculated sizes: [hardware](../../docs/merlin/hardware-matrix.md).
+- **Hardware:** two or four RTX 3090, tested with CUDA peer-to-peer (`nvidia-smi topo -p2p r` shows `OK`), Linux x86_64. One 24 GB card has no profile. Without peer-to-peer, two and four RTX 3090 have a calculated profile only, never run. Profiles for other cards carry calculated sizes: [hardware](../../docs/merlin/hardware-matrix.md).
 - **Install:** `./setup.sh --model muse-glimmer` downloads the pack and the DFlash2 drafter (5.5 GB), checks every file and starts the server.
 - **Licence:** Apache-2.0 for the model, the pack and the drafter, with Meta's [usage policy](licenses/USAGE_POLICY.md) (texts in [`licenses/`](licenses)). The engine is Apache-2.0 ([LICENSE](../../LICENSE)).
 
@@ -80,7 +80,7 @@ First token on four RTX 3090 with `--kv-ram-cache 96g`, one request at a time:
 | 32K tokens | 0.22 s | 5.32 s |
 | 64K tokens | 0.63 s | 11.16 s |
 
-`--swarm` is not offered on Muse Glimmer yet. The TP4 profile does not offer the KV RAM cache yet.
+`--swarm` (experimental, four RTX 3090) serves 32 requests at once, sets the cache to `96g` and uses a smaller KV pool (6,491,646 tokens); a host that can't hold it is refused. It serves more requests at once, hardly more per second: with texts of about 2,500 tokens it finished 1.27 texts per second with 8 at once, 1.52 with 16 and 1.37 with 32. Muse Glimmer can misread digits in pictures, even with one request running; the original BF16 model does so too. With 16 or more requests at once, so with `--swarm`, it happened more often: in our tests one number that is hard to read came out right in 20 of 20 tries alone, 20 of 20 with 8 at once, 16 of 20 with 16, 19 of 20 with 24 and 37 of 40 with 32, and a second one in 18 of 20 with 32. The TP4 profile offers neither yet.
 
 The KV disk cache is not available on Muse Glimmer. All flags: [how to serve](../../docs/how-to-serve.md); caches and swarm: [features](../../docs/features.md).
 
@@ -117,7 +117,7 @@ Quality: on 24 held-out texts (87,132 tokens) against the BF16 original weights,
 
 - Only the two-card and four-card (TP2×PP2) RTX 3090 profiles are tested. The figures come from one machine.
 - Answers at temperature 0 are not guaranteed to be identical between batch sizes and layouts.
-- Images are scaled to about 3.2 megapixels. Video is read as at most 16 pictures per clip, without sound.
+- Images are scaled to about 3.2 megapixels, and digits in larger pictures can be misread. Video is read as at most 16 pictures per clip, without sound.
 - A follow-up that branches off shortly before the end of the earlier prompt reuses its cache; one that changes text 3,000 tokens before the end was read again in full in our test.
 - KV pool sizes of profiles for other cards are calculated.
 - The KV cache cannot spill to disk.

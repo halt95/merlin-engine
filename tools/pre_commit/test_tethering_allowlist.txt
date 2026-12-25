@@ -122,6 +122,8 @@ tests/v1/test_qsa_sm80_capacity.py  # tracked by the fork's CPU gate (run from i
 # Fork tests added with Inkling2, Hy4 and Qwen4 (3.0.2.5)
 tests/models/hy_v4/test_bf16_gemm_captures.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/hy_v4/test_hy4_chain_fuse.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/hy_v4/test_hy4_vision_gpu.py  # needs GPUs; run by hand on the cards
+tests/models/hy_v4/test_hy4_vision_pp.py  # needs GPUs; run by hand on the cards
 tests/models/qwen4_exp/test_dense_ffn.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_hc_fused.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_processing_no_remote_code.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline

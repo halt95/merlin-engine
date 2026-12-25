@@ -38,6 +38,7 @@ One server runs one model. Setup keeps its answers per model, so switching back 
 | [ThinkingCap 27B](../models/thinkingcap/README.md) | `./setup.sh --model 27b-thinkingcap` | `qwen38-27b` | 8100 |
 | [Nemotron 3.5 Super VL](../models/nemotron-super-vl/README.md) | `./setup.sh --model nemotron-super-vl` | `svl` | 8000 |
 | [Ornith 1.5](../models/ornith1.5/README.md) | `./setup.sh --model ornith1.5` | `ornith` | 8000 |
+| [Hy4.1 Flash](../models/hy4.1flash/README.md) | `./setup.sh --model hy4.1flash` | `hy4.1flash` | 8000 |
 | [Hy4 Flash](../models/hy4flash/README.md) | `./setup.sh --model hy4flash` | `hy4flash` | 8000 |
 | [Inkling 2 Mini](../models/inkling2-mini/README.md) (experimental) | `./setup.sh --model inkling2-mini` | `inkling2-mini` | 8000 |
 | [NemoChonk Nano 95B-A7B](../models/nemochonk/README.md) | `./setup.sh --model nemochonk` | `nemochonk-nano` | 8000 |
@@ -123,7 +124,7 @@ On a host where more than one NUMA node holds memory (a two-socket board, or car
 
 ### The PLE table on NVMe (experimental)
 
-`--ple-store disk` reads the embedding table (Flash-Next, Qwen4, Hy4 Flash) from NVMe instead of RAM. On 2x RTX 3090 it measured about 2-3 % slower decode and up to about 5 % slower prefill than RAM (4k-1M context); results depend on the disk and the page cache. The default is `ram`, and setup never picks `disk` for you; `merlin serve` warns whenever it is on. Use it only if RAM is tight and the checkpoint is on local NVMe, and do not modify the checkpoint files while serving.
+`--ple-store disk` reads the embedding table (Flash-Next, Qwen4, Hy4 Flash, Hy4.1 Flash) from NVMe instead of RAM. On 2x RTX 3090 it measured about 2-3 % slower decode and up to about 5 % slower prefill than RAM (4k-1M context); results depend on the disk and the page cache. The default is `ram`, and setup never picks `disk` for you; `merlin serve` warns whenever it is on. Use it only if RAM is tight and the checkpoint is on local NVMe, and do not modify the checkpoint files while serving.
 
 ### Longer context with YaRN (Flash-Next)
 
@@ -160,7 +161,7 @@ print(reply.choices[0].message.content)
 
 Coding agents and chat clients: [clients.md](clients.md).
 
-- **Images:** up to 8 MP (Nemotron 3.4 MP, one-card 27B 4 MP). For untrusted clients add `-- --allowed-media-domains <host>`.
+- **Images:** up to 8 MP (Nemotron 3.4 MP, one-card 27B 4 MP). Hy4 Flash and Hy4.1 Flash take them only when switched on ([below](#pictures-on-hy4-flash-and-hy41-flash)). For untrusted clients add `-- --allowed-media-domains <host>`.
 - **Thinking** is on by default; a short `max_tokens` can end inside the reasoning with empty `content`.
 - A chat request with no tools keeps tool-call markup as literal text on the Qwen and Flash-Next models; `stop_token_ids` takes at most 128 ids.
 
@@ -168,8 +169,25 @@ Coding agents and chat clients: [clients.md](clients.md).
 |---|---|
 | Qwen3.8 checkpoints | `"chat_template_kwargs": {"enable_thinking": false}` |
 | Qwen4-35B-A3B and its abliterated and ThinkingCap variants | `"reasoning_effort": "off"` |
-| Hy4 Flash | `"chat_template_kwargs": {"reasoning_effort": "no_think"}` |
+| Hy4.1 Flash, Hy4 Flash | `"chat_template_kwargs": {"reasoning_effort": "no_think"}` |
 | Inkling 2 Mini | always reasons |
+| Muse Glimmer 1.5 | always reasons; `"reasoning_effort": "low"` is the shortest |
+
+### Pictures on Hy4 Flash and Hy4.1 Flash
+
+Off by default. On the 4 x RTX 3090 profile, switch them on for a start with `VISION=1`, or once with setup, which saves the answer:
+
+```bash
+VISION=1 venv/bin/merlin serve hy4flash ~/models/hy4flash      # or hy4.1flash
+./setup.sh --model hy4flash --vision                           # --no-vision: text only again
+```
+
+- Up to 8 megapixels per picture (`MAX_PIXELS` lowers the limit), PNG, JPEG or WebP, sent as `image_url` in a chat request.
+- The price: more experts sit in host RAM, so text is slower (about 4 % with one request, about 10 % with eight at once, measured on Hy4.1 Flash).
+- Not together with `--swarm` or the KV RAM cache; at most 8 sessions and 262,144 tokens of context.
+- Large solid block digits can be misread.
+- Without `VISION=1` a request with a picture is refused with HTTP 400 (`... is not a multimodal model`).
+- `merlin serve` does not read setup's saved answer: give `VISION=1` there. The start message says whether pictures are on.
 
 ### Script guard
 

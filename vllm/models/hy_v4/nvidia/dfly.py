@@ -50,6 +50,7 @@ from vllm.merlin.hy4_rope import (
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     LinearBase,
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -92,7 +93,13 @@ _CACHE_DEFAULTS = frozenset(
 _FFN_LEAVES = ("gate_proj", "up_proj", "down_proj")
 _FUSED = {"gate_up_proj": ["gate_proj", "up_proj"]}
 # Non-layer children of model.dfly_layers (checkpoint names).
-DFLY_AUX_MODULES = ("mtp_fusion", "hidden_correction", "final_norm")
+# logit_correction added for DFly2.1.
+DFLY_AUX_MODULES = (
+    "mtp_fusion",
+    "hidden_correction",
+    "logit_correction",
+    "final_norm",
+)
 DFLY_IGNORED = ("confidence_head.",)
 
 
@@ -183,16 +190,20 @@ def probe_ffn_width(
     return k if down else n
 
 
-def checkpoint_to_local(name: str) -> str | None:
+def checkpoint_to_local(
+    name: str, *, include_confidence_head: bool = False
+) -> str | None:
     """``model.dfly_layers.X`` -> ``model.dfly_layers.X``; others -> None.
 
     The draft's module tree is the checkpoint's, so names map 1:1 except the
-    unused confidence head (and an optional ``layers.`` infix some exports use).
+    unused confidence head (on 4.0) and an optional ``layers.`` infix some
+    exports use. include_confidence_head loads
+    confidence_head.* when DFly2.1 declares dfly_enable_confidence_head.
     """
     if not name.startswith(DFLY_CHECKPOINT_PREFIX):
         return None
     local = name[len(DFLY_CHECKPOINT_PREFIX) :].removeprefix("layers.")
-    if local.startswith(DFLY_IGNORED):
+    if not include_confidence_head and local.startswith(DFLY_IGNORED):
         return None
     return DFLY_CHECKPOINT_PREFIX + local
 
@@ -212,25 +223,149 @@ def dfly_topk_rows(scheduler_config, query_width: int) -> int:
 
 # ---------------------------------------------------------------------- modules
 class HYV4DFlyFusion(nn.Module):
-    """Slot-0 fusion of the bonus token embedding with the target hidden state."""
+    """Slot-0 or fuse012 fusion of the query block with the target hidden state.
+
+    fuse012 (gate1, gate2 for slots 1 and 2) adapted
+    from vllm-project/vllm#77374; 2-D inputs keep 4.0's exact slot-0 path.
+    """
 
     def __init__(self, config, prefix: str, quant_config: QuantizationConfig | None):
         super().__init__()
         d = config.hidden_size
+        self.mode = getattr(config, "mtp_fusion", "slot0")
         self.enorm = RMSNorm(d, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(d, eps=config.rms_norm_eps)
         self.eh_proj = ReplicatedLinear(
             2 * d, d, bias=False, prefix=f"{prefix}.eh_proj", quant_config=quant_config
         )
         self.gate = nn.Parameter(torch.empty(d), requires_grad=False)
+        self.gate1: nn.Parameter | None = (
+            nn.Parameter(torch.empty(d), requires_grad=False)
+            if self.mode == "fuse012"
+            else None
+        )
+        self.gate2: nn.Parameter | None = (
+            nn.Parameter(torch.empty(d), requires_grad=False)
+            if self.mode == "fuse012"
+            else None
+        )
 
     def forward(
-        self, anchors: torch.Tensor, target_hidden: torch.Tensor
+        self, blocks: torch.Tensor, target_hidden: torch.Tensor
     ) -> torch.Tensor:
+        if blocks.ndim == 2:
+            fused, _ = self.eh_proj(
+                torch.cat((self.enorm(blocks), self.hnorm(target_hidden)), -1)
+            )
+            return blocks + self.gate * fused
+        anchors = blocks[:, 0]
         fused, _ = self.eh_proj(
             torch.cat((self.enorm(anchors), self.hnorm(target_hidden)), -1)
         )
-        return anchors + self.gate * fused
+        blocks[:, 0] = anchors + self.gate * fused
+        if self.gate1 is not None and blocks.shape[1] > 1:
+            blocks[:, 1] = blocks[:, 1] + self.gate1 * fused
+        if self.gate2 is not None and blocks.shape[1] > 2:
+            blocks[:, 2] = blocks[:, 2] + self.gate2 * fused
+        return blocks
+
+
+class HYV4DFlyLogitCorrection(nn.Module):
+    """Low-rank DFly2.1 logit correction (adapted
+    from vllm-project/vllm#77374), with TP vocab-sharded out_proj
+    (gather_output=False) for Merlin's local argmax reduction path:
+    `logits + out_proj(slot_scale[s] * down_proj(swiglu(norm(h) :: norm(E(prev)))))`.
+    """
+
+    def __init__(
+        self,
+        config,
+        prefix: str,
+        quant_config: QuantizationConfig | None = None,
+        *,
+        gather_output: bool = True,
+    ):
+        super().__init__()
+        d = config.hidden_size
+        intermediate = getattr(config, "logit_correction_intermediate_size", None) or d
+        rank = config.logit_correction_rank
+        num_slots = getattr(config, "logit_correction_num_slots", None)
+        self.rank = rank
+        self.hidden_norm = RMSNorm(d, eps=config.rms_norm_eps)
+        self.embed_norm = RMSNorm(d, eps=config.rms_norm_eps)
+        self.gate_up_proj = MergedColumnParallelLinear(
+            2 * d,
+            [intermediate, intermediate],
+            bias=False,
+            prefix=f"{prefix}.gate_up_proj",
+            quant_config=quant_config,
+        )
+        self.act = SiluAndMul()
+        self.down_proj = RowParallelLinear(
+            intermediate,
+            rank,
+            bias=False,
+            prefix=f"{prefix}.down_proj",
+            quant_config=quant_config,
+        )
+        self.out_proj = ColumnParallelLinear(
+            rank,
+            config.vocab_size,
+            bias=False,
+            gather_output=gather_output,
+            prefix=f"{prefix}.out_proj",
+            quant_config=quant_config,
+        )
+        self.slot_scale: nn.Parameter | None = (
+            nn.Parameter(torch.ones(num_slots), requires_grad=False)
+            if num_slots is not None
+            else None
+        )
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        hidden: torch.Tensor,
+        previous_embed: torch.Tensor,
+        slot: int | None = None,
+        *,
+        inplace: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        combined = torch.cat(
+            (
+                self.hidden_norm(hidden),
+                self.embed_norm(previous_embed.to(hidden.dtype)),
+            ),
+            -1,
+        )
+        gate_up, _ = self.gate_up_proj(combined)
+        low, _ = self.down_proj(self.act(gate_up))
+        if self.slot_scale is not None:
+            if slot is None:
+                raise ValueError("LogitCorrection with slot_scale requires slot")
+            low = low * self.slot_scale[slot].to(low.dtype)
+        delta, _ = self.out_proj(low)
+        delta = delta.to(logits.dtype)
+        corrected = (
+            logits.add_(delta) if inplace and logits.is_contiguous() else logits + delta
+        )
+        return corrected, low
+
+
+class HYV4DFlyConfidenceHead(nn.Module):
+    """Per-position acceptance predictor (from
+    vllm-project/vllm#77374): one logit per draft slot."""
+
+    def __init__(self, input_size: int):
+        super().__init__()
+        self.proj = nn.Linear(input_size, 1)
+
+    def forward(
+        self, hidden: torch.Tensor, lc_low: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if lc_low is not None:
+            hidden = torch.cat((hidden, lc_low.to(hidden.dtype)), dim=-1)
+        return self.proj(hidden.to(self.proj.weight.dtype)).squeeze(-1).float()
 
 
 class HYV4DFlyHiddenCorrection(nn.Module):
@@ -329,7 +464,15 @@ class HYV4DFlyDecoderLayer(nn.Module):
 class HYV4DFlyLayers(nn.Module):
     """``model.dfly_layers``: numbered layers plus fusion, correction, final norm."""
 
-    def __init__(self, vllm_config, config, topk_indices, prefix):
+    def __init__(
+        self,
+        vllm_config,
+        config,
+        topk_indices,
+        prefix,
+        *,
+        lc_gather_output: bool = True,
+    ):
         super().__init__()
         quant_config = vllm_config.quant_config
         self.num_layers = config.num_hidden_layers
@@ -341,8 +484,36 @@ class HYV4DFlyLayers(nn.Module):
                 ),
             )
         self.mtp_fusion = HYV4DFlyFusion(config, f"{prefix}.mtp_fusion", quant_config)
-        self.hidden_correction = HYV4DFlyHiddenCorrection(
-            config, f"{prefix}.hidden_correction", quant_config
+        # DFly2 (hidden_correction) and DFly2.1
+        # (logit_correction + confidence_head) coexist by checkpoint config.
+        self.hidden_correction: HYV4DFlyHiddenCorrection | None = (
+            HYV4DFlyHiddenCorrection(
+                config, f"{prefix}.hidden_correction", quant_config
+            )
+            if getattr(config, "enable_hidden_correction", True)
+            else None
+        )
+        self.logit_correction: HYV4DFlyLogitCorrection | None = (
+            HYV4DFlyLogitCorrection(
+                config,
+                f"{prefix}.logit_correction",
+                quant_config,
+                gather_output=lc_gather_output,
+            )
+            if getattr(config, "enable_logit_correction", False)
+            else None
+        )
+        enable_conf = bool(getattr(config, "enable_confidence_head", False))
+        self.confidence_head_with_lc = enable_conf and bool(
+            getattr(config, "confidence_head_with_lc", False)
+        )
+        conf_in = config.hidden_size + (
+            self.logit_correction.rank
+            if self.confidence_head_with_lc and self.logit_correction is not None
+            else 0
+        )
+        self.confidence_head: HYV4DFlyConfidenceHead | None = (
+            HYV4DFlyConfidenceHead(conf_in) if enable_conf else None
         )
         self.final_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -371,7 +542,20 @@ class HYV4DFlyModel(nn.Module):
         self.declared_ffn_width = getattr(config, "dfly_intermediate_size", None)
         self.declared_post_proj_norm = getattr(config, "dfly_attn_post_proj_norm", None)
         dummy = vllm_config.load_config.load_format == "dummy"
-        self.query_width = spec.num_speculative_tokens + 1
+        # sample_from_anchor uses K query rows (4.1)
+        # instead of K + 1 (4.0); local argmax shards logit_correction.out_proj
+        # over the vocabulary with gather_output=False.
+        self.sample_from_anchor = bool(getattr(config, "sample_from_anchor", False))
+        self.num_speculative_tokens = spec.num_speculative_tokens
+        self.query_width = (
+            spec.num_speculative_tokens
+            if self.sample_from_anchor
+            else spec.num_speculative_tokens + 1
+        )
+        lc_gather_output = not (
+            bool(getattr(spec, "use_local_argmax_reduction", False))
+            and getattr(spec, "draft_sample_method", "greedy") != "probabilistic"
+        )
         self.local_window = config.context_local_window or 0
         # The draft attends to target history + window + its own block.
         config.index_topk = dfly_topk_width(
@@ -387,7 +571,7 @@ class HYV4DFlyModel(nn.Module):
         # Set to False so the PP path loads the target table for this stage
         # (spec_decode/dflash/utils._maybe_load_target_embed_on_pp).
         self.loaded_embed_tokens = False
-        # Live rows only (max_num_seqs x (K + 1))
+        # Live rows only (max_num_seqs x query_width)
         max_rows = dfly_topk_rows(vllm_config.scheduler_config, self.query_width)
         self.register_buffer(
             "topk_indices",
@@ -399,8 +583,13 @@ class HYV4DFlyModel(nn.Module):
             persistent=False,
         )
         self.dfly_layers = HYV4DFlyLayers(
-            vllm_config, config, self.topk_indices, f"{prefix}.dfly_layers"
+            vllm_config,
+            config,
+            self.topk_indices,
+            f"{prefix}.dfly_layers",
+            lc_gather_output=lc_gather_output,
         )
+        self.confidence_head_with_lc = self.dfly_layers.confidence_head_with_lc
         if dummy or self.declared_ffn_width is not None:
             self.materialize_ffn(
                 self.declared_ffn_width
@@ -498,6 +687,12 @@ def validate_dfly_quantization(
                 f"DFly draft linear {prefix} matches target groups {stray}"
             )
         if groups:
+            # logit_correction stays BF16 in our pack.
+            if ".logit_correction." in prefix:
+                raise ValueError(
+                    f"DFly logit_correction linear {prefix} must stay BF16, "
+                    f"not quantized in groups {sorted(groups)}"
+                )
             weights = raw["config_groups"][next(iter(groups))]["weights"]
             kind = (weights.get("type"), weights.get("num_bits"))
             if kind not in (("int", 4), ("int", 8), ("float", 8)):
@@ -512,8 +707,24 @@ def validate_dfly_quantization(
     return bits
 
 
+class _UnusedWeightCheck:
+    """supports both class-level (4.0) and
+    instance-level (4.0 / 4.1 with confidence_head) unused-weight checks."""
+
+    def __get__(self, obj, owner=None):
+        if obj is None:
+            return lambda name: checkpoint_to_local(name) is None
+        include_conf = obj.model.dfly_layers.confidence_head is not None
+        return (
+            lambda name: checkpoint_to_local(
+                name, include_confidence_head=include_conf
+            )
+            is None
+        )
+
+
 class HYV4DFlyForCausalLM(nn.Module):
-    """``HYV4DFlyModel`` architecture: the DFly2 draft of a Hy4 Flash checkpoint."""
+    """``HYV4DFlyModel`` architecture: the DFly2 / DFly2.1 draft of a Hy4 Flash checkpoint."""
 
     speculator_config_class = HYV4DFlySpeculatorConfig
     checkpoint_prefix = DFLY_CHECKPOINT_PREFIX
@@ -535,6 +746,11 @@ class HYV4DFlyForCausalLM(nn.Module):
             raise ValueError("The DFly draft keeps checkpoint module paths: prefix ''")
         self.model = HYV4DFlyModel(vllm_config, "model")
         self.config = self.model.config
+        if getattr(self.config, "has_own_lm_head", False):
+            raise ValueError(
+                "DFly dfly_has_own_lm_head=true is unsupported: drafts must "
+                "read the shared BF16 LM head"
+            )
         self.quant_config = vllm_config.quant_config
         self.quant_bits = validate_dfly_quantization(self, self.quant_config)
         self.has_own_embed_tokens = False
@@ -543,9 +759,7 @@ class HYV4DFlyForCausalLM(nn.Module):
         self.logits_processor.use_all_gather = True
         self.loaded_parts: dict[str, set] = {}
 
-    @classmethod
-    def is_unused_checkpoint_weight(cls, name: str) -> bool:
-        return checkpoint_to_local(name) is None
+    is_unused_checkpoint_weight = _UnusedWeightCheck()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self.model.embed_tokens is not None, "DFly embedding is not bound"
@@ -555,12 +769,48 @@ class HYV4DFlyForCausalLM(nn.Module):
         return self.model(input_ids, positions, inputs_embeds)
 
     def apply_hidden_correction(self, hidden, previous_ids) -> torch.Tensor:
+        if self.model.dfly_layers.hidden_correction is None:
+            return hidden
         return self.model.dfly_layers.hidden_correction(
             hidden, self.embed_input_ids(previous_ids)
         )
 
-    def fuse(self, anchor_embeds, target_hidden) -> torch.Tensor:
-        return self.model.dfly_layers.mtp_fusion(anchor_embeds, target_hidden)
+    def fuse(self, blocks, target_hidden) -> torch.Tensor:
+        return self.model.dfly_layers.mtp_fusion(blocks, target_hidden)
+
+
+    def apply_logit_correction(
+        self,
+        logits: torch.Tensor,
+        hidden: torch.Tensor,
+        previous_ids: torch.Tensor,
+        step: int,
+        *,
+        inplace: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.model.dfly_layers.logit_correction is None:
+            return logits, None
+        return self.model.dfly_layers.logit_correction(
+            logits,
+            hidden,
+            self.embed_input_ids(previous_ids),
+            slot=step,
+            inplace=inplace,
+        )
+
+
+    def compute_confidence(
+        self, head_hidden: torch.Tensor, lc_low: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        assert self.model.dfly_layers.confidence_head is not None
+        if self.model.confidence_head_with_lc:
+            if lc_low is None:
+                raise ValueError("confidence_head_with_lc=True requires lc_low")
+        else:
+            lc_low = None
+        return torch.sigmoid(
+            self.model.dfly_layers.confidence_head(head_hidden, lc_low)
+        )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.lm_head is None:
@@ -568,6 +818,24 @@ class HYV4DFlyForCausalLM(nn.Module):
                 "DFly requires the target LM head before computing logits"
             )
         return self.logits_processor(self.lm_head, hidden_states)
+
+    # Local vocab-sharded base logits (no AllGather)
+    def compute_local_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.lm_head is None:
+            raise RuntimeError(
+                "DFly requires the target LM head before computing logits"
+            )
+        logits = self.logits_processor(
+            self.lm_head, hidden_states, skip_gather=True
+        )
+        assert logits is not None
+        return logits
+
+    # TP vocab-parallel argmax over local logits
+    def pick_local_tokens(self, local_logits: torch.Tensor) -> torch.Tensor:
+        from vllm.merlin.vocab_parallel_argmax import vocab_parallel_argmax
+
+        return vocab_parallel_argmax(local_logits, self.config.vocab_size)
 
 
     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -634,14 +902,20 @@ class HYV4DFlyForCausalLM(nn.Module):
                     loader(param, value, shard)
                 loaded.add(mapped)
 
+        include_conf = self.model.dfly_layers.confidence_head is not None
         for name, tensor in weights:
-            local = checkpoint_to_local(name)
+            local = checkpoint_to_local(name, include_confidence_head=include_conf)
             if local is None:
                 continue
             if local in seen:
                 raise ValueError(f"Duplicate DFly weight {local!r}")
             seen.add(local)
             rest = local[len(DFLY_CHECKPOINT_PREFIX) :]
+            if rest.startswith("lm_head."):
+                raise ValueError(
+                    "DFly draft-owned lm_head weights are unsupported: "
+                    "drafts must read the shared BF16 LM head"
+                )
             if rest == "embed_tokens.weight":
                 # A draft-owned table (the Hy4 Flash checkpoint has none).
                 local = "model.embed_tokens.weight"
@@ -707,22 +981,87 @@ def run_dfly_query(
     active: torch.Tensor,
     draft_tokens: torch.Tensor,
     sample_fn,
+    *,
+    local_pick: bool = False,
+    num_steps: int | None = None,
 ) -> torch.Tensor:
-    """One DFly query block (#68296 dfly_speculator.py:76-98).
+    """One DFly query block (#68296 dfly_speculator.py:76-98; 
+    hy41-dfly21 adds DFly2.1 fuse012 + batched base logits + logit correction,
+    with TP-sharded local argmax when local_pick=True).
 
     ``input_ids``/``positions``: [batch * W]; ``target_hidden``: [batch, d];
-    ``active``: [batch]. Writes ``draft_tokens[:batch, :W-1]`` (-1 for inactive
-    rows) and returns that view.
+    ``active``: [batch]. Writes ``draft_tokens[:batch, :steps]`` (-1 for
+    inactive rows) and returns that view.
     """
     batch = active.shape[0]
     width = model.model.query_width
+    sample_from_anchor = bool(getattr(model.model, "sample_from_anchor", False))
+    dfly_layers = getattr(model.model, "dfly_layers", None)
+    use_logit_correction = (
+        dfly_layers is not None
+        and getattr(dfly_layers, "logit_correction", None) is not None
+    )
+    fusion_mode = (
+        getattr(getattr(dfly_layers, "mtp_fusion", None), "mode", "slot0")
+        if dfly_layers is not None
+        else "slot0"
+    )
+    steps = (
+        num_steps
+        if num_steps is not None
+        else (width if sample_from_anchor else width - 1)
+    )
     embeddings = model.embed_input_ids(input_ids)
-    embeddings[::width] = model.fuse(embeddings[::width], target_hidden)
-    hidden = model(input_ids=input_ids, positions=positions, inputs_embeds=embeddings)
+    if fusion_mode == "slot0":
+        embeddings[::width] = model.fuse(embeddings[::width], target_hidden)
+        inputs_embeds = embeddings
+    else:
+        blocks = model.fuse(embeddings.view(batch, width, -1), target_hidden)
+        inputs_embeds = blocks.reshape(embeddings.shape)
+    hidden = model(input_ids=input_ids, positions=positions, inputs_embeds=inputs_embeds)
     hidden = hidden.view(batch, width, -1)
     previous = input_ids.view(batch, width)[:, 0].long()
-    for step in range(width - 1):
-        corrected = model.apply_hidden_correction(hidden[:, step + 1], previous)
-        previous = sample_fn(step, corrected)
-        draft_tokens[:batch, step] = torch.where(active, previous, -1)
+    slot_offset = 0 if sample_from_anchor else 1
+    if use_logit_correction:
+        step_hiddens = (
+            hidden[:, slot_offset : slot_offset + steps].transpose(0, 1).contiguous()
+        )
+        if local_pick:
+            # One batched head read over this TP rank's vocab shard, then per-step
+            # local out_proj(low) + vocab_parallel_argmax (zero vocab AllGathers).
+            base_logits = model.compute_local_logits(
+                step_hiddens.reshape(steps * batch, -1)
+            ).view(steps, batch, -1)
+            for step in range(steps):
+                corrected_local, _ = model.apply_logit_correction(
+                    base_logits[step],
+                    step_hiddens[step],
+                    previous,
+                    step=step,
+                    inplace=True,
+                )
+                previous = model.pick_local_tokens(corrected_local)
+                draft_tokens[:batch, step] = torch.where(active, previous, -1)
+        else:
+            # Full-gather path (temperature/probabilistic drafting or local pick off).
+            base_logits = model.compute_logits(
+                step_hiddens.reshape(steps * batch, -1)
+            ).view(steps, batch, -1)
+            for step in range(steps):
+                corrected_logits, _ = model.apply_logit_correction(
+                    base_logits[step],
+                    step_hiddens[step],
+                    previous,
+                    step=step,
+                    inplace=True,
+                )
+                previous = sample_fn(step, corrected_logits)
+                draft_tokens[:batch, step] = torch.where(active, previous, -1)
+    else:
+        for step in range(steps):
+            corrected = model.apply_hidden_correction(
+                hidden[:, step + slot_offset], previous
+            )
+            previous = sample_fn(step, corrected)
+            draft_tokens[:batch, step] = torch.where(active, previous, -1)
     return draft_tokens[:batch]

@@ -38,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:  # loaded by path (runpy), not from this directory
     sys.path.insert(0, str(HERE))
 import profile_variants  # noqa: E402
+import hy41_lane as H41  # noqa: E402
 
 PROFILES_DIR = HERE / "profiles"
 LAUNCHERS_DIR = HERE / "launchers"
@@ -372,7 +373,12 @@ def load_registry(
 def for_checkpoint(reg: dict[str, Any], checkpoint: str | None) -> dict[str, Any]:
     """``reg`` as ``checkpoint`` serves it: the 27B's checkpoints share row ids, and one may list changes of its own (the
     registry's ``variants``, profile_variants.py). Every reader that knows the checkpoint takes its rows from this view;
-    any other checkpoint's view is ``reg`` itself."""
+    any other checkpoint's view is ``reg`` itself. Hy4 Flash and Hy4.1 Flash each get their own rows only."""
+    if reg.get("model") == HY4_MODEL and H41.is_hy4(checkpoint):
+        spec = (reg.get("variants") or {}).get(checkpoint) or {}
+        omitted = {H41.ROW_PREFIX + key: why for key, why in (spec.get("omit") or {}).items()}
+        return {**reg, "profiles": [p for p in reg["profiles"] if H41.of_row(p) == checkpoint], "omitted": omitted,
+                "variants": {}}
     try:
         return profile_variants.for_checkpoint(reg, checkpoint)
     except profile_variants.VariantError as e:
@@ -466,7 +472,14 @@ ROW_HY4_SPEED = (
 ) + (
     # 3.0.2.5 (GitHub PR #21): Hy4 sparse decode graphs, sparse prefill and the folded E4M3 decode (each 0/1;
     # hy4flash-quad-3090 defaults them on; a caller's NAME=0 turns one off). MERLIN_HY4_SPARSE_DECODE is above.
-    "MERLIN_HY4_SPARSE_DECODE_GRAPHS", "MERLIN_HY4_SPARSE_PREFILL", "MERLIN_HY4_E4M3_FOLD",
+    "MERLIN_HY4_SPARSE_DECODE_GRAPHS", "MERLIN_HY4_SPARSE_PREFILL", "MERLIN_HY4_E4M3_FOLD", "MERLIN_HY4_E4M3_U16",
+    # the experts' and tables' host copies take their exact size instead of the next power of two
+    "MERLIN_PINNED_UVA_EXACT",
+) + (
+    # 3.0.3.3: faster reading of long prompts (each 0/1; hy4.1flash on 4 x RTX 3090 defaults them on, a caller's NAME=0 turns
+    # one off). Not bit-identical: checked with a paired quality test against the BF16 original.
+    "MERLIN_COLD_STAGE", "MERLIN_HY4_INDEXER_TILED_SCORER", "MERLIN_HY4_INDEXER_RADIX_SELECT",
+    "MERLIN_HY4_PREFILL_ATTN", "MERLIN_HY4_OCC_KERNELS", "MERLIN_HY4_PREFILL_U16",
 )
 # The Hy4 capacity words a hy4flash row may default on (each a 0/1 engine knob, lossless;
 # a caller's export wins, NAME=0 = off): the two-pool IndexPool backing and the boot-reserved long-prefill workspace.
@@ -1323,7 +1336,7 @@ def restore_unit_min_gib_per_rank(
     # Hy4 Flash states its restore unit as the engine counts it (the six-group DFly2 manifest
     # with the EAGLE proof pages, replayed by tests/merlin_cpu/test_registry_fit_engine_replay.py): never the Flash-Next
     # page formula, and the swarm cap's min_gib_per_rank is a working-set figure, not this floor.
-    if model == "hy4flash" and p:
+    if H41.is_hy4(model) and p:
         gate = p["serve"].get("kv_tier_seqs") or {}
         hy4_rows, hy4_row_bytes = gate.get("restore_unit_rows"), gate.get("host_row_bytes")
         if isinstance(hy4_rows, int) and isinstance(hy4_row_bytes, int) and hy4_rows > 0 and hy4_row_bytes > 0:
@@ -1399,15 +1412,24 @@ def named_only(profile: dict[str, Any]) -> bool:
 # hy4flash file marks the 3090 rows ``auto_select`` false and the installer names these two instead.
 HY4_MODEL = "hy4flash"
 HY4_INSTALLER_ROWS = {4: "hy4flash-quad-3090", 8: "hy4flash-octo-3090"}
+HY41_INSTALLER_ROWS = {4: "hy4.1flash-quad-3090", 8: "hy4.1flash-octo-3090"}
+# The row for the same cards without peer-to-peer (NVIDIA's own driver offers none on GeForce cards): setup, serve and doctor take
+# it there by themselves, and never on cards that have P2P. Hy4 Flash 4.0's stays named-only.
+HY41_NO_P2P_ROWS = {4: "hy4.1flash-quad-3090-nop2p"}
 
 
 def default_row(reg: dict[str, Any], profile: dict[str, Any]) -> bool:
     """Whether automatic selection (``merlin serve``, ``merlin doctor``) takes the row without ``--profile``: every
-    ``auto_selectable`` row, and on hy4flash also the installer's own row for a card count (the same rows setup picks).
+    ``auto_selectable`` row, and on hy4flash also the installer's own rows for a card count (the same rows setup picks).
     A ``named_only`` row is never a default row, whatever else it says."""
     if named_only(profile):
         return False
-    return auto_selectable(profile) or (reg.get("model") == HY4_MODEL and profile["id"] in HY4_INSTALLER_ROWS.values())
+    return auto_selectable(profile) or (reg.get("model") == HY4_MODEL and profile["id"] in (*HY4_INSTALLER_ROWS.values(), *HY41_INSTALLER_ROWS.values(), *HY41_NO_P2P_ROWS.values()))
+
+
+def hy41_no_p2p_row(profile: dict[str, Any]) -> bool:
+    """Whether this is a Hy4.1 Flash row that is picked by itself, but only on cards without peer-to-peer."""
+    return profile["id"] in HY41_NO_P2P_ROWS.values()
 
 
 def label_text(reg: dict[str, Any], profile: dict[str, Any], status: str | None = None) -> str:

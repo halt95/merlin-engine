@@ -545,6 +545,12 @@ def host_check(r: Resolved, *, dry_run: bool = False, probes: HostProbes | None 
                             f"{f' ({mine / GIB:.0f} GiB of it already this cache)' if mine else ''}; the {r.total_gib} GiB cache plus "
                             f"{r.reserve_gib} GiB spare needs {short / GIB:.0f} GiB more: free space, use a larger drive, or a smaller "
                             "--kv-disk-cache")
+    elif r.engine_env.get(PRUNE_ENV) != "1" and (short := short + mine) > 0:
+        # The engine counts only the folder of this start's settings, and nobody here knows which one that will be.
+        rep.warnings.append(f"{d}: {mine / GIB:.0f} GiB are caches of earlier starts and {have / GIB:.0f} GiB are free. If the model, a "
+                            "setting or the engine changed since, this start needs a new folder, lacks "
+                            f"{short / GIB:.0f} GiB for it and runs without the disk cache (an ERROR in the log says so). "
+                            "--kv-disk-cache-prune deletes the caches that no running server uses")
     if dry_run:
         rep.notes.append("--kv-disk-cache: the O_DIRECT write check is skipped in --dry-run (a real start runs it)")
     else:

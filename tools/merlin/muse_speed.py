@@ -68,6 +68,9 @@ INT8_PARTS = {"off": (), "0": (), "mlp": ("MLP",), "all": ("MLP", "attention", "
 # Switches that add CUDA graphs beyond those of UNIFORM_VERIFY: one per verify width and the drafter's own.
 MORE_GRAPHS = frozenset({"DRAFT_WINDOW", "ADAPTIVE_W", "SHORT_DRAFT", "ROWS_32"})
 UNIFORM_MIB, ALL_GRAPHS_MIB = 698, 1638  # per card: read on two RTX 3090 (12-23); calculated, 17 target graphs instead of 8
+# The drafter's partial CUDA graphs, where its attention has no complete ones (no DRAFT_WINDOW). Read on four RTX 3090 with TP4
+# (2026-12-24): 66 per card less in the start, 16 less under load; the start sets the limit.
+PARTIAL_DRAFT_MIB = 72
 CHUNK, ROW_BYTES = 2048, 6656 * 2  # muse_rows.CHUNK; one token's hidden state in BF16 (muse_rows.HIDDEN)
 NARROW_WIDTH = 6  # vllm/merlin/qwen4_adaptive_w.py MUSE_NARROW_WIDTHS
 
@@ -195,7 +198,8 @@ def graph_mib(on: Any, chunk: int = CHUNK) -> int:
     """MiB per card that the CUDA graphs and buffers of these switches take from the KV pool."""
     on = {n for n in on if not isinstance(on, dict) or on[n] not in ("", "0")}
     graphs = ALL_GRAPHS_MIB if MORE_GRAPHS & on else UNIFORM_MIB if "UNIFORM_VERIFY" in on else 0
-    return graphs + (overlap_mib(chunk) if "PREFILL_OVERLAP" in on else 0)
+    drafter = 0 if "DRAFT_WINDOW" in on else PARTIAL_DRAFT_MIB
+    return graphs + drafter + (overlap_mib(chunk) if "PREFILL_OVERLAP" in on else 0)
 
 
 def resolve(row: dict[str, str], caller: dict[str, str], s: Setup) -> tuple[dict[str, str], list[str]]:

@@ -148,6 +148,7 @@ class HeadBatch:
     def eligible(self, speculator: Any, batch: int) -> bool:
         return (
             batch == 1
+            and not getattr(speculator, "use_logit_correction", False)
             and speculator.draft_logits is None
             and speculator.acceptance_estimator is None
         )
@@ -187,11 +188,23 @@ class HeadBatch:
 
 
 def make(speculator: Any) -> HeadBatch | None:
-    """The speculator's head-batch state, or None when the word is off or the
-    query is not K=3."""
+    """The speculator's head-batch state, or None when the word is off, on
+    DFly2.1 (which already batches all K base head reads into one), or when
+    the 4.0 query is not K=3."""
     if not requested():
         return None
     check_supported()
+    # Stand down by drafter type BEFORE checking query width: K=4 on DFly2.1
+    # (sample_from_anchor=True) has 4 query rows and would otherwise pass the
+    # WIDTH==4 check by accident.
+    if getattr(speculator, "use_logit_correction", False):
+        stand_down(
+            logger,
+            WORD,
+            "DFly2.1 logit correction already batches all K base head reads into one",
+            "the single batched head read",
+        )
+        return None
     if speculator.num_query_per_req != WIDTH:
         stand_down(
             logger,

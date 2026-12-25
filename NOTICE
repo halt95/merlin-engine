@@ -1,4 +1,4 @@
-NOTICE — Merlin 3.0.3.2
+NOTICE — Merlin 3.0.3.3
 Copyright 2026 halt95 (Merlin modifications)
 
 Upstream attribution
@@ -91,7 +91,7 @@ base and compare:
   git diff --name-status --no-renames 4cc0dd4cb9 HEAD
   git diff 4cc0dd4cb9 HEAD -- <path>
 
-For the published release, use the merlin-v3.0.3.2 tag in place of HEAD. Source
+For the published release, use the merlin-v3.0.3.3 tag in place of HEAD. Source
 files retain their applicable notices. Each modified upstream file, including
 CMakeLists.txt, carries the line "Modified by the Merlin project; see NOTICE.", except the
 following, which the Merlin project has also modified and which are named here instead:
@@ -196,8 +196,11 @@ forlayo (the small-M W8A16 GDN GEMM kernel, GitHub #18, 3.0.3.1); brandon-nuttal
 measurements and bench cards of 3.0.3.1, GitHub #43 and GitHub #44.
 The RadixArk Qwen4-35B-A3B-Dflash2 drafter is licensed Apache-2.0 (LICENSE added to its Hugging Face repository on 2026-12-07, commit e2d573467f835d61d460885e34eb2b0fdd52f187; the download pin cb9d9b2187 predates that commit and has byte-identical serving files) and is not shipped; setup and `merlin pull` fetch it at a pinned revision by default on every Qwen4-35B-A3B row, the abliterated and ThinkingCap lanes included, and `--spec mtp` opts out.
 
+NemoChonk on A100 80 GB cards (3.0.3.2): start-up report and memory measurements by jstumfoll2.
 Muse Glimmer (3.0.3.2): the switches for uniform verify, adaptive width, suffix drafts and the
 chunked prefill all-reduce follow brandon-nuttall's GitHub #66.
+NemoChonk (3.0.3.3): --swarm follows brandon-nuttall's GitHub #71.
+Muse Glimmer (3.0.3.3): the partial CUDA graphs for the drafter are lucasfoo's GitHub #73.
 
 FlashInfer and templates
 ------------------------
@@ -235,6 +238,7 @@ under models/<model>/licenses/ for its terms and provenance:
   models/nemotron-super-vl/licenses/  OpenMDW License 1.1 (NVIDIA Nemotron)
   models/ornith1.5/licenses/        MIT (Ornith) and Apache-2.0 Qwen materials
   models/hy4flash/licenses/         Tencent Hy License 1.0
+  models/hy4.1flash/licenses/       Tencent Hy License 1.0
   models/inkling2-mini/licenses/    Apache-2.0 and the acceptable-use policy
   models/qwen4-35b-a3b/licenses/    Apache-2.0 (Qwen4-35B-A3B)
   models/qwen4-35b-a3b-abliterated/licenses/  Apache-2.0 (Qwen4-35B-A3B-abliterated, huihui-ai)

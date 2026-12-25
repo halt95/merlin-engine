@@ -145,6 +145,7 @@ class RestoreUnit:
     # them. Empty for a unit built by hand: ``UnitTable.ordered``
     # falls back to ``key_order``. Decisions iterate this, never ``keys``.
     order: tuple[BlockHashWithGroupId, ...] = ()
+    adapter: bool = False  # of a request with a LoRA adapter: never written to the disk tier
 
     # 24-agent swarm test: ``keys`` and ``rest`` are read in per-key loops
     # (``_prefix_on_chain`` evaluated ``unit.keys`` once per key of an older
@@ -965,6 +966,13 @@ class UnitTable:
         # when a newly reused session ends a 1-hit burst so stale leftovers
         # from earlier cycles drain by LRU before the current flood cohort.
         self._scan_epoch = 0
+        # Off, no reuse opens an epoch: units used once leave oldest first. Newest
+        # first keeps the head of a flood larger than the host cache for its
+        # return, but in a stream of prompts that never come back it keeps those
+        # and gives up every new session before its second turn.
+        self._scan_newest_first = bool(
+            read_registered("MERLIN_KV_TIER_SCAN_NEWEST_FIRST")
+        )
         self._epoch_has_recorded = False
         self._unit_epoch: dict[int, int] = {}
         self._scan_evict_epoch = -1
@@ -1650,6 +1658,7 @@ class UnitTable:
             found.endpoints,
             found.optional,
             order=found.order,
+            adapter=getattr(request, "lora_request", None) is not None,
         )
         self._next_uid += 1
         keys = self.ordered(unit)  # A total order, never set order
@@ -2473,7 +2482,7 @@ class UnitTable:
         self._reused[unit_id] = max(1, len(unit.required))
         self._reused.move_to_end(unit_id)
         self._rebalance_reused()
-        if not was_reused and self._epoch_has_recorded:
+        if not was_reused and self._epoch_has_recorded and self._scan_newest_first:
             self._scan_epoch += 1
             self._epoch_has_recorded = False
         self._bump("touch")

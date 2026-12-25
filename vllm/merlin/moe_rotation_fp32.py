@@ -259,7 +259,7 @@ def _fwht_fp32_kernel(
 ):
     pid = tl.program_id(0)
     cols = tl.arange(0, BLOCK)
-    if ROWS == 1 and BLOCK <= 256:
+    if ROWS == 1 and BLOCK <= 512:
         offs = pid.to(tl.int64) * BLOCK + cols
         v = tl.load(x_ptr + offs).to(tl.float32)
         v = _fwht_butterfly(
@@ -374,6 +374,101 @@ def _silu_and_mul_fwht_fp32_kernel(
 
 
 @triton.jit
+def _silu_and_mul_clamp_fwht_fp32_kernel(
+    in_ptr,
+    out_ptr,
+    topk_ids_ptr,
+    expert_map_ptr,
+    scale,
+    clamp_limit,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LOG2: tl.constexpr,
+    OUT_BF16: tl.constexpr,
+    OUT_FP16: tl.constexpr,
+    HAS_TOPK_IDS: tl.constexpr,
+    HAS_EXPERT_MAP: tl.constexpr,
+    ROUND_SILU: tl.constexpr,
+    USE_LIBDEVICE: tl.constexpr,
+    USE_CUDA_PTX: tl.constexpr,
+    USE_HW_BF16_CVT: tl.constexpr,
+):
+    """Pad-aware fused clamped SwiGLU + FP32 block FWHT (Hy4.1 Flash EP2).
+
+    One CTA owns one ``(row_idx, blk_in_row)`` block of width ``BLOCK``, so the
+    ``topk_ids`` / ``expert_map`` local-expert check is 100% warp-uniform and
+    non-local slots exit before touching HBM activation tensors.
+    """
+    BLOCKS_PER_ROW: tl.constexpr = N // BLOCK
+    pid = tl.program_id(0)
+    row_idx = (pid // BLOCKS_PER_ROW).to(tl.int64)
+    if HAS_TOPK_IDS:
+        expert_id = tl.load(topk_ids_ptr + row_idx)
+        should_compute = expert_id != -1
+        if HAS_EXPERT_MAP:
+            local_expert_id = tl.load(
+                expert_map_ptr + expert_id,
+                mask=expert_id >= 0,
+                other=-1,
+            )
+            should_compute = should_compute & (local_expert_id != -1)
+        if not should_compute:
+            return
+
+    blk_in_row = (pid % BLOCKS_PER_ROW).to(tl.int64)
+    col_off = blk_in_row * BLOCK + tl.arange(0, BLOCK)
+    gate_offs = row_idx * (2 * N) + col_off
+    up_offs = gate_offs + N
+    out_offs = row_idx * N + col_off
+    g = tl.load(in_ptr + gate_offs).to(tl.float32)
+    u = tl.load(in_ptr + up_offs).to(tl.float32)
+
+    g = tl.minimum(g, clamp_limit)
+    u = tl.maximum(u, -clamp_limit)
+    u = tl.minimum(u, clamp_limit)
+
+    if USE_LIBDEVICE:
+        s = tl.div_rn(g, 1.0 + tldevice.exp(-g))
+    else:
+        s = g / (1.0 + tl.exp(-g))
+    if ROUND_SILU:
+        if OUT_BF16:
+            if USE_HW_BF16_CVT:
+                s = s.to(tl.bfloat16).to(tl.float32)
+            else:
+                s = _rne_bf16_in_fp32(s)
+        elif OUT_FP16:
+            s = s.to(tl.float16).to(tl.float32)
+        u_mul = tl.where(u == 0.0, 0.0, u)
+    else:
+        u_mul = u
+
+    if USE_CUDA_PTX and (not OUT_BF16) and (not OUT_FP16):
+        v = tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, $2;",
+            constraints="=f,f,f",
+            args=[s, u_mul],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        v = s * u_mul
+    if OUT_BF16:
+        if USE_HW_BF16_CVT:
+            v = v.to(tl.bfloat16).to(tl.float32)
+        else:
+            v = _rne_bf16_in_fp32(v)
+    elif OUT_FP16:
+        v = v.to(tl.float16).to(tl.float32)
+
+    v = _fwht_butterfly(
+        v, scale, out_ptr.dtype.element_ty, BLOCK, LOG2, 1, OUT_BF16, USE_HW_BF16_CVT
+    )
+    tl.store(out_ptr + out_offs, tl.reshape(v, (BLOCK,)))
+
+
+@triton.jit
 def _align_imax(a, b):
     return tl.maximum(a, b)
 
@@ -476,6 +571,8 @@ def fp32_scale(block: int) -> float:
 
 def _fwht_launch_config(block: int, n_rows: int) -> tuple[int, int]:
     """Choose ``(ROWS, num_warps)`` for ``_fwht_fp32_kernel``."""
+    if block == 512 and n_rows <= 64:  # one block per CTA: 7 barriers instead of 13
+        return 1, 4
     if block >= 512:
         return max(1, 2048 // block), 4
     if n_rows <= 64:
@@ -596,6 +693,93 @@ def silu_and_mul_fwht_fp32(
         OUT_BF16=output.dtype == torch.bfloat16,
         OUT_FP16=output.dtype == torch.float16,
         USE_LIBDEVICE=input.is_cuda and (not _is_triton_interpret()),
+        USE_CUDA_PTX=_use_cuda_ptx(input),
+        USE_HW_BF16_CVT=_use_hw_bf16_cvt(input),
+        num_warps=num_warps,
+    )
+    return output
+
+
+def silu_and_mul_clamp_fwht_fp32(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    block: int,
+    clamp_limit: float,
+    topk_ids: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pad-aware fused clamped ``silu_and_mul`` + FP32 block FWHT of ``output``.
+
+    When ``topk_ids`` is given (e.g. Hy4.1 Flash EP2), skips unrouted slots
+    (``topk_ids == -1``) and non-local slots (``expert_map[id] == -1``) before
+    touching HBM, matching ``_swiglu_limit_pad_aware`` + ``fwht_fp32`` on every
+    local slot bit-for-bit. When ``topk_ids`` is None, matches
+    ``torch.ops._C.silu_and_mul_with_clamp(..., clamp_limit, 1.0, 0.0)`` +
+    ``fwht_fp32`` across all rows.
+    """
+    if block <= 0 or block & (block - 1):
+        raise ValueError(f"block must be a power of two, got {block}")
+    if not (clamp_limit > 0.0 and math.isfinite(clamp_limit)):
+        raise ValueError(
+            f"silu_and_mul_clamp_fwht_fp32 needs positive finite clamp_limit, got {clamp_limit!r}"
+        )
+    if input.ndim != 2 or output.ndim != 2:
+        raise ValueError("silu_and_mul_clamp_fwht_fp32 expects 2D tensors")
+    if input.shape[0] != output.shape[0] or output.shape[1] * 2 != input.shape[1]:
+        raise ValueError(
+            f"silu_and_mul_clamp_fwht_fp32 shape mismatch: input={tuple(input.shape)}, "
+            f"output={tuple(output.shape)}"
+        )
+    n = output.shape[1]
+    if n % block:
+        raise ValueError(f"output last dim {n} is not a multiple of block {block}")
+    if input.dtype != output.dtype or input.dtype not in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        raise ValueError(
+            f"silu_and_mul_clamp_fwht_fp32 needs matching bf16/fp16/fp32 dtypes, "
+            f"got input={input.dtype}, output={output.dtype}"
+        )
+    if not input.is_contiguous() or not output.is_contiguous():
+        raise ValueError("silu_and_mul_clamp_fwht_fp32 needs contiguous tensors")
+    has_topk = topk_ids is not None
+    has_map = has_topk and (expert_map is not None)
+    if has_topk:
+        if topk_ids.numel() != output.shape[0] or not topk_ids.is_contiguous():
+            raise ValueError(
+                f"silu_and_mul_clamp_fwht_fp32: topk_ids must be contiguous with "
+                f"{output.shape[0]} elements, got {tuple(topk_ids.shape)}"
+            )
+    if has_map:
+        if expert_map.ndim != 1 or not expert_map.is_contiguous():
+            raise ValueError(
+                "silu_and_mul_clamp_fwht_fp32: expert_map must be 1D contiguous"
+            )
+    n_blocks = output.numel() // block
+    if n_blocks == 0:
+        return output
+    num_warps = 1 if block <= 128 else (2 if block <= 256 else 4)
+    scale = fp32_scale(block)
+    _silu_and_mul_clamp_fwht_fp32_kernel[(n_blocks,)](
+        input,
+        output,
+        topk_ids if has_topk else output,
+        expert_map if has_map else output,
+        scale,
+        float(clamp_limit),
+        N=n,
+        BLOCK=block,
+        LOG2=block.bit_length() - 1,
+        OUT_BF16=output.dtype == torch.bfloat16,
+        OUT_FP16=output.dtype == torch.float16,
+        HAS_TOPK_IDS=has_topk,
+        HAS_EXPERT_MAP=has_map,
+        # With an expert map the stock path is the pad-aware Triton kernel (plain exp and division, no
+        # rounding of the SiLU); without one it is the C kernel. Same operations here, so the same bits.
+        ROUND_SILU=not has_map,
+        USE_LIBDEVICE=input.is_cuda and (not _is_triton_interpret()) and not has_map,
         USE_CUDA_PTX=_use_cuda_ptx(input),
         USE_HW_BF16_CVT=_use_hw_bf16_cvt(input),
         num_warps=num_warps,

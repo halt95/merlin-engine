@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import hy41_lane as H41
 import launch as L
 import ple_pack as PP
 import ple_store as PS
@@ -59,8 +60,7 @@ PACK_BYTES_BF16 = 214_640_000_000
 # Host RAM. The Engram tables are pinned in host RAM; the engine processes take about
 # 18 GiB beside them; the 4-card FP8 boots needed this much available (MemAvailable)
 # before the start, and BF16 adds its tables' difference from FP8
-# (launch.hy4_ram_need_gib). The KV RAM cache would come on top; it is refused on Hy4
-# Flash for now, so the size terms below stay at 0.
+# (launch.hy4_ram_need_gib, which also counts a KV RAM cache). The size terms below stay at 0.
 ENGRAM_FP8_GIB = L.HY4_ENGRAM_GIB["fp8"]
 ENGRAM_BF16_GIB = L.HY4_ENGRAM_GIB["bf16"]
 ENGINE_PROCS_GIB = L.HY4_ENGINE_PROCS_GIB
@@ -71,12 +71,18 @@ def engram_gib(engram: str = ENGRAM_DEFAULT) -> float:
     return L.HY4_ENGRAM_GIB[engram]
 
 
-def pack_bytes(engram: str = ENGRAM_DEFAULT) -> int:
+def pack_bytes(engram: str = ENGRAM_DEFAULT, model: str = MODEL) -> int:
+    if model == H41.CHECKPOINT:  # 0 while unpublished
+        info = H41.pack(R.REPO_ROOT)
+        return info["bytes"] if info["published"] else 0
     return PACK_BYTES_BF16 if engram == "bf16" else PACK_BYTES
 
 
-def hub_source(engram: str = ENGRAM_DEFAULT) -> tuple[str | None, str | None]:
+def hub_source(engram: str = ENGRAM_DEFAULT, model: str = MODEL) -> tuple[str | None, str | None]:
     """(repository, revision) of the ``engram`` pack: None while unpublished."""
+    if model == H41.CHECKPOINT:  # models/hy4.1flash/pack.json
+        info = H41.pack(R.REPO_ROOT)
+        return (info["repo"], info["revision"]) if info["published"] else (None, None)
     if engram == "bf16":
         return HF_REPO_BF16, HF_REVISION_BF16
     return HF_REPO, HF_REVISION
@@ -96,13 +102,18 @@ class HubError(Exception):
 # --------------------------------------------------------------------------------------
 # Rows
 # --------------------------------------------------------------------------------------
-def registry() -> dict[str, Any]:
-    return R.load_registry(MODEL)
+def registry(model: str = MODEL) -> dict[str, Any]:
+    return R.for_checkpoint(R.load_registry(MODEL), model)  # that checkpoint's rows only
 
 
 # The row setup starts for each card count, named
 # explicitly: two rows share 4 cards (the TP4 DIAG row is launch.py --profile only)
 INSTALLER_ROWS = R.HY4_INSTALLER_ROWS
+
+
+def _model_of(reg: dict[str, Any]) -> str:
+    """The checkpoint a registry view serves (the whole file reads as 4.0's)."""
+    return H41.of_row(reg["profiles"][0])
 
 
 def rows(reg: dict[str, Any] | None = None) -> dict[int, dict[str, Any]]:
@@ -111,7 +122,8 @@ def rows(reg: dict[str, Any] | None = None) -> dict[int, dict[str, Any]]:
     reg = reg or registry()
     by_id = {p["id"]: p for p in reg["profiles"]}
     out: dict[int, dict[str, Any]] = {}
-    for n, pid in INSTALLER_ROWS.items():
+    picks = R.HY41_INSTALLER_ROWS if _model_of(reg) == H41.CHECKPOINT else INSTALLER_ROWS
+    for n, pid in picks.items():
         p = by_id.get(pid)
         if p is None:
             raise ValueError(f"hy4flash installer row {pid} is not in the profile file")
@@ -128,9 +140,15 @@ def installer_profiles(reg: dict[str, Any]) -> list[dict[str, Any]]:
     return list(rows(reg).values()) + automatic
 
 
+def no_p2p_rows(reg: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Card count -> the row setup starts where those cards have no peer-to-peer (Hy4.1 Flash only)."""
+    return {int(p["match"]["cards"]): p for p in reg["profiles"] if R.hy41_no_p2p_row(p)}
+
+
 def supported_text(reg: dict[str, Any] | None = None) -> str:
     parts = []
-    for p in installer_profiles(reg or registry()):
+    reg = reg or registry()
+    for p in installer_profiles(reg) + list(no_p2p_rows(reg).values()):
         m = p["match"]
         parts.append(
             f"{m['cards']} x {m['vram_gib']} GB {'/'.join(m['arch'])}, P2P "
@@ -153,7 +171,7 @@ def select_row(inv: pf.Inventory, reg: dict[str, Any] | None = None) -> RowChoic
     """Match every visible card to one installer layout, including its transport requirement."""
     reg = reg or registry()
     profiles = installer_profiles(reg)
-    ok = f"Hy4 Flash runs on {supported_text(reg)}"
+    ok = f"{H41.title(_model_of(reg))} runs on {supported_text(reg)}"
     gpus = inv.gpus
     if not gpus:
         return RowChoice(None, f"no NVIDIA GPU found. {ok}")
@@ -183,6 +201,8 @@ def select_row(inv: pf.Inventory, reg: dict[str, Any] | None = None) -> RowChoic
         )
     p = table[n]
     p2p = inv.p2p_among([g.index for g in gpus])
+    if p["match"]["p2p"] == "on" and p2p in ("off", "partial"):
+        p = no_p2p_rows(reg).get(n, p)  # the same cards and layout on NCCL, where the checkpoint has such a row
     if p["match"]["p2p"] == "on" and p2p != "on":
         return RowChoice(
             None,
@@ -473,7 +493,8 @@ def nvrtc_text(
 # --------------------------------------------------------------------------------------
 # Hints
 # --------------------------------------------------------------------------------------
-def serve_hints(dfly_on: bool, engram: str = ENGRAM_DEFAULT, store: str = "ram") -> list[str]:
+def serve_hints(dfly_on: bool, engram: str = ENGRAM_DEFAULT, store: str = "ram",
+                model: str = MODEL, off: bool = False) -> list[str]:
     default = L.HY4_REASONING_EFFORT
     effort = (
         f"thinking control: send reasoning_effort {' / '.join(REASONING_EFFORTS)} per "
@@ -482,13 +503,15 @@ def serve_hints(dfly_on: bool, engram: str = ENGRAM_DEFAULT, store: str = "ram")
         f"{default}"
     )
     dfly = (
-        "DFly2 speculative decoding is on by default (SPEC_K sets K); DFLY=0 in the "
+        f"{H41.drafter(model)} speculative decoding is on by default (SPEC_K sets K); DFLY=0 in the "
         "server's environment turns it off"
         if dfly_on
-        else "DFly2 speculative decoding is on by default but off here: the KV RAM "
+        else f"{H41.drafter(model)} speculative decoding is on by default but off here: the KV RAM "
         "cache keeps it off; DFLY=0 turns it off "
         "explicitly"
     )
+    if off:  # ./setup.sh --spec off
+        dfly = f"{H41.drafter(model)} speculative decoding is off (--spec off)"
     # The other pack, named
     if store == "disk":
         pack = (
@@ -496,6 +519,8 @@ def serve_hints(dfly_on: bool, engram: str = ENGRAM_DEFAULT, store: str = "ram")
             "memory-mapped from the pack's files, none pinned in host RAM; first reads are "
             f"slower (the default --ple-store ram pins ~{engram_gib(engram):.0f} GiB)"
         )
+    elif model == H41.CHECKPOINT:  # no BF16 table pack
+        pack = f"Engram tables: FP8 (~{ENGRAM_FP8_GIB:.0f} GiB pinned)"
     elif engram == ENGRAM_DEFAULT:
         pack = (
             f"Engram tables: FP8 (~{ENGRAM_FP8_GIB:.0f} GiB pinned, the default); the "
@@ -565,6 +590,8 @@ ROW_KNOBS = (
     L.SWARM_ENV,
     L.HY4_ENGRAM_ENV,  # setup's --engram replaces a stale export
     PS.STORE_ENV,  # and its --ple-store (ram unless given)
+    L.HY4_VISION_ENV,  # setup's answer (--vision) replaces a stale export
+    "MAX_PIXELS",  # and the one it saved
 )
 
 
@@ -808,13 +835,14 @@ def marker_current(
     repo: str | None = None,
     revision: str | None = None,
     engram: str | None = None,
+    model: str = MODEL,
 ) -> bool:
     """A Hy4 Flash pack this installer verified, unchanged since (every listed file at
     its recorded size and mtime), and of ``repo`` / ``revision`` / the ``engram``
     variant when given (a marker without the field is an FP8 pack, written before the
     BF16 pack existed)."""
     m = read_marker(dest)
-    if not m or m.get("model") != MODEL:
+    if not m or m.get("model") != model:
         return False
     if engram is not None and m.get("engram", ENGRAM_DEFAULT) != engram:
         return False
@@ -837,18 +865,24 @@ def marker_current(
     return True
 
 
-def folder_conflict(dest: Path) -> str | None:
+def folder_conflict(dest: Path, model: str = MODEL) -> str | None:
     """Why ``dest`` must not receive the pack: it holds another model's verified
     checkpoint, an INT6 overlay, or a checkpoint of another family that Merlin never verified (a config.json that is not
     a Hy4 Flash one). None when the folder is empty, missing, or a Hy4 Flash pack (listed config.json or a Hy4 config)."""
     m = read_marker(dest)
-    if m and m.get("model") and m["model"] != MODEL:
+    if m and m.get("model") and m["model"] != model:
         return f"holds a verified {m['model']} checkpoint"
     if (dest / PP.OVERLAY_MARKER).is_file():
         return "holds an INT6 overlay (links over another folder), not a checkpoint"
     cfg = dest / "config.json"
     if cfg.is_file():
-        if list_engram(dest) is not None:
+        version = H41.pack_version(L._read_config(str(dest)))  # 4.0 and 4.1 look alike
+        if version not in (None, model):
+            return (f"holds a {H41.title(version)} pack" if version in H41.CHECKPOINTS
+                    else "holds a Hy4 pack whose drafter settings are neither 4.0's nor 4.1's")
+        if version is None and model == H41.CHECKPOINT:
+            return "holds a config.json that cannot be told to be a Hy4.1 Flash pack's (no drafter settings)"
+        if version == H41.CHECKPOINT or list_engram(dest, model=model) is not None:
             return None
         try:
             c = json.loads(cfg.read_text(encoding="utf-8"))
@@ -859,6 +893,17 @@ def folder_conflict(dest: Path) -> str | None:
             return None  # a Hy4 Flash config of another revision or edited: pull repairs it against the list
         return "holds a checkpoint that is not a Hy4 Flash pack (its config.json is neither the FP8 nor the BF16 pack's)"
     return None
+
+
+def local_pack(dest: Path, model: str) -> bool:
+    """``dest`` already holds every weight shard of ``model``'s pack (by its config.json)."""
+    if H41.pack_version(L._read_config(str(dest))) != model:
+        return False
+    try:
+        shards = set(json.loads((dest / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"].values())
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return False
+    return bool(shards) and all((dest / str(n)).is_file() for n in shards)
 
 
 def present_bytes(dest: Path) -> int:
@@ -887,8 +932,14 @@ def checksum_list(engram: str = ENGRAM_DEFAULT, repo: Path | None = None) -> Pat
     return Path(repo or R.REPO_ROOT) / "models" / MODEL / CHECKSUM_LISTS[engram]
 
 
-def list_sums(engram: str = ENGRAM_DEFAULT, repo: Path | None = None) -> tuple[dict[str, str], str | None]:
+def list_sums(engram: str = ENGRAM_DEFAULT, repo: Path | None = None,
+              model: str = MODEL) -> tuple[dict[str, str], str | None]:
     """({file: sha256}, the revision the list's header names) of the ``engram`` pack's list."""
+    if model == H41.CHECKPOINT:  # the list lives in models/hy4.1flash/pack.json
+        info = H41.pack(Path(repo or R.REPO_ROOT))
+        if not info["published"] or engram not in H41.ENGRAMS:
+            raise L.LaunchError("there is no checksum list for the Hy4.1 Flash pack yet (it is not published)", 1)
+        return dict(info["files"]), info["revision"]
     import setup_cli
 
     lst = checksum_list(engram, repo)
@@ -899,7 +950,8 @@ def list_sums(engram: str = ENGRAM_DEFAULT, repo: Path | None = None) -> tuple[d
 
 
 def marker_matches_list(
-    dest: Path, engram: str = ENGRAM_DEFAULT, manifest: dict[str, str] | None = None
+    dest: Path, engram: str = ENGRAM_DEFAULT, manifest: dict[str, str] | None = None,
+    model: str = MODEL,
 ) -> bool:
     """The folder's marker stamped every file of the selected release's checksum list
     (``manifest``, default the ``engram`` list) at the listed sha256. marker_current
@@ -907,14 +959,14 @@ def marker_matches_list(
     still name another digest."""
     if manifest is None:
         try:
-            manifest = list_sums(engram)[0]
+            manifest = list_sums(engram, model=model)[0]
         except L.LaunchError:
             return False
     files = (read_marker(dest) or {}).get("files") or {}
     return all((files.get(n) or {}).get("sha256") == s for n, s in manifest.items())
 
 
-def list_engram(dest: Path, repo: Path | None = None) -> str | None:
+def list_engram(dest: Path, repo: Path | None = None, model: str = MODEL) -> str | None:
     """Which pack's list ``dest``'s config.json belongs to (the two packs differ in config.json): None when it matches
     neither."""
     try:
@@ -923,7 +975,7 @@ def list_engram(dest: Path, repo: Path | None = None) -> str | None:
         return None
     for engram in ENGRAMS:
         try:
-            if list_sums(engram, repo)[0].get("config.json") == digest:
+            if list_sums(engram, repo, model)[0].get("config.json") == digest:
                 return engram
         except L.LaunchError:
             continue
@@ -935,18 +987,21 @@ def verify_pack(
     engram: str | None = None,
     say: Callable[[str], None] = print,
     repo: Path | None = None,
+    model: str = MODEL,
 ) -> tuple[str, dict[str, Any], list[str]]:
     """Hash every file the pack's list names in ``dest`` (always, never trusting a marker); (engram, marker, problems).
     ``engram`` None = the pack whose config.json ``dest`` holds. On success the hy4-format verified marker is written
     (the one ``pull`` writes), pinned to the hub revision the list's header names; on any problem the marker is removed."""
+    if model == H41.CHECKPOINT:  # one table variant
+        engram = engram or ENGRAM_DEFAULT
     if engram is None:
         engram = list_engram(dest, repo)
         if engram is None:
             raise L.LaunchError(
                 f"{dest}: config.json is neither the FP8 nor the BF16 Engram pack's (models/{MODEL}/"
                 f"{' / '.join(CHECKSUM_LISTS.values())}); pass --engram fp8|bf16 to hash it against one anyway", 1)
-    sums, rev = list_sums(engram, repo)
-    hub_repo, hub_rev = hub_source(engram)
+    sums, rev = list_sums(engram, repo, model)
+    hub_repo, hub_rev = hub_source(engram, model)
     if rev is not None and hub_rev is not None and rev != hub_rev:
         raise L.LaunchError(f"models/{MODEL}/{CHECKSUM_LISTS[engram]} is for revision {rev[:10]} but setup pins "
                             f"{hub_rev[:10]}: the list and the pin disagree", 1)
@@ -971,7 +1026,7 @@ def verify_pack(
     if bad:
         marker_path(dest).unlink(missing_ok=True)
         return engram, marker, bad
-    marker = {"model": MODEL, "repo": hub_repo, "revision": rev or hub_rev, "engram": engram,
+    marker = {"model": model, "repo": hub_repo, "revision": rev or hub_rev, "engram": engram,
               "verified_at": int(time.time()), "files": files}
     tmp = marker_path(dest).with_suffix(".tmp")
     try:
@@ -993,6 +1048,7 @@ def pull(
     fetch: Callable[[str, Path, Remote], str] | None = None,
     engram: str = ENGRAM_DEFAULT,
     manifest: dict[str, str] | None = None,
+    model: str = MODEL,
 ) -> dict[str, Any]:
     """Download and verify the ``engram`` pack into ``dest``; writes the verified marker
     last. A current marker is trusted (no network) unless ``rehash``, which hashes every
@@ -1002,8 +1058,8 @@ def pull(
     are neither fetched nor stamped, and a listed file the hub lacks refuses the pull."""
     base = base or hub_base()
     if manifest is None:
-        manifest = list_sums(engram)[0]
-    if marker_current(dest, repo, revision, engram) and not rehash:
+        manifest = list_sums(engram, model=model)[0]
+    if marker_current(dest, repo, revision, engram, model) and not rehash:
         m = read_marker(dest) or {}
         # an earlier marker is trusted only when it stamped every file of this
         # release's checksum list at the listed sha256
@@ -1012,7 +1068,7 @@ def pull(
             say(f"  {dest}: verified earlier ({L.VERIFIED_MARKER}); nothing to download")
             return m
         say(f"  {dest}: the earlier marker does not match this release's checksum list; verifying again")
-    if rehash and marker_current(dest, repo, revision, engram):
+    if rehash and marker_current(dest, repo, revision, engram, model):
         # --rehash judges every listed file against the release's checksum list,
         # never against the marker's own record
         bad = [
@@ -1040,8 +1096,8 @@ def pull(
     for r in remotes:
         if r.sha256 is not None and r.sha256 != manifest[r.name]:
             raise HubError(
-                f"{r.name}: the hub's sha256 is not the one in models/{MODEL}/"
-                f"{CHECKSUM_LISTS[engram]}; nothing downloaded"
+                f"{r.name}: the hub's sha256 is not the one in "
+                f"{H41.PACK_FILE if model == H41.CHECKPOINT else f'models/{model}/{CHECKSUM_LISTS[engram]}'}; nothing downloaded"
             )
     files: dict[str, Any] = {}
     marker_path(dest).unlink(missing_ok=True)
@@ -1078,7 +1134,7 @@ def pull(
             "lfs": r.sha256 is not None,
         }
     marker = {
-        "model": MODEL,
+        "model": model,
         "repo": repo,
         "revision": revision,
         "engram": engram,

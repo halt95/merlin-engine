@@ -4,6 +4,7 @@ Every Merlin release, newest first. Figures are as published for each release.
 
 | Release | Date | Engine | Models |
 |---|---|---|---|
+| [3.0.3.3](#merlin-3033) | 2026-12-25 | vLLM 0.35.0 | Hy4.1 Flash (new); images as an option on Hy4.1 Flash and Hy4 Flash; Muse Glimmer, NVMe KV cache and launcher fixes |
 | [3.0.3.2](#merlin-3032) | 2026-12-24 | vLLM 0.35.0 | Muse Glimmer 1.5 30B (new); NemoChonk, KV cache, launcher and parser fixes; script guard off by default |
 | [3.0.3.1](#merlin-3031) | 2026-12-21 | vLLM 0.35.0 | NemoChonk Nano 95B-A7B (new); ThinkingCap-Qwen4-35B-A3B (new); Swift1.5 and Swift1.5-Huihui on the Flash-Next profiles; Qwen4-35B-A3B and Inkling 2 Mini updates |
 | [3.0.3.0](#merlin-3030) | 2026-12-15 | vLLM 0.35.0 | Qwen4-35B-A3B (new MTP head, DFlash2 on every row, 24 / 32 seats, whole-block KV pins; the abliterated lane ships with the Huihui rotated pack); Flash-Next quad swarm option; script guard on by default; Inkling 2 Mini fix |
@@ -22,6 +23,105 @@ Every Merlin release, newest first. Figures are as published for each release.
 | [2.0.1](#v201) | 2026-09-18 | vLLM pre-0.30 | Flash-Next |
 | [2](#v2) | 2026-09-17 | vLLM pre-0.30 | Flash-Next |
 | [1](#v1) | 2026-09 | vLLM 0.28.0 + patches | Flash-Next |
+
+## Merlin 3.0.3.3
+
+Released 2026-12-25. Engine: vLLM 0.35.0. Tag `merlin-v3.0.3.3`. Wheel and sha256: [`release/merlin-wheel.sha256`](../release/merlin-wheel.sha256).
+
+Bench cards: [3.0.3.3](../benchmarks/2026-12-24/README.md).
+Model pages: [Hy4.1 Flash](../models/hy4.1flash/README.md).
+
+### 3.0.3.3 highlights
+
+- **Hy4.1 Flash (new):** Tencent's 220B model on four RTX 3090 with its new DFly2.1 drafter and a 262K context.
+- **Images on Hy4.1 Flash and Hy4 Flash,** as an option: `VISION=1`, off by default. Up to 8 megapixels per picture; text is then slower (about 4 % with one request, about 10 % with eight at once). Not together with `--swarm` or the KV RAM cache.
+- **Hy4.1 Flash `--swarm`:** 16 concurrent requests instead of 8, backed by the KV RAM cache (experimental). It sets the KV RAM cache to 12g and uses a smaller KV pool (about 542,000 tokens instead of 609,398): by calculation 2 × 262K or 3 × 131K instead of 4 × 131K.
+- **Muse Glimmer `--swarm`:** 32 concurrent requests on four RTX 3090, backed by the KV RAM cache (experimental). It sets the cache to `96g` and uses a smaller KV pool (6,491,646 tokens). It serves more requests at once, hardly more per second.
+- **NemoChonk `--swarm`:** 24 concurrent requests on four RTX 3090 (experimental). It switches on the KV RAM cache at 32g and uses a slightly smaller KV pool (about 3.33 million tokens).
+
+### 3.0.3.3 new
+
+- **Hy4.1 Flash installs with setup:** `./setup.sh --model hy4.1flash` downloads the [pack](https://huggingface.co/halt95/Hy4.1-flash-W4A16-Merlin), checks every file and starts the server. `merlin pull`, `merlin verify`, `merlin serve` and `merlin doctor` know the model. Hy4 Flash keeps its own name and pack.
+- **Images on Hy4.1 Flash and Hy4 Flash,** as an option: `VISION=1`, off by default. Up to 8 megapixels per picture; text is then slower (about 4 % with one request, about 10 % with eight at once). Not together with `--swarm` or the KV RAM cache.
+- **Hy4.1 Flash `--swarm`:** 16 concurrent requests instead of 8, backed by the KV RAM cache (experimental). It sets the KV RAM cache to 12g and uses a smaller KV pool (about 542,000 tokens instead of 609,398): by calculation 2 × 262K or 3 × 131K instead of 4 × 131K.
+- **Muse Glimmer `--swarm`:** 32 concurrent requests on four RTX 3090, backed by the KV RAM cache (experimental). It sets the cache to `96g` and uses a smaller KV pool (6,491,646 tokens). It serves more requests at once, hardly more per second.
+- **NemoChonk `--swarm`:** 24 concurrent requests on four RTX 3090 (experimental). It switches on the KV RAM cache at 32g and uses a slightly smaller KV pool (about 3.33 million tokens).
+- **Hy4.1 Flash reads long prompts with faster kernels** on the default profile for four RTX 3090 (with P2P): 4,115 tok/s at 32K and 3,966 tok/s at 262K. Six switches are on by default for this: `MERLIN_COLD_STAGE`, `MERLIN_HY4_INDEXER_TILED_SCORER`, `MERLIN_HY4_INDEXER_RADIX_SELECT`, `MERLIN_HY4_PREFILL_ATTN`, `MERLIN_HY4_OCC_KERNELS` and `MERLIN_HY4_PREFILL_U16`. Set one to `0` to turn it off. With them on, replies differ in rounding; in a paired test against the BF16 original the quality was no worse.
+- **Two RTX 3090 class cards without P2P** (NVIDIA's own driver) now start Qwen4-35B-A3B, its abliterated and ThinkingCap packs, and Muse Glimmer. Before, setup refused them. The new profiles are untested, and slower than with P2P. A smoke test on two RTX 3090 with P2P switched off gave 232.3 tok/s with one request and 749.1 in total with eight on Qwen4-35B-A3B, 170.1 and 387.5 on Muse Glimmer.
+- **Hy4.1 Flash on four RTX 3090 without P2P**: setup, `merlin serve` and `merlin doctor` pick the profile `hy4.1flash-quad-3090-nop2p` by themselves. It is untested, and has no images and no `--swarm`. Hy4 Flash still needs `--profile` for its own.
+
+#### 3.0.3.3 new flags and environment variables
+
+| Name | Where | Default | What it does |
+|---|---|---|---|
+| `GENERATION_OVERRIDE` | launcher (Hy4.1 Flash, Hy4 Flash) | `{"min_p":0.1}` | The server's sampling defaults as a JSON object, laid over the pack's own. `none` leaves them out. |
+| `VISION` | launcher (Hy4.1 Flash, Hy4 Flash) | `0` (**off**) | `1` turns images on for one start (four RTX 3090). |
+| `--vision`, `--no-vision` | setup (Hy4.1 Flash, Hy4 Flash) | off | The same, saved. |
+| `--spec off` | setup, `merlin serve` (Hy4.1 Flash, Hy4 Flash) | drafter on | Serve without the drafter; setup saves it until `--reconfigure`. |
+| `MERLIN_KV_TIER_SCAN_NEWEST_FIRST` | engine, launcher (Muse Glimmer) | `1`; `0` on Muse Glimmer | Which texts sent only once a full KV RAM cache gives up first: `1` the newest, `0` the oldest. |
+| `MERLIN_HY4_E4M3_U16` | engine (Hy4.1 Flash, Hy4 Flash) | `0`; `1` on four RTX 3090 | `1` uses the shorter decode of the FP8 KV cache. |
+| `MERLIN_HY4_PREFILL_U16` | engine (Hy4.1 Flash, Hy4 Flash) | `0`; `1` for Hy4.1 Flash on four RTX 3090 | `1` uses the shorter decode of the FP8 KV cache in the prefill kernels too. |
+
+### 3.0.3.3 new lane
+
+- **Hy4.1 Flash (`hy4.1flash`), new.** Tencent's 220B mixture-of-experts model in Merlin's own 4-bit pack (experts by rotated GPTQ), with the DFly2.1 drafter, a 262K context and images as an option. On four RTX 3090: 133.2 tok/s for one request (4K prompt) and 404.2 for eight at once (16K conversations); a KV pool of 609,398 tokens. Hy4.1 Flash is in testing on 4× RTX 3090 (TP2×PP2); other cards calculated. See the [Hy4.1 Flash page](../models/hy4.1flash/README.md).
+
+### 3.0.3.3 changed defaults and behaviour
+
+- **Hy4 Flash and Hy4.1 Flash: `min_p` 0.1 is the default for sampling,** beside Tencent's temperature 0.9 and top_p 1. Without a cut-off, single Chinese words turn up in English text: 18 in 32 stories and essays by Hy4.1 Flash (171,000 tokens). With `min_p` there was 1 (167,000 tokens). `"min_p": 0` in a request, or `GENERATION_OVERRIDE=none` at the start, goes back to Tencent's values.
+- **Muse Glimmer's KV RAM cache gives up the oldest texts first** among those sent only once. Before, a full cache could drop a new session before its second turn. `MERLIN_KV_TIER_SCAN_NEWEST_FIRST=1` brings the old order back.
+- **Hy4 Flash and Hy4.1 Flash: a shorter decode of the FP8 KV cache** in the attention kernels, switched on in the default profile for four RTX 3090 (with P2P). The decoded values are the same bit for bit. Ten test prompts gave the same replies with and without it; the attention result can still differ in rounding. `MERLIN_HY4_E4M3_U16=0` brings the old one back.
+- **Experts in host RAM need less card memory at the start:** Hy4.1 Flash, Hy4 Flash and Flash-Next on four 20 GB cards load those layers through host RAM and split them one at a time.
+- **Rotated packs:** a new kernel for rotations of 512 values (Hy4.1 Flash, Muse Glimmer). On Hy4.1 Flash the experts' activation and rotation run as one kernel.
+- **Muse Glimmer's drafter runs with partial CUDA graphs** on every profile except two and four RTX 3090 (TP2×PP2), which have a kernel of their own and stay as they were. Before, the drafter ran without graphs on those profiles. On four RTX 3090 with TP4, eight requests reach 727 tok/s together instead of 661. The graphs take 72 MiB per card from the KV pool (TP4: 4,143,791 tokens).
+- **Hy4 Flash and Hy4.1 Flash use less host RAM** on the default profile for four RTX 3090 (with P2P): the experts in host RAM take their exact size instead of being rounded up. `MERLIN_PINNED_UVA_EXACT=0` brings the old way back.
+- **Hy4 Flash and Hy4.1 Flash: a KV RAM cache of up to 39 GiB needs no more host RAM,** with `--swarm` too: 140 GiB available before the start, as without the cache (198 GiB for Hy4 Flash with the BF16 Engram tables). Before, the cache came on top. A larger cache needs 101 GiB plus its size (Hy4 Flash with BF16 Engram tables: 159 GiB plus its size).
+- Hy4 Flash: `MERLIN_HY4_PAIR_REDUCE` on the row without P2P and `MERLIN_HY4_ENGRAM_LOOKUP_NORM` on the two eight-card rows, which never run there, now say so with a warning at start instead of an information line.
+- NVMe KV cache (experimental): the log says at start whether an existing cache is used again or which settings started a new one, and names the other cache folders with their total size.
+- NVMe KV cache (experimental): refused for weights from an `s3://` address, Tensorizer, ModelExpress or the preload daemon (`--load-format ipc_cache`), and off for the rest of the run once the weights are changed in a running server.
+
+### 3.0.3.3 fixes
+
+#### Launcher and setup
+
+- Setup asks again after a mistyped port or context instead of ending, and refuses a context of 1 token.
+- Muse Glimmer: `SEQS=+8` and `LPT=+512` are accepted again, and an answer that consists only of `</` is no longer empty.
+- Muse Glimmer: the refusal of `--kv-ram-cache` on a profile that does not offer it no longer says the model was never tested on a GPU.
+- Hy4 Flash: a plain `./setup.sh` keeps a saved `--swarm` and `--kv-ram-cache`. Before, it started without them.
+
+#### NVMe KV cache (experimental)
+
+- The cache folder's key now includes the engine's settings and switches, among them the picture size (`IMG_CAP_PX`, `MAX_PIXELS`, `--mm-processor-kwargs`) and the model's processor files, the content of the KV scale file (`KV_SCALES`), `VLLM_KV_CACHE_LAYOUT`, the context-parallel sizes and the split of the layers over pipeline stages. Before, a restart with another value could restore blocks that did not fit it and give wrong replies. A changed setting starts an empty cache, and every cache starts empty once with this version.
+- Requests with a LoRA adapter are no longer written to disk or restored from it, because an adapter that was replaced in its folder could not be told from the one before.
+- An entry that is too large for the disk, or for what is left of the day's write budget, no longer evicts stored entries first.
+- A cache smaller than the RAM cache no longer rewrites the same entries after the last request. No new writes start once the server is shutting down, so entries still waiting then are not on disk after a restart.
+
+### 3.0.3.3 before you upgrade
+
+- Stop the server and run `git pull && ./setup.sh`. The wheel is new, so setup downloads it again (136 MB). No compiled code changed since 3.0.3.0, only the Python part.
+- **Hy4 Flash on four RTX 3090:** setup asks once whether you want pictures; Enter means no. `--vision`, `--no-vision` or `--yes` skip the question.
+- Every NVMe KV cache starts empty once with this version. The old folder stays on the drive; delete it by hand or with `--kv-disk-cache-prune`.
+
+### 3.0.3.3 known limits
+
+- **Hy4.1 Flash:** in testing on 4× RTX 3090 (TP2×PP2); other cards calculated; the KV disk cache has not been tested with it.
+- **Hy4.1 Flash:** the first request that asks for log probabilities (`logprobs`, `top_logprobs`) after a start with an empty compile cache can wait once while a kernel compiles.
+- **Images on Hy4.1 Flash and Hy4 Flash** are off by default and in testing. Text is slower with them on (about 4 % with one request, about 10 % with eight at once); not together with `--swarm` or the KV RAM cache; four RTX 3090 only; large solid block digits can be misread. A request can ask for somewhat more than 8 megapixels per picture through `mm_processor_kwargs`; memory was measured with 8.
+- **Muse Glimmer:** tested on 2× and 4× (TP2×PP2) RTX 3090; on TP4 only the speed was measured, its status stays untested; other cards calculated; images are scaled to about 3.2 megapixels, and digits in pictures can be misread, even with one request running, and in our tests more often with 16 or more at once (`--swarm`); video is read as at most 16 pictures per clip, without sound, one clip per request; the KV RAM cache is not offered on the TP4 profile or on other cards; the KV disk cache is not available. A follow-up that changes text far before the end of the earlier prompt is read again in full.
+- **Inkling 2 Mini with 24 agents still pauses;** that work is not in this release.
+- `--ple-store disk`, `--kv-ram-cache`, `--kv-disk-cache` and `--swarm` stay experimental and off by default.
+- **`--kv-disk-cache` after a restart:** a prompt is restored from disk only if it repeats or continues an earlier prompt; another question about the same text is computed again.
+- NVMe KV cache (experimental): each entry of the RAM cache is written to disk once. A conversation that a full disk has dropped is not written again while its copy in RAM lives, so it is computed again once RAM has dropped it too, or after a restart.
+- NVMe KV cache (experimental): a changed setting leaves the old cache folder on the drive, and the size limit counts only the folder in use. Delete old ones by hand or with `--kv-disk-cache-prune`.
+- NVMe KV cache (experimental): a drive that hangs can hold up every request until it answers, and what a write puts on the drive after it has been given up as too slow is not counted in the daily write budget.
+
+### 3.0.3.3 credits
+
+- [Tencent](https://huggingface.co/tencent): Hy4.1 Flash and its DFly2.1 drafter (Tencent Hy License 1.0).
+- NemoChonk `--swarm` follows [brandon-nuttall](https://github.com/brandon-nuttall)'s GitHub #71.
+- Muse Glimmer: the partial CUDA graphs for the drafter are [lucasfoo](https://github.com/lucasfoo)'s GitHub #73.
+- NemoChonk on A100 80 GB cards (in 3.0.3.2): [jstumfoll2](https://github.com/jstumfoll2) reported the start-up failure and measured the memory on four cards; the KV pools of the A100 80 GB profiles are based on those readings.
+- Hy4.1 Flash's prefill kernels: the high-occupancy kernels are [brandon-nuttall](https://github.com/brandon-nuttall)'s GitHub #40; the prefill attention and the indexer follow ideas from [philbert440/hy4-flash-v100](https://github.com/philbert440/hy4-flash-v100) (Apache-2.0), written again as our own code.
 
 ## Merlin 3.0.3.2
 
@@ -137,7 +237,7 @@ Model pages: [Muse Glimmer 1.5 30B](../models/muse-glimmer/README.md).
 #### NemoChonk
 
 - First token of a new long prompt on four RTX 3090: 1.04M tokens 205.8 s instead of 255.6 s, 262K 30.6 s instead of 32.9 s.
-- **A100 80 GB:** the four-card pool is about 36.0M tokens (calculated) instead of 38.7M, which could run out of memory; the profiles for 1, 2, 3 and 8 cards use 2 GiB less per card. On four cards with P2P, `W8A16_TRUNK`, `C1_L5`, `PAIR_REDUCE`, `SPLIT_HEAD` and a prefill chunk of 8192 are on by default. The settings come from one user's readings; we have not run them.
+- **A100 80 GB:** the four-card pool is about 36.0M tokens (calculated) instead of 38.7M, which could run out of memory; the profiles for 1, 2, 3 and 8 cards use 2 GiB less per card. On four cards with P2P, `W8A16_TRUNK`, `C1_L5`, `PAIR_REDUCE`, `SPLIT_HEAD` and a prefill chunk of 8192 are on by default. The settings come from one user's readings; we have not run them. Thanks to [jstumfoll2](https://github.com/jstumfoll2) for the measurements.
 - Four rows now state speeds and KV pools that a user measured on 3.0.3.1 (4 × RTX 3080 20 GB, 8 × 24 GB cards); they stay marked untested by us. Thanks to brandon-nuttall (GitHub #69).
 
 - **NemoChonk starts on RTX 40, A100 and the other sm_80 and sm_89 cards** (A30, CMP 170HX, L40S, RTX 6000 Ada), and so does Ornith 1.5 on its 4 x 48 GB sm_89 profile. Start-up failed there with `persisted autotuning requires qualified CUDA sm_86`. RTX 30, RTX A6000 and A40 cards were not affected. We have not tested these profiles on their own hardware.

@@ -265,7 +265,7 @@ EXPECTED_RESOLVED_MODES = {
     "draft.decode_cudagraph_manager": "FULL_DECODE_ONLY",
     "draft.cudagraph_manager": "FULL_DECODE_ONLY",
     # DFlash/DFlash2 (DFlashSpeculator.init_cudagraph_manager): FULL decode
-    # graphs, or NONE when the draft attention cannot run full graphs.
+    # graphs; PIECEWISE or NONE when the draft attention cannot run full graphs.
     "draft.query_cudagraph_manager": "FULL_DECODE_ONLY",
 }
 _DRAFT_MANAGER_ATTRS = (

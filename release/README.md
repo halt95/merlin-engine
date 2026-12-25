@@ -1,6 +1,6 @@
-# Merlin 3.0.3.2 install and release tooling
+# Merlin 3.0.3.3 install and release tooling
 
-Merlin 3.0.3.2 builds this checkout on **vLLM 0.35.0**. All recipes under
+Merlin 3.0.3.3 builds this checkout on **vLLM 0.35.0**. All recipes under
 [`models/`](../models/README.md) share one environment installer and dependency
 lock. Engine bundles and per-model engine patch series are historical artifacts.
 
@@ -37,8 +37,8 @@ The lock is complete: 224 exact pins with SHA-256 hashes, resolved with uv, and
 a dry-run `--require-hashes` install resolves. From the repository root:
 
 ```bash
-curl -fLO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.2/vllm-0.35.0+merlin3.0.3.2.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.2.89ebf9e7a9-cp313-cp313-linux_x86_64.whl"   bash release/install-env.sh "$PWD/venv"
+curl -fLO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.3/vllm-0.35.0+merlin3.0.3.3.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.3.89ebf9e7a9-cp313-cp313-linux_x86_64.whl"   bash release/install-env.sh "$PWD/venv"
 bash release/install-env.sh --verify "$PWD/venv"
 ```
 

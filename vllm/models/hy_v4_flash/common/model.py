@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Vendor-neutral HYV4 Flash Engram setup and checkpoint loading."""
 
 from collections.abc import Callable, Iterable
@@ -304,6 +305,10 @@ class HYV4FlashForCausalLMMixin(nn.Module):
                                 "confidence_head.",
                             )
                         )
+                        # Allow logit_correction.*
+                        # only when the checkpoint announces DFly2.1.
+                        if getattr(self.config, "dfly_enable_logit_correction", False):
+                            declared |= local.startswith("logit_correction.")
                     if not declared:
                         raise ValueError(f"Undeclared auxiliary Flash weight: {name}")
                     skip = True

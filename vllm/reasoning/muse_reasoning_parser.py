@@ -89,7 +89,8 @@ def _answer_without_recipient(text: str) -> str | None:
     body = last.strip().removesuffix(_EOT).removeprefix("<|message|>")
     for mark in ("<atem:", "</atem:"):  # a tool block cut off in the middle of its first tag
         for k in range(len(mark) - 1, 1, -1):
-            body = body.removesuffix(mark[:k])
+            if body.strip() != "</":  # a whole "</" is text, no tool block opens so
+                body = body.removesuffix(mark[:k])
     if not body.strip() or any(m in body for m in ("<|", "<atem:", "</atem:")):
         return None
     if re.fullmatch(r"t(?:o(?:=\S*)?)?", body.strip()):  # the start of a header

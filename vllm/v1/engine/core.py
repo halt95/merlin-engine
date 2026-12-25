@@ -1308,6 +1308,10 @@ class EngineCore:
         )
         if level < 1:
             return pause_future
+        if level > 1:  # the weights are dropped, others may come
+            from vllm.merlin import kv_disk_tier
+
+            kv_disk_tier.note_worker_call("sleep")
 
         # Level 1+: Delegate to executor for GPU memory management
         model_executor = self.model_executor
@@ -1434,6 +1438,9 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        from vllm.merlin import kv_disk_tier
+
+        kv_disk_tier.note_worker_call(method)
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
     def set_weight_version(self, weight_version: str) -> None:
@@ -1461,6 +1468,17 @@ class EngineCore:
             request.mm_features = self.mm_receiver_cache.get_and_update_features(
                 request.mm_features
             )
+
+        # The image class refuses a client's own picture
+        # features here when the worker could not use them. Text: one empty list.
+        if (
+            request.mm_features
+            and self.vllm_config.model_config.architecture
+            == "HYV4FlashForConditionalGeneration"
+        ):
+            from vllm.models.hy_v4_flash.vision_utils import check_request_pictures
+
+            check_request_pictures(request)
 
         # The sender cache has already been updated, even for rejected requests.
         lora_config = self.vllm_config.lora_config
@@ -2195,6 +2213,10 @@ class EngineCoreProc(EngineCore):
             return True
 
         if self.shutdown_state == EngineShutdownState.REQUESTED:
+            # No new disk writes hold up the drain.
+            from vllm.merlin import kv_disk_tier
+
+            kv_disk_tier.stop_new_spills()
             shutdown_timeout = self.vllm_config.shutdown_timeout
             mode = "abort" if shutdown_timeout == 0 else "drain"
 

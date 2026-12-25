@@ -126,13 +126,13 @@ RTX3090 = {
 }
 READ = tuple(RTX3090)  # the box read the memory of these cards in this layout
 _ONE = [("sm_86", 48), ("sm_89", 32), ("sm_89", 48), ("sm_80", 32), ("sm_80", 40), ("sm_80", 64), ("sm_80", 80)]
-_TWO = [("sm_86", 20), ("sm_86", 48), ("sm_89", 20), ("sm_89", 24), ("sm_89", 32), ("sm_89", 48),
+_TWO = [("sm_86", 20), ("sm_86", 24), ("sm_86", 48), ("sm_89", 20), ("sm_89", 24), ("sm_89", 32), ("sm_89", 48),
         ("sm_80", 24), ("sm_80", 32), ("sm_80", 40), ("sm_80", 64), ("sm_80", 80)]
 _MORE = [("sm_86", 20), ("sm_86", 24), ("sm_86", 48), ("sm_89", 20), ("sm_89", 24), ("sm_89", 32), ("sm_89", 48),
          ("sm_80", 24), ("sm_80", 32), ("sm_80", 40), ("sm_80", 64), ("sm_80", 80)]
 CLASSES = (
     [(a, 1, v, "any", 1, 1, False) for a, v in _ONE]
-    + [(a, 2, v, "any", 2, 1, False) for a, v in _TWO]
+    + [(a, 2, v, "off" if (a, v) == ("sm_86", 24) else "any", 2, 1, False) for a, v in _TWO]  # with P2P: the read row
     + [(a, 3, v, "any", 1, 3, False) for a, v in _MORE]
     + [(a, 4, v, "off" if (a, v) == ("sm_86", 24) else "any", 2, 2, False) for a, v in _MORE]
     # Both four-card layouts, until a measurement decides which is the default.
@@ -257,8 +257,12 @@ SWARM_SEQS, SWARM_POOL_TOKENS, SWARM_HOST_TOKENS = 32, 1_436_351 // 32, 174_763
 SWARM_STEP_BYTES = (SWARM_SEQS - SEQS) * (SPEC_K + 1) * (2 << 20)  # 2 MiB per added verify row, the bound of those rows
 
 
-# The rows whose swarm cap ran on the cards, with the KV RAM cache size per rank of that run.
-SWARM_TESTED: dict[str, int] = {}
+# The rows whose --swarm test on the cards passed, with the KV RAM cache size per rank of that run. The launcher offers --swarm
+# on these rows only. After a change run this file with --write.
+SWARM_TESTED: dict[str, int] = {"muse-glimmer-quad-3090": 24}
+# The KV pin of a row with --swarm, measured on the cards in bytes per card (rounded down to whole KV blocks). It is
+# used in place of the calculated one, which has no room for the CUDA graphs of 32 sessions.
+SWARM_PINS = {"muse-glimmer-quad-3090": 12_272_762_880}
 
 
 def swarm(pin: int, tp: int, partition: tuple[int, ...]) -> dict | None:
@@ -387,9 +391,10 @@ def row(arch: str, cards: int, vram: int, p2p: str, tp: int, pp: int, named: boo
     if gate := swarm(pin, tp, split):
         if pid in SWARM_TESTED:
             need = SWARM_TESTED[pid]
-            gate.update(min_gib_per_rank=need, status="tested", basis=(
-                f"Run on these cards with {SWARM_SEQS} sessions and {need * cards} GiB of KV RAM cache. The pin is the row's less "
-                f"{SWARM_STEP_BYTES >> 20} MiB for the larger verify step, in whole KV blocks."))
+            gate.update(min_gib_per_rank=need, status="tested", kv_cache_memory=SWARM_PINS[pid] // block * block, basis=(
+                f"Run on these cards with {SWARM_SEQS} sessions and {need * cards} GiB of KV RAM cache. The pin is measured on "
+                "these cards, in whole KV blocks: lower than the row's, for the larger verify step and the CUDA graphs of "
+                f"{SWARM_SEQS} sessions."))
         out["serve"]["kv_tier_seqs"] = gate
     return out
 

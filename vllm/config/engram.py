@@ -18,12 +18,14 @@ if TYPE_CHECKING:
 _FLASH_ENGRAM_ARCHITECTURES = {
     "HYV4FlashForCausalLM",
     "HYV4FlashVLForConditionalGeneration",
+    "HYV4FlashForConditionalGeneration",
 }
 
 _NGRAM_LAYER_FIELDS = {
     "DeepseekV41ForCausalLM": "engram_layer_ids",
     "HYV4FlashForCausalLM": "engram_layer_ids",
     "HYV4FlashVLForConditionalGeneration": "engram_layer_ids",
+    "HYV4FlashForConditionalGeneration": "engram_layer_ids",
     # Every Flash-Next family target name (the
     # canonical Qwen4Exp ones and the aliases) carries PLE layers.
     **dict.fromkeys(flashnext_family.target_archs(), "ple_layer_ids"),

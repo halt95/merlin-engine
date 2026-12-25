@@ -143,6 +143,7 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
                 weight_quant,
                 input_quant,
                 layer.moe_config,
+                layer_name=layer_name,
             )
             # The pack's rotation record for this layer
             from vllm.merlin import moe_rotation

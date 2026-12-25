@@ -32,7 +32,19 @@ from __future__ import annotations
 
 import torch
 
+from vllm.merlin.drafter_window_kernel import (
+    _u16_hi_to_fp16_scaled,
+    _u16_lo_to_fp16_scaled,
+)
+from vllm.merlin.hy4_kernels import _decode_e4m3_short, e4m3_short_enabled
+from vllm.merlin.hy4_prefill_workspace import (
+    prefill_u16_enabled,
+    prefill_u16_launch_kwargs,
+)
 from vllm.triton_utils import tl, triton
+
+_FP8_SCALE2_A2 = tl.constexpr(65536.0)  # (2^8)^2, constexpr for @triton.jit
+_PREFILL_U16 = prefill_u16_enabled()
 
 TILED_SCORER_ENV = "MERLIN_HY4_INDEXER_TILED_SCORER"
 RADIX_SELECT_ENV = "MERLIN_HY4_INDEXER_RADIX_SELECT"
@@ -139,7 +151,7 @@ def radix_local_splits(t: int, w: int) -> int:
 
 
 @triton.jit
-def _decode_e4m3_a2(raw):
+def _decode_e4m3_a2_stock(raw):
     bits = raw.to(tl.int32)
     exponent = (bits >> 3) & 15
     mantissa = bits & 7
@@ -149,6 +161,13 @@ def _decode_e4m3_a2(raw):
     value = tl.where(exponent == 0, mantissa.to(tl.float32) / 512.0, normal)
     value = tl.where((bits & 127) == 127, float("nan"), value)
     return tl.where((bits & 128) != 0, -value, value)
+
+
+# Bit-identical short E4M3FN -> FP32 decode on all 254 finite codes when the
+# short-decode switch is enabled (zero load-width or tl.dot sum-order change).
+_decode_e4m3_a2 = (
+    _decode_e4m3_short if e4m3_short_enabled() else _decode_e4m3_a2_stock
+)
 
 
 @triton.jit(
@@ -189,6 +208,8 @@ def _paged_mqa_tiled_kernel(
     WIDTH,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    E4M3_U16: tl.constexpr = False,
+    USE_ASM: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0).to(tl.int64)
     pid_g = tl.program_id(1).to(tl.int64)
@@ -217,40 +238,91 @@ def _paged_mqa_tiled_kernel(
                     TABLE + cur_owner.to(tl.int64) * T0 + page_col
                 ).to(tl.int64)
                 if (page >= 0) & (page < PAGES):
-                    key_raw = tl.load(
-                        CACHE + page * C0 + offset[:, None] * 128 + d[None, :],
-                        mask=col_live[:, None],
-                        other=0,
-                    )
-                    key_bf16 = _decode_e4m3_a2(key_raw).to(tl.bfloat16)
-                    key_t = tl.trans(key_bf16)
                     scale_ptr = (
                         CACHE + page * C0 + PAGE * 128 + offset * 4
                     ).to(tl.pointer_type(tl.float32))
                     scale = tl.load(scale_ptr, mask=col_live, other=0.0)
                     acc = tl.zeros((BM, BN), dtype=tl.float32)
-                    for h in range(0, H):
-                        q_raw = tl.load(
-                            Q + rows[:, None] * Q0 + h * Q1 + d[None, :],
-                            mask=in_cur[:, None],
+                    if E4M3_U16:
+                        # Vectorized uint16 E4M3FN load/decode; Q and K are each
+                        # scaled by 2^-8 in exact FP16, so fold 2^16 into scale.
+                        d2 = tl.arange(0, 64)
+                        key_u16_ptr = (
+                            CACHE + page * C0 + offset[:, None] * 128
+                        ).to(tl.pointer_type(tl.uint16)) + d2[None, :]
+                        key_u16 = tl.load(
+                            key_u16_ptr, mask=col_live[:, None], other=0
+                        )
+                        k_ev_t = tl.trans(
+                            _u16_lo_to_fp16_scaled(key_u16, USE_ASM)
+                        )
+                        k_od_t = tl.trans(
+                            _u16_hi_to_fp16_scaled(key_u16, USE_ASM)
+                        )
+                        for h in range(0, H):
+                            q_u16_ptr = (
+                                Q + rows[:, None] * Q0 + h * Q1
+                            ).to(tl.pointer_type(tl.uint16)) + d2[None, :]
+                            q_u16 = tl.load(
+                                q_u16_ptr, mask=in_cur[:, None], other=0
+                            )
+                            w_h = tl.load(
+                                WEIGHTS + rows * W0 + h,
+                                mask=in_cur,
+                                other=0.0,
+                            )
+                            dot = tl.dot(
+                                _u16_lo_to_fp16_scaled(q_u16, USE_ASM),
+                                k_ev_t,
+                                out_dtype=tl.float32,
+                            )
+                            dot = tl.dot(
+                                _u16_hi_to_fp16_scaled(q_u16, USE_ASM),
+                                k_od_t,
+                                dot,
+                                out_dtype=tl.float32,
+                            )
+                            acc += tl.maximum(dot, 0.0) * w_h[:, None]
+                        valid_cell = (
+                            in_cur[:, None]
+                            & col_live[None, :]
+                            & (group[None, :] < upper_m[:, None])
+                        )
+                        out_scores = tl.where(
+                            valid_cell,
+                            acc * (scale[None, :] * _FP8_SCALE2_A2),
+                            out_scores,
+                        )
+                    else:
+                        key_raw = tl.load(
+                            CACHE + page * C0 + offset[:, None] * 128 + d[None, :],
+                            mask=col_live[:, None],
                             other=0,
                         )
-                        q_bf16 = _decode_e4m3_a2(q_raw).to(tl.bfloat16)
-                        w_h = tl.load(
-                            WEIGHTS + rows * W0 + h,
-                            mask=in_cur,
-                            other=0.0,
+                        key_bf16 = _decode_e4m3_a2(key_raw).to(tl.bfloat16)
+                        key_t = tl.trans(key_bf16)
+                        for h in range(0, H):
+                            q_raw = tl.load(
+                                Q + rows[:, None] * Q0 + h * Q1 + d[None, :],
+                                mask=in_cur[:, None],
+                                other=0,
+                            )
+                            q_bf16 = _decode_e4m3_a2(q_raw).to(tl.bfloat16)
+                            w_h = tl.load(
+                                WEIGHTS + rows * W0 + h,
+                                mask=in_cur,
+                                other=0.0,
+                            )
+                            dot = tl.dot(q_bf16, key_t, out_dtype=tl.float32)
+                            acc += tl.maximum(dot, 0.0) * w_h[:, None]
+                        valid_cell = (
+                            in_cur[:, None]
+                            & col_live[None, :]
+                            & (group[None, :] < upper_m[:, None])
                         )
-                        dot = tl.dot(q_bf16, key_t, out_dtype=tl.float32)
-                        acc += tl.maximum(dot, 0.0) * w_h[:, None]
-                    valid_cell = (
-                        in_cur[:, None]
-                        & col_live[None, :]
-                        & (group[None, :] < upper_m[:, None])
-                    )
-                    out_scores = tl.where(
-                        valid_cell, acc * scale[None, :], out_scores
-                    )
+                        out_scores = tl.where(
+                            valid_cell, acc * scale[None, :], out_scores
+                        )
                 active_m = active_m & (~in_cur)
     tl.store(out_ptrs, out_scores, mask=out_mask)
 
@@ -265,6 +337,7 @@ def paged_mqa_logits_tiled(
     max_groups: int,
     *,
     out: torch.Tensor | None = None,
+    prefill_u16: bool | None = None,
 ) -> torch.Tensor:
     """Launch the BM=16, BN=64 page-aligned tiled IndexPool MQA scorer."""
     t, h, _ = q.shape
@@ -281,6 +354,20 @@ def paged_mqa_logits_tiled(
     upper = upper.contiguous()
     table = table if table.stride(-1) == 1 else table.contiguous()
     grid = (triton.cdiv(t, TILED_BM), triton.cdiv(max_groups, TILED_BN))
+    use_u16 = _PREFILL_U16 if prefill_u16 is None else bool(prefill_u16)
+    u16_ok = (
+        use_u16
+        and (q.data_ptr() % 2 == 0)
+        and (cache.data_ptr() % 2 == 0)
+        and (q.stride(0) % 2 == 0)
+        and (q.stride(1) % 2 == 0)
+        and (cache.stride(0) % 2 == 0)
+    )
+    u16_kw = prefill_u16_launch_kwargs(
+        q,
+        enabled=u16_ok,
+        site="hy4_indexer_a2._paged_mqa_tiled",
+    )
     _paged_mqa_tiled_kernel[grid](
         q,
         cache,
@@ -305,6 +392,7 @@ def paged_mqa_logits_tiled(
         BN=TILED_BN,
         num_warps=4,
         num_stages=2,
+        **u16_kw,
     )
     _A2_COUNTERS["tiled_scorer"] += 1
     return output

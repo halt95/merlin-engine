@@ -41,6 +41,7 @@ ADAPTIVE_HIGH_K_MAX_BATCH = 2
 # Most pipeline stages the switch is admitted with: the sampled-token relay between stages is tested with two.
 ADAPTIVE_MTP_MAX_PP = 2
 SEATS_CAP = 16  # the largest scheduler cap a row takes; the default is the row's max_num_seqs
+SWARM_SEATS_CAP = 24  # under --swarm, on the row with a swarm cap (kv_tier_seqs)
 NATIVE_CONTEXT = 1048576  # the model's native context (NoPE attention)
 # Served context per row: the default TP2 x PP2 + EP row serves the full native 1M; TP4 stays at 262K
 # because its pool (about 0.9M tokens, desk estimate) cannot hold a 1M request.
@@ -372,11 +373,14 @@ def validate_registry(reg):
 
 
 def _validate_kv_ram_cache_block(pid, s):
-    """The KV RAM cache block: only on the DCP2 row, RAM level, no default size and no swarm cap,
+    """The KV RAM cache block: only on the DCP2 row, RAM level, no default size,
     and its figures internally consistent (the restore unit per partition, the floor on the larger one)."""
     kv, errors = s.get("kv_ram_cache"), []
-    if "kv_tier_seqs" in s:
-        errors.append(f"{pid}: no swarm cap (kv_tier_seqs): the KV RAM cache is qualified at the default cap only")
+    gate = s.get("kv_tier_seqs")
+    if gate is not None and pid != KV_TIER_ROW:
+        errors.append(f"{pid}: a swarm cap (kv_tier_seqs) is on {KV_TIER_ROW} only")
+    elif isinstance(gate, dict) and not (type(gate.get("max_num_seqs")) is int and gate["max_num_seqs"] <= SWARM_SEATS_CAP):
+        errors.append(f"{pid}: kv_tier_seqs.max_num_seqs is at most {SWARM_SEATS_CAP}")
     if pid != KV_TIER_ROW:
         if kv is not None:
             errors.append(f"{pid}: the KV RAM cache is qualified on {KV_TIER_ROW} only")
@@ -479,9 +483,6 @@ def _kv_ram_cache(L, p, original, env, notes, *, dcp, draft, pool_only, dcp_comm
     tier = L._whole_knob(L.FN_KV_HOST_TIER, raw, raw.isascii() and raw.isdigit() and len(raw) < 6,
                          "a whole number of GiB per rank (0 = off)")
     if tier:
-        if L.swarm_requested(original):
-            raise L.ConfigRefusal(tier_refusal("--swarm (SWARM=1) is refused: no NemoChonk row has a swarm cap, and the "
-                                               "cache is qualified at the row's default cap only"))
         if p["id"] != KV_TIER_ROW:
             raise L.ConfigRefusal(tier_refusal(f"{p['id']} is refused: the cache runs on {KV_TIER_ROW} only"))
         if not draft:
@@ -648,7 +649,7 @@ def _refuse_extra_flags(L, flags):
 
 
 def _measured_pin_departures(dcp, partition, vision, seqs, chunk, images, s, dcp_default=DCP_DEFAULT,
-                             partition_default=PP_PARTITION_DEFAULT, w8a16=False):
+                             partition_default=PP_PARTITION_DEFAULT, w8a16=False, swarm_seqs=None):
     """The knobs that take the pool off the measured layout (an empty list on the default layout)."""
     out = []
     if dcp != dcp_default:
@@ -657,7 +658,7 @@ def _measured_pin_departures(dcp, partition, vision, seqs, chunk, images, s, dcp
         out.append(f"PP_PARTITION={partition}")
     if vision != "1":
         out.append(f"VISION={vision}")
-    if int(seqs) > s["max_num_seqs"]:
+    if int(seqs) > (swarm_seqs or s["max_num_seqs"]):
         out.append(f"SEQS={seqs}")
     if int(chunk) > G.chunk_limit(s, w8a16):
         why = G.chunk_problem(s, int(chunk), w8a16)
@@ -732,7 +733,12 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         raise L.ConfigRefusal(f"DCP_COMM must be one of {', '.join(DCP_COMMS)}")
     if dcp == "2":
         notes.append("note: DCP=2: the single KV head's tokens split over each TP2 pair")
-    pp_balance = (env.get("PP_DECODE_BALANCE") or "0").strip()
+    # --swarm and PP_DECODE_BALANCE with it: GitHub #71 (brandon-nuttall); SWARM=1 on a row without the block is refused
+    # before this builder runs (launch._swarm_prepare).
+    swarm = L.swarm_gate(p) if L.swarm_requested(original) else None
+    pp_balance_said = env.get("PP_DECODE_BALANCE") or ""
+    pp_balance_auto = not pp_balance_said and bool(swarm) and pp > 1
+    pp_balance = pp_balance_said.strip() if pp_balance_said else ("1" if pp_balance_auto else "0")
     if pp_balance not in ("0", "1"):
         raise L.ConfigRefusal("PP_DECODE_BALANCE must be 0 (default, off) or 1 (balanced PP decode microbatches)")
     pp_trace = (env.get("PP_DECODE_TRACE") or "0").strip()
@@ -757,7 +763,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         raise L.ConfigRefusal(
             f"{p['id']}: the KV pin is {PIN_TO_MEASURE} (pins come from box floors, never margins): pass the measured "
             "pin as KV_BYTES=<bytes>, or POOL_ONLY=1 for an engine profiling boot that records the resolved pool")
-    seqs = L._int_knob(env, "SEQS", True, str(s["max_num_seqs"]), 2)
+    seqs_row = L._session_cap(p, original, notes) if swarm else str(s["max_num_seqs"])
+    seqs = L._int_knob(env, "SEQS", True, seqs_row, 2)
     maxlen = L._int_knob(env, "MAXLEN", True, str(s["max_model_len"]), 2)
     default_chunk = s["max_num_batched_tokens"]
     if default_chunk > G.CHUNK_BASE:  # a row that starts at 8,192 counts on the W8A16 trunk's room: without it, 4,096 unless CHUNK is said
@@ -773,8 +780,9 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     images = L._int_knob(env, "IMAGES", True, str(s["max_images_per_prompt"]), 2)
     if not all(int(x) > 0 for x in (seqs, maxlen, chunk, pin, images)):
         raise L.ConfigRefusal("NemoChonk sizes (SEQS, MAXLEN, CHUNK, KV_BYTES, IMAGES) must be positive")
-    if int(seqs) > SEATS_CAP:
-        raise L.ConfigRefusal(f"NemoChonk scheduler cap is {SEATS_CAP} (SEQS={seqs})")
+    seats_cap = SWARM_SEATS_CAP if swarm else SEATS_CAP
+    if int(seqs) > seats_cap:
+        raise L.ConfigRefusal(f"NemoChonk scheduler cap is {seats_cap} (SEQS={seqs})")
     if adaptive_mtp == "1" and int(seqs) <= ADAPTIVE_HIGH_K_MAX_BATCH:
         raise L.ConfigRefusal(_adaptive_inert_text(int(seqs)))
     if int(maxlen) > NATIVE_CONTEXT:
@@ -903,6 +911,12 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         pin = str(base_pin)
         notes.append(f"note: W8A16_TRUNK={w8a16_trunk} SPLIT_HEAD={split_head} changes the memory of each card: this boot uses "
                      f"that setup's own KV pin, {pin} B (not {MEASURED_PIN} B)")
+    # A swarm launch may carry its own smaller pool: the same bytes come off whichever pin this boot would take.
+    if swarm and swarm.get("kv_cache_memory") and pool_only != "1" and not caller_pin:
+        base_pin -= int(s["kv_cache_memory"]) - int(swarm["kv_cache_memory"])
+        pin = str(base_pin)
+        notes.append(f"note: --swarm: the KV pool is {base_pin} B for the added sessions ("
+                     f"the pool without --swarm: {s['kv_cache_memory']} B)")
     if derived and pool_only != "1":  # a card smaller than the row's: the chosen pin drops by the shortfall, in whole blocks
         low = G.lowered_pin(p, short_mib * G.MIB, base_pin // G.pin_geometry(p)[1])
         if not low["ok"]:
@@ -1105,9 +1119,13 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     env.pop(PP_TRACE_ENV, None)
     if pp_balance == "1":
         env[PP_BALANCE_ENV] = "1"
-        notes.append("note: PP_DECODE_BALANCE=1: a step schedules at most ceil(decoding / 2) decode rows so the PP2 decode "
-                     "microbatches stay [4, 4]; scheduling-exact, but the batch split changes kernel shapes: A/B "
-                     "against PP_DECODE_BALANCE=0, compare c8 outputs")
+        if pp_balance_auto:
+            notes.append(f"note: PP_DECODE_BALANCE=1 (on with --swarm; PP_DECODE_BALANCE=0 turns it off): a step schedules "
+                         f"at most ceil(decoding / {pp}) decode rows so the decode microbatches stay even")
+        else:
+            notes.append("note: PP_DECODE_BALANCE=1: a step schedules at most ceil(decoding / 2) decode rows so the PP2 decode "
+                         "microbatches stay [4, 4]; scheduling-exact, but the batch split changes kernel shapes: A/B "
+                         "against PP_DECODE_BALANCE=0, compare c8 outputs")
     if int(pp_trace) > 0:
         env[PP_TRACE_ENV] = str(int(pp_trace))
         notes.append(f"note: PP_DECODE_TRACE={int(pp_trace)}: the scheduler logs the per-step decode rows every "
@@ -1206,6 +1224,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     # Qwen4 capture rules: explicit cudagraph_mode ("FULL_AND_PIECEWISE") + registry ladder at seats x (K + 1) tokens.
     base_capture = L.R.capture_sizes_for(int(seqs), SPEC_K if draft else 0)
     capture_sizes = adaptive_capture_sizes(int(seqs), base_capture, pp) if (draft and adaptive_mtp == "1") else base_capture
+    if swarm:
+        capture_sizes = L._swarm_capture(p, capture_sizes, notes)
     if lever1 == "0":
         # The LEVER1=0 word: capture sizes only, the engine's default cudagraph mode.
         comp_cfg = {"cudagraph_capture_sizes": capture_sizes}
@@ -1221,13 +1241,13 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     pin_status = s.get("kv_pin_status", PIN_TO_MEASURE)
     if pin_status in (PIN_MEASURED, G.PIN_REPLAY) and pool_only != "1" and not caller_pin:
         departures = _measured_pin_departures(dcp, partition, vision, seqs, chunk, images, s, dcp_default, partition_default,
-                                              w8a16_trunk == "1")
+                                              w8a16_trunk == "1", swarm["max_num_seqs"] if swarm else None)
         if departures:
             raise L.ConfigRefusal(
                 f"{p['id']}: the {pin_status} KV pin ({s['kv_cache_memory']} B) covers the default layout only; "
                 f"{', '.join(departures)} changes the pool: pass KV_BYTES=<bytes> (a measured pin for this layout) "
                 "or POOL_ONLY=1 (an engine profiling boot that records the resolved pool)")
-    notes.append(f"Concurrency {L._flag_values(extra).get('--max-num-seqs', seqs)} (row default {s['max_num_seqs']}, cap {SEATS_CAP}); KV pin {pin_status}")
+    notes.append(f"Concurrency {L._flag_values(extra).get('--max-num-seqs', seqs)} (row default {s['max_num_seqs']}, cap {seats_cap}); KV pin {pin_status}")
     plan = L.Plan(
         MODEL, checkpoint, p, ckpt, env, args, extra, repo, venv, tree, cache,
         L.R.label_text(reg, p), mode, notes=notes, caller_env=original,
@@ -1316,8 +1336,9 @@ def _refuse_own_pin_departures(L, plan):
         if (_num(was) if _num(was) is not None else was) != (_num(now) if _num(now) is not None else now):
             bad.append(f"{flag} {now} (the row runs {was})")
     w8a16 = plan.env.get(W8A16_TRUNK_ENV) == "1"
+    swarm = L.swarm_gate(p) if L.swarm_requested(plan.caller_env) else None
     rows = (("--max-model-len", s["max_model_len"], lambda v: L.C.vllm_size(v), "context"),
-            ("--max-num-seqs", s["max_num_seqs"], _num, "seats"),
+            ("--max-num-seqs", swarm["max_num_seqs"] if swarm else s["max_num_seqs"], _num, "seats"),
             ("--max-num-batched-tokens", G.chunk_limit(s, w8a16), _num, "chunk"))
     for flag, limit, parse, what in rows:
         got = parse(final[flag]) if flag in final else None
@@ -1377,8 +1398,10 @@ def validate_plan(L, plan):
     if not 1 <= length <= NATIVE_CONTEXT:
         raise L.ConfigRefusal(f"NemoChonk context must be in 1..{NATIVE_CONTEXT} (NoPE attention, no auto-YaRN)")
     max_seqs = int(flags["--max-num-seqs"])
-    if not 1 <= max_seqs <= SEATS_CAP:
-        raise L.ConfigRefusal(f"NemoChonk concurrency must be in 1..{SEATS_CAP}")
+    swarm = L.swarm_requested(plan.caller_env) and L.swarm_gate(plan.profile)
+    seats_cap = SWARM_SEATS_CAP if swarm else SEATS_CAP
+    if not 1 <= max_seqs <= seats_cap:
+        raise L.ConfigRefusal(f"NemoChonk concurrency must be in 1..{seats_cap}")
     if plan.caller_env.get("SPEC") == "none" and any(
             L._speculative_config_arg(arg) is not None for arg in plan.extra):
         raise L.ConfigRefusal("SPEC=none cannot be combined with speculative overrides")

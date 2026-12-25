@@ -53,8 +53,8 @@ class HYV4FlashDFlySpeculatorConfig(HYV4DFlySpeculatorConfig):
         super().verify_target_parallel_config(spec)
 
     @classmethod
-    def derive_draft_hf_config(cls, hf_config, *, target_config):
-        options = cls.collect_options(target_config)
+    def derive_draft_hf_config(cls, hf_config, *, target_config, model_path=None):
+        options = cls.collect_options(target_config, model_path=model_path)
         text = target_config.get_text_config()
         num_layers = options["num_hidden_layers"]
         rope = _strip_mrope(
@@ -96,6 +96,34 @@ class HYV4FlashDFlySpeculatorConfig(HYV4DFlySpeculatorConfig):
                 "hidden_correction_intermediate_size"
             ],
         )
+        # Keep the 4.0 derived config dict and
+        # compile key byte-identical; populate DFly2.1 fields only when active.
+        is_dfly21 = (
+            options["enable_logit_correction"]
+            or options["mtp_fusion"] != "slot0"
+            or options["sample_from_anchor"]
+            or options["enable_confidence_head"]
+            or options["enable_lm_head_fp32"] is not None
+            or options["rms_norm_eps"] is not None
+        )
+        if is_dfly21:
+            values.update(
+                mtp_fusion=options["mtp_fusion"],
+                enable_hidden_correction=options["enable_hidden_correction"],
+                enable_logit_correction=options["enable_logit_correction"],
+                logit_correction_rank=options["logit_correction_rank"],
+                logit_correction_intermediate_size=options[
+                    "logit_correction_intermediate_size"
+                ],
+                logit_correction_num_slots=options["logit_correction_num_slots"],
+                sample_from_anchor=options["sample_from_anchor"],
+                has_own_lm_head=options["has_own_lm_head"],
+                enable_confidence_head=options["enable_confidence_head"],
+                confidence_head_with_lc=options["confidence_head_with_lc"],
+                dfly_enable_lm_head_fp32=options["enable_lm_head_fp32"],
+            )
+            if options["rms_norm_eps"] is not None:
+                values["rms_norm_eps"] = options["rms_norm_eps"]
         return HYV4FlashDFlyConfig.from_dict(values)
 
     @classmethod

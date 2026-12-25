@@ -168,6 +168,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "HYV4ForCausalLM",
         "HYV4FlashForCausalLM",
         "HYV4FlashVLForConditionalGeneration",
+        "HYV4FlashForConditionalGeneration",
         "HYV4MTPModel",
         "HYV4DFlyModel",
         "InklingForCausalLM",

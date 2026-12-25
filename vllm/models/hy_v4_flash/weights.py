@@ -118,6 +118,10 @@ def target_weight_name(config, name: str) -> str | None:
         declared = count > 0 and first.isdigit() and 0 <= int(first) < count
         if prefix == "model.dfly_layers." and count > 0:
             declared |= first in _DFLY_SHARED
+            if first == "logit_correction" and getattr(
+                config, "dfly_enable_logit_correction", False
+            ):
+                declared = True
         if not declared:
             raise ValueError(f"Undeclared auxiliary Flash weight: {name}")
         return None

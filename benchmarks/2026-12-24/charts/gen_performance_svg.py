@@ -5,14 +5,14 @@ Each panel has its own scale. A missing measurement is simply no bar.
 
     python benchmarks/2026-12-24/charts/gen_performance_svg.py [repo root]
 
-Source: the bench cards named below. Muse Glimmer 1.5 comes from POINTS in this folder's build_data.py, Qwen4-35B-A3B from the 2026-12-14 one: decode 4K / 130K / 262K,
+Source: the bench cards named below. Muse Glimmer 1.5 and Hy4.1 Flash come from POINTS in this folder's build_data.py, Qwen4-35B-A3B from the 2026-12-14 one: decode 4K / 130K / 262K,
 prefill = section 4 cold 32K, cold 131K and cold 262K (the prefill depths are 130,681 and 258,655 tokens; the decode ladder's prompts are 130,398, 259,569 and 1,033,799 tokens). Older models: decode = the single-stream ladder rows;
 prefill = the card's cold-prefill table cells at 10K / 100K / 262K (Inkling: the release-build rows)."""
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from build_data import POINTS  # noqa: E402  (3.0.3.2 card: Muse Glimmer 1.5)
+from build_data import POINTS  # noqa: E402  (3.0.3.2 card: Muse Glimmer 1.5; 3.0.3.3 card: Hy4.1 Flash)
 import importlib.util as _ilu  # noqa: E402
 _sp = _ilu.spec_from_file_location("bd3030", Path(__file__).resolve().parents[2] / "2026-12-14" / "charts" / "build_data.py")
 _bd = _ilu.module_from_spec(_sp); _sp.loader.exec_module(_bd)
@@ -41,7 +41,15 @@ def muse(did):
 LAYOUT = {("Qwen4-35B-A3B", "2"): "TP2 + EP", ("Qwen4-35B-A3B", "4"): "TP2 × PP2 + EP",
           ("ThinkingCap-Qwen4", "2"): "TP2 + EP", ("ThinkingCap-Qwen4", "4"): "TP2 × PP2 + EP",
           ("Qwen4-abliterated", "2"): "TP2 + EP", ("Qwen4-abliterated", "4"): "TP2 × PP2 + EP",
-          ("Muse Glimmer 1.5", "2"): "TP2", ("Muse Glimmer 1.5", "4"): "TP2 × PP2"}
+          ("Muse Glimmer 1.5", "2"): "TP2", ("Muse Glimmer 1.5", "4"): "TP2 × PP2",
+          ("Hy4.1 Flash", "4"): "TP2 × PP2 + EP"}
+
+
+def hy41():
+    d, p = POINTS["hy4.1-flash-quad"]["decode_tok_s"], POINTS["hy4.1-flash-quad"]["prefill_tok_s"]
+    return [d[3839][0], d[130175][0], d[261888][0], None], [p[32357][0], p[130175][0], p[261888][0], None]
+
+
 Q2D, Q2P = q4("qwen4-2x")
 Q4D, Q4P = q4("qwen4-quad")
 # groups of rows: (name, gpus, decode [4K, ~130K, 262K, 1M], prefill [32K, ~130K, 262K, 1M]); a number = tok/s, (tokens, TTFT s) = tokens / TTFT
@@ -52,6 +60,7 @@ GROUPS = [
     [("ThinkingCap-Qwen4", "2", [241.7, 283.1, 249.9, 273.9], [10309, 9647, 9148, 7321]),  # 3.0.3.1 card, release build
      ("ThinkingCap-Qwen4", "4", [253.4, 270.3, 295.9, 284.9], [15920, 16300, 15700, 13000])],
     [("Muse Glimmer 1.5", "2", *muse("muse-glimmer-2x")), ("Muse Glimmer 1.5", "4", *muse("muse-glimmer-quad"))],  # 3.0.3.2 card
+    [("Hy4.1 Flash", "4", *hy41())],                                                             # 3.0.3.3 card
     [("Flash-Next", "4", [178, 196, 204, None], [6605, 7013, 6818, None]),                       # 3.0.2.3 card
      ("Swift1.5", "4", [180, 185, 182, None], [6604, 6964, 6793, None]),                # 3.0.2.1 card
      ("Swift1.5-Huihui", "4", [178, 190, 203, None], [6720, 7076, 6893, None])],        # 3.0.2.1 card
@@ -123,7 +132,7 @@ for col, lab in zip(COLS, ["Short prompt", "~100-130K prompt", "262K prompt", "1
                   f'<text x="{lx + 30}" y="151" font-size="20" fill="#c9d1e6">{lab}</text>\n')
     lx += 30 + int(len(lab) * 9.4) + 40
 
-desc = ("Decode tok/s at 4K, 130K, 262K and 1M, then cold prefill tok/s at 10K, 100K, 262K and 1M (Qwen4, Qwen4-abliterated, ThinkingCap-Qwen4, Muse Glimmer 1.5 and NemoChonk: 32K, 130K, 262K, 1M; 1M measured for those only), per model and GPU count, from the bench cards. "
+desc = ("Decode tok/s at 4K, 130K, 262K and 1M, then cold prefill tok/s at 10K, 100K, 262K and 1M (Qwen4, Qwen4-abliterated, ThinkingCap-Qwen4, Muse Glimmer 1.5 and NemoChonk: 32K, 130K, 262K, 1M; Hy4.1 Flash: 32K, 130K, 262K; 1M only where measured), per model and GPU count, from the bench cards. "
         + "; ".join(f"{n} {g}× 3090{' (' + LAYOUT[(n, g)] + ')' if (n, g) in LAYOUT else ''}: decode " + ", ".join("no figure" if v is None else fmt(val(v)) for v in d)
                     + "; prefill " + ", ".join("no figure" if v is None else fmt(val(v)) for v in p) for grp in GROUPS for n, g, d, p in grp) + ".")
 
@@ -142,7 +151,7 @@ svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewB
 <text x="56" y="76" font-size="36" font-weight="700" fill="#ffffff">Decode and cold prefill speed, 4K to 262K and 1M</text>
 {"".join(legend)}<text x="{DX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Decode, one stream (tok/s)</text>
 <text x="{PX0:.0f}" y="196" font-size="22" font-weight="700" fill="#eef1fb">Cold prefill (tok/s)</text>
-{"".join(grid)}{"".join(out)}<text x="56" y="{H - 22}" font-size="16" fill="#9aa4bf">Decode at 4K / 130K / 262K / 1M; prefill at 10K / 100K / 262K / 1M (Qwen4 lanes, Muse Glimmer, NemoChonk: 32K / 130K / 262K / 1M). Thinking on, 220 W.</text>
+{"".join(grid)}{"".join(out)}<text x="56" y="{H - 22}" font-size="16" fill="#9aa4bf">Decode at 4K / 130K / 262K / 1M; prefill at 10K / 100K / 262K / 1M (Qwen4 lanes, Muse Glimmer, Hy4.1, NemoChonk: 32K / 130K / 262K / 1M). Thinking on, 220 W.</text>
 </g>
 </svg>
 '''

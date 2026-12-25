@@ -168,6 +168,15 @@ def process_weights_after_loading(
     if direct_reload_enabled():
         record_checkpoint_layout(model)  # cold start only; reloads reuse it
 
+    # Split each profiled cold layer
+    # immediately after its post-load repack instead of holding every full
+    # cold layer on the card until the end of the loop.
+    from vllm.merlin import cold_experts as _cold_experts
+
+    _cold_session = _cold_experts.begin_attach(
+        model, model_config.model, target_device
+    )
+
     for name, module in model.__dict__.get("_ckpt_modules") or model.named_modules():
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, QuantizeMethodBase):
@@ -179,6 +188,8 @@ def process_weights_after_loading(
                     f"layer {name or '<root>'}: {type(quant_method).__name__} "
                     "does not support pre-processed weights"
                 )
+            if _cold_session is not None:
+                _cold_session.prepare_module(name, module, target_device)
             # When quant methods need to process weights after loading
             # (for repacking, quantizing, etc), they typically expect parameters
             # to be on the global target device. This scope is for the
@@ -215,6 +226,8 @@ def process_weights_after_loading(
             # narrows replicated (disable_tp) weights at the correct offset.
             if hasattr(module, "update_param_tp_status"):
                 module.update_param_tp_status()
+            if _cold_session is not None:
+                _cold_session.maybe_split_module(name, module)
             # Repacking transients above can leave large amounts of memory in
             # the caching allocator, which starves the OS on UMA devices.
             release_device_memory_under_pressure(target_device)

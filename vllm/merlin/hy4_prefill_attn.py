@@ -44,7 +44,15 @@ from dataclasses import dataclass
 import torch
 
 from vllm.logger import init_logger
+from vllm.merlin.drafter_window_kernel import (
+    _u16_hi_to_fp16_scaled,
+    _u16_lo_to_fp16_scaled,
+)
 from vllm.merlin.hy4_kernels import _decode_e4m3, _sparse_outputs, sparse_mla
+from vllm.merlin.hy4_prefill_workspace import (
+    prefill_u16_enabled,
+    prefill_u16_launch_kwargs,
+)
 from vllm.merlin.stand_down import stand_down
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -59,6 +67,9 @@ logger = init_logger(__name__)
 
 LOG2E = tl.constexpr(1.4426950408889634)
 LN2 = tl.constexpr(0.6931471805599453)
+_FP8_SCALE = tl.constexpr(256.0)  # constexpr: read inside @triton.jit
+
+_PREFILL_U16 = prefill_u16_enabled()
 
 LATENT_DIM = 512
 ROPE_DIM = 64
@@ -262,6 +273,8 @@ def _unpack_span_kv_kernel(
     MAX_BLOCKS,
     PACKED: tl.constexpr,
     IS_BF16: tl.constexpr,
+    E4M3_U16: tl.constexpr = False,
+    USE_ASM: tl.constexpr = False,
 ):
     idx = tl.program_id(0).to(tl.int64)
     if idx >= NUM_K:
@@ -283,14 +296,30 @@ def _unpack_span_kv_kernel(
     mask_r = row_valid & (r < 64)
     if PACKED:
         scale_base = (src + 512).to(tl.pointer_type(tl.float32))
-        for g in tl.static_range(4):
-            raw = tl.load(src + g * 128 + c, mask=mask_c, other=0)
-            sc = tl.load(scale_base + g, mask=row_valid, other=0.0)
-            val = _decode_e4m3(raw) * sc
-            if IS_BF16:
-                tl.store(dst + g * 128 + c, val.to(tl.bfloat16))
-            else:
-                tl.store(dst + g * 128 + c, val.to(tl.float16))
+        if E4M3_U16:
+            c2 = tl.arange(0, 64)
+            mask_c2 = row_valid & (c2 < 64)
+            out_dtype: tl.constexpr = tl.bfloat16 if IS_BF16 else tl.float16
+            for g in tl.static_range(4):
+                u16_ptr = (src + g * 128).to(tl.pointer_type(tl.uint16)) + c2
+                u16 = tl.load(u16_ptr, mask=mask_c2, other=0)
+                sc = tl.load(scale_base + g, mask=row_valid, other=0.0) * _FP8_SCALE
+                lo = (_u16_lo_to_fp16_scaled(u16, USE_ASM).to(tl.float32) * sc).to(
+                    out_dtype
+                )
+                hi = (_u16_hi_to_fp16_scaled(u16, USE_ASM).to(tl.float32) * sc).to(
+                    out_dtype
+                )
+                tl.store(dst + g * 128 + c, tl.interleave(lo, hi))
+        else:
+            for g in tl.static_range(4):
+                raw = tl.load(src + g * 128 + c, mask=mask_c, other=0)
+                sc = tl.load(scale_base + g, mask=row_valid, other=0.0)
+                val = _decode_e4m3(raw) * sc
+                if IS_BF16:
+                    tl.store(dst + g * 128 + c, val.to(tl.bfloat16))
+                else:
+                    tl.store(dst + g * 128 + c, val.to(tl.float16))
         rope_src = (src + 528).to(tl.pointer_type(tl.bfloat16))
         rope = tl.load(rope_src + r, mask=mask_r, other=0.0)
         if IS_BF16:
@@ -334,6 +363,8 @@ def _unpack_indexed_kv_kernel(
     MAX_BLOCKS,
     PACKED: tl.constexpr,
     IS_BF16: tl.constexpr,
+    E4M3_U16: tl.constexpr = False,
+    USE_ASM: tl.constexpr = False,
 ):
     idx = tl.program_id(0).to(tl.int64)
     if idx >= NUM_K:
@@ -355,14 +386,30 @@ def _unpack_indexed_kv_kernel(
     mask_r = row_valid & (r < 64)
     if PACKED:
         scale_base = (src + 512).to(tl.pointer_type(tl.float32))
-        for g in tl.static_range(4):
-            raw = tl.load(src + g * 128 + c, mask=mask_c, other=0)
-            sc = tl.load(scale_base + g, mask=row_valid, other=0.0)
-            val = _decode_e4m3(raw) * sc
-            if IS_BF16:
-                tl.store(dst + g * 128 + c, val.to(tl.bfloat16))
-            else:
-                tl.store(dst + g * 128 + c, val.to(tl.float16))
+        if E4M3_U16:
+            c2 = tl.arange(0, 64)
+            mask_c2 = row_valid & (c2 < 64)
+            out_dtype: tl.constexpr = tl.bfloat16 if IS_BF16 else tl.float16
+            for g in tl.static_range(4):
+                u16_ptr = (src + g * 128).to(tl.pointer_type(tl.uint16)) + c2
+                u16 = tl.load(u16_ptr, mask=mask_c2, other=0)
+                sc = tl.load(scale_base + g, mask=row_valid, other=0.0) * _FP8_SCALE
+                lo = (_u16_lo_to_fp16_scaled(u16, USE_ASM).to(tl.float32) * sc).to(
+                    out_dtype
+                )
+                hi = (_u16_hi_to_fp16_scaled(u16, USE_ASM).to(tl.float32) * sc).to(
+                    out_dtype
+                )
+                tl.store(dst + g * 128 + c, tl.interleave(lo, hi))
+        else:
+            for g in tl.static_range(4):
+                raw = tl.load(src + g * 128 + c, mask=mask_c, other=0)
+                sc = tl.load(scale_base + g, mask=row_valid, other=0.0)
+                val = _decode_e4m3(raw) * sc
+                if IS_BF16:
+                    tl.store(dst + g * 128 + c, val.to(tl.bfloat16))
+                else:
+                    tl.store(dst + g * 128 + c, val.to(tl.float16))
         rope_src = (src + 528).to(tl.pointer_type(tl.bfloat16))
         rope = tl.load(rope_src + r, mask=mask_r, other=0.0)
         if IS_BF16:
@@ -748,6 +795,7 @@ def _unpack_span_kv(
     block_stride_rows: int,
     packed: bool,
     dtype: torch.dtype,
+    prefill_u16: bool | None = None,
 ) -> torch.Tensor:
     # Reserve 8 zero-filled guard rows past num_k so any block slice
     # k_buf[k_off : k_off + pad8(bk_real)] stays in-bounds even when k_off % 8 != 0.
@@ -755,6 +803,18 @@ def _unpack_span_kv(
     k_buf = torch.empty((alloc_rows, HEAD_DIM), dtype=dtype, device=rows.device)
     k_buf[num_k:alloc_rows].zero_()
     if num_k > 0:
+        use_u16 = _PREFILL_U16 if prefill_u16 is None else bool(prefill_u16)
+        u16_ok = (
+            use_u16
+            and packed
+            and (rows.data_ptr() % 2 == 0)
+            and (rows.stride(0) % 2 == 0)
+        )
+        u16_kw = prefill_u16_launch_kwargs(
+            rows,
+            enabled=u16_ok,
+            site="hy4_prefill_attn._unpack_span_kv",
+        )
         _unpack_span_kv_kernel[(num_k,)](
             rows,
             block_table_1d,
@@ -769,6 +829,7 @@ def _unpack_span_kv(
             PACKED=packed,
             IS_BF16=(dtype == torch.bfloat16),
             num_warps=4,
+            **u16_kw,
         )
     return k_buf
 
@@ -784,6 +845,7 @@ def _unpack_indexed_kv(
     packed: bool,
     dtype: torch.dtype,
     k_buf: torch.Tensor | None = None,
+    prefill_u16: bool | None = None,
 ) -> torch.Tensor:
     num_k_pad = pad8(num_k)
     if k_buf is None or k_buf.shape[0] < num_k_pad:
@@ -792,6 +854,18 @@ def _unpack_indexed_kv(
     if num_k_pad > num_k:
         view[num_k:num_k_pad].zero_()
     if num_k > 0:
+        use_u16 = _PREFILL_U16 if prefill_u16 is None else bool(prefill_u16)
+        u16_ok = (
+            use_u16
+            and packed
+            and (rows.data_ptr() % 2 == 0)
+            and (rows.stride(0) % 2 == 0)
+        )
+        u16_kw = prefill_u16_launch_kwargs(
+            rows,
+            enabled=u16_ok,
+            site="hy4_prefill_attn._unpack_indexed_kv",
+        )
         _unpack_indexed_kv_kernel[(num_k,)](
             rows,
             block_table_1d,
@@ -806,6 +880,7 @@ def _unpack_indexed_kv(
             PACKED=packed,
             IS_BF16=(dtype == torch.bfloat16),
             num_warps=4,
+            **u16_kw,
         )
     return view
 

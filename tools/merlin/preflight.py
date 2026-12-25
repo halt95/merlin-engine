@@ -52,6 +52,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gpu_unlock as U  # noqa: E402
 import nemochonk_gpus as NG  # noqa: E402
 import ple_store as PS  # noqa: E402
+import hy41_lane as H41
 import registry as R  # noqa: E402
 
 GIB = 2**30
@@ -843,11 +844,11 @@ def _hy4_dfly_k() -> int:
     return L.HY4_DFLY_K
 
 
-def _hy4_dfly_text(k: int | None) -> str:
+def _hy4_dfly_text(k: int | None, name: str | None = None) -> str:
     """Doctor's drafter line for hy4flash: the K the launch will use (SPEC_K), or off (DFLY=0)."""
     if k == 0:
-        return "DFly2 off (DFLY=0)"
-    return f"DFly2 K={_hy4_dfly_k() if k is None else k} (SPEC_K)"
+        return f"{H41.drafter(name)} off (DFLY=0)"
+    return f"{H41.drafter(name)} K={_hy4_dfly_k() if k is None else k} (SPEC_K)"
 
 
 def hy4_dfly_env(env: dict[str, str] | None = None) -> int:
@@ -1350,9 +1351,9 @@ def effective_p2p(
 STRICT_P2P_MODELS = ("flash-next", "ornith", "inkling2-mini", "nemochonk", "muse-glimmer")  # muse-glimmer
 # merlin serve's checkpoint name and the placeholder directory a start line shows, per non-Flash-Next family
 CHECKPOINT_NAMES = {"flash-next": "flash-next", "27b": "27b", "svl": "nemotron-super-vl", "ornith": "ornith1.5",
-                    "inkling2-mini": "inkling2-mini", "hy4flash": "hy4flash", "nemochonk": "nemochonk", "muse-glimmer": "muse-glimmer"}
+                    "inkling2-mini": "inkling2-mini", "hy4flash": "hy4flash", "hy4.1flash": "hy4.1flash", "nemochonk": "nemochonk", "muse-glimmer": "muse-glimmer"}
 CKPT_DIRS = {"27b": "Qwen3.8-27B-checkpoint", "svl": "Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin", "ornith": "Ornith-1.5-122B-A10B-W4A16-Merlin",
-             "inkling2-mini": "Inkling-2-Mini", "hy4flash": "Hy4-flash-W4A16-Merlin",
+             "inkling2-mini": "Inkling-2-Mini", "hy4flash": "Hy4-flash-W4A16-Merlin", "hy4.1flash": H41.FOLDER,
              "nemochonk": "NemoChonk-Nano-95B-A7B-Preview", "muse-glimmer": "Muse-Glimmer-1.5-30B"}
 
 
@@ -1363,11 +1364,9 @@ def _gib(mib: float) -> float:
 def explain_qwen4_no_profile(checkpoint: str, n: int, vclass: int | None, p2p: str) -> str:
     """Why no Qwen4-35B-A3B row fits: its rule (models/qwen4-35b-a3b/README.md), not the Flash-Next host-RAM text."""
     found = f"Found {n} card(s), VRAM class {vclass or 'unknown'}, P2P {p2p}."
-    if n == 2 and p2p != "on":
-        return (f"two cards without P2P have no {checkpoint} profile: the 2-card rows need peer-to-peer; four cards "
-                f"serve without it (the quad no-P2P rows). merlin list {checkpoint} shows every row. {found}")
     if n == 1:
-        return f"one card has no {checkpoint} profile: the smallest row is two 24 GB cards with P2P. merlin list {checkpoint} shows every row. {found}"
+        return (f"one card of this size has no {checkpoint} profile: it needs one card of 32 GB or more, or two of 20 GB or more. "
+                f"merlin list {checkpoint} shows every row. {found}")
     return f"no {checkpoint} row fits this hardware; merlin list {checkpoint} shows every row and what it needs. {found}"
 
 
@@ -1409,11 +1408,13 @@ def _explain_no_profile(
         return (f"{title} has no row for {n} x {vclass or '?'} GB {arch or 'unknown-arch'} card(s)."
                 f"{_row_shapes_text(reg)} merlin list {CHECKPOINT_NAMES[model]} shows every row and what it needs.")
     if model == "hy4flash":
-        return (
+        ck = H41.of_row(reg["profiles"][0])
+        text = (
             "Hy4 Flash takes 4 or 8 cards: four or eight 24 GB sm_86 cards with peer-to-peer (RTX 3090 class: hy4flash-quad-3090, "
             "hy4flash-octo-3090) or four or eight 48 GB sm_89 cards (RTX 6000 Ada, L40S; untested), TP x PP2 + EP with the "
             f"byte-pinned KV pool (merlin list hy4flash). One or two cards cannot hold it. Found {n} card(s), arch {arch or 'unknown'}, VRAM class {vclass or 'unknown'}."
-        )
+        ).replace("Hy4 Flash", H41.title(ck)).replace("hy4flash", ck)
+        return text
     small = explain_small_card(model, n, arch, total_gib / max(n, 1))
     if small:
         return small
@@ -1474,6 +1475,8 @@ def _candidates(
     for p in R.profiles_for(reg, checkpoint or model):
         if R.named_only(p):
             continue  # a named-only row is reached by --profile, never picked here
+        if p2p == "on" and R.hy41_no_p2p_row(p):
+            continue  # cards with peer-to-peer run the P2P row
         m = p["match"]
         if arch not in m["arch"] or m["cards"] != n or m["vram_gib"] != vclass:
             continue
@@ -1503,12 +1506,12 @@ def no_p2p_hint(reg: dict[str, Any], model: str, arch: str, vclass: int | None, 
     if model == "hy4flash":  # its no-P2P row is named-only: never picked here, named in the refusal
         named = next((p for p in reg["profiles"] if R.named_only(p) and arch in p["match"]["arch"] and p["match"]["cards"] == len(gpus)
                       and p["match"]["vram_gib"] == vclass and p["match"].get("p2p") == "off"), None)
-        text = (f"the {len(gpus)}-card Hy4 Flash rows of this class were qualified with peer-to-peer and P2P is {p2p} on GPUs "
+        text = (f"the {len(gpus)}-card {H41.title(H41.of_row(reg['profiles'][0]))} rows of this class were qualified with peer-to-peer and P2P is {p2p} on GPUs "
                 f"{','.join(map(str, gpus))}")
         if named is None:
             return text
         return (f"{text}; {named['id']} is the same layout on NCCL without P2P (untested, named-only: never picked automatically): "
-                f"GPUS={','.join(map(str, gpus))} merlin serve hy4flash <dir> --profile {named['id']}")
+                f"GPUS={','.join(map(str, gpus))} merlin serve {H41.of_row(named)} <dir> --profile {named['id']}")
     name = "nemotron-super-vl" if model == "svl" else "27b"
     tp1 = [p for p in reg["profiles"] if arch in p["match"]["arch"] and p["match"]["cards"] == 1 and p["match"]["vram_gib"] == vclass]
     text = (f"the {len(gpus)}-card {'Super VL' if model == 'svl' else '27B'} rows of this class were qualified with peer-to-peer "
@@ -1722,6 +1725,12 @@ def evaluate(
     # unset, the pick is over the model's own rows (the vanilla rows on the Flash-Next registry). A named
     # want_profile is taken as given.
     rep = Report(model=model, inventory=inv, name=checkpoint or model)
+    if model == H41.FAMILY and checkpoint is None:  # an automatic pick stays in one version
+        versions = {H41.of_row(p) for p in reg["profiles"]}
+        if versions == {H41.CHECKPOINT}:
+            rep.name = H41.CHECKPOINT
+        elif want_profile is None and len(versions) > 1:
+            reg = R.for_checkpoint(reg, H41.BASE)
     try:
         reg = R.with_kv_dtype(R.for_checkpoint(reg, checkpoint), kv_dtype)
     except R.ProfileError as e:
@@ -1836,10 +1845,11 @@ def evaluate(
             rep.exit_code = 3
             _host_checks(rep, inv, None)
             return rep
-        if model not in STRICT_P2P_MODELS and R.named_only(prof) and m["p2p"] == "off" and p2p in ("on", "ipc") and not mism:
-            # a named-only P2P-off row (hy4flash-quad-3090-nop2p) is the NCCL row: P2P=on / ipc on it is refused, never
+        if (model not in STRICT_P2P_MODELS and (R.named_only(prof) or R.hy41_no_p2p_row(prof)) and m["p2p"] == "off"
+                and p2p in ("on", "ipc") and not mism):
+            # a Hy4 P2P-off row (hy4flash-quad-3090-nop2p, hy4.1flash-quad-3090-nop2p) is the NCCL row: P2P=on / ipc on it is refused, never
             # run with the IPC words its P2P sibling carries
-            rep.no_profile_reason = (f"{want_profile} is a named-only P2P-off row (NCCL, no CUDA IPC) and P2P={p2p} was requested; "
+            rep.no_profile_reason = (f"{want_profile} is a {'named-only ' if R.named_only(prof) else ''}P2P-off row (NCCL, no CUDA IPC) and P2P={p2p} was requested; "
                                      "use its P2P sibling, or drop the P2P override")
             rep.add("FAIL", "p2p", f"refusing: {rep.no_profile_reason}")
             rep.exit_code = 3
@@ -2138,15 +2148,21 @@ def evaluate(
                 f"~{a['fit_262k']} x 262K or ~{a['fit_131k']} x 131K resident (ESTIMATE from the row's sizing; quality unchanged, capacity only)",
             )
         launcher_path = prof["launcher"].get("path")  # set only on the rows a shim pins exactly (the 3090 rows)
-        ckpt = CKPT_DIRS[model]
+        start_name = H41.of_row(prof) if model == H41.FAMILY else model
+        ckpt = CKPT_DIRS[start_name]
         if launcher_path:
             rep.launcher = launcher_path
             rep.start = f"MODEL=/path/to/{ckpt} bash {launcher_path}"
         else:
             rep.launcher = "tools/merlin/launch.py"
-            rep.start = f"merlin serve {CHECKPOINT_NAMES[model]} /path/to/{ckpt} --profile {prof['id']}"
+            rep.start = f"merlin serve {CHECKPOINT_NAMES[start_name]} /path/to/{ckpt} --profile {prof['id']}"
         if n >= 2 and prof["match"]["p2p"] == "any":
             rep.start = f"P2P={rep.effective_p2p} " + rep.start
+        if model == H41.FAMILY:
+            import launch as L
+
+            on = prof["serve"].get("vision") is True
+            rep.add("INFO", "pictures", f"{prof['id']}: " + L.hy4_pictures_line(prof["serve"], on))
         prov = prof["serve"].get("provisional")
         if prov:
             basis = prof["serve"].get("provisional_basis") or "not measured on this engine yet (an estimate)"
@@ -2205,7 +2221,7 @@ def _hy4_host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -
         disk = inv.hy4_store == "disk"
         need = H.ENGINE_PROCS_GIB + tier_total if disk else H.ram_need_gib(tier_total, inv.hy4_engram)
         what = "Engram tables on disk" if disk else f"{inv.hy4_engram.upper()} Engram tables pinned"
-        rep.add("PASS", "ram", f"host RAM {ram:.0f} GiB (>= ~{need:.0f} GiB the Hy4 Flash server needs: {what})")
+        rep.add("PASS", "ram", f"host RAM {ram:.0f} GiB (>= ~{need:.0f} GiB the {H41.title(rep.name)} server needs: {what})")
 
 
 def _label_finding(rep: Report, prof: dict[str, Any]) -> None:
@@ -2501,7 +2517,7 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
             out.append(
                 f"  layout    {layout}, max-num-seqs {srv['max_num_seqs']}, KV {srv['kv_cache_dtype']} "
                 f"{srv['kv_cache_memory'] / GIB:.2f} GiB per card, "
-                + (_hy4_dfly_text(rep.inventory.hy4_dfly_k) if rep.model == "hy4flash"
+                + (_hy4_dfly_text(rep.inventory.hy4_dfly_k, rep.name) if rep.model == "hy4flash"
                    else f"{ {'inkling2-mini': 'DSpark', 'muse-glimmer': 'DFlash2'}.get(rep.model, 'MTP') } K={srv['spec_k']}")
             )
         basis = (
@@ -2682,7 +2698,7 @@ def known_models() -> tuple[str, ...]:
     27b-thinkingcap, nemotron-super-vl, ornith1.5, ...)."""
     import launch as L
 
-    return (*FAMILIES, *(n for n in L.CHECKPOINTS if n not in FAMILIES))
+    return (*FAMILIES, *(n for n in L.CHECKPOINTS if n not in FAMILIES), H41.CHECKPOINT)
 
 
 def setup_models() -> list[str]:
@@ -2690,7 +2706,7 @@ def setup_models() -> list[str]:
     import launch as L
 
     last = [n for n in L.CHECKPOINTS if n in L.QWEN4_CHECKPOINTS]
-    return [n for n in L.CHECKPOINTS if n not in last] + ["hy4flash"] + last + ["nemochonk", "muse-glimmer"]
+    return [n for n in L.CHECKPOINTS if n not in last] + ["hy4flash"] + last + ["nemochonk", "muse-glimmer", H41.CHECKPOINT]
 
 
 def split_model(name: str) -> tuple[str, str | None]:
@@ -2700,6 +2716,8 @@ def split_model(name: str) -> tuple[str, str | None]:
 
     if name in FAMILIES:
         return name, None
+    if name == H41.CHECKPOINT:  # the hy4flash registry, its own rows
+        return H41.FAMILY, name
     return L.CHECKPOINTS[name][0], name
 
 
@@ -2939,6 +2957,8 @@ def load_for(args: argparse.Namespace) -> dict[str, Any]:
         raise R.ProfileError(f"--checkpoint {args.checkpoint}: "
                              + (f"--model {args.model} has {', '.join([args.model, *shared])}" if shared else
                                 "only the 27B checkpoints share profile ids; name a row with --profile instead"))
+    if args.model == H41.FAMILY:  # one version's rows, never both
+        return R.for_checkpoint(reg, args.served or H41.BASE)
     return R.for_checkpoint(reg, args.checkpoint)
 
 

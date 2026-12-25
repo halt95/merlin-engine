@@ -44,13 +44,15 @@ The on-disk format, integrity checks, unit index and budget are KVD-1
   except a row that a read has not come back from (the kernel may still write to it). At boot
   every rank scans its tree and the scheduler rebuilds the index from the
   manifests whose rows every rank holds; a changed namespace (model, pack,
-  weights, KV scales, drafter, engine, layout, salt) is a new directory.
+  weights, KV scales, drafter, picture settings, engine, layout, salt, and every
+  engine variable that ``ENV_NOT_IN_KEY`` does not name) is a new directory.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import queue
 import re
@@ -553,20 +555,25 @@ def _kv_scales_identity(model: str | None) -> str:
     return _sha256_files(paths) or "none"
 
 
+def _named_file_identity(path: Any) -> str:
+    """The content of a file that a setting names ("none": it names none)."""
+    path = str(path or "").strip()
+    if not path:
+        return "none"
+    return _sha256_file(path) or f"unreadable:{os.path.basename(path)}"
+
+
 def _qsa_scales_identity(environ: Mapping[str, str]) -> dict[str, str]:
     """The KV scales the engine APPLIES beyond the checkpoint's own scale files:
     the sidecar named by ``VLLM_QSA_KV_SCALES`` (the launcher's ``SCALES=``; unset: every QSA
-    layer runs at 1.0) and the ``MERLIN_QWEN4_QSA_V_HEADROOM`` switch (default on) that
+    layer runs at 1.0), the one named by ``MERLIN_INKLING2_KV_SCALES`` (the launcher's ``KV_SCALES=``) and
+    the ``MERLIN_QWEN4_QSA_V_HEADROOM`` switch (default on) that
     multiplies selected layers' V scale by 2 or 4 after it loads. The tier stores raw fp8
     bytes: a row written at one scale and read at another is wrong with its header intact."""
-    path = str(environ.get("VLLM_QSA_KV_SCALES", "") or "").strip()
-    if not path:
-        sidecar = "none"
-    else:
-        sidecar = _sha256_file(path) or f"unreadable:{os.path.basename(path)}"
     raw = str(environ.get("MERLIN_QWEN4_QSA_V_HEADROOM", "") or "").strip()
     return {
-        "qsa_kv_scales_file_sha256": sidecar,
+        "qsa_kv_scales_file_sha256": _named_file_identity(environ.get("VLLM_QSA_KV_SCALES")),
+        "inkling2_kv_scales_file_sha256": _named_file_identity(environ.get("MERLIN_INKLING2_KV_SCALES")),
         "qsa_v_headroom": "0" if raw == "0" else "1",
     }
 
@@ -585,6 +592,219 @@ def _quant_identity(model: str | None, hf_config: Any, model_config: Any) -> str
         "config": q if q is not None else "none",
         "files": _sha256_files(files) or "none",
     })
+
+
+# The engine variables that are NOT part of the folder's key, by reason. Every other one that vllm/envs.py or
+# vllm/merlin/envs.py registers is, so a new switch counts until somebody names it here. Name one only if the bytes
+# of a stored row and what they mean can't depend on it: an empty folder costs a prefill, a wrong hit a wrong reply.
+ENV_NOT_IN_KEY: dict[str, tuple[str, ...]] = {
+    "address, port, socket or key": (
+        "VLLM_PORT", "VLLM_HOST_IP", "VLLM_LOOPBACK_IP", "VLLM_RPC_BASE_PATH", "VLLM_API_KEY",
+        "VLLM_DP_MASTER_IP", "VLLM_DP_MASTER_PORT", "VLLM_NIXL_SIDE_CHANNEL_HOST", "VLLM_NIXL_SIDE_CHANNEL_PORT",
+        "VLLM_EC_SIDE_CHANNEL_HOST", "VLLM_EC_SIDE_CHANNEL_PORT", "VLLM_P2P_SIDE_CHANNEL_HOST",
+        "VLLM_P2P_SIDE_CHANNEL_PORT", "VLLM_MOONCAKE_BOOTSTRAP_PORT", "MOONCAKE_REQUESTER_LOCAL_HOSTNAME",
+        "VLLM_RAY_DP_PLACEMENT_NODE_IPS", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_ENDPOINT_URL",
+    ),
+    "a name or number that differs from start to start or from process to process": (
+        "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME", "VLLM_PROCESS_NAME_PREFIX", "VLLM_RAY_BUNDLE_INDICES",
+        "CUDA_VISIBLE_DEVICES", "LOCAL_RANK", "VLLM_DP_RANK", "VLLM_DP_RANK_LOCAL",
+        "VLLM_SYSTEM_START_DATE",  # goes into the prompt, whose tokens are in the hash
+        "VLLM_MAX_AUDIO_PREPROCESS_WORKERS",  # from the number of CPUs
+    ),
+    # The launcher's topology selector sets the first one, and falls back to another value when it is late.
+    "which card does what, and the way between them": ("VLLM_SKIP_P2P_CHECK", "VLLM_PLE_OFFLOAD_HOME_DEVICE"),
+    "log, statistics or progress": (
+        "VLLM_LOGGING_LEVEL", "VLLM_LOGGING_PREFIX", "VLLM_LOGGING_STREAM", "VLLM_LOGGING_CONFIG_PATH",
+        "VLLM_LOGGING_COLOR", "VLLM_CONFIGURE_LOGGING", "VLLM_LOG_STATS_INTERVAL", "VLLM_LOG_BATCHSIZE_INTERVAL",
+        "VLLM_LOG_MODEL_INSPECTION", "VLLM_DISABLE_LOG_LOGO", "VLLM_DEBUG_LOG_API_SERVER_RESPONSE",
+        "VLLM_REQUEST_BODY_LOG_LEVEL", "VLLM_RINGBUFFER_WARNING_INTERVAL", "NO_COLOR", "FORCE_COLOR",
+        "VLLM_NO_USAGE_STATS", "VLLM_DO_NOT_TRACK", "VLLM_USAGE_STATS_SERVER", "VLLM_USAGE_SOURCE",
+    ),
+    "where files of the engine lie": (
+        "VLLM_CACHE_ROOT", "VLLM_CONFIG_ROOT", "VLLM_XLA_CACHE_PATH", "VLLM_ASSETS_CACHE", "VLLM_MEDIA_CACHE",
+        "VLLM_DEBUG_DUMP_PATH", "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", "LD_LIBRARY_PATH",
+        "MERLIN_KV_HOST_TIER_LOCK_PATH",
+    ),
+    "size and pace of the KV caches in RAM and on the drive": (
+        "MERLIN_KV_HOST_TIER_GIB", "MERLIN_KV_TIER_TWIN_SHADOW",  # the launcher sets the second from the first
+        "MERLIN_KV_DISK_TIER_DIR", "MERLIN_KV_DISK_TIER_GIB", "MERLIN_KV_DISK_TIER__ALLOW_BUFFERED",
+        "MERLIN_KV_DISK_TIER__BOOT_PROBE", "MERLIN_KV_DISK_TIER__FILL_TIMEOUT_S",
+        "MERLIN_KV_DISK_TIER__KEY_TIMEOUT_S", "MERLIN_KV_DISK_TIER__MODE", "MERLIN_KV_DISK_TIER__PERSIST",
+        "MERLIN_KV_DISK_TIER__PRUNE", "MERLIN_KV_DISK_TIER__READ_THREADS", "MERLIN_KV_DISK_TIER__RESERVE_GIB",
+        "MERLIN_KV_DISK_TIER__SPILL_WINDOW_GIB", "MERLIN_KV_DISK_TIER__VERIFY",
+        "MERLIN_KV_DISK_TIER__WRITE_GIB_PER_DAY", "MERLIN_KV_DISK_TIER__WRITE_RATE_MAX_GBPS",
+        "MERLIN_KV_DISK_TIER__WRITE_THREADS", "MERLIN_KV_DISK_TIER__FUSED",
+        "MERLIN_KV_DISK_TIER__FUSED_CHUNK_ROWS", "MERLIN_KV_DISK_TIER__FUSED_MIN_ROWS",
+        "MERLIN_KV_DISK_TIER__FUSED_WINDOW", "MERLIN_KV_DISK_TIER__COMPACT_AUDIT",
+        "MERLIN_KV_DISK_TIER__COMPACT_STRICT",
+        "MERLIN_KV_DISK_TIER__COMPACT",  # its folders have a key of their own (kds.COMPACT_NS_FIELDS)
+    ),
+    "in the key as a field of its own": (
+        "VLLM_QSA_KV_SCALES", "MERLIN_INKLING2_KV_SCALES", "MERLIN_QWEN4_QSA_V_HEADROOM",
+        "MERLIN_KV_DISK_TIER__NS_SALT", "VLLM_PP_LAYER_PARTITION",
+    ),
+}
+_ENV_NOT_IN_KEY = frozenset(name for names in ENV_NOT_IN_KEY.values() for name in names)
+# Read by the engine without being registered: these count too.
+ENV_UNREGISTERED = (
+    "FLASHINFER_SM8X_FP8_SMALLQ", "FLA_USE_FAST_OPS", "LAMPORT_RS_SCONV", "NEMOCHONK_GDP_FUSED_VERIFY",
+    "NEMOCHONK_MTP_SKINNY_GEMM", "USE_DEFAULT_FLA_NORM",
+    "VLLM_K3_SHARDED_MARKOV", "VLLM_KIMI_K3_DSA_LL64", "VLLM_MINIMAX_M3_MSA_CUTLASS_MIN_BATCH",
+    "VLLM_MISTRAL_FUSED_AR_WIDE_MAX_TOKENS", "VLLM_MISTRAL_FUSED_AR_WIDE_RESIDUAL",
+    "VLLM_MISTRAL_GDN_VERIFY_GLUE", "VLLM_MISTRAL_ROUTED_MOE_OVERLAP", "VLLM_MISTRAL_SP_RESIDUAL",
+    "VLLM_MISTRAL_SP_RESIDUAL_LOCAL_PROLOGUE",
+    "VLLM_MISTRAL_SP_RESIDUAL_LOCAL_PROLOGUE_MIN_TOKENS", "VLLM_MISTRAL_SP_RESIDUAL_MIN_TOKENS", "VLLM_ML4_FUSIONS",
+)
+
+
+def _env_settings() -> dict[str, Any]:
+    """Every engine variable that counts, as the engine reads it: unset and its default are one value."""
+    from vllm import envs
+
+    out: dict[str, Any] = {name: os.environ.get(name) for name in ENV_UNREGISTERED}
+    for name, read in envs.environment_variables.items():
+        if name in _ENV_NOT_IN_KEY:
+            continue
+        try:
+            out[name] = read()
+        except Exception:  # noqa: BLE001 - a value that the engine refuses where it needs it
+            out[name] = ["refused", os.environ.get(name)]
+    return out
+
+
+# What the engine's compile cache hashes of each configuration goes into the key too, without the fields below.
+CONFIG_PARTS = ("model", "cache", "parallel", "speculative", "attention", "kernel", "engram", "offload", "load",
+                "device", "mamba", "diffusion", "additional")
+# Whole configurations that stay out: requests at once and step sizes with the capture sizes that follow from them,
+# logs, replies, connectors, and LoRA (its requests are neither written nor read).
+CONFIG_PARTS_NOT_IN_KEY = (
+    "scheduler", "compilation", "observability", "profiler", "structured_outputs", "reasoning", "watermark",
+    "aux_output", "watchdog", "kv_transfer", "kv_events", "ec_transfer", "ec_events", "ec_manager", "weight_transfer",
+    "lora", "logging",
+    "quant",  # made from the model's: its quantisation settings are in "model"
+)
+CONFIG_NOT_IN_KEY: dict[str, tuple[str, ...]] = {
+    # The path: its content counts (config, weights, JSON files). The rest is about sampling and replies.
+    "model": ("model", "generation_config", "override_generation_config", "max_logprobs"),
+    "cache": ("kv_offloading_size",),  # the size of the cache in RAM
+    "multimodal": ("mm_encoder_fp8_scale_path",),  # its content counts
+    # A digest of the files in Triton's cache folder, which the engine writes itself while it serves: with it
+    # every start after a tuning had a new, empty folder. Which variant of a kernel is the fast one is no matter here.
+    "kernel": ("triton_autotune_cache_identity",),
+}
+# The fields that the compile cache leaves out although rows depend on them.
+CONFIG_ALSO_IN_KEY: dict[str, tuple[str, ...]] = {
+    "cache": ("kv_sharing_fast_prefill", "swa_bounded_replay"),
+    "speculative": ("quantization", "kv_cache_dtype", "draft_tensor_parallel_size", "index_share_for_mtp_iteration"),
+    "multimodal": ("mm_processor_kwargs", "media_io_kwargs", "video_pruning_rate", "video_pruning_method"),
+    "load": ("load_format", "model_loader_extra_config"),  # "dummy" is other weights
+}
+
+
+def _without_paths(text: Any) -> Any:
+    """A Hugging Face config as JSON text without the folder it was read from."""
+    try:
+        body = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+
+    def strip(x: Any) -> Any:
+        if isinstance(x, dict):
+            return {k: strip(v) for k, v in x.items() if k != "_name_or_path"}
+        return [strip(v) for v in x] if isinstance(x, list) else x
+
+    return strip(body)
+
+
+def _config_factors(part: str, config: Any) -> dict[str, Any]:
+    if config is None:
+        return {}
+    read = getattr(config, "compile_factors", None)
+    if callable(read):
+        out = dict(read())
+    elif isinstance(config, Mapping):
+        out = dict(config)
+    else:
+        out = {f: getattr(config, f, None) for f in getattr(config, "__dataclass_fields__", ())}
+    if isinstance(out.get("draft_model_config"), Mapping):
+        out["draft_model_config"] = _model_factors(out["draft_model_config"])
+    if part == "model":
+        out = _model_factors(out)
+        out["max_model_len"] = _context_length(config)
+    for name in CONFIG_NOT_IN_KEY.get(part, ()):
+        out.pop(name, None)
+    for name in CONFIG_ALSO_IN_KEY.get(part, ()):
+        out["+" + name] = getattr(config, name, None) or None  # an empty one is none
+    return out
+
+
+def _context_length(mc: Any) -> Any:
+    """The length that was asked for. Left to the engine, it is what fits into the free memory at this start,
+    and that is another number at the next one. It counts only where it changes the positions themselves."""
+    length = getattr(mc, "max_model_len", None)
+    if getattr(mc, "original_max_model_len", length) != -1 and not getattr(mc, "max_model_len_unset", False):
+        return length
+    kinds: set[Any] = set()
+
+    def look(x: Any) -> None:
+        if isinstance(x, Mapping):
+            kinds.update(x[k] for k in ("rope_type", "type") if isinstance(x.get(k), str))
+            for v in x.values():
+                look(v)
+
+    text = getattr(mc, "hf_text_config", None)
+    look(getattr(text, "rope_parameters", None))
+    look(getattr(text, "rope_scaling", None))
+    return "auto" if kinds <= {"default", "mrope", "yarn", "linear", "llama3"} else ["auto", length]
+
+
+def _model_factors(factors: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: _without_paths(v) if k in ("hf_config", "hf_text_config") else v
+            for k, v in factors.items() if k not in CONFIG_NOT_IN_KEY["model"]}
+
+
+def _settings_identity(vllm_config: Any) -> dict[str, str]:
+    """Setting -> digest of its value, so that the next server can name the ones that changed (``_changed``)."""
+    mc = vllm_config.model_config
+    mm = getattr(mc, "multimodal_config", None)
+    parts = {part: getattr(vllm_config, part + "_config", None) for part in CONFIG_PARTS}
+    parts["multimodal"] = mm
+    out = {f"{part}.{name.removeprefix('+')}": value
+           for part, c in parts.items() for name, value in _config_factors(part, c).items()}
+    out.update(_env_settings())
+    return {name: _sha256_json(value)[:32] for name, value in out.items()}
+
+
+def _changed(old: Mapping[str, Any], new: Mapping[str, Any]) -> list[str]:
+    """The names in which the key of an older folder (its NAMESPACE.json) and this server's differ."""
+    a, b = dict(old), dict(new)
+    sa, sb = a.pop("settings", None), b.pop("settings", None)
+    names = [k.removesuffix("_sha256") for k in b if k in a and a[k] != b[k]]
+    if isinstance(sa, Mapping) and isinstance(sb, Mapping):
+        names += [k for k in sorted({*sa, *sb}) if sa.get(k) != sb.get(k)]
+    return names or ["the engine's version"]  # an older one, whose key had fewer fields
+
+
+def _library_versions() -> dict[str, str]:
+    from importlib.metadata import PackageNotFoundError, version
+
+    out = {}
+    for name in ("torch", "triton", "flashinfer-python", "transformers"):
+        try:
+            out[name] = version(name)
+        except PackageNotFoundError:
+            out[name] = "none"
+    return out
+
+
+def _model_files_identity(model: str | None) -> str:
+    """The JSON and Python files of a model folder: the picture, video and sound settings live there under several
+    names, and none of them is in a prompt's hash. A repo name: the revision is in the key."""
+    if not model or not os.path.isdir(model):
+        return "none"
+    return _sha256_files(os.path.join(model, n) for n in os.listdir(model)
+                         if n.endswith((".json", ".py")) and not n.startswith(".")
+                         and os.path.isfile(os.path.join(model, n))) or "none"
 
 
 def _engine_git_sha() -> str:
@@ -640,6 +860,46 @@ def _group_desc(kv_cache_config: Any) -> list[list[Any]]:
     return out
 
 
+def _pp_split(hf: Any, pp: int) -> str:
+    """Layers on each pipeline stage as the engine builds them ("" without PP): the text of
+    VLLM_PP_LAYER_PARTITION as far as the layer count is not known here."""
+    if pp <= 1:
+        return ""
+    from vllm import envs
+
+    try:
+        from vllm.distributed.utils import get_pp_indices
+
+        text = hf.get_text_config() if hasattr(hf, "get_text_config") else hf
+        if pattern := getattr(text, "hybrid_layer_pattern", None):  # NemoChonk splits by blocks
+            from vllm.models.mistral.mistral_large5.pp_ep import block_kinds
+
+            layers = len(block_kinds(pattern))
+        else:
+            layers = int(text.num_hidden_layers)
+        stages = (get_pp_indices(layers, rank, pp) for rank in range(pp))
+        return ",".join(str(end - start) for start, end in stages)
+    except Exception:  # noqa: BLE001 - a config without a layer count, or a split the model will refuse
+        return (envs.VLLM_PP_LAYER_PARTITION or "").replace(" ", "")
+
+
+def _check_weights_are_in_the_folder(vllm_config: Any) -> None:
+    """Raises OSError when the weights come from somewhere else than the model's folder or repo: from there they
+    can be others tomorrow under the same name, and nothing here would see it."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    for load in (getattr(vllm_config, "load_config", None), getattr(spec, "draft_load_config", None)):
+        extra = getattr(load, "model_loader_extra_config", None)
+        name = str(getattr(load, "load_format", "")).lower()
+        # ipc_cache: a daemon keeps the weights of an earlier load, also after the folder has got others.
+        if name in ("tensorizer", "ipc_cache", "modelexpress") or (
+                isinstance(extra, Mapping) and "tensorizer_uri" in extra):
+            raise OSError(f"they are loaded with {name}, not from the model's folder")
+    for c in (vllm_config.model_config, getattr(spec, "draft_model_config", None)):
+        source = getattr(c, "model_weights", None)
+        if source and source != c.model:
+            raise OSError(f"they are loaded from {source}, not from the model's folder")
+
+
 def collect_ns_fields(vllm_config: Any, kv_cache_config: Any, hash_block_size: int,
                       *, environ: Mapping[str, str] | None = None) -> dict[str, object]:
     """Every ``kds.NS_REQUIRED`` field for this engine, plus ``model_slug``
@@ -654,6 +914,7 @@ def collect_ns_fields(vllm_config: Any, kv_cache_config: Any, hash_block_size: i
     model = getattr(mc, "model", None)
     hf = getattr(mc, "hf_config", None)
     cfg_sha, idx_sha = _model_identity(model, hf, getattr(mc, "revision", None))
+    _check_weights_are_in_the_folder(vllm_config)
     weights = drafter_weights = _weights_identity(model)
     if sc is not None and getattr(sc, "method", None):
         dmc = getattr(sc, "draft_model_config", None)
@@ -684,14 +945,25 @@ def collect_ns_fields(vllm_config: Any, kv_cache_config: Any, hash_block_size: i
         "drafter_weights_sample_sha256": drafter_weights,
         "quant_config_sha256": _quant_identity(model, hf, mc),
         "kv_scales_sha256": _kv_scales_identity(model),
+        "model_files_sha256": _model_files_identity(model),
+        "drafter_files_sha256": _model_files_identity(getattr(getattr(sc, "draft_model_config", None), "model", None)),
+        "library_versions": _library_versions(),
         "drafter_identity": drafter,
         "kv_cache_dtype": str(cc.cache_dtype),
+        "kv_cache_layout": str(getattr(cc, "kv_cache_layout", None)),
         "block_size": int(cc.block_size),
         "hash_block_size": int(hash_block_size),
         "hash_algo": str(cc.prefix_caching_hash_algo),
         "kv_groups": _group_desc(kv_cache_config),
         "tp_size": int(pc.tensor_parallel_size),
         "pp_size": int(pc.pipeline_parallel_size),
+        "pp_split": _pp_split(hf, int(pc.pipeline_parallel_size)),
+        # How the positions of a block are dealt over the cards: rows of the same shape hold other tokens
+        # under another setting.
+        "dcp_size": int(getattr(pc, "decode_context_parallel_size", 1) or 1),
+        "pcp_size": int(getattr(pc, "prefill_context_parallel_size", 1) or 1),
+        "cp_interleave_size": int(getattr(pc, "cp_kv_cache_interleave_size", 1) or 1),
+        "draft_dcp_size": int(getattr(sc, "draft_decode_context_parallel_size", 0) or 0),
         "recoverssm": bool(getattr(cc, "use_recoverssm", False)),
         "mamba_cache_mode": str(getattr(cc, "mamba_cache_mode", "none")),
         "mamba_ssm_dtype": str(getattr(cc, "mamba_ssm_cache_dtype", "auto")),
@@ -706,6 +978,9 @@ def collect_ns_fields(vllm_config: Any, kv_cache_config: Any, hash_block_size: i
     if nh is not None:
         fields["none_hash_hex"] = nh
     fields.update(_qsa_scales_identity(os.environ if environ is None else environ))
+    fields["mm_encoder_scales_file_sha256"] = _named_file_identity(
+        getattr(getattr(mc, "multimodal_config", None), "mm_encoder_fp8_scale_path", None))
+    fields["settings"] = _settings_identity(vllm_config)
     _check_files_unchanged()  # last: a change while the key was read counts too
     return kds.with_env_salt(fields, environ)
 
@@ -829,6 +1104,38 @@ def describe_unit(units: Any, unit: Any, fa_gid: int, full_gids: frozenset[int])
         return None
     return UnitDesc(rows, blocks, keys, toks, list(dict.fromkeys(endpoints)), boundary_key,
                     fa_pages)
+
+
+# --------------------------------------------------------------------------- shutdown
+
+_draining = False
+
+
+_weights_changed = False  # this server's weights may be others than those the key describes
+
+
+_WEIGHT_QUESTIONS = ("has_incomplete_weight_update", "compute_weight_checksums")  # these only read
+
+
+def note_worker_call(method: Any) -> None:
+    """The engine core calls ``method`` on the workers, or "sleep" for a sleep that drops the weights. One that can
+    change the weights ends the cache's use for this run: its folder belongs to the weights of the start."""
+    global _weights_changed
+    if isinstance(method, str) and method in _WEIGHT_QUESTIONS:
+        return
+    if isinstance(method, str) and "weight" not in method and method not in ("sleep", "load_model", "apply_model"):
+        return
+    if not _weights_changed and os.environ.get("MERLIN_KV_DISK_TIER_GIB", "0").strip() not in ("", "0"):
+        logger.warning("KV disk tier: off for the rest of this run, because %s can change the weights that the cache "
+                       "belongs to. The next start uses the folder again",
+                       method if isinstance(method, str) else "a function sent to the workers")
+    _weights_changed = True
+
+
+def stop_new_spills() -> None:
+    """The engine has been asked to stop: start no more writes, so that the drain can end."""
+    global _draining
+    _draining = True
 
 
 # --------------------------------------------------------------------------- spill limiter (§9)
@@ -956,6 +1263,8 @@ class DiskTierScheduler:
     @classmethod
     def maybe_create(cls, manager: Any, vllm_config: Any, kv_cache_config: Any,
                      hash_block_size: int) -> DiskTierScheduler | None:
+        global _draining, _weights_changed
+        _draining = _weights_changed = False
         cfg = DiskTierConfig.from_env()
         if cfg is None:
             return None
@@ -1012,6 +1321,7 @@ class DiskTierScheduler:
         self._locks: dict[str, kds.NamespaceLock | kds.ReaderLock] = {}  # namespace folder -> our claim on it
         self._open_ranks: set[int] = set()  # refused: ranks whose store is open until they report it closed
         self._out_close = False  # refused: the workers have still to be told to close their stores
+        self._others: list[tuple[str, int]] = []  # cache folders with another key: (name, bytes)
         self._own_dirs: set[str] = set()  # the workers' store folders (compact siblings), from their init reports
         self._txn = 0
         self._spills: dict[int, _Spill] = {}
@@ -1334,6 +1644,7 @@ class DiskTierScheduler:
         # get around the wear cap.
         top = os.path.dirname(self.ns_dir)
         budget_path = os.path.join(top, kds.BUDGET_FILE)
+        last = self._last_folder()  # before a prune deletes it
         # Before the space check: after an update the old build's folder may fill the drive.
         pruned, others = self._prune_other_namespaces()
         settled = time.monotonic() + (PRUNE_SETTLE_S if pruned else 0.0)
@@ -1350,9 +1661,10 @@ class DiskTierScheduler:
                     if time.monotonic() < settled:
                         time.sleep(0.1)
                     elif others and not self.cfg.prune:
+                        new = "" if last is None else f"This start needs a new folder, {self._because(last)}. "
                         raise kds.NoSpaceError(
-                            f"{e}. {others / GIB:.1f} GiB in {top} are caches of other models or engine "
-                            "builds, which this server never reads: start it with --kv-disk-cache-prune "
+                            f"{e}. {new}{others / GIB:.1f} GiB in {top} are caches of other models, settings or "
+                            "engine builds, which this server never reads: start it with --kv-disk-cache-prune "
                             "to delete those that no running server uses") from None
                     else:
                         raise
@@ -1372,6 +1684,7 @@ class DiskTierScheduler:
         status = "accepted" if all(rep.get("status") == "accepted" for rep in reps) else "new"
         st = self.index.stats()
         self.state = "live"
+        self._announce(status == "accepted", last, st)
         logger.info(
             "KV disk tier: namespace=%s %s units=%d rows=%d bytes=%.2f GiB/rank dropped=%d "
             "orphans=%d direct=%s aligned=%s bounce_rows=%s mode=%s persist=%s fused=%s compact=%s",
@@ -1388,6 +1701,49 @@ class DiskTierScheduler:
                             r, rep.get("compact_status", "?"), rep.get("row_bytes_by_gid"),
                             rep.get("file_bytes", 0))
 
+    def _last_folder(self) -> tuple[str, Mapping[str, Any]] | None:
+        """(name, key fields) of the folder that a server used last for this model with another key."""
+        top, slug = os.path.dirname(self.ns_dir), self.ns_fields.get("model_slug")
+        found: tuple[float, str, Mapping[str, Any]] | None = None
+        try:
+            for name in os.listdir(top):
+                path = os.path.join(top, name)
+                if path == self.ns_dir or not os.path.isdir(path) or kds.guarding_dir(path) != path:
+                    continue  # guarding_dir: a plain, finished folder of this cache
+                with open(os.path.join(path, kds.NAMESPACE_FILE), encoding="utf-8") as f:
+                    fields = json.load(f)["fields"]
+                at = max(os.stat(p).st_mtime for p in (path, path + kds.LOCK_SUFFIX) if os.path.exists(p))
+                if fields.get("model_slug") == slug and (found is None or at > found[0]):
+                    found = at, name, fields
+        except (OSError, ValueError, KeyError) as e:
+            logger.warning("KV disk tier: the other cache folders in %s could not be read: %s", top, e)
+        return None if found is None else found[1:]
+
+    def _because(self, last: tuple[str, Mapping[str, Any]]) -> str:
+        names = _changed(last[1], kds.canonical_ns_fields(self.ns_fields))
+        more = f" and {len(names) - 8} more" if len(names) > 8 else ""
+        return f"because these settings are not those of {last[0]}: {', '.join(names[:8])}{more}"
+
+    def _announce(self, again: bool, last: tuple[str, Mapping[str, Any]] | None, st: Mapping[str, float]) -> None:
+        """One line at start: is this the cache of the server before, or an empty one, and why."""
+        name = os.path.basename(self.ns_dir)
+        if again:
+            text = (f"the cache folder {name} is used again: {int(st['units'])} entries, "
+                    f"{st['used_bytes'] / GIB:.2f} GiB per rank")
+        elif last is None:
+            text = f"the new, empty cache folder {name} is used: there is none for this model yet"
+        else:
+            text = f"a new, empty cache folder {name} is used, {self._because(last)}"
+        if self._others:
+            names = [n for n, _ in self._others if last is None or again or n != last[0]]
+            more = f" ({', '.join(names[:5])}{' and more' if len(names) > 5 else ''})" if names else ""
+            text += (f". Other cache folders in {os.path.dirname(self.ns_dir)}: {len(self._others)} with "
+                     f"{sum(b for _, b in self._others) / GIB:.2f} GiB in all{more}. They are never read by this "
+                     "server and do not count towards its size limit; you can delete those that no server uses, or "
+                     "start with --kv-disk-cache-prune")
+        logger.log(logging.WARNING if self._others or not (again or last is None) else logging.INFO,
+                   "KV disk tier: %s", text)
+
     def _refuse(self, why: str) -> None:
         self.state, self.reason = "refused", why
         self.index = None
@@ -1403,8 +1759,9 @@ class DiskTierScheduler:
             self._unlock()
 
     def _prune_other_namespaces(self) -> tuple[int, int]:
-        """Delete (``prune``) or name the cache folders of other models and builds. Returns the bytes
-        deleted and the bytes that a prune could still delete, as far as this server can tell."""
+        """Delete (``prune``) or note (``_announce``) the cache folders of other models, settings and
+        builds. Returns the bytes deleted and the bytes that a prune could still delete, as far as this
+        server can tell."""
         pruned = left = 0
         top = os.path.dirname(self.ns_dir)
         # The compact stores' own namespace folders are siblings of the plain one: theirs, not foreign.
@@ -1458,9 +1815,7 @@ class DiskTierScheduler:
                                    "are left", name, kds.dir_used_bytes(path) / GIB)
             else:
                 left += size
-                logger.warning(
-                    "KV disk tier: other namespace %s holds %.2f GiB (never read; "
-                    "--kv-disk-cache-prune deletes it)", name, size / GIB)
+                self._others.append((name, size))
         return pruned, left
 
     # -- deletes
@@ -1490,12 +1845,20 @@ class DiskTierScheduler:
     def _spill_scan(self, step: int) -> None:
         index = self.index
         units = self._units()
-        if index is None or units is None or self.cfg.mode != "rw" or self._fa_gid is None:
+        if index is None or units is None or self._fa_gid is None:
+            return
+        rw = self.cfg.mode == "rw"
+        if (_draining or _weights_changed) and rw:
+            self._spill_backlog = False  # what is in flight finishes, no more
             return
         now = self.clock()
         if now - self._last_scan < SPILL_INTERVAL_S:
             return
         self._last_scan = now
+        for gone in self._spilled.keys() - units.units.keys():  # unit ids are not given out twice
+            del self._spilled[gone]
+        if not rw:
+            return
         if now < self._write_off_until:
             self._spill_backlog = False  # no reason to keep an idle engine stepping
             return
@@ -1521,13 +1884,13 @@ class DiskTierScheduler:
                 break
             if now < self._write_off_until:
                 break  # a publish of this scan failed
-            if uid in spilling:
-                continue
-            duid = self._spilled.get(uid)
-            if duid is not None and index.get(duid) is not None:
+            # Written once for the life of the RAM unit, also when the disk has dropped it since: a disk
+            # that holds fewer units than RAM would otherwise rewrite them in turn without end. So a
+            # conversation dropped from a full disk is not written again while its copy in RAM lives.
+            if uid in spilling or uid in self._spilled:
                 continue
             unit = units.units.get(uid)
-            if (unit is None or uid not in units._published or units.is_superseded(uid)
+            if (unit is None or unit.adapter or uid not in units._published or units.is_superseded(uid)
                     or not units.is_host_complete(unit)):
                 continue
             desc = describe_unit(units, unit, self._fa_gid, self._full_gids)
@@ -1540,6 +1903,11 @@ class DiskTierScheduler:
             if index.get(duid) is not None:
                 self._spilled[uid] = duid
                 self.c["spill_dedupe_units"] += 1
+                continue
+            # A unit larger than the disk never fits: on to the next, before anything can end the scan at it.
+            if any(len(desc.rows) * rb > cap for rb, cap in zip(self.row_bytes, index.capacity)):
+                self._spilled[uid] = duid  # not described again at every scan
+                self.c["spill_skip_capacity"] += 1
                 continue
             missing = index.missing_rows(desc.rows)
             if any(self._writing[k] for k in missing):
@@ -1566,6 +1934,14 @@ class DiskTierScheduler:
                 self.c["spill_skip_space"] += 1
                 break
             need = [(self._new_rows + len(missing)) * rb for rb in self.row_bytes]
+            # Both refusals come before the eviction: a unit that is not going to be written must not
+            # cost the disk the ones it holds.
+            if self._new_rows and any(n > cap for n, cap in zip(need, index.capacity)):
+                self._spill_backlog = True  # it fits once the rows in flight are counted as written
+                break
+            if nbytes and not index.budget_reserve(nbytes):
+                self.c["spill_skip_budget"] += 1
+                break
             # Rows this unit shares with a unit the eviction drops are not in
             # ``missing`` (they were on disk when it was computed): hold them
             # BEFORE the eviction so ``_queue_delete`` defers them and the
@@ -1577,11 +1953,9 @@ class DiskTierScheduler:
             self.c["disk_evicted_units"] += len(ev.dropped)
             if not ev.fits:
                 self._unrely(desc.rows)
+                if nbytes:
+                    index.budget_settle(nbytes, 0)
                 self.c["spill_skip_capacity"] += 1
-                break
-            if nbytes and not index.budget_reserve(nbytes):
-                self._unrely(desc.rows)
-                self.c["spill_skip_budget"] += 1
                 break
             self._issue_spill(uid, desc, missing, nbytes, step, relied=True, held=nbytes)
             inflight += nbytes
@@ -1680,6 +2054,9 @@ class DiskTierScheduler:
             # nothing), never for what was only issued; the rest of the hold is freed.
             index.budget_settle(sp.held, sum(sp.wbytes.values()))
         if index is None or self.state != "live":
+            return
+        if _weights_changed:
+            self._queue_delete(-1, [k for k in sp.written if not index.row_in_use(k)])
             return
         why = f"{len(failed)} row(s), {next(iter(failed.values()))}" if failed else ""
         if not failed:
@@ -1783,9 +2160,19 @@ class DiskTierScheduler:
         index, units = self.index, self._units()
         if index is None or units is None or self._fa_gid is None or not self.hbs:
             return None
+        if _weights_changed:
+            return None
         if self._hung("read"):
             self.c["lookup_skip_stuck"] += 1
             return None  # the disk does not answer: another fill would hang and hold rows too
+        if getattr(request, "lora_request", None) is not None:
+            # The hash of its blocks names the adapter by name and path: a new one in the same folder has the
+            # same hash. ``_spill_scan`` writes nothing of theirs either.
+            self.c["lookup_skip_lora"] += 1
+            if self.c["lookup_skip_lora"] == 1:
+                logger.warning("KV disk tier: requests with a LoRA adapter are neither written to the disk nor "
+                               "restored from it")
+            return None
         n = min(len(request.block_hashes), (request.num_tokens - 1) // self.hbs)
         if n <= 0:
             return None
@@ -1882,7 +2269,7 @@ class DiskTierScheduler:
                 if failed.get(k) not in kds.ROW_LOST:  # one rank's lost row outweighs the others' reasons
                     failed[k] = why
         held = [b for _, b in f.present]
-        if failed or index is None or units is None or self.state != "live":
+        if failed or index is None or units is None or self.state != "live" or _weights_changed:
             if f.unit is not None:
                 self._unstage(f)  # KVD-6: keyed early, so the keys go before the rows are freed
             # never keyed: undefined bytes stay unseen

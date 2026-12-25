@@ -13,7 +13,7 @@ For serving options after setup, see [Serving](how-to-serve.md). For what runs o
 ## What a run looks like
 
 ```
-Merlin 3.0.3.2 setup (by Halt95)
+Merlin 3.0.3.3 setup (by Halt95)
   host     GPUs 4 x NVIDIA GeForce RTX 3090 (24 GB), P2P on, driver 610.43.02, RAM 96 GiB
 
 Model  (Enter = recommended)
@@ -59,10 +59,11 @@ With more than one NUMA node holding memory, the launcher runs the engine under 
 
 | Question | Default (Enter) | Flag |
 |---|---|---|
-| model | recommended from the hardware: Flash-Next on 4 x 24 GB with at least 96 GiB RAM, otherwise the 27B | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5\|inkling2-mini\|hy4flash\|qwen4-35b-a3b\|qwen4-35b-a3b-abliterated\|qwen4-35b-a3b-thinkingcap\|nemochonk\|muse-glimmer` |
+| model | recommended from the hardware: Flash-Next on 4 x 24 GB with at least 96 GiB RAM, otherwise the 27B | `--model flash-next\|swift1.5\|swift1.5-huihui\|27b\|27b-thinkingcap\|nemotron-super-vl\|ornith1.5\|inkling2-mini\|hy4flash\|hy4.1flash\|qwen4-35b-a3b\|qwen4-35b-a3b-abliterated\|qwen4-35b-a3b-thinkingcap\|nemochonk\|muse-glimmer` |
 | layout | what `merlin serve` picks (the largest tested layout that fits); the other sizes and `--instances N` partitions are listed | `--tp N`, `--instances N` |
 | drafter | asked only where DFlash2 is qualified: `mtp` (bigger KV pool) or `dflash2` (Qwen4 rows default to it) | `--spec mtp\|dflash2` |
 | swarm | asked only on rows with a swarm cap: no (default session cap) or yes (more sessions, with a KV RAM cache; experimental) | `--swarm` / `--no-swarm` |
+| pictures (Hy4.1 Flash, Hy4 Flash) | no; asked on four RTX 3090 with P2P, not with `--swarm` or the KV RAM cache | `--vision` / `--no-vision` |
 | Engram pack (Hy4 Flash) | FP8 tables; BF16 tables need about 198 GiB of host RAM | `--engram fp8\|bf16` |
 | models folder | `~/models/<model>`; an existing folder is reused when its checksums pass | `--models-dir DIR` |
 | access | this machine only (127.0.0.1); network (0.0.0.0) generates an API key, shows it once and keeps it in `.merlin/api-key` | `--host 127.0.0.1\|0.0.0.0`, `--api-key KEY` |
@@ -111,7 +112,7 @@ The smallest `--kv-ram-cache` size per server:
 
 ## Muse Glimmer 1.5
 
-`./setup.sh --model muse-glimmer` downloads the Merlin pack (20.2 GB) and the DFlash2 drafter (5.5 GB) beside it, checks every file and starts the server; `--models-dir DIR` with a copy of the pack uses that copy. It asks for the layout where four cards have two (`TP2xPP2`, the default, or `TP4`) and for the context length (native 1,048,576 tokens, or shorter). `--tp` and `--context` set the same without questions. `--kv-ram-cache` is offered on two RTX 3090 (TP2, `32g`) and four (TP2×PP2, `96g`, [how to size it](features.md#kv-ram-cache)). `--swarm` is not offered on Muse Glimmer yet. The KV disk cache is not offered on this model yet. Cards without a profile are refused. Images are scaled to at most 4,096 tokens, about 3.2 megapixels. Video is on: one clip per request, at most 16 pictures from it, without sound. [Model page](../models/muse-glimmer/README.md).
+`./setup.sh --model muse-glimmer` downloads the Merlin pack (20.2 GB) and the DFlash2 drafter (5.5 GB) beside it, checks every file and starts the server; `--models-dir DIR` with a copy of the pack uses that copy. It asks for the layout where four cards have two (`TP2xPP2`, the default, or `TP4`) and for the context length (native 1,048,576 tokens, or shorter). `--tp` and `--context` set the same without questions. `--kv-ram-cache` is offered on two RTX 3090 (TP2, `32g`) and four (TP2×PP2, `96g`, [how to size it](features.md#kv-ram-cache)). `--swarm` (experimental, four RTX 3090) serves 32 requests at once, sets the cache to `96g` and uses a smaller KV pool (6,491,646 tokens). The KV disk cache is not offered on this model yet. Cards without a profile are refused. Images are scaled to at most 4,096 tokens, about 3.2 megapixels. Video is on: one clip per request, at most 16 pictures from it, without sound. [Model page](../models/muse-glimmer/README.md).
 
 ## Drafter: MTP or DFlash2
 
@@ -132,6 +133,8 @@ The smallest `--kv-ram-cache` size per server:
 | `--kv-disk-cache SIZE --kv-disk-dir PATH` | NVMe level under the KV RAM cache (experimental, off by default); more `--kv-disk-*` options in [Features](features.md) |
 | `--swarm` / `--no-swarm` | the row's high-concurrency session cap (experimental) |
 | `--spec mtp\|dflash2` | the drafter |
+| `--spec off` | Hy4.1 Flash and Hy4 Flash: serve without the drafter; saved until `--reconfigure` |
+| `--vision` / `--no-vision` | Hy4.1 Flash and Hy4 Flash on four RTX 3090: take pictures or not (off by default, saved); not with `--swarm` or the KV RAM cache |
 | `--ple fp8\|int6\|bf16` | the PLE table variant (`bf16` for Qwen4 selects the BF16 pack) |
 | `--reuse-from DIR` / `--no-reuse` | Qwen4 packs with `--ple`: build the other table's folder from the installed pack in `DIR` (hard links, only the differing files downloaded), or download the whole pack as before; [how much it saves](#switching-the-ple-table-of-a-qwen4-pack) |
 | `--ple-store ram\|disk` | where the PLE table lives (above) |

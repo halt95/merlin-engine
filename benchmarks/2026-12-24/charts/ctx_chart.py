@@ -19,6 +19,7 @@ def xpos(tokens: int) -> float:
 def render(spec: dict, data: dict, out) -> list[str]:
     series = [(data[s["data"]], s) for s in spec["series"]]
     draft = any(dd.draft for dd, _ in series)
+    n = spec.get("depths", len(DEPTHS))  # how many of the nominal depths the axis shows
     fig, axes = plt.subplots(2, 1, figsize=(10.4, 7.0), sharex=True)
     fig.subplots_adjust(left=0.085, right=0.985, top=0.82, bottom=0.12, hspace=0.36)
     fig.text(0.011, 0.965, spec["title"], fontsize=15.5, weight="bold", color=FG, va="top")
@@ -45,10 +46,10 @@ def render(spec: dict, data: dict, out) -> list[str]:
                             xytext=(0, -17) if below else (0, 9), textcoords="offset points", ha="center",
                             fontsize=9, color=col)
                 used.append(f"{dd.id}\t{metric}\t{k}\t{y}\t{p['src']}")
-        ax.set_xlim(-0.4, XPOS[-1] + 0.4)
+        ax.set_xlim(-0.4, XPOS[n - 1] + 0.4)
         ax.set_ylim(0, ymax * 1.2)
-        ax.set_xticks(XPOS)
-        ax.set_xticklabels([d[0] for d in DEPTHS])
+        ax.set_xticks(XPOS[:n])
+        ax.set_xticklabels([d[0] for d in DEPTHS[:n]])
         ax.tick_params(axis="x", labelbottom=True, labelsize=10.5)
         ax.tick_params(axis="y", labelsize=10)
         ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:,.0f}"))
@@ -57,8 +58,8 @@ def render(spec: dict, data: dict, out) -> list[str]:
             ax.spines[sp].set_visible(False)
         ax.set_axisbelow(True)
         ax.text(0, 1.07, title, transform=ax.transAxes, fontsize=12, weight="bold", color=FG)
-        if ax is axes[0]:
-            ax.legend(loc="lower right", bbox_to_anchor=(1.0, 1.02), frameon=False, fontsize=10.5, ncol=len(series))
+        if ax is axes[-1]:  # the decode panel has every series
+            axes[0].legend(*ax.get_legend_handles_labels(), loc="lower right", bbox_to_anchor=(1.0, 1.02), frameon=False, fontsize=10.5, ncol=len(series))
     axes[1].set_xlabel("context depth (tokens)", fontsize=10)
     if spec.get("note"):
         fig.text(0.011, 0.018, spec["note"], fontsize=8.4, color=MUTE, va="bottom")

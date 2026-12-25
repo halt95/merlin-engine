@@ -62,7 +62,7 @@ _KEYS = {"base", "ids", "test_status", "all", "rows", "omit"}
 _ABOUT = ("title", "notes", "evidence", "acceptance", "status", "tested_label", "recipe_launcher", "capacity.estimate",
           "match.tested_gpu_names", "match.testing_gpu_names", "match.status_p2p_modes")
 _FIXED = ("id", "checkpoint")
-_OPTIONAL = {"blocked", "named_only", "auto_select", "tested_label"}  # fields a row may have though no row of the file does
+_OPTIONAL = {"blocked", "named_only", "auto_select", "tested_label", "serve.vision"}  # fields a row may have though no row of the file does
 
 
 class VariantError(ValueError):

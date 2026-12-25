@@ -6666,6 +6666,108 @@
    "checkpoint": "qwen4-35b-a3b"
   },
   {
+   "id": "fn-qwen4-35b-2x3090-nop2p",
+   "title": "Qwen4-35B-A3B: 2 x RTX 3090 24 GB, no P2P, TP2+EP",
+   "status": "untested",
+   "rank": 100,
+   "latency": false,
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 2,
+    "vram_gib": 24,
+    "p2p": "off"
+   },
+   "layout": {
+    "tp": 2,
+    "pp": 1,
+    "ep": true,
+    "partition": null
+   },
+   "serve": {
+    "max_num_seqs": 24,
+    "max_num_batched_tokens": 1024,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 8564244480,
+    "default_spec": "dflash2",
+    "qwen4_dflash2": {
+     "draft": "RadixArk/Qwen4-35B-A3B-Dflash2",
+     "draft_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+     "num_speculative_tokens": 7,
+     "chunk": 4096,
+     "kv_cache_memory": 7549747200,
+     "kv_blocks": 320,
+     "pool_tokens": 1243478,
+     "fit_262k": 4,
+     "status": "untested",
+     "basis": "Untested without P2P. Pin 7,549,747,200 B = 320 whole blocks x 23,592,960 B per card; pool 1,243,478 tokens, fits 4 x 262K and 1 x 1M by the engine's block count (calculated). It follows the pin fn-qwen4-35b-2x3090 (same cards and layout, P2P on) had until 2026-12-13, 7,376,732,160 B or 312 blocks. That start of 2026-12-12 (24 seats, 4,096 chunk) read a free-memory floor of 3,364 MiB in the start and 2,074 MiB with 8 MP images (bar 524 MiB); eight more blocks take 165 MiB of it. Not the P2P row's present 380 blocks: their floor is 642 MiB, and what NCCL holds on two cards without P2P has not been read (512 MiB are allowed for it on the NemoChonk rows)."
+    },
+    "capture_sizes": [
+     1,
+     2,
+     3,
+     4,
+     6,
+     8,
+     12,
+     16,
+     24,
+     32,
+     40,
+     48,
+     64,
+     80,
+     96
+    ],
+    "max_model_len": 1048576
+   },
+   "interconnect": {
+    "modes": {
+     "off": {
+      "exports": {
+       "VLLM_SKIP_P2P_CHECK": "1",
+       "NCCL_P2P_DISABLE": "1"
+      },
+      "unset": [
+       "NCCL_P2P_LEVEL",
+       "NCCL_PROTO",
+       "NCCL_ALGO",
+       "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC"
+      ],
+      "disable_custom_all_reduce": true
+     }
+    },
+    "default": "off"
+   },
+   "cuda_visible_devices": "0,1",
+   "warm": 1,
+   "capacity": {
+    "estimate": true,
+    "basis": "Estimate for this row, read on the same cards with P2P on. MTP pin 8,564,244,480 B = 330 whole blocks x 25,952,256 B per card: the 24-seat pin fn-qwen4-35b-2x3090 had until 2026-12-13 (8,581,545,984 B), rounded down to whole blocks. Read there at boot on 2026-12-12: pool 1,301,816 tokens, free-memory floor 2,520 MiB in the start and 1,692 MiB with 8 MP images (bar 524 MiB).",
+    "pin_gib": 7.98,
+    "kv_blocks": 330,
+    "pool_tokens": 1301816,
+    "fit_131k": 7,
+    "fit_262k": 4,
+    "fit_1m": 1,
+    "bytes_per_block_mib": [
+     24.75
+    ]
+   },
+   "evidence": [
+    "None: a Qwen4-35B-A3B row with no Flash-Next twin (Flash-Next does not fit this card count); never run without P2P. The same cards and layout with P2P are tested (fn-qwen4-35b-2x3090)."
+   ],
+   "notes": [
+    "For two RTX 3090 class cards on NVIDIA's own driver, which offers no P2P on them: the layout and settings of fn-qwen4-35b-2x3090, with NCCL moving the data through host memory. Slower than with P2P; how much is not measured.",
+    "The switches that were measured on fn-qwen4-35b-2x3090 only (its env block and the DFlash2 env block) and its 32-seat --swarm cap are not carried over until this row has run.",
+    "max_model_len 1,048,576 (Qwen 4's native context): the replay fits 1 x 1M or 4 x 262K (separate fits: the pool holds either, not a mix of the two).",
+    "FP8 KV scales: the checkpoint's own qsa_kv_scales.json."
+   ],
+   "acceptance": "Start at the row's pins with P2P off and an empty compile cache: engine pool equal to the figures above, at least 524 MiB free on both cards with 8 MP images and 24 requests, then a Qwen 4 smoke (effort high, tools, image), decode at 1 and 8 requests and a 262K prompt.",
+   "checkpoint": "qwen4-35b-a3b"
+  },
+  {
    "id": "fn-qwen4-35b-2x24g-sm89",
    "title": "Qwen4-35B-A3B: 2 x 24 GB sm_89 (RTX 4090), no P2P, TP2+EP, fp8 KV",
    "status": "untested",

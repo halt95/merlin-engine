@@ -1,6 +1,6 @@
 # NemoChonk Nano 95B-A7B on 4× RTX 3090
 
-Mistral's NemoChonk Nano 95B-A7B Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) on four RTX 3090 24 GB: FP8 KV, MTP K=3, decode context parallelism (`DCP=2`), the vision tower resident and a 1,048,576-token (1M) native context. **New in 3.0.3.1.** The default profile is tested on our test machine; every other profile is untested.
+Mistral's NemoChonk Nano 95B-A7B Preview (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) on four RTX 3090 24 GB: FP8 KV, MTP K=3, decode context parallelism (`DCP=2`), the vision tower resident and a 1,048,576-token (1M) native context. **New in 3.0.3.1.** The default profile and the one without P2P are tested on our test machine; every other profile is untested.
 
 It is a hybrid mixture-of-experts model with about 7B active parameters: 32 gated-delta-product linear-attention layers, 8 sparse-attention layers, 28 MoE layers (512 routed experts, top 10) and a Pixtral-style vision encoder. Merlin serves the dense trunk in 8-bit weights (W8A16; `W8A16_TRUNK=0` keeps BF16), the sparse attention and head in BF16, and the routed experts through Marlin W4A16.
 
@@ -44,9 +44,10 @@ Defined in [`tools/merlin/profiles/nemochonk.json`](../../tools/merlin/profiles/
 | Profile | Layout | Context | Status |
 |---|---|---|---|
 | `nemochonk-pp2tp2-3090` (default) | TP2×PP2 + EP, `DCP=2`, MTP K=3, vision | 1,048,576 | tested |
+| `nemochonk-pp2tp2-3090-nop2p` (picked without P2P) | TP2×PP2 + EP, `DCP=2`, MTP K=3, vision | 1,048,576 | tested |
 | `nemochonk-tp4-3090` (`--profile`, needs `KV_BYTES` or `POOL_ONLY=1`) | TP4, no EP, no DCP | 262,144 | untested |
 
-Default settings worth knowing: FP8 KV (`fp8_ds_mla`), FP32 recurrent state, 8 sessions (`SEQS`, up to 16), 4,096-token prefill chunks, 4 images per prompt, generation defaults `temperature 1.0, top_p 1.0, min_p 0.005`, Mistral reasoning and tool-call parsers, served name `nemochonk-nano` on `127.0.0.1:8000`. KV pin: 5,703,667,200 bytes per card (1,929 blocks), a pool of about 3.39 million tokens. In the test run at this size every card kept at least 481 MiB of free memory.
+Default settings worth knowing: FP8 KV (`fp8_ds_mla`), FP32 recurrent state, 8 sessions (`SEQS`, up to 16; 24 with [`--swarm`](#swarm)), 4,096-token prefill chunks, 4 images per prompt, generation defaults `temperature 1.0, top_p 1.0, min_p 0.005`, Mistral reasoning and tool-call parsers, served name `nemochonk-nano` on `127.0.0.1:8000`. KV pin: 5,703,667,200 bytes per card (1,929 blocks), a pool of about 3.39 million tokens. In the test run at this size every card kept at least 481 MiB of free memory.
 
 ## Settings
 
@@ -71,13 +72,27 @@ Refused rather than changed: any KV dtype other than FP8, any lower-bit trunk or
 
 ## KV RAM cache
 
-`--kv-ram-cache` keeps prefix KV blocks that no longer fit on the GPUs in host RAM and restores them instead of reading the prompt again. It adds no context and no sessions. Off by default; experimental; default profile only.
+`--kv-ram-cache` keeps prefix KV blocks that no longer fit on the GPUs in host RAM and restores them instead of reading the prompt again. It adds no context and no sessions. Off by default, on with [`--swarm`](#swarm); experimental; default profile only.
 
 ```bash
 merlin serve nemochonk <folder> --kv-ram-cache 32g
 ```
 
-`32g` per server (8 GiB per card) is the size we tested; the smallest is `4g`. The cache is locked in RAM, so the memlock limit must allow it (`LimitMEMLOCK=infinity`, `ulimit -l unlimited`, or `lxc.prlimit.memlock` on LXC), and `merlin serve` and `merlin doctor` refuse a host without room for the cache plus the server's 18.5 GiB (about 51 GiB free for `32g`). In our test on four RTX 3090 (a pool cut to about 1.07 million tokens so it filled up), five prompts from 1,793 to 262,144 tokens came back from RAM with identical output, and a restore we made fail fell back to reading the prompt again. Limits: prompts up to 1,792 tokens are never copied; with a full pool, requests pause and resume far more often than without the cache; restores under heavy load are lightly tested. Refused with the cache: every other profile, `DCP=0`, `SPEC=none`, `POOL_ONLY=1`, `--swarm` and `--kv-disk-cache`.
+`32g` per server (8 GiB per card) is the size we tested; the smallest is `4g`. The cache is locked in RAM, so the memlock limit must allow it (`LimitMEMLOCK=infinity`, `ulimit -l unlimited`, or `lxc.prlimit.memlock` on LXC), and `merlin serve` and `merlin doctor` refuse a host without room for the cache plus the server's 18.5 GiB (about 51 GiB free for `32g`). In our test on four RTX 3090 (a pool cut to about 1.07 million tokens so it filled up), five prompts from 1,793 to 262,144 tokens came back from RAM with identical output, and a restore we made fail fell back to reading the prompt again. Limits: prompts up to 1,792 tokens are never copied; with a full pool, requests pause and resume far more often than without the cache; restores under heavy load are lightly tested. Refused with the cache: every other profile, `DCP=0`, `SPEC=none`, `POOL_ONLY=1` and `--kv-disk-cache`.
+
+## Swarm
+
+`--swarm` serves 24 requests at once instead of 8, on the default profile only (four RTX 3090 with P2P). Experimental.
+
+```bash
+merlin serve nemochonk <folder> --swarm
+```
+
+It switches on the KV RAM cache at 32g (a smaller `--kv-ram-cache` is refused), lowers the KV pin to 5,588,352,000 bytes per card (3,325,182 tokens), stops the CUDA-graph list at 48 tokens and sets `PP_DECODE_BALANCE=1`, which keeps the two pipeline stages evenly loaded (`PP_DECODE_BALANCE=0` turns it off). Setup takes `--swarm` too. Without `--swarm` nothing changes. In our test with 24 requests no conversation came back from the KV RAM cache, so that is not shown yet.
+
+We have not measured the speed with `--swarm` yet.
+
+Based on [GitHub PR #71](https://github.com/halt95/merlin-engine/pull/71) by brandon-nuttall, who measured 16 sessions on Merlin 3.0.3.1 (four RTX 3090, 225 W): 658.2 tok/s at 8 requests and 946.9 tok/s at 16. His branch also covers eight 24 GB cards and four 20 GB cards; those are not switched on here.
 
 ## Figures
 

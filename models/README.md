@@ -1,4 +1,4 @@
-# Model recipes for Merlin 3.0.3.2
+# Model recipes for Merlin 3.0.3.3
 
 One directory per model: page, launcher, KV-scale sidecar, checkpoint checksums, licences. Engine: **vLLM 0.35.0**. Checkpoints are on Hugging Face; install steps are in [Setup](../docs/SETUP.md).
 
@@ -11,6 +11,7 @@ One directory per model: page, launcher, KV-scale sidecar, checkpoint checksums,
 | [thinkingcap/](thinkingcap/README.md) | [ThinkingCap](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin) | as 27B | [serve.sh](thinkingcap/serve.sh), [serve-tp4.sh](thinkingcap/serve-tp4.sh) | forwards to the 27B launchers |
 | [nemotron-super-vl/](nemotron-super-vl/README.md) | [Super VL](https://huggingface.co/halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin) | 4× RTX 3090, P2P | [serve.sh](nemotron-super-vl/serve.sh) | tested; 1,856,367-token pool at the 1M default |
 | [ornith1.5/](ornith1.5/README.md) | [Ornith 1.5](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) | 4× RTX 3090, with or without P2P | [serve.sh](ornith1.5/serve.sh) | tested (`ornith-quad-3090`, `-nop2p`); 3 × 262K |
+| [hy4.1flash/](hy4.1flash/README.md) | [Hy4.1 Flash](https://huggingface.co/halt95/Hy4.1-flash-W4A16-Merlin) | 4× RTX 3090, P2P; other rows untested | `./setup.sh --model hy4.1flash` | new in 3.0.3.3; testing; Tencent Hy License 1.0 |
 | [hy4flash/](hy4flash/README.md) | [Hy4 Flash](https://huggingface.co/halt95/Hy4-flash-W4A16-Merlin) | 4× RTX 3090, P2P; other rows untested | `./setup.sh --model hy4flash` | testing; Tencent Hy License 1.0 |
 | [inkling2-mini/](inkling2-mini/README.md) | [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (official, pinned revision) | 1, 2 or 4× RTX 3090; 48 GB Ada untested | `./setup.sh --model inkling2-mini` | experimental, testing; Apache-2.0 |
 | [nemochonk/](nemochonk/README.md) | [NemoChonk Nano 95B-A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral format, 63.3 GB) | 4× RTX 3090, P2P | `./setup.sh --model nemochonk` | new in 3.0.3.1; tested on 4× RTX 3090 |
@@ -19,7 +20,7 @@ One directory per model: page, launcher, KV-scale sidecar, checkpoint checksums,
 | [qwen4-35b-a3b-abliterated/](qwen4-35b-a3b-abliterated/README.md) | [Qwen4-35B-A3B-abliterated](https://huggingface.co/halt95/Qwen4-35B-A3B-abliterated-W4A16-Merlin) (huihui-ai, rotated pack) | as Qwen4-35B-A3B | [serve.sh](qwen4-35b-a3b-abliterated/serve.sh), `./setup.sh --model qwen4-35b-a3b-abliterated` | the rotated pack of huihui-ai's Qwen4-35B-A3B-abliterated; tested; Apache-2.0 |
 | [qwen4-35b-a3b-thinkingcap/](qwen4-35b-a3b-thinkingcap/README.md) | [ThinkingCap-Qwen4-35B-A3B](https://huggingface.co/halt95/ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin) (BottleCap AI, rotated pack) | as Qwen4-35B-A3B | [serve.sh](qwen4-35b-a3b-thinkingcap/serve.sh), `./setup.sh --model qwen4-35b-a3b-thinkingcap` | new in 3.0.3.1; tested on 2× and 4× (TP2×PP2) RTX 3090, other rows untested; Apache-2.0 |
 
-Recipe versions stay at 3.0.0 in Merlin 3.0.3.2; changes are in the [changelog](../docs/CHANGELOG.md). A hardware recipe is not a claim of validation on every GPU with the same memory.
+Recipe versions stay at 3.0.0 in Merlin 3.0.3.3; changes are in the [changelog](../docs/CHANGELOG.md). A hardware recipe is not a claim of validation on every GPU with the same memory.
 
 ## Conventions
 

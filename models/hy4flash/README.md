@@ -1,6 +1,6 @@
-# Hy4 Flash · Merlin 3.0.3.2
+# Hy4 Flash · Merlin 3.0.3.3
 
-Tencent Hy4 Flash (220B MoE, text only), W4A16 on 4× RTX 3090. **Status: testing.**
+Tencent Hy4 Flash (220B MoE), W4A16 on 4× RTX 3090. **Status: testing.**
 
 ```bash
 ./setup.sh --model hy4flash        # checks the host, downloads and verifies the pack, picks the row, serves on :8000
@@ -42,11 +42,13 @@ venv/bin/merlin serve hy4flash ~/models/hy4flash                # same rows as s
 | `--models-dir`, `--host`, `--api-key`, `--port`, `--kv-ram-cache`, `--yes` | setup flags |
 | `--profile ID` | Name a row from [`hy4flash.json`](../../tools/merlin/profiles/hy4flash.json) |
 | `--instances N` | N servers on separate cards (140 GiB RAM each); eight cards needed |
+| `--vision`, `--no-vision` | Setup: pictures on or off (4 x 3090 profile only), saved; an exported `MAX_PIXELS` is saved too |
 | `--swarm` | Experimental: 16 concurrent requests instead of 8 (quad 3090 row only) |
+| `--spec off` | Serve without the drafter |
 | `--ple-store disk` | Map Engram tables from the pack instead of pinning them |
 | `MERLIN_HY4_OCC_KERNELS=1` | Opt-in, off by default: high-occupancy sparse decode kernels and balanced split counts (GitHub #40) |
 
-Layout flags (`--tp`, `--spec`, `--ple`, `--context`) are fixed by the row.
+Layout flags (`--tp`, `--ple`, `--context`) are fixed by the row; `--spec` takes only `off`.
 
 ## Host needs
 
@@ -59,8 +61,9 @@ Layout flags (`--tp`, `--spec`, `--ple`, `--context`) are fixed by the row.
 
 ## Using it
 
+- Sampling: Merlin sets `min_p` 0.1 beside Tencent's temperature 0.9 and top_p 1, because without a cut-off single Chinese words turn up in English text; with it they are rare. `"min_p": 0` in a request, or `GENERATION_OVERRIDE=none` at the start, goes back to Tencent's.
 - Thinking: default effort `high`; send `"chat_template_kwargs": {"reasoning_effort": "no_think"}` to turn it off per request.
-- Text only: no images.
+- Pictures: off by default. `VISION=1` (or `./setup.sh --model hy4flash --vision`) switches them on for the `hy4flash-quad-3090` profile: up to 8 megapixels, PNG, JPEG or WebP. Text is then slower (about 4 % with one request, about 10 % with eight at once, measured on Hy4.1 Flash). Not with `--swarm` or the KV RAM cache. Large solid block digits can be misread. A request can ask for somewhat more than 8 megapixels per picture through `mm_processor_kwargs`; memory was measured with 8. [More](../../docs/how-to-serve.md#pictures-on-hy4-flash-and-hy41-flash).
 - Known limits and changes by release: [CHANGELOG](../../docs/CHANGELOG.md). Other cards and the 48 GB Ada rows: [hardware](../../docs/merlin/hardware-matrix.md).
 
 ## Licence

@@ -40,7 +40,11 @@ from torch import nn
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed import get_pp_group
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -55,6 +59,8 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     get_target_lm_head,
     maybe_share_target_embed,
@@ -133,6 +139,48 @@ class DFlyProposeInputs(NamedTuple):
     seeds: torch.Tensor
 
 
+def validate_logit_correction_local_pick(
+    head: Any,
+    logit_correction: Any,
+    vocab_size: int,
+    tp_rank: int,
+    tp_size: int,
+) -> None:
+    """prove head and logit_correction.out_proj
+    share the exact same contiguous, unpadded TP vocab shard before enabling
+    local vocab-parallel argmax (gather_output=False)."""
+    out_proj = logit_correction.out_proj
+    if getattr(out_proj, "gather_output", True):
+        raise ValueError(
+            "DFly2.1 local argmax requires logit_correction.out_proj "
+            "gather_output=False"
+        )
+    per_part = getattr(out_proj, "output_size_per_partition", None)
+    if per_part is None or per_part * tp_size != vocab_size:
+        raise ValueError(
+            f"DFly2.1 local argmax requires vocab_size ({vocab_size}) == "
+            f"out_proj shard ({per_part}) * TP ({tp_size})"
+        )
+    shard = getattr(head, "shard_indices", None)
+    if shard is None:
+        raise ValueError("DFly2.1 local argmax requires ParallelLMHead shard_indices")
+    expected_start = tp_rank * per_part
+    if (
+        shard.num_org_elements_padded != per_part
+        or shard.num_org_vocab_padding != 0
+        or shard.num_added_elements != 0
+        or shard.org_vocab_start_index != expected_start
+        or shard.org_vocab_end_index != expected_start + per_part
+    ):
+        raise ValueError(
+            "DFly2.1 local argmax requires lm_head and logit_correction.out_proj "
+            f"to share exact unpadded vocab shards (head [{shard.org_vocab_start_index}, "
+            f"{shard.org_vocab_end_index}) padded={shard.num_org_elements_padded} "
+            f"pad={shard.num_org_vocab_padding} added={shard.num_added_elements}, "
+            f"out_proj [{expected_start}, {expected_start + per_part}))"
+        )
+
+
 def refuse_unsupported_kv_transfer(vllm_config: VllmConfig) -> None:
     """Refuse PD disaggregation, but not the host-RAM KV tier.
 
@@ -188,7 +236,18 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         config.quant_config = None
         self._draft_vllm_config = config
 
-        self.num_query_per_req = self.num_speculative_steps + 1
+        # DFly2.1 uses sample_from_anchor (K query
+        # rows instead of K + 1) and logit_correction instead of hidden_correction.
+        draft_hf = self.draft_model_config.hf_config
+        self.sample_from_anchor = bool(getattr(draft_hf, "sample_from_anchor", False))
+        self.use_logit_correction = bool(
+            getattr(draft_hf, "enable_logit_correction", False)
+        )
+        self.num_query_per_req = (
+            self.num_speculative_steps
+            if self.sample_from_anchor
+            else self.num_speculative_steps + 1
+        )
         self.target_hidden_states = torch.zeros(
             self.max_num_reqs, self.hidden_size, dtype=self.dtype, device=device
         )
@@ -196,7 +255,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             self.max_num_reqs, dtype=torch.bool, device=device
         )
         # MERLIN_HY4_DFLY_HEAD_BATCH=1: two
-        # head reads per K=3 query, a third only on a miss. None = stock.
+        # head reads per K=3 query on 4.0; stands down by drafter type on 4.1.
         self.head_batch = hy4_dfly_head_batch.make(self)
         # The target batch row of each request's last accepted token, and the
         # position of its bonus (anchor) query.
@@ -266,19 +325,31 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         ):
             raise ValueError("DFly requires BF16 shared embedding and LM head weights")
         draft.lm_head = head
-        if hasattr(draft.logits_processor, "head_dtype"):
+        # Honor dfly_enable_lm_head_fp32 when declared
+        # (4.1 sets false -> BF16 base logits; 4.0 omits it -> target head_dtype).
+        draft_fp32 = getattr(draft.config, "dfly_enable_lm_head_fp32", None)
+        if draft_fp32 is not None:
+            draft.logits_processor.head_dtype = (
+                torch.float32 if draft_fp32 else self.dtype
+            )
+        elif hasattr(draft.logits_processor, "head_dtype"):
             draft.logits_processor.head_dtype = self.vllm_config.model_config.head_dtype
+        self.use_logit_correction = draft.model.dfly_layers.logit_correction is not None
         self.reuse = HYV4DFlyTargetReuse(
             target_model, draft, self.vllm_config, HYV4MLAAttention, config
         )
         logger.info(
-            "HYV4 DFly: %d layers, N=%d, TP=%d, DCP=%d, target index/KV=%s/%s, "
+            "HYV4 DFly: %d layers, N=%d, Q=%d, TP=%d, DCP=%d, fusion=%s, "
+            "logit_correction=%s, target index/KV=%s/%s, "
             "KV cache %s (aliased, not replicated), draft quantization=%s %s, "
             "draft sampling=%s, %s",
             len(draft.model.dfly_layers),
             self.num_speculative_steps,
+            self.num_query_per_req,
             config.parallel_config.tensor_parallel_size,
             self.dcp_size,
+            getattr(draft.config, "mtp_fusion", "slot0"),
+            self.use_logit_correction,
             draft.config.target_index_layer,
             draft.config.target_kv_layers,
             config.cache_config.cache_dtype,
@@ -289,6 +360,35 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             "draft graphs requested" if dfly_graphs_requested() else "eager",
         )
         return draft
+
+    # Verify TP vocab shard alignment for DFly2.1
+    # local argmax reduction (overrides #77374's blanket refusal).
+    def _validate_local_argmax_reduction(self) -> None:
+        super()._validate_local_argmax_reduction()
+        if not (self.use_local_argmax_reduction and self.use_logit_correction):
+            return
+        lc = self.model.model.dfly_layers.logit_correction
+        assert lc is not None
+        validate_logit_correction_local_pick(
+            self.model.lm_head,
+            lc,
+            self.model.config.vocab_size,
+            get_tensor_model_parallel_rank(),
+            get_tensor_model_parallel_world_size(),
+        )
+        logger.info(
+            "HYV4 DFly2.1 local argmax reduction active: local BF16 head + "
+            "sharded logit_correction.out_proj (gather_output=False, %d rows/rank) "
+            "+ vocab_parallel_argmax",
+            lc.out_proj.output_size_per_partition,
+        )
+
+    def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+        # Match the draft logits_processor head_dtype
+        model = getattr(self, "model", None)
+        if model is not None and getattr(model.logits_processor, "head_dtype", None):
+            return model.logits_processor.head_dtype, 0.0
+        return super().draft_logits_spec(vllm_config)
 
     def set_attn(
         self,
@@ -407,6 +507,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                     self.draft_tokens,
                 )
                 return
+            use_lc = getattr(self, "use_logit_correction", False)
             run_dfly_query(
                 self.model,
                 self.input_buffers.input_ids[:num_tokens],
@@ -414,13 +515,23 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 self.target_hidden_states[:num_reqs],
                 self.active_requests[:num_reqs],
                 self.draft_tokens,
-                self._sample_step,
+                self._sample_from_logits if use_lc else self._sample_step,
+                local_pick=self._use_local_logit_correction_pick(),
+                num_steps=getattr(self, "num_speculative_steps", None),
             )
 
 
     def _head_batch_for(self, batch: int) -> bool:
         head_batch = getattr(self, "head_batch", None)
         return head_batch is not None and head_batch.eligible(self, batch)
+
+
+    def _use_local_logit_correction_pick(self) -> bool:
+        return bool(
+            getattr(self, "use_logit_correction", False)
+            and getattr(self, "use_local_argmax_reduction", False)
+            and getattr(self, "draft_logits", None) is None
+        )
 
     # --------------------------------------------------------------- propose
     def _dummy_propose_inputs(self) -> DFlyProposeInputs:
@@ -510,6 +621,52 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             spec_step_idx=step,
             num_steps=self.num_speculative_steps,
         )
+
+    # Full-gather DFly2.1 sampling from corrected
+    # logits (greedy or probabilistic Gumbel/watermark) without modifying
+    # DraftModelSpeculator.sample_draft.
+    def _sample_from_logits(self, step: int, logits: torch.Tensor) -> torch.Tensor:
+        batch = logits.shape[0]
+        pos = self.anchors[:batch] + step
+        idx = self.idx_mapping[:batch]
+        col = self._step_cols[step]
+        if self.draft_logits is not None and self.draft_watermarker is not None:
+            sampled = self.draft_watermarker.sample(
+                logits,
+                idx,
+                self.temperature,
+                self.seeds,
+                pos,
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=self.draft_logits.values,
+                logits_cache_col=col,
+                use_fp64=self.use_fp64_gumbel,
+                num_steps=self.num_speculative_steps,
+            )
+        elif self.draft_logits is not None:
+            sampled = gumbel_sample(
+                logits,
+                idx,
+                self.temperature,
+                self.seeds,
+                pos,
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=self.draft_logits.values,
+                logits_cache_col=col,
+                use_fp64=self.use_fp64_gumbel,
+                logits_cache_row_mapping=self.draft_logits.row_mapping,
+                **(
+                    {"step_keyed_draft_step": col}
+                    if getattr(self, "step_keyed_rng", False)
+                    else {}
+                ),
+            )
+        else:
+            sampled = greedy_argmax(logits)
+        self._maybe_predict_acceptance(logits, idx, col)
+        return sampled
 
     @torch.inference_mode()
     def propose(
@@ -619,6 +776,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 )
                 self.head_batch.finish(self.model, self.draft_tokens, batch)
                 return result
+            use_lc = getattr(self, "use_logit_correction", False)
             run_dfly_query(
                 self.model,
                 self.input_buffers.input_ids[:count],
@@ -626,7 +784,9 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
                 self.target_hidden_states[:batch],
                 self.active_requests[:batch],
                 self.draft_tokens,
-                self._sample_step,
+                self._sample_from_logits if use_lc else self._sample_step,
+                local_pick=self._use_local_logit_correction_pick(),
+                num_steps=getattr(self, "num_speculative_steps", None),
             )
         return result
 

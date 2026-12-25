@@ -63,7 +63,10 @@ KLD 4.78):
   batched/all2all Marlin experts, LoRA) is a ``MoERotationError`` at model build;
 * after load, ``verify_loaded_model`` checks that every routed-expert layer the record
   names runs a Marlin expert kernel holding this record (and that a drafter holds
-  none); anything else is refused before the first request;
+  none). Cold/host expert offload is refused, except on Hy4 Flash, where every split
+  layer in ``cold_experts`` must be bound to a verified rotated layer (and the unproven
+  ``MERLIN_HY4_CHAIN_MOE`` split align stays refused); anything else is refused before
+  the first request;
 * ``MERLIN_MOE_ROT_BACKEND`` set to anything but ``auto`` with a pack that carries no
   record is refused (``check_backend_forced``): the caller asked for a rotation the
   pack does not have.
@@ -71,6 +74,7 @@ KLD 4.78):
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -654,6 +658,14 @@ def _stock_activation_config(
     return False, None
 
 
+@functools.cache
+def _say_fused(block: int) -> None:
+    """One log line per block size, so a run shows which path it took."""
+    from vllm.logger import init_logger
+
+    init_logger(__name__).info("MoE rotation: clamped SwiGLU and rotation run as one kernel (block %d)", block)
+
+
 def wrap_activation(
     rotation: MoERotation | None,
     activation_func: Callable[..., None] | None,
@@ -670,11 +682,20 @@ def wrap_activation(
     block = rotation.post_block
     base = activation_func if activation_func is not None else default_activation
     is_stock, act_cfg = _stock_activation_config(activation_func, default_activation)
-    can_fuse_silu = is_stock and (act_cfg is None or act_cfg.clamp_limit is None)
+    clamp_limit = None if act_cfg is None else act_cfg.clamp_limit
+    can_fuse_silu = is_stock and clamp_limit is None
+    can_fuse_clamped_silu = (
+        is_stock
+        and clamp_limit is not None
+        and clamp_limit > 0.0
+        and math.isfinite(clamp_limit)
+        and getattr(act_cfg, "alpha", 1.0) == 1.0
+        and getattr(act_cfg, "beta", 0.0) == 0.0
+    )
 
     def rotated_activation(activation, output, input, **kw) -> None:
         if (
-            can_fuse_silu
+            (can_fuse_silu or can_fuse_clamped_silu)
             and kw.get("valid_token_counts") is None
             and output.ndim == 2
             and input.ndim == 2
@@ -693,8 +714,33 @@ def wrap_activation(
             if activation == MoEActivation.SILU and _pick_backend(output) == "fp32":
                 from vllm.merlin import moe_rotation_fp32
 
-                moe_rotation_fp32.silu_and_mul_fwht_fp32(output, input, block)
-                return
+                if can_fuse_silu:
+                    moe_rotation_fp32.silu_and_mul_fwht_fp32(output, input, block)
+                    return
+                topk_ids = kw.get("topk_ids")
+                expert_map = kw.get("expert_map")
+                topk_ok = topk_ids is None or (
+                    topk_ids.numel() == output.shape[0]
+                    and topk_ids.is_contiguous()
+                    and topk_ids.device == output.device
+                )
+                map_ok = expert_map is None or (
+                    topk_ids is not None
+                    and expert_map.ndim == 1
+                    and expert_map.is_contiguous()
+                    and expert_map.device == output.device
+                )
+                if topk_ok and map_ok:
+                    _say_fused(block)
+                    moe_rotation_fp32.silu_and_mul_clamp_fwht_fp32(
+                        output,
+                        input,
+                        block,
+                        float(clamp_limit),
+                        topk_ids=topk_ids,
+                        expert_map=expert_map,
+                    )
+                    return
         base(activation, output, input, **kw)
         rotate_(output, block)
 
@@ -741,10 +787,18 @@ def _is_drafter(model) -> bool:
     return cold_experts._draft_skip_reason(model) is not None
 
 
+def _offload_proven(model_config) -> bool:
+    """rotated experts in host RAM are proven on Hy4 Flash (4.0 and 4.1) only."""
+    model_type = getattr(getattr(model_config, "hf_config", None), "model_type", None)
+    return str(model_type or "").startswith("hy_v4_flash")
+
+
 def verify_loaded_model(model, model_config, cold_layers: int = 0) -> int:
     """After load: every routed-expert layer the record names must run a Marlin
-    expert kernel that holds this record; a drafter must hold none. Returns the
-    number of rotated layers; raises ``MoERotationError`` otherwise."""
+    expert kernel that holds this record; a drafter must hold none. Cold/host
+    expert offload is refused, except on Hy4 Flash, where every split of a
+    rotated layer must be bound to one of those verified layers. Returns the number of rotated layers; raises
+    ``MoERotationError`` otherwise."""
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.ple_offload_layer import PleOffloadLayer
 
@@ -760,6 +814,15 @@ def verify_loaded_model(model, model_config, cold_layers: int = 0) -> int:
             check_backend_forced(False)
         return 0
     rot = MoERotation.from_config(raw)
+    splits = ()
+    split_by_w1: dict = {}
+    offload = _offload_proven(model_config)
+    if not drafter and offload:
+        from vllm.merlin import cold_experts
+
+        splits = cold_experts.registered()
+        split_by_w1 = {s.master_w1.data_ptr(): s for s in splits}
+    verified_splits: set[int] = set()
     rotated: list[str] = []
     targets = 0
     for name, module in model.named_modules():
@@ -798,15 +861,69 @@ def verify_loaded_model(model, model_config, cold_layers: int = 0) -> int:
                 f"{type(kernel).__name__}, not a Marlin expert kernel holding the "
                 "rotation (the standard MarlinExperts layout serves it)"
             )
+        w13 = getattr(module, "w13_weight_packed", None) if offload else None
+        if w13 is not None:
+            split = split_by_w1.get(w13.data_ptr())
+            if split is not None:
+                for attr, expected in (
+                    ("w2_weight_packed", split.master_w2),
+                    ("w13_weight_scale", split.scale1),
+                    ("w2_weight_scale", split.scale2),
+                ):
+                    t = getattr(module, attr, None)
+                    if t is None or t.data_ptr() != expected.data_ptr():
+                        raise MoERotationError(
+                            f"rotated pack ({rot.fingerprint}): cold-expert split "
+                            f"{split.name} at {lname} does not match the layer's {attr}"
+                        )
+                emap = getattr(module, "expert_map", None)
+                emap_ptr = None if emap is None else emap.data_ptr()
+                if split.expert_map_ptr != emap_ptr:
+                    raise MoERotationError(
+                        f"rotated pack ({rot.fingerprint}): cold-expert split "
+                        f"{split.name} at {lname} does not match the layer's expert_map"
+                    )
+                verified_splits.add(split.master_w1.data_ptr())
+            elif getattr(w13, "_merlin_cold_split", False):
+                raise MoERotationError(
+                    f"rotated pack ({rot.fingerprint}): {lname} is marked as cold/host "
+                    "expert offload split, but has no registered ColdSplit entry"
+                )
         rotated.append(lname)
     if drafter:
         return 0
-    if rotated and cold_layers:
+    if rotated and cold_layers and not offload:
         raise MoERotationError(
             f"rotated pack ({rot.fingerprint}): cold/host expert offload split "
             f"{cold_layers} MoE layer(s); that path does not apply the rotation. "
             "Serve a rotated pack with the experts resident."
         )
+    for s in splits:
+        if (
+            s.master_w1.data_ptr() not in verified_splits
+            and not _NON_TARGET.search(s.name)
+            and rot.applies_to(s.name)
+        ):
+            raise MoERotationError(
+                f"rotated pack ({rot.fingerprint}): cold/host expert offload split "
+                f"{s.name} (layer {s.layer}) is not bound to a verified rotated "
+                "RoutedExperts layer"
+            )
+    if rotated and cold_layers > len(splits):
+        raise MoERotationError(
+            f"rotated pack ({rot.fingerprint}): cold/host expert offload reported "
+            f"{cold_layers} split layer(s) but only {len(splits)} registered in "
+            "cold_experts; cannot verify rotation on unrecorded split layers."
+        )
+    if rotated and (cold_layers or splits):
+        from vllm.merlin import hy4_chain_fuse as _chain_fuse
+
+        if _chain_fuse.MOE:
+            raise MoERotationError(
+                f"rotated pack ({rot.fingerprint}): cold/host expert offload with "
+                "MERLIN_HY4_CHAIN_MOE=1 (hy4_chain_fuse.split_align) is not proven "
+                "with merlin_moe_rotation; unset MERLIN_HY4_CHAIN_MOE."
+            )
     if not targets:
         raise MoERotationError(
             f"rotated pack ({rot.fingerprint}): config.json carries {SCHEMA_KEY} but "

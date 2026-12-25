@@ -419,6 +419,10 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
     check = ram_check(have_ram, what, prof, cache)
     if check:
         problems.append(sc.Problem(*check))
+    if swarm and tier_total and tier_total // n_ranks < int(gate["min_gib_per_rank"]):
+        need = int(gate["min_gib_per_rank"]) * n_ranks
+        problems.append(sc.Problem("FAIL", "kv-ram-cache", f"--swarm needs the KV RAM cache at {need}g or more, not "
+                                   f"{tier_total}g", f"--kv-ram-cache {need}g, or leave it out"))
     if tier_total and tier_total // n_ranks < R.restore_unit_min_gib_per_rank(MODEL, prof, n_ranks):
         problems.append(sc.Problem("FAIL", "kv-ram-cache", f"--kv-ram-cache {tier_total}g is too small for one session on "
                                    f"the {n_ranks} cards of {prof['id']}", "a larger --kv-ram-cache, or 0 (off)"))

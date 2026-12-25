@@ -2,7 +2,7 @@
 
 Qwen's 35B mixture-of-experts model ([`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B), Apache-2.0), quantised to INT4 experts, served on two or four RTX 3090s with the DFlash2 drafter, a native 1M-token context and 8 MP images. Two sibling lanes use the same profiles: [abliterated](../qwen4-35b-a3b-abliterated/README.md) and [ThinkingCap](../qwen4-35b-a3b-thinkingcap/README.md).
 
-- **Hardware:** 2× or 4× RTX 3090 with P2P (`nvidia-smi topo -p2p r` must show `OK`). Only the two quad no-P2P rows run without it; two cards without P2P have no profile, and no single 20 or 24 GB card fits. Other cards: [hardware](../../docs/merlin/hardware-matrix.md).
+- **Hardware:** 2× or 4× RTX 3090, fastest with P2P (`nvidia-smi topo -p2p r` shows `OK`). Without P2P, two and four cards have their own profiles, which are slower and untested. No single 20 or 24 GB card fits. Other cards: [hardware](../../docs/merlin/hardware-matrix.md).
 - **2× RTX 3090 (Merlin 3.0.3.0, default rotated pack):** DFlash2 271.3 tok/s one stream at a 4K prompt and 1,060.4 tok/s at 8 streams; with `--spec mtp` 215.7 and 682.2. KV pool 1,477,361 tokens (DFlash2) and 1,436,351 (MTP).
 - **4× RTX 3090 (Merlin 3.0.3.0, default rotated pack):** DFlash2 284.2 tok/s one stream, 1,192.4 at 8 streams and 1,481.2 with 24 requests at once; with `--spec mtp` 227.1 and 726.5. KV pool 4,644,803 tokens (DFlash2) and 4,510,855 (MTP).
 - Figures are medians of repeated requests at the shipped defaults; one-stream figures move several percent from run to run ([bench card](../../benchmarks/2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md)). Community reports on modded 20 GB RTX 3080s: [4×](../../benchmarks/2026-12-05-quad-3080-20g/Qwen4-35B-A3B-community-BENCH-CARD.md), [2×](../../benchmarks/2026-12-07-2x-3080-20g/Qwen4-35B-A3B-community-BENCH-CARD.md).
@@ -39,6 +39,7 @@ Setup and `merlin serve` ask for about 40 GiB (FP8) or 59 GiB (BF16) of free RAM
 | Profile | Cards | Layout | Status |
 |---|---|---|---|
 | `fn-qwen4-35b-2x3090` | 2× 3090, P2P | TP2, 24 sessions, DFlash2 | tested |
+| `fn-qwen4-35b-2x3090-nop2p` | 2× 3090, no P2P | TP2, 24 sessions, DFlash2, smaller KV pool | untested |
 | `fn-qwen4-35b-quad-3090` | 4× 3090, P2P | TP2×PP2, 24 sessions, DFlash2 | tested |
 | `fn-qwen4-35b-quad-3090-tp4` | 4× 3090, P2P | TP4, opt-in with `--tp 4` | tested |
 
@@ -77,7 +78,7 @@ GSM8K-100, greedy, Merlin 3.0.3.0: 98 and 97 on 2× RTX 3090, 98 on 4×; GSM8K-3
 - DFlash2, lookup drafting and the 4,096 chunk can change greedy tokens.
 - Chat requests without tools keep tool-call markup as literal text; `stop_token_ids` takes at most 128 ids per request.
 - The 24-seat caps were checked on the 2×, quad and TP4 rows and the 32-seat `--swarm` cap (DFlash2) on the 2×, quad and quad no-P2P rows. The 32-seat MTP tier is untested.
-- Refused with a message: tensor parallel above 4, tensor parallel above 2 with expert parallelism, and two cards without P2P.
+- Refused with a message: tensor parallel above 4, and tensor parallel above 2 with expert parallelism.
 - Changes by release: [CHANGELOG](../../docs/CHANGELOG.md).
 
 ## Licence

@@ -90,7 +90,8 @@
      },
      "host_row_status": "measured",
      "basis": "The row size and the cache were checked on 4 x RTX 3090 on 2026-12-20 at 32g per server (split 21,19); the unit counts are the engine manifest. A host row is one DCP2 attention page: 896 local tokens per rank x DCP 2 = 1,792 tokens. One 262,144-token restore unit (the engine manifest, kv_host_tier.restore_unit_blocks) is ceil(262,144 / 1,792) = 147 attention rows plus one exact-boundary state row per GDP group: 151 at 20,20 (4 groups) and 152 at 21,19 (5 groups: stage 0 holds 17 GDP layers, dealt 4,4,3,3,3 into 5 groups, so 2,424,576 B; stage 1 keeps the widest row). The row is the widest stage's: 2,956,800 B at both splits (5 attention layers incl. the MTP drafter x 660 B x 896). The cache is qualified on the two splits 20,20 and 21,19 (the ship split). Floor: (152 + 1 null row) x 2,956,800 B = 0.42 GiB, so 1 GiB per rank (4g per server). 1 GiB per rank holds 363 rows = 650,496 tokens at 20,20; --kv-ram-cache 32g (8 GiB per rank) about 5.2M tokens gross. Measured: row_bytes 2,956,800 on the Host-tier coverage line."
-    }
+    },
+    "kv_tier_seqs": {"max_num_seqs": 24, "min_gib_per_rank": 8, "restore_unit_rows": 152, "host_row_bytes": 2956800, "capture_cap": 48, "kv_cache_memory": 5588352000, "status": "tested", "basis": "24 sessions on 4 x RTX 3090 24 GB with the KV RAM cache at 8 GiB per rank (32g per server) and balanced PP decode. Based on GitHub #71 (brandon-nuttall). Pool 1890 blocks x 2,956,800 B (about 3.33M tokens), 39 blocks less than without --swarm. Run on 2026-12-24 with 24 sessions at once and 8 MP pictures: at least 1,398 MiB free on every card, every answer right. Speed was not measured. Not shown yet: that conversations come back from the KV RAM cache while 24 requests run."}
    },
    "capacity": {
     "estimate": true,

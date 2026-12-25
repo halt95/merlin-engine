@@ -7,6 +7,7 @@
   "untested": "untested"
  },
  "launch": {
+  "checkpoints": {"hy4.1flash": {"served": "hy4.1flash"}},
   "note": "The hy4flash family shape of tools/merlin/launch.py (_build_hy4flash): Hy4 Flash (HYV4FlashForCausalLM) as TP x PP2 with DCP2 over the TP pair (TP-sharded MLA latent + IndexPool cache), FP8 fp8_ds_mla KV, Engram tables and the token embedding in host RAM, sparse MQA forced at config time. A launch.py lane: merlin serve hy4flash, merlin doctor --model hy4flash, merlin verify and merlin pull hy4flash take it by name, and ./setup.sh --model hy4flash picks the row from the card count and starts launch.py with it. DFly2 is on by default (method dfly, K = SPEC_K, default 3 since 3.0.2.2; DFLY=0 off); the KV RAM cache preserves DFly2; hardware qualification is pending. Two packs: FP8 Engram tables (the default) and BF16 Engram tables; ENGRAM=fp8|bf16 (./setup.sh --engram) names the one served and must match the checkpoint config.json engram_fp8_embedding (true = FP8, false or absent = BF16), else the launcher refuses; --ple-store disk optionally maps either table format read-only and pulls gathered bytes through a small pinned ring; prewarm with ordinary requests before timing warm TTFT. Default ram: host RAM and memlock are sized for the variant (BF16: ~118 GiB of tables pinned, ~198 GiB available).",
   "port": 8000,
   "served": "hy4flash",
@@ -24,6 +25,218 @@
    6,
    8
   ]
+ },
+ "variants": {
+  "hy4.1flash": {
+   "base": "hy4flash",
+   "ids": [
+    "hy4flash-",
+    "hy4.1flash-"
+   ],
+   "test_status": "own",
+   "all": {
+    "title": {
+     "replace": [
+      "Hy4 Flash",
+      "Hy4.1 Flash"
+     ]
+    },
+    "notes": {
+     "value": [
+      "{base_id} with the Hy4.1 Flash checkpoint: the same layout, KV pin and settings.",
+      "Not run with this checkpoint yet: no speed, memory, answer or cache figure exists for it on this setup.",
+      "Start with merlin serve hy4.1flash <dir>, or with --profile {id}. The drafter is DFly2.1, 3 drafts by default (SPEC_K 1 to 7); --spec off serves without it.",
+      "The list of often used experts is Hy4 Flash's order; it has not been counted on this checkpoint.",
+      "Pictures: off by default, on the 4 x RTX 3090 row only, with VISION=1 (./setup.sh --vision)."
+     ]
+    },
+    "evidence": {
+     "value": [
+      "None: not run with this checkpoint yet."
+     ]
+    },
+    "capacity.basis": {
+     "value": "Not run with this checkpoint yet. The pin and pool are {base_id}'s: the two checkpoints' main models have the same shapes."
+    },
+    "env.MERLIN_COLD_EXPERTS": {
+     "replace": [
+      "hy4flash-p1-calibrated",
+      "hy4.1flash-default"
+     ],
+     "why": "an expert list belongs to one checkpoint's weights"
+    }
+   },
+   "rows": {
+    "quad-3090": {
+     "env.MERLIN_COLD_EXPERTS_LAYERS": {
+      "value": "23,24,25,26,28,30,32,33",
+      "why": "the same card memory spread over more layers: counted on this checkpoint with Hy4 Flash's order of experts, 2.3 instead of 4.8 experts per step are read from host RAM"
+     },
+     "env.MERLIN_COLD_EXPERTS_HOT_FRAC": {
+      "value": "0.7461",
+      "why": "191 of each card's 256 experts per layer stay on the card; the freed memory is the 1,542 MiB of the base row's split"
+     },
+     "env.MERLIN_COLD_STAGE": {
+      "value": "1",
+      "why": "prompt chunks copy the offloaded experts they use most to the card first"
+     },
+     "env.MERLIN_HY4_INDEXER_TILED_SCORER": {
+      "value": "1",
+      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
+     },
+     "env.MERLIN_HY4_INDEXER_RADIX_SELECT": {
+      "value": "1",
+      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
+     },
+     "env.MERLIN_HY4_PREFILL_ATTN": {
+      "value": "1",
+      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
+     },
+     "env.MERLIN_HY4_OCC_KERNELS": {
+      "value": "1",
+      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
+     },
+     "env.MERLIN_HY4_PREFILL_U16": {
+      "value": "1",
+      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
+     },
+     "serve.kv_tier_seqs": {
+      "value": {
+       "max_num_seqs": 16,
+       "min_gib_per_rank": 3,
+       "restore_unit_rows": 2584,
+       "host_row_bytes": 251904,
+       "status": "untested",
+       "capture_cap": 64,
+       "kv_cache_memory": 1423257600,
+       "basis": "16 sessions with a 12 GiB KV RAM cache ran on 4 x RTX 3090 with this pool: every reply right, returning texts restored, no stall; at least 668 MiB stayed free per card."
+      },
+      "why": "16 sessions need more working memory, so --swarm has a smaller KV pool on this checkpoint"
+     },
+     "serve.kv_tier_seqs.status": {
+      "value": "tested",
+      "why": "16 sessions with the KV RAM cache at 12g ran on 4 x RTX 3090 with this checkpoint and this pool"
+     },
+     "status": {
+      "value": "testing"
+     },
+     "match.testing_gpu_names": {
+      "value": [
+       "RTX 3090$"
+      ]
+     },
+     "notes": {
+      "value": [
+       "{base_id}'s layout, KV pin and settings with the Hy4.1 Flash checkpoint, except for the settings listed in this row.",
+       "Start with merlin serve hy4.1flash <dir>, or with --profile {id}. The drafter is DFly2.1, 3 drafts by default (SPEC_K 1 to 7); --spec off serves without it.",
+       "Experts of eight layers are shared between the cards and host RAM (191 of each card's 256 experts per layer stay on the card). The list of often used experts is Hy4 Flash's order.",
+       "Pictures: off by default, on the 4 x RTX 3090 row only, with VISION=1 (./setup.sh --vision).",
+       "Figures: benchmarks/2026-12-24/Hy4.1-Flash-BENCH-CARD.md."
+      ]
+     },
+     "evidence": {
+      "value": [
+       "4 x RTX 3090 24 GB, P2P on, measured 2026-12-24 for Merlin 3.0.3.3: 133.2 tok/s for one request at 4K and 113.5 at 262K, thinking on; 404.2 tok/s for eight 16K conversations at once; lowest free memory 924 MiB per card after the start and 590 MiB under load, images off.",
+       "Testing: one bench card on our own machine (benchmarks/2026-12-24/Hy4.1-Flash-BENCH-CARD.md)."
+      ]
+     },
+     "capacity.basis": {
+      "value": "Measured: the start reads 609,398 tokens at {base_id}'s KV pin; the block arithmetic is {base_id}'s, the two checkpoints' main models have the same shapes."
+     }
+    },
+    "quad-3090-nop2p": {
+     "named_only": {
+      "unset": true,
+      "why": "setup, serve and doctor take this row by themselves on four RTX 3090 without P2P"
+     },
+     "notes": {
+      "append": [
+       "Setup, merlin serve and merlin doctor take this row on four RTX 3090 without P2P (NVIDIA's own driver). NCCL moves the data between the cards through host memory: slower than hy4.1flash-quad-3090, by how much is not measured.",
+       "Every setting of hy4.1flash-quad-3090 that works inside one card is on here too: the expert split over eight layers, the decode kernels and the faster prefill kernels. Only the three exchanges over CUDA peer buffers are off."
+      ]
+     },
+     "env.MERLIN_COLD_EXPERTS_LAYERS": {
+      "value": "23,24,25,26,28,30,32,33",
+      "why": "as on quad-3090: the same card memory spread over more layers, by the counts of this checkpoint"
+     },
+     "env.MERLIN_COLD_EXPERTS_HOT_FRAC": {
+      "value": "0.7461",
+      "why": "as on quad-3090: the same card memory spread over more layers, by the counts of this checkpoint"
+     },
+     "env.MERLIN_COLD_STAGE": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_INDEXER_TILED_SCORER": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_INDEXER_RADIX_SELECT": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_PREFILL_ATTN": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_OCC_KERNELS": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_PREFILL_U16": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_PAIR_REDUCE": {
+      "unset": true,
+      "why": "it packs only what the exchange over P2P prepared, so here it never runs and would warn at every start"
+     },
+     "env.MERLIN_PINNED_UVA_EXACT": {
+      "value": "1",
+      "why": "as on quad-3090: without it the eight offloaded layers lock about 10 GiB more host RAM than they need"
+     },
+     "env.MERLIN_HY4_SPARSE_DECODE": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_SPARSE_DECODE_GRAPHS": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_SPARSE_PREFILL": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_E4M3_FOLD": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "env.MERLIN_HY4_E4M3_U16": {
+      "value": "1",
+      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
+     },
+     "serve.kv_tier_seqs.max_num_seqs": {
+      "value": 16,
+      "why": "24 sessions stalled on Hy4 Flash; 16 is the count this family has run"
+     },
+     "serve.kv_tier_seqs.basis": {
+      "value": "Carried from {base_id}; not run with this checkpoint yet."
+     }
+    },
+    "octo-3090": {
+     "serve.kv_tier_seqs.max_num_seqs": {
+      "value": 16,
+      "why": "24 sessions stalled on Hy4 Flash; 16 is the count this family has run"
+     },
+     "serve.kv_tier_seqs.basis": {
+      "value": "Carried from {base_id}; not run with this checkpoint yet."
+     }
+    }
+   },
+   "omit": {
+    "quad-3090-tp4": "every card's process keeps its own copy of the offloaded experts, more host memory than a four-card 24 GB host has"
+   }
+  }
  },
  "profiles": [
   {
@@ -69,6 +282,7 @@
     "max_num_batched_tokens": 1024,
     "long_prefill_token_threshold": 0,
     "max_model_len": 262144,
+    "vision": false,
     "kv_tier_seqs": {
      "max_num_seqs": 16,
      "min_gib_per_rank": 3,
@@ -92,6 +306,7 @@
     "Testing: full-model runs passed; kernel parity qualification pending."
    ],
    "notes": [
+    "Pictures: off by default; VISION=1 switches them on (./setup.sh --vision). serve.vision is the one switch of this row: true turns them on for every start without VISION=0.",
     "The pool at the 1,600,000,000 B pin is measured (609,398 tokens); the engine fit is 2 x 262K (4 x 128K), see capacity.",
     "CHUNK default 1024 (every measured run of this row used 1024): forced sparse MQA under DCP gathers the chunk's queries per sparse layer, chunk x 32 heads x 1152 B = 37.7 MB at 1024 (302 MB at 8192, the cap).",
     "DFly2 source layers 25/29/33/37/41 sit on stage 1 of the 21/21 split; PP_PARTITION must keep them on the last stage.",
@@ -134,6 +349,14 @@
     "MERLIN_HY4_ROPE_ON_THE_FLY": "1",
     "MERLIN_HY4_PREFILL_WORKSPACE": "1",
     "MERLIN_HY4_E4M3_FOLD": "1",
+    "MERLIN_HY4_E4M3_U16": "1",
+    "MERLIN_PINNED_UVA_EXACT": "1",
+    "MERLIN_COLD_STAGE": "0",
+    "MERLIN_HY4_INDEXER_TILED_SCORER": "0",
+    "MERLIN_HY4_INDEXER_RADIX_SELECT": "0",
+    "MERLIN_HY4_PREFILL_ATTN": "0",
+    "MERLIN_HY4_OCC_KERNELS": "0",
+    "MERLIN_HY4_PREFILL_U16": "0",
     "MERLIN_HY4_SPARSE_DECODE": "1",
     "MERLIN_HY4_SPARSE_DECODE_GRAPHS": "1",
     "MERLIN_HY4_SPARSE_PREFILL": "1"

@@ -1019,6 +1019,27 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
         verify_and_update_hy4flash_config(vllm_config)
 
 
+# The image class: the text settings, and a worker that
+# relays pictures between the pipeline stages.
+class HYV4FlashForConditionalGenerationConfig(HYV4FlashForCausalLMConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from vllm.models.hy_v4_flash.vision_utils import restore_picture_config
+
+        restore_picture_config(model_config.hf_config)
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        HYV4FlashForCausalLMConfig.verify_and_update_config(vllm_config)
+        parallel = vllm_config.parallel_config
+        ours = "vllm.models.hy_v4_flash.nvidia.vision_worker.HY4VisionWorker"
+        stock = "vllm.v1.worker.gpu_worker.Worker"
+        if parallel.worker_cls not in ("auto", stock, ours):
+            raise ValueError(f"Hy4 pictures need the worker class {ours}")
+        if vllm_config.device_config.device_type == "cuda":
+            parallel.worker_cls = ours
+
+
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
 
@@ -2026,6 +2047,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "HYV4FlashForCausalLM": HYV4FlashForCausalLMConfig,
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
+    "HYV4FlashForConditionalGeneration": HYV4FlashForConditionalGenerationConfig,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
     "GteModel": SnowflakeGteNewModelConfig,
     "GteForSequenceClassification": GteNewModelConfig,

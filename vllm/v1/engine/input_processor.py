@@ -702,6 +702,11 @@ class InputProcessor:
                 )
 
         if prompt_input["type"] == "multimodal":
+            # A processor that takes only its own output
+            processor = getattr(self.renderer, "mm_processor", None)
+            if (check := getattr(processor, "refuse_foreign_input", None)) is not None:
+                check(prompt_input)
+
             decoder_mm_positions = prompt_input["mm_placeholders"]
             mm_hashes = prompt_input["mm_hashes"]
             num_embeds_by_hash: dict[str, int] = {}

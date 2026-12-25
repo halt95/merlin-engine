@@ -29,15 +29,20 @@ unless tagged otherwise):
 from collections.abc import Callable
 from copy import deepcopy
 from functools import partial
+import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from transformers import PreTrainedConfig
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dfly.config import DFlySpeculatorConfig
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig
+
+logger = init_logger(__name__)
 
 DFLY_METHOD = "dfly"
 DFLY_MODEL_TYPE = "hy_v4_dfly"
@@ -46,6 +51,8 @@ DFLY_CHECKPOINT_PREFIX = "model.dfly_layers."
 # KV cache dtypes the draft may share with the target.
 DFLY_KV_CACHE_DTYPES = (None, "auto", "bfloat16", "fp8_ds_mla")
 # The draft keys of a combined checkpoint.
+# DFly2.1 (Hy4.1) options alongside 4.0's (adapted
+# from vllm-project/vllm#77374).
 _DFLY_OPTIONS = (
     "enable_ihc",
     "mtp_fusion",
@@ -59,7 +66,51 @@ _DFLY_OPTIONS = (
     "target_index_layer",
     "target_kv_layers",
     "hidden_correction_intermediate_size",
+    "enable_logit_correction",
+    "logit_correction_rank",
+    "logit_correction_intermediate_size",
+    "logit_correction_num_slots",
+    "sample_from_anchor",
+    "has_own_lm_head",
+    "enable_confidence_head",
+    "confidence_head_with_lc",
+    "enable_lm_head_fp32",
+    "use_mtp_fuse012",
+    "rms_norm_eps",
 )
+
+
+def _dfly_tensor_shape(
+    model_path: str | Path | None, suffix: str
+) -> tuple[int, ...] | None:
+    """read one merged DFly tensor's shape from its
+    safetensors JSON header (from vllm-project/vllm#77374)."""
+    if not model_path:
+        return None
+    root = Path(model_path)
+    if not root.is_dir():
+        return None
+    target_name = f"model.dfly_layers.{suffix}"
+    index = root / "model.safetensors.index.json"
+    if index.is_file():
+        wmap = json.loads(index.read_text()).get("weight_map", {})
+        rel = wmap.get(target_name)
+        if rel is None:
+            return None
+        shard = (root / rel).resolve()
+        if not shard.is_relative_to(root.resolve()):
+            raise ValueError("Checkpoint index references a path outside its root")
+    else:
+        shard = root / "model.safetensors"
+    if not shard.is_file():
+        return None
+    with shard.open("rb") as f:
+        hdr_len = int.from_bytes(f.read(8), "little")
+        raw = f.read(hdr_len) if 0 < hdr_len <= 64 << 20 else b""
+    hdr = json.loads(raw) if hdr_len and len(raw) == hdr_len else {}
+    info = hdr.get(target_name)
+    shape = info.get("shape") if isinstance(info, dict) else None
+    return tuple(int(d) for d in shape) if shape is not None else None
 
 
 def _validate_checkpoint_quantization(config: object) -> None:
@@ -284,21 +335,52 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
         )
 
     @classmethod
-    def collect_options(cls, target_config: PreTrainedConfig) -> dict[str, Any]:
-        """read and check the dfly_* keys (upstream's
-        _derive_dfly_config checks, with the outer-then-text lookup)."""
+    def collect_options(
+        cls,
+        target_config: PreTrainedConfig,
+        *,
+        model_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """hy41-dfly21 - read and check the dfly_* keys
+        for both DFly2 (4.0) and DFly2.1 (4.1, adapted from vllm#77374)."""
         text = target_config.get_text_config()
         if text.model_type != cls.target_model_type:
             raise ValueError(f"DFly requires a {cls.target_model_type} target model")
         num_layers = _dfly_option(target_config, text, "num_hidden_layers", None)
         if type(num_layers) is not int or num_layers < 1:
             raise ValueError("DFly requires a positive dfly_num_hidden_layers")
+
+        enable_lc = _dfly_option(target_config, text, "enable_logit_correction", False)
+        if type(enable_lc) is not bool:
+            raise ValueError("DFly dfly_enable_logit_correction must be boolean")
+        enable_hc_raw = _dfly_option(
+            target_config, text, "enable_hidden_correction", None
+        )
+        if enable_hc_raw is not None and type(enable_hc_raw) is not bool:
+            raise ValueError("DFly dfly_enable_hidden_correction must be boolean")
+        enable_hc = (not enable_lc) if enable_hc_raw is None else enable_hc_raw
+        if enable_hc and enable_lc:
+            raise ValueError(
+                "DFly enable_logit_correction and enable_hidden_correction "
+                "cannot both be set"
+            )
+        if not enable_hc and not enable_lc:
+            raise ValueError(
+                "DFly requires either enable_hidden_correction or "
+                "enable_logit_correction"
+            )
+
+        use_fuse012 = _dfly_option(target_config, text, "use_mtp_fuse012", None)
+        if use_fuse012 is not None and type(use_fuse012) is not bool:
+            raise ValueError("DFly dfly_use_mtp_fuse012 must be boolean")
+        default_fusion = "fuse012" if use_fuse012 is True else "slot0"
+
         defaults = {
             "enable_ihc": False,
-            "mtp_fusion": "slot0",
+            "mtp_fusion": default_fusion,
             "target_index_topk": text.index_topk,
             "context_local_window": None,
-            "enable_hidden_correction": True,
+            "enable_hidden_correction": enable_hc,
             "mlp_type": "dense",
             "intermediate_size": None,
             "attn_post_proj_norm": None,
@@ -306,28 +388,70 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
             "target_index_layer": None,
             "target_kv_layers": None,
             "hidden_correction_intermediate_size": text.hidden_size,
+            "enable_logit_correction": enable_lc,
+            "logit_correction_rank": None,
+            "logit_correction_intermediate_size": text.hidden_size,
+            "logit_correction_num_slots": None,
+            "sample_from_anchor": False,
+            "has_own_lm_head": False,
+            "enable_confidence_head": False,
+            "confidence_head_with_lc": None,
+            "enable_lm_head_fp32": None,
+            "use_mtp_fuse012": use_fuse012,
+            "rms_norm_eps": None,
         }
         options = {
             name: _dfly_option(target_config, text, name, defaults[name])
             for name in _DFLY_OPTIONS
         }
+        options["enable_hidden_correction"] = enable_hc
+        options["enable_logit_correction"] = enable_lc
+        if options["logit_correction_intermediate_size"] is None:
+            options["logit_correction_intermediate_size"] = text.hidden_size
+        if options["hidden_correction_intermediate_size"] is None and enable_hc:
+            options["hidden_correction_intermediate_size"] = text.hidden_size
         options["num_hidden_layers"] = num_layers
         options["attn_causal"] = _dfly_option(target_config, text, "attn_causal", True)
+
         width = options["intermediate_size"]
         if width is not None and (type(width) is not int or width < 1):
             raise ValueError("DFly intermediate size must be positive")
         norm = options["attn_post_proj_norm"]
         if norm is not None and type(norm) is not bool:
             raise ValueError("DFly attention post-projection norm must be boolean")
+        if (
+            options["enable_lm_head_fp32"] is not None
+            and type(options["enable_lm_head_fp32"]) is not bool
+        ):
+            raise ValueError("DFly enable_lm_head_fp32 must be boolean")
+        for flag in ("sample_from_anchor", "has_own_lm_head", "enable_confidence_head"):
+            if type(options[flag]) is not bool:
+                raise ValueError(f"DFly {flag} must be boolean")
+        if options["has_own_lm_head"]:
+            raise ValueError(
+                "DFly dfly_has_own_lm_head=true is unsupported: drafts must "
+                "read the shared BF16 LM head"
+            )
+        if options["rms_norm_eps"] is not None and (
+            type(options["rms_norm_eps"]) not in (int, float)
+            or isinstance(options["rms_norm_eps"], bool)
+            or options["rms_norm_eps"] <= 0
+        ):
+            raise ValueError("DFly dfly_rms_norm_eps must be positive")
         if options["mlp_type"] != "dense" or options["enable_ihc"] is not False:
             raise ValueError("DFly requires dense FFNs and dfly_enable_ihc=false")
         if options["attn_causal"] is not True:
             raise ValueError("DFly requires causal MLA attention")
-        if (
-            options["mtp_fusion"] != "slot0"
-            or options["enable_hidden_correction"] is not True
+        if options["mtp_fusion"] not in ("slot0", "fuse012"):
+            raise ValueError("DFly requires slot0 or fuse012 fusion")
+        if use_fuse012 is not None and (
+            (use_fuse012 and options["mtp_fusion"] != "fuse012")
+            or (not use_fuse012 and options["mtp_fusion"] == "fuse012")
         ):
-            raise ValueError("DFly requires slot0 fusion and hidden correction")
+            raise ValueError(
+                "DFly dfly_use_mtp_fuse012 disagrees with dfly_mtp_fusion"
+            )
+
         mask = options["mask_token_id"]
         if type(mask) is not int or not 0 <= mask < text.vocab_size:
             raise ValueError("DFly dfly_mask_token_id is outside the vocabulary")
@@ -339,11 +463,53 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
             or (window is not None and (type(window) is not int or window < 0))
         ):
             raise ValueError("DFly needs positive target top-k and nonnegative window")
-        correction = options["hidden_correction_intermediate_size"]
-        if type(correction) is not int or correction <= 0:
-            raise ValueError(
-                "DFly hidden correction intermediate size must be positive"
+
+        if enable_hc:
+            correction = options["hidden_correction_intermediate_size"]
+            if type(correction) is not int or correction <= 0:
+                raise ValueError(
+                    "DFly hidden correction intermediate size must be positive"
+                )
+        if enable_lc:
+            rank = options["logit_correction_rank"]
+            if type(rank) is not int or rank <= 0:
+                raise ValueError("DFly logit_correction_rank must be positive")
+            lc_inter = options["logit_correction_intermediate_size"]
+            if type(lc_inter) is not int or lc_inter <= 0:
+                raise ValueError(
+                    "DFly logit_correction_intermediate_size must be positive"
+                )
+            lc_slots = options["logit_correction_num_slots"]
+            if lc_slots is not None and (type(lc_slots) is not int or lc_slots <= 0):
+                raise ValueError("DFly logit_correction_num_slots must be positive")
+
+        conf_with_lc = options["confidence_head_with_lc"]
+        if conf_with_lc is not None and type(conf_with_lc) is not bool:
+            raise ValueError("DFly confidence_head_with_lc must be boolean")
+        if (
+            conf_with_lc is None
+            and options["enable_confidence_head"]
+            and enable_lc
+            and type(options["logit_correction_rank"]) is int
+            and options["logit_correction_rank"] > 0
+        ):
+            shape = _dfly_tensor_shape(model_path, "confidence_head.proj.weight")
+            conf_with_lc = bool(
+                shape
+                and shape[-1] == text.hidden_size + options["logit_correction_rank"]
             )
+            if conf_with_lc:
+                logger.info_once(
+                    "HYV4 DFly: inferred confidence_head_with_lc=True from %s.",
+                    shape,
+                )
+        options["confidence_head_with_lc"] = bool(conf_with_lc)
+        if options["confidence_head_with_lc"] and not enable_lc:
+            raise ValueError(
+                "DFly confidence_head_with_lc=True requires "
+                "enable_logit_correction=True"
+            )
+
         index = options["target_index_layer"]
         if type(index) is int:
             options["target_index_layer"] = [index] * num_layers
@@ -400,11 +566,12 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
         # The checkpoint path may be model or model_weights
         if spec.model not in (target.model, target.model_weights):
             raise ValueError("DFly weights must be in the target checkpoint")
-        # A module-level partial (picklable)
+        # hy41-dfly21 - a module-level partial (picklable)
         return partial(
             derive_dfly_hf_config,
             config_cls=cls,
             target_config=deepcopy(target.hf_config),
+            model_path=target.model_weights or target.model,
         )
 
     @classmethod
@@ -459,11 +626,36 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
         tp = parallel.tensor_parallel_size
         if spec.draft_tensor_parallel_size not in (None, tp):
             raise ValueError("DFly draft and target must use the same TP size")
-        for size in (
+        if getattr(config, "has_own_lm_head", False):
+            raise ValueError(
+                "DFly dfly_has_own_lm_head=true is unsupported: drafts must "
+                "read the shared BF16 LM head"
+            )
+        divisible_sizes = [
             config.num_attention_heads,
             config.dfly_intermediate_size,
-            config.hidden_correction_intermediate_size,
-        ):
+        ]
+        if getattr(config, "enable_hidden_correction", True):
+            divisible_sizes.append(config.hidden_correction_intermediate_size)
+        if getattr(config, "enable_logit_correction", False):
+            # logit_correction TP divisibility and slot bound
+            divisible_sizes.extend(
+                [
+                    getattr(config, "logit_correction_intermediate_size", None),
+                    config.vocab_size,
+                ]
+            )
+            lc_slots = getattr(config, "logit_correction_num_slots", None)
+            if (
+                lc_slots is not None
+                and spec.num_speculative_tokens is not None
+                and lc_slots < spec.num_speculative_tokens
+            ):
+                raise ValueError(
+                    f"DFly logit_correction_num_slots ({lc_slots}) is smaller "
+                    f"than num_speculative_tokens ({spec.num_speculative_tokens})"
+                )
+        for size in divisible_sizes:
             if size is not None and size % tp:
                 raise ValueError(
                     "DFly heads and FFN dimensions must be divisible by TP"
@@ -485,20 +677,46 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
 
     @classmethod
     def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
-        """Upstream's rule (dfly_block_size - 1, or as given) with the Hy4 Flash
-        default in the message."""
+        """Upstream's rule (dfly_block_size - 1 on 4.0; dfly_block_size capped
+        by dfly_logit_correction_num_slots when sample_from_anchor is set on
+        4.1) with the Hy4 Flash default in the message (hy4-dfly,
+        hy41-dfly21)."""
         n = spec.num_speculative_tokens
         if n is None:
-            block_size = getattr(
-                spec.target_model_config.hf_config, "dfly_block_size", None
+            hf_config = spec.target_model_config.hf_config
+            text_config = (
+                hf_config.get_text_config()
+                if hasattr(hf_config, "get_text_config")
+                else hf_config
             )
-            if type(block_size) is not int or not 2 <= block_size <= 17:
-                raise ValueError(
-                    "DFly needs num_speculative_tokens (5 for Hy4 Flash) or "
-                    "dfly_block_size in [2, 17]"
+            block_size = _dfly_option(hf_config, text_config, "block_size", None)
+            sample_from_anchor = bool(
+                _dfly_option(hf_config, text_config, "sample_from_anchor", False)
+            )
+            if sample_from_anchor:
+                if type(block_size) is not int or not 1 <= block_size <= 16:
+                    raise ValueError(
+                        "DFly with sample_from_anchor needs num_speculative_tokens "
+                        "or dfly_block_size in [1, 16]"
+                    )
+                n = block_size
+                # Real Hy4.1 checkpoints set dfly_block_size=8 with
+                # dfly_logit_correction_num_slots=7 (slots 0..6). Cap the
+                # default so omitting K boots cleanly instead of tripping the
+                # slot-bound check.
+                lc_slots = _dfly_option(
+                    hf_config, text_config, "logit_correction_num_slots", None
                 )
-            # The checkpoint block includes the separate anchor query.
-            n = block_size - 1
+                if type(lc_slots) is int and lc_slots > 0:
+                    n = min(n, lc_slots)
+            else:
+                if type(block_size) is not int or not 2 <= block_size <= 17:
+                    raise ValueError(
+                        "DFly needs num_speculative_tokens (5 for Hy4 Flash) or "
+                        "dfly_block_size in [2, 17]"
+                    )
+                # The checkpoint block includes the separate anchor query.
+                n = block_size - 1
         if type(n) is not int or not 1 <= n <= 16:
             raise ValueError("DFly requires num_speculative_tokens in [1, 16]")
         spec.num_speculative_tokens = n
@@ -529,12 +747,17 @@ def derive_dfly_hf_config(
     *,
     config_cls: type[HYV4DFlySpeculatorConfig],
     target_config: PreTrainedConfig,
+    model_path: str | Path | None = None,
 ) -> PreTrainedConfig:
-    """module-level (picklable) entry for the draft
-    ModelConfig's hf_overrides."""
+    """hy41-dfly21 - module-level (picklable) entry for
+    the draft ModelConfig's hf_overrides."""
     if hf_config.model_type.startswith("dummy_"):
         return hf_config
-    return config_cls.derive_draft_hf_config(hf_config, target_config=target_config)
+    if model_path is None:
+        return config_cls.derive_draft_hf_config(hf_config, target_config=target_config)
+    return config_cls.derive_draft_hf_config(
+        hf_config, target_config=target_config, model_path=model_path
+    )
 
 
 def dfly_config_class(target_model_type: str) -> type[HYV4DFlySpeculatorConfig]:

@@ -113,7 +113,9 @@ def _can_pair_reason(
     if not (routed.is_contiguous() and shared.is_contiguous()):
         return "noncontiguous"
     shapes = _prepared_shapes if prepared_shapes is _UNSET else prepared_shapes
-    if shapes is None or packed_pair_shape(routed.shape[0]) not in shapes:
+    if not shapes:  # nothing was prepared: the PCIe IPC all-reduce is not in use
+        return "no_packed_shapes_without_pcie_ipc"
+    if packed_pair_shape(routed.shape[0]) not in shapes:
         return "packed_shape_not_prepared"
     return None
 

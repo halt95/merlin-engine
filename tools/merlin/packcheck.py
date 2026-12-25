@@ -205,12 +205,8 @@ def check_dense_rotation(root: Path, cfg: dict) -> str | None:
         raise ValueError("QUANT-NOTE.json is damaged, so this quantised pack's rotation cannot be checked") from None
     rotation = note.get("rotation") if isinstance(note, dict) else None
     ours = isinstance(rotation, dict) and {"pre_block", "post_block", "tp_max", "seed"} <= rotation.keys()
-    if not ours and not (isinstance(note, dict) and note.get("stage") == "muse-r5new"):
+    if not ours:
         return unknown  # other quantisers also use QUANT-NOTE.json
-    if rotation is None:
-        if record is not None:
-            raise ValueError(f"config requests {DENSE_ROT_KEY} but QUANT-NOTE.json reports an unrotated MLP")
-        return None
     if record is None:
         raise ValueError(f"QUANT-NOTE.json reports a rotated MLP but config.json lacks {DENSE_ROT_KEY}")
     post = record.get("post") or {}

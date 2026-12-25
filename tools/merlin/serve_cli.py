@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hy41_lane as H41  # noqa: E402
 import hy4_setup as H  # noqa: E402
 import kv_disk as KD  # noqa: E402
 import launch as L  # noqa: E402
@@ -597,7 +598,7 @@ def choose(
                 if cards is None:
                     reasons.append(f"{p['id']}: needs {need} P2P-connected {cls} cards (peer-to-peer is {inv.p2p_among([g.index for g in group])} among them)")
                     continue
-                if not profile and _no_p2p_twin(p) and inv.p2p_among(cards) == "on":
+                if not profile and (_no_p2p_twin(p) or R.hy41_no_p2p_row(p)) and inv.p2p_among(cards) == "on":
                     continue  # automatic selection: cards with peer-to-peer run the P2P row of the same layout
                 rep = pf.evaluate(
                     inv,
@@ -724,7 +725,7 @@ def _hint_set(reg: dict[str, Any], name: str, inv: pf.Inventory, p: dict[str, An
     refused: list[str] = []
     for q in sized:
         if not _fits_ram(reg, inv, [*beside, q["match"]["cards"]]):
-            refused.append(f"host RAM {_ram_budget_gib(inv):.0f} GiB holds no {q['match']['cards']}-card {_ram_family(reg)} server beside the "
+            refused.append(f"host RAM {_ram_budget_gib(inv):.0f} GiB holds no {q['match']['cards']}-card {_ram_family(reg, q)} server beside the "
                            f"one started (~{_server_ram_gib(reg, inv, q['match']['cards']):.0f} GiB more"
                            f"{pf.ram_tier_text(q['match']['cards'], inv.kv_tier_gib)})")
             continue
@@ -783,8 +784,10 @@ def _kv_cache_row_refusal(reg: dict[str, Any], p: dict[str, Any], inv: pf.Invent
     return f"the KV RAM cache runs on {NC.KV_TIER_ROW} only; --kv-ram-cache 0 serves the other layouts"
 
 
-def _ram_family(reg: dict[str, Any]) -> str:
-    return {HY4: "Hy4 Flash", "nemochonk": "NemoChonk"}.get(reg["model"], "Flash-Next")
+def _ram_family(reg: dict[str, Any], row: dict[str, Any]) -> str:
+    if reg["model"] == HY4:  # the version of the row in hand
+        return H41.title(H41.of_row(row))
+    return {"nemochonk": "NemoChonk"}.get(reg["model"], "Flash-Next")
 
 
 def _fits_ram(reg: dict[str, Any], inv: pf.Inventory, sizes: list[int]) -> bool:
@@ -1194,7 +1197,7 @@ def _allocate_instances(
                     k_ram = int((ram_budget - ram_used) // each)
                     if k_ram < k_max:
                         short.append(f"host RAM {ram_budget:.0f} GiB holds {int(ram_budget // each)} x {need}-card "
-                                     f"{_ram_family(reg)} server(s) (~{each:.0f} GiB each{pf.ram_tier_text(need, inv.kv_tier_gib)})")
+                                     f"{_ram_family(reg, p)} server(s) (~{each:.0f} GiB each{pf.ram_tier_text(need, inv.kv_tier_gib)})")
                         k_max = k_ram
                 if k_max < 1:
                     break
@@ -1290,6 +1293,8 @@ def plan_instances(
                 e["MODEL_NAME"] = " ".join(f"{x}-{i}" for x in names)
             else:
                 default_served = reg["launch"]["served"] if reg["model"] in ("svl", "ornith", "inkling2-mini", "nemochonk", "muse-glimmer", HY4) else reg["launch"]["checkpoints"][name]["served"]
+                if name == H41.CHECKPOINT:  # its own served name
+                    default_served = reg["launch"]["checkpoints"][name]["served"]
                 e["SERVED"] = f"{e.get('SERVED') or default_served}-{i}"
         plan = resolve(name, path, p["id"], inv, extra, repo, e, tp)
         plan.env.update({k: e[k] for k in ("PORT", "MASTER_PORT", "VLLM_PORT", "CACHE_ROOT", "VLLM_CACHE_ROOT", "TRITON_CACHE_DIR",
@@ -1453,7 +1458,7 @@ KV_TIER_FAMILIES = ("flash-next", "27b", "ornith", "inkling2-mini", HY4, "nemoch
 # inkling2-mini is a swarm family too: --swarm takes the launcher's swarm path (_swarm_prepare), which refuses every row
 # until one qualifies its provisional cap (INKSWARM24).
 # hy4flash is one too: the launcher's swarm gate admits the P2P quad row alone (16 seats, untested) and refuses every other Hy4 row.
-SWARM_FAMILIES = ("flash-next", "27b", "inkling2-mini", HY4, "muse-glimmer")
+SWARM_FAMILIES = ("flash-next", "27b", "inkling2-mini", HY4, "muse-glimmer", "nemochonk")
 # The plan note per family besides Flash-Next (whose experimental note the launcher adds): 27B experimental, Ornith
 # untested.
 KV_TIER_UNTESTED = {"27b": "KV RAM cache on the 27B: experimental (RecoverSSM path only; a "
@@ -1561,6 +1566,8 @@ def cmd_list(out: Any, repo: Path = REPO, checkpoint: str | None = None, arch: s
             rep_launcher = rep_launcher or f"(merlin serve {name} --profile {p['id']})"
             where = rep_launcher if rep_launcher.startswith("(") or (repo / rep_launcher).is_file() else f"{rep_launcher}  [MISSING in this tree]"
             status = "blocked" if R.blocked_reason(p) else p["status"]  # listed, refused until a fit is proven
+            if key == H41.FAMILY and "vision" in p["serve"]:
+                where += "  [pictures: on; VISION=0 off]" if p["serve"]["vision"] else "  [pictures: off; VISION=1 on]"
             out.write(f"{name:<18} {p['id']:<36} {status:<9} {hw:<30} {where}\n")
     return 0
 
@@ -1604,6 +1611,8 @@ def _print_plan(plan: Plan, out: Any, label: str) -> None:
     out.write(" ".join(shlex.quote(a) for a in plan.argv) + "\n")
     if plan.vllm is not None:
         out.write("# resolves to:\n# " + " ".join(shlex.quote(a) for a in plan.vllm.argv()) + "\n")
+        if plan.vllm.model == "hy4flash":
+            out.write("# NOTE " + L.hy4_pictures_line(plan.vllm.profile["serve"], "--mm-encoder-tp-mode" in plan.vllm.args) + "\n")
 
 
 def _identify(args: argparse.Namespace) -> tuple[str, str | None, list[str]]:
@@ -1737,6 +1746,10 @@ def _spec_env(
     spec = getattr(args, "spec", None)
     if spec is None:
         return {}
+    if spec == "off":  # the Hy4 drafter is the launcher's DFLY knob
+        if CHECKPOINTS[name] != HY4:
+            raise CliError(f"--spec off applies to Hy4 Flash and Hy4.1 Flash only, not {name}. Nothing started.")
+        return {"DFLY": "0"}
     if CHECKPOINTS[name] != KV_TIER_FAMILY:
         if spec == "dflash2":
             raise CliError(f"--spec dflash2: DFlash2 is only available for the Flash-Next family ({L.FN_FAMILY_NAMES}); "
@@ -1760,9 +1773,10 @@ def _serve_flags(args: argparse.Namespace, name: str, path: str | None) -> int |
     if getattr(args, "ple", "fp8") == "int6":
         import setup_cli
 
-        if name == HY4:
-            raise CliError("--ple int6: Hy4 Flash has no PLE table (its Engram tables are fp8 or bf16: ENGRAM=bf16 for the BF16 pack). "
-                           "Nothing started.")
+        if H41.is_hy4(name):
+            tables = ("Hy4.1 Flash has no PLE table (its Engram tables are fp8)" if name == H41.CHECKPOINT else
+                      "Hy4 Flash has no PLE table (its Engram tables are fp8 or bf16: ENGRAM=bf16 for the BF16 pack)")
+            raise CliError(f"--ple int6: {tables}. Nothing started.")
 
         why = setup_cli.int6_reason(name, REPO)
         if why is None and path is not None:
@@ -1981,11 +1995,13 @@ def verification_hint(name: str, path: str, ple: str = "fp8") -> str | None:
     import setup_cli
 
     errors = (CliError, setup_cli.SetupError, L.LaunchError, OSError, ValueError, TypeError, AttributeError)
-    if name == HY4:  # the hy4-format marker (merlin verify / merlin pull hy4flash / ./setup.sh write it), pinned to the pack's revision
+    if name == H41.CHECKPOINT and not H.hub_source("fp8", name)[1]:
+        return f"checkpoint shards are unverified: {H41.UNPUBLISHED.split(':')[0]}"
+    if H41.is_hy4(name):  # the hy4-format marker (merlin verify / merlin pull hy4flash / ./setup.sh write it), pinned to the pack's revision
         try:
             engram = L.hy4_engram(os.environ, path)
-            repo_, rev = H.hub_source(engram)
-            if H.marker_current(Path(path), repo_, rev, engram):
+            repo_, rev = H.hub_source(engram, name)
+            if H.marker_current(Path(path), repo_, rev, engram, name):
                 return None
         except errors:
             pass
@@ -2066,19 +2082,22 @@ def _verify_overlay(name: str, path: Path, out: Any) -> int:
     return 0
 
 
-def _verify_hy4(path: Path, engram: str | None, out: Any) -> int:
+def _verify_hy4(path: Path, engram: str | None, out: Any, name: str = HY4) -> int:
     """``merlin verify <dir> --checkpoint hy4flash``: rehash every file of the pack against its checksum list (the FP8 pack's
     models/hy4flash/checkpoint.sha256 or the BF16 pack's checkpoint-bf16.sha256, the pack whose config.json the folder
     holds unless --engram names it) and write the hy4-format marker serve and setup trust."""
     say = lambda line: print(line, file=out, flush=True)  # noqa: E731
-    conflict = H.folder_conflict(path)
+    title = H41.title(name)
+    if name == H41.CHECKPOINT and engram not in (None, *H41.ENGRAMS):
+        raise CliError(f"--engram {engram}: {title} has FP8 Engram tables only", 2)
+    conflict = H.folder_conflict(path, name)
     if conflict:
-        raise CliError(f"{path} {conflict}, not Hy4 Flash")
-    got, _marker, bad = H.verify_pack(path, engram, say=say)
+        raise CliError(f"{path} {conflict}, not {title}")
+    got, _marker, bad = H.verify_pack(path, engram, say=say, model=name)
     if bad:
-        raise CliError(f"Hy4 Flash {got.upper()} Engram pack verification failed in {path}:\n  " + "\n  ".join(bad)
-                       + f"\n  merlin pull hy4flash --models-dir {shlex.quote(str(path))} --engram {got} fetches the missing or wrong files again", 1)
-    print(f"merlin: Hy4 Flash {got.upper()} Engram pack verified: {len(H.list_sums(got)[0])} files in {path}", file=out)
+        raise CliError(f"{title} {got.upper()} Engram pack verification failed in {path}:\n  " + "\n  ".join(bad)
+                       + f"\n  merlin pull {name} --models-dir {shlex.quote(str(path))} --engram {got} fetches the missing or wrong files again", 1)
+    print(f"merlin: {title} {got.upper()} Engram pack verified: {len(H.list_sums(got, model=name)[0])} files in {path}", file=out)
     return 0
 
 
@@ -2095,10 +2114,10 @@ def cmd_verify(args: argparse.Namespace, out: Any) -> int:
             name, notes = L.identify_checkpoint(str(path), REPO)
             for note in notes:
                 print(f"merlin: NOTE {note}", file=out)
-        if name == HY4:
+        if H41.is_hy4(name):
             if args.ple == "int6":
                 raise CliError("--ple int6: Hy4 Flash has no PLE table. Nothing verified")
-            return _verify_hy4(path, args.engram, out)
+            return _verify_hy4(path, args.engram, out, name)
         if args.engram:
             raise CliError(f"--engram applies to hy4flash only, not {name}")
         if name == "nemochonk":  # Mistral's folder against models/nemochonk/checkpoint.sha256
@@ -3255,7 +3274,7 @@ def main(argv: list[str] | None = None, out: Any = None) -> int:
     s.add_argument("--ple-store", choices=("ram", "disk"), default=None, help="Flash-Next: where the PLE table lives, ram (the default) or "
                    "disk (experimental: read from the checkpoint's own files, on NVMe; frees the table's host RAM, but first reads are much "
                    "slower; see docs/how-to-serve.md). Other storage warns and runs")
-    s.add_argument("--spec", choices=SPEC_CHOICES, help="the drafter: mtp (default; dflash2 on every Qwen4-35B-A3B row) or dflash2 (Flash-Next family, rows "
+    s.add_argument("--spec", choices=(*SPEC_CHOICES, "off"), help="the drafter: off (Hy4 Flash and Hy4.1 Flash: serve without one), mtp (default; dflash2 on every Qwen4-35B-A3B row) or dflash2 (Flash-Next family, rows "
                    f"with a DFlash2 geometry; {dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; the drafter from DFLASH2_MODEL, else {DFLASH2_DIRNAME} beside the checkpoint folder, else {DFLASH2_DEFAULT_DIR}; Qwen4-35B-A3B: {QWEN4_DFLASH2_REPO} in {QWEN4_DFLASH2_DIRNAME}, the default on every one of its rows, where --spec mtp selects the MTP head)")
     s.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental; with --spec dflash2 only on a Qwen 4 row qualified for it or on fn-quad-3090, at the qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini, Hy4 Flash and NemoChonk (experimental; nemochonk-pp2tp2-3090 with DCP=2 only, being checked at 32g): a host-RAM cache for prefix KV blocks the GPU pool evicts "
                    "(restored instead of recomputed; adds no context and does not change the session cap (--swarm does); host RAM; an optional NVMe level can sit under it (--kv-disk-cache); ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = host RAM per "

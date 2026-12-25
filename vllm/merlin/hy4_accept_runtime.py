@@ -49,15 +49,22 @@ class HY4AcceptanceSpeculator(HYV4DFlySpeculator):
             self.lookup = Lookup(req_states.all_token_ids.gpu,
                                  req_states.total_len.gpu)
 
-    def compute_draft_logits(self, hidden_states, spec_step_idx):
-        logits = super().compute_draft_logits(hidden_states, spec_step_idx)
+    def _record_confidence(self, logits: torch.Tensor, spec_step_idx: int) -> None:
         if self.confidence is not None:
             # T=1 softmax maximum is a diagnostic, not q for a greedy proposal.
             x = logits.float()
             confidence = (x.amax(-1) - x.logsumexp(-1)).exp()
-            slots = self.idx_mapping[:hidden_states.shape[0]].long() + 1
+            slots = self.idx_mapping[: logits.shape[0]].long() + 1
             self.confidence[:, spec_step_idx].index_copy_(0, slots, confidence)
+
+    def compute_draft_logits(self, hidden_states, spec_step_idx):
+        logits = super().compute_draft_logits(hidden_states, spec_step_idx)
+        self._record_confidence(logits, spec_step_idx)
         return logits
+
+    def _sample_from_logits(self, step: int, logits: torch.Tensor) -> torch.Tensor:
+        self._record_confidence(logits, step)
+        return super()._sample_from_logits(step, logits)
 
     def observe_verification(self, idx_mapping, num_sampled, num_rejected):
         super().observe_verification(idx_mapping, num_sampled, num_rejected)
