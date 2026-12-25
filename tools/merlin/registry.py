@@ -1344,7 +1344,7 @@ def restore_unit_min_gib_per_rank(
     # The DCP2 row's restore unit as the engine manifest counts it (1,792-token
     # attention rows + one state row per GDP group, the larger PP partition), never the Flash-Next page formula.
     if model == "nemochonk" and p:
-        kv = p["serve"].get("kv_ram_cache") or {}
+        kv = p["serve"].get("kv_ram_cache") or p["serve"].get("kv_tier_seqs") or {}
         nc_rows, nc_row_bytes = kv.get("restore_unit_rows"), kv.get("host_row_bytes")
         if isinstance(nc_rows, int) and isinstance(nc_row_bytes, int) and nc_rows > 0 and nc_row_bytes > 0:
             return max(1, -(-(nc_rows + 1) * nc_row_bytes // (1 << 30)))

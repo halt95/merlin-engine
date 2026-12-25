@@ -181,6 +181,20 @@ _INT8_KV = re.compile(r"int8", re.I)
 KV_TIER_ROW = PP2TP2_ROW
 KV_TIER_DCP = "2"
 KV_TIER_TP, KV_TIER_PP = 2, 2
+KV_TIER_LAYOUTS = {
+    (2, 2, "2"): ("20,20", "21,19"),
+    (4, 2, "0"): ("20,20",),
+    (2, 4, "2"): ("10,10,10,10"),
+}
+
+
+def kv_tier_supported(p: dict) -> bool:
+    """True when row ``p`` carries a supported NemoChonk host-RAM KV tier layout."""
+    lay = p.get("layout") or {}
+    tp, pp = int(lay.get("tp", 0)), int(lay.get("pp", 0))
+    dcp_def = DCP_DEFAULT if (tp, pp, bool(lay.get("ep"))) in G.DCP_DEFAULT_LAYOUTS else "0"
+    s = p.get("serve") or {}
+    return (tp, pp, dcp_def) in KV_TIER_LAYOUTS and ("kv_ram_cache" in s or "kv_tier_seqs" in s)
 KV_TIER_QUALIFY_GIB_PER_SERVER = 32  # the qualification size (8 GiB per card on 4 ranks); never applied as a default
 KV_TIER_PREFIX = "MERLIN_KV_HOST_TIER"  # every engine knob of the tier starts with it (the size, gates, faults, census)
 KV_FAIL_LOADS = "MERLIN_KV_HOST_TIER_FAIL_LOADS"
@@ -327,6 +341,7 @@ def validate_registry(reg):
         pid, s, lay, cap = p["id"], p.get("serve", {}), p.get("layout", {}), p["capacity"]
         if not G.is_core(pid):  # the GPU-class rows (replay pins) have their own rule set
             errors.extend(G.validate_extra_row(p, reg))
+            errors.extend(_validate_swarm_block(pid, p))
             continue
         if pid not in ROWS:
             errors.append(f"{pid}: unknown NemoChonk row (expected {', '.join(ROWS)})")
@@ -369,18 +384,46 @@ def validate_registry(reg):
                 or any(cap.get(k) != 0 for k in ("pool_tokens", "fit_131k", "fit_262k", *(("fit_1m",) if pid == PP2TP2_ROW else ())))):
             errors.append(f"{pid}: do not publish an unmeasured pool as engine truth (estimate, engine_truth_pending, zeros)")
         errors += _validate_kv_ram_cache_block(pid, s)
+        errors += _validate_swarm_block(pid, p)
+    return errors
+
+
+def _validate_swarm_block(pid, p):
+    """Validate optional ``serve.kv_tier_seqs`` on a NemoChonk profile row."""
+    s = p.get("serve") or {}
+    gate = s.get("kv_tier_seqs")
+    if gate is None:
+        return []
+    errors = []
+    if not isinstance(gate, dict):
+        return [f"{pid}: serve.kv_tier_seqs must be a JSON object"]
+    if not kv_tier_supported(p):
+        errors.append(f"{pid}: serve.kv_tier_seqs requires a supported KV-tier layout ({sorted(KV_TIER_LAYOUTS)})")
+    cap = gate.get("max_num_seqs")
+    row_seqs = int(s.get("max_num_seqs", 1))
+    if type(cap) is not int or not row_seqs < cap <= SWARM_SEATS_CAP:
+        errors.append(f"{pid}: kv_tier_seqs.max_num_seqs must be an int in {row_seqs + 1}..{SWARM_SEATS_CAP}")
+    for key in ("min_gib_per_rank", "restore_unit_rows", "host_row_bytes"):
+        v = gate.get(key)
+        if type(v) is not int or v < 1:
+            errors.append(f"{pid}: kv_tier_seqs.{key} must be a positive int")
+    if gate.get("status") not in ("provisional", "untested", "tested"):
+        errors.append(f"{pid}: kv_tier_seqs.status must be provisional, untested, or tested")
+    cc = gate.get("capture_cap")
+    if cc is not None and (type(cc) is not int or cc < 4):
+        errors.append(f"{pid}: kv_tier_seqs.capture_cap must be an int >= 4")
+    pin = gate.get("kv_cache_memory")
+    if pin is not None and (type(pin) is not int or not 0 < pin <= int(s.get("kv_cache_memory", 0))):
+        errors.append(f"{pid}: kv_tier_seqs.kv_cache_memory must be a positive int <= serve.kv_cache_memory")
+    if not str(gate.get("basis") or "").strip():
+        errors.append(f"{pid}: kv_tier_seqs.basis must be a non-empty string")
     return errors
 
 
 def _validate_kv_ram_cache_block(pid, s):
-    """The KV RAM cache block: only on the DCP2 row, RAM level, no default size,
+    """The KV RAM cache block: only on the DCP2 core row, RAM level, no default size,
     and its figures internally consistent (the restore unit per partition, the floor on the larger one)."""
     kv, errors = s.get("kv_ram_cache"), []
-    gate = s.get("kv_tier_seqs")
-    if gate is not None and pid != KV_TIER_ROW:
-        errors.append(f"{pid}: a swarm cap (kv_tier_seqs) is on {KV_TIER_ROW} only")
-    elif isinstance(gate, dict) and not (type(gate.get("max_num_seqs")) is int and gate["max_num_seqs"] <= SWARM_SEATS_CAP):
-        errors.append(f"{pid}: kv_tier_seqs.max_num_seqs is at most {SWARM_SEATS_CAP}")
     if pid != KV_TIER_ROW:
         if kv is not None:
             errors.append(f"{pid}: the KV RAM cache is qualified on {KV_TIER_ROW} only")
@@ -418,10 +461,9 @@ def _validate_kv_ram_cache_block(pid, s):
 
 def tier_refusal(why: str) -> str:
     """The text of every NemoChonk KV RAM cache refusal: what is refused, where it works, and the two ways out."""
-    return (f"NemoChonk KV RAM cache (merlin serve --kv-ram-cache, or MERLIN_KV_HOST_TIER_GIB): {why}. It works "
-            f"on {KV_TIER_ROW} with DCP=2 only: RAM only, opt-in, checked at "
-            f"{KV_TIER_QUALIFY_GIB_PER_SERVER}g per server. Turn the cache off (--kv-ram-cache 0, or "
-            "MERLIN_KV_HOST_TIER_GIB=0) or serve that geometry")
+    return (f"NemoChonk KV RAM cache (merlin serve --kv-ram-cache, or MERLIN_KV_HOST_TIER_GIB): {why}. Supported "
+            "layouts: TP2 x PP2 + EP (DCP=2), TP4 x PP2 + EP, and TP2 x PP4 + EP (DCP=2), RAM only. "
+            "Turn the cache off (--kv-ram-cache 0, or MERLIN_KV_HOST_TIER_GIB=0) or serve a supported layout")
 
 
 def host_ram_need_gib(p: dict, tier_gib: int) -> float:
@@ -483,8 +525,12 @@ def _kv_ram_cache(L, p, original, env, notes, *, dcp, draft, pool_only, dcp_comm
     tier = L._whole_knob(L.FN_KV_HOST_TIER, raw, raw.isascii() and raw.isdigit() and len(raw) < 6,
                          "a whole number of GiB per rank (0 = off)")
     if tier:
-        if p["id"] != KV_TIER_ROW:
-            raise L.ConfigRefusal(tier_refusal(f"{p['id']} is refused: the cache runs on {KV_TIER_ROW} only"))
+        lay = p.get("layout") or {}
+        tp, pp = int(lay["tp"]), int(lay["pp"])
+        if not kv_tier_supported(p):
+            raise L.ConfigRefusal(tier_refusal(f"{p['id']} is refused: this row has no supported KV RAM cache layout"))
+        if (tp, pp, dcp) not in KV_TIER_LAYOUTS:
+            raise L.ConfigRefusal(tier_refusal(f"TP{tp} x PP{pp} with DCP={dcp} is refused"))
         if not draft:
             raise L.ConfigRefusal(tier_refusal("SPEC=none is refused: without MTP RecoverSSM is off, a recurrent-state "
                                                "path the cache is not qualified on; use SPEC=mtp (the default)"))
@@ -492,26 +538,24 @@ def _kv_ram_cache(L, p, original, env, notes, *, dcp, draft, pool_only, dcp_comm
             raise L.ConfigRefusal(tier_refusal("POOL_ONLY=1 is refused: an unpinned boot runs the extensible KV cache, "
                                                "which no KV RAM cache run has covered; pass the measured pin as "
                                                "KV_BYTES=<bytes>"))
-        if dcp != KV_TIER_DCP:
-            raise L.ConfigRefusal(tier_refusal(f"DCP={dcp} is refused: the cache works with DCP=2 only; "
-                                               "set DCP=2"))
-        if dcp_comm == "a2a2":
+        if dcp == "2" and dcp_comm == "a2a2":
             raise L.ConfigRefusal(tier_refusal("DCP_COMM=a2a2 is refused: the cache is qualified with DCP_COMM=ipc and "
                                                "DCP_SELECT=fused (the ship config) only; unset DCP_COMM or set "
                                                "DCP_COMM=ipc"))
         L._restore_unit_gate(MODEL, p, tier)
         env[L.FN_KV_HOST_TIER] = str(tier)
-        ranks = KV_TIER_TP * KV_TIER_PP
-        qualify = KV_TIER_QUALIFY_GIB_PER_SERVER // ranks
+        ranks = tp * pp
+        dcp_note = f", DCP={dcp}" if dcp == "2" else ""
         notes.append(f"NemoChonk KV RAM cache: {tier} GiB per rank x {ranks} ranks = {tier * ranks}g per server, RAM "
-                     f"only, DCP=2; experimental, tested at {KV_TIER_QUALIFY_GIB_PER_SERVER}g per server "
-                     f"({qualify} GiB per rank)")
+                     f"only{dcp_note}; experimental")
+        if p["id"] == KV_TIER_ROW:
+            qualify = KV_TIER_QUALIFY_GIB_PER_SERVER // ranks
+            if tier != qualify:
+                notes.append(f"note: the NemoChonk KV RAM cache was tested at {KV_TIER_QUALIFY_GIB_PER_SERVER}g per "
+                             f"server ({qualify} GiB per rank); {tier * ranks}g is outside it")
         if ram_gate_is_partial():  # a passing RAM gate is not a fit
             notes.append(f"note: the NemoChonk host-RAM gate {RAM_GATE_PARTIAL}; passing it does not prove the server "
                          "fits this host")
-        if tier != qualify:
-            notes.append(f"note: the NemoChonk KV RAM cache was tested at {KV_TIER_QUALIFY_GIB_PER_SERVER}g per "
-                         f"server ({qualify} GiB per rank); {tier * ranks}g is outside it")
     # Debug fault injection, the same rule as Flash-Next: a plain non-negative integer, nonzero needs the
     # cache on, loud when active.
     for name in L.FN_KV_HOST_TIER_FAULTS:
@@ -525,7 +569,8 @@ def _kv_ram_cache(L, p, original, env, notes, *, dcp, draft, pool_only, dcp_comm
             env[name] = str(quota)
             notes.append(f"WARNING: DEBUG FAULT INJECTION ACTIVE: {name}={quota}: host-tier transfers on each rank "
                          "will FAIL. Fault-injection testing only; never serve with it set.")
-    _kv_tier_fault_filters(L, original, env, notes, tier)
+    lay = p.get("layout") or {}
+    _kv_tier_fault_filters(L, original, env, notes, tier, int(lay["tp"]) * int(lay["pp"]))
     L._kv_tier_gates(original, env)
     census = L._kv_tier_census(original, env)
     if census:
@@ -533,11 +578,12 @@ def _kv_ram_cache(L, p, original, env, notes, *, dcp, draft, pool_only, dcp_comm
     return tier
 
 
-def _kv_tier_fault_filters(L, original, env, notes, tier):
+def _kv_tier_fault_filters(L, original, env, notes, tier, ranks_total=None):
     """Debug one-rank faults: a rank filter for FAIL_LOADS and a restore delay with its own rank filter. The
-    ranks are the global worker ranks 0-3 of the four-card row. Cache on only, the same rule as the fault quotas;
+    ranks are the global worker ranks 0..(ranks_total-1). Cache on only, the same rule as the fault quotas;
     blank or 0 = off and not exported; the engine checks the same rules again."""
-    ranks_total = KV_TIER_TP * KV_TIER_PP
+    if ranks_total is None:
+        ranks_total = KV_TIER_TP * KV_TIER_PP
 
     def ranks_of(name, needs_name, needs_on):
         raw = (original.get(name) or "").strip()
@@ -594,11 +640,17 @@ def _validate_kv_ram_cache(L, plan, flags):
             raise L.ConfigRefusal(tier_refusal(
                 f"the extra argument {arg!r} ({name}) is refused with the cache on: it sets the KV geometry or "
                 "connector the cache is qualified on; use the launcher's knobs (DCP, PP_PARTITION, KV_BYTES)"))
-    if (plan.caller_env.get("ADAPTIVE_MTP") or "0").strip() == "1":
-        raise L.ConfigRefusal(tier_refusal(f"ADAPTIVE_MTP=1 is refused with the cache on (tested with fixed K={SPEC_K} only)"))
-    want = {"--tensor-parallel-size": str(KV_TIER_TP), "--pipeline-parallel-size": str(KV_TIER_PP),
-            "--enable-expert-parallel": "on", "--decode-context-parallel-size": KV_TIER_DCP,
-            "--cp-kv-cache-interleave-size": str(DCP_INTERLEAVE), "--use-replayssm": "on"}
+    lay = plan.profile["layout"]
+    tp, pp = int(lay["tp"]), int(lay["pp"])
+    dcp_def = DCP_DEFAULT if (tp, pp, bool(lay.get("ep"))) in G.DCP_DEFAULT_LAYOUTS else "0"
+    allowed_parts = KV_TIER_LAYOUTS.get((tp, pp, dcp_def))
+    if allowed_parts is None:
+        raise L.ConfigRefusal(tier_refusal(f"TP{tp} x PP{pp} (DCP={dcp_def}) is not a supported KV RAM cache layout"))
+    want = {"--tensor-parallel-size": str(tp), "--pipeline-parallel-size": str(pp),
+            "--enable-expert-parallel": "on", "--use-replayssm": "on"}
+    if dcp_def == "2":
+        want["--decode-context-parallel-size"] = "2"
+        want["--cp-kv-cache-interleave-size"] = str(DCP_INTERLEAVE)
     for flag, value in want.items():
         if flags.get(flag) != value:
             raise L.ConfigRefusal(tier_refusal(f"the final {flag} is {flags.get(flag)!r}, not {value!r}"))
@@ -615,20 +667,19 @@ def _validate_kv_ram_cache(L, plan, flags):
         if flag in flags:
             raise L.ConfigRefusal(tier_refusal(f"{flag} is refused with the cache on"))
     spec = json.loads(flags.get("--speculative-config", "{}"))
-    # The drafter the cache is qualified with: MTP at K=SPEC_K. The launcher's merge and the lane's
-    # MTP rule refuse other values first today; the cache keeps its own check, so it holds if either changes.
-    if spec.get("method") != "mtp" or spec.get("num_speculative_tokens") != SPEC_K:
-        raise L.ConfigRefusal(tier_refusal(
-            f"the final speculative method={spec.get('method')!r} num_speculative_tokens="
-            f"{spec.get('num_speculative_tokens')!r} is refused: the cache is qualified with MTP K={SPEC_K} only"))
-    for key, value in KV_TIER_DRAFT_KEYS.items():
-        if spec.get(key) is not None and spec.get(key) != value:
-            raise L.ConfigRefusal(tier_refusal(
-                f"speculative {key}={spec.get(key)!r} is refused: the drafter's KV must follow the target's layout "
-                f"({value}, or the key left out)"))
-    partition = (plan.env.get("VLLM_PP_LAYER_PARTITION") or PP_PARTITIONS[0]).replace(" ", "")
-    if partition not in TIER_PARTITIONS:
-        raise L.ConfigRefusal(tier_refusal(f"VLLM_PP_LAYER_PARTITION={partition} is refused"))
+    max_seqs_val = _num(flags.get("--max-num-seqs"))
+    spec_why = kv_tier_spec_refusal(spec, max_num_seqs=max_seqs_val)
+    if spec_why is not None:
+        raise L.ConfigRefusal(tier_refusal(spec_why))
+    if dcp_def == "2":
+        for key, value in KV_TIER_DRAFT_KEYS.items():
+            if spec.get(key) is not None and spec.get(key) != value:
+                raise L.ConfigRefusal(tier_refusal(
+                    f"speculative {key}={spec.get(key)!r} is refused: the drafter's KV must follow the target's layout "
+                    f"({value}, or the key left out)"))
+    partition = (plan.env.get("VLLM_PP_LAYER_PARTITION") or allowed_parts[0]).replace(" ", "")
+    if partition not in allowed_parts:
+        raise L.ConfigRefusal(tier_refusal(f"VLLM_PP_LAYER_PARTITION={partition} is refused for TP{tp} x PP{pp}"))
 
 
 def _refuse_extra_flags(L, flags):

@@ -98,8 +98,8 @@ def flag_problem(args: argparse.Namespace, kv_disk: bool | list[str] = False) ->
     if not given:
         return None
     return (f"{', '.join(given)}: not for {MODEL}, whose row is the one `merlin serve {MODEL}` picks for these cards "
-            "and is served as its profile has it; --models-dir, --host, --api-key, --port and --kv-ram-cache "
-            f"(experimental, {NC.KV_TIER_ROW} only) apply")
+            "and is served as its profile has it; --models-dir, --host, --api-key, --port, --kv-ram-cache and "
+            "--swarm apply on supported rows")
 
 
 def verified(sc: Any, dest: Path, repo: Path) -> bool:
@@ -202,9 +202,10 @@ def ram_check(have: float | None, what: str, prof: dict[str, Any], tier_per_rank
 def tier_check(prof: dict[str, Any], tier_total: int, n_ranks: int) -> tuple[str, str, str, str] | None:
     if not tier_total:
         return None
-    if prof["id"] != NC.KV_TIER_ROW:
-        return ("FAIL", "kv-ram-cache", f"--kv-ram-cache {tier_total}g: the NemoChonk KV RAM cache runs on {NC.KV_TIER_ROW} "
-                f"only, and these cards get {prof['id']}", "--kv-ram-cache 0 (off, the default)")
+    if not NC.kv_tier_supported(prof):
+        return ("FAIL", "kv-ram-cache", f"--kv-ram-cache {tier_total}g: the NemoChonk KV RAM cache runs on "
+                f"supported TP2xPP2(DCP=2), TP4xPP2, and TP2xPP4(DCP=2) rows only, and these cards get {prof['id']}",
+                "--kv-ram-cache 0 (off, the default)")
     if tier_total // n_ranks < 1:
         return ("FAIL", "kv-ram-cache", f"--kv-ram-cache {tier_total}g is under 1 GiB per rank over the {n_ranks} ranks "
                 f"of {prof['id']}", "a larger --kv-ram-cache, or 0 (off)")

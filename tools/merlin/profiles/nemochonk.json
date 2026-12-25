@@ -635,7 +635,16 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 128,
-    "pp_partition": "20,20"
+    "pp_partition": "20,20",
+    "kv_tier_seqs": {
+     "max_num_seqs": 8,
+     "min_gib_per_rank": 8,
+     "restore_unit_rows": 151,
+     "host_row_bytes": 2956800,
+     "capture_cap": 16,
+     "status": "tested",
+     "basis": "Tested on 4 x RTX 3080 20 GB (225 W, 2026-12-23): --swarm auto-configured 8 seats, 32g host-RAM KV tier (8 GiB/rank, 2,905 blocks/rank, mlock ok), capture_cap 16, and PP_DECODE_BALANCE=1; c=4 268.9 tok/s (0.95s, 4/4 HTTP 200), c=8 558.2 tok/s (0.92s, 8/8 HTTP 200), min_free 3,237.0 MiB, 0 runtime JIT warnings. Restore unit: ceil(262144 / 1792) + 4 GDP rows = 151 rows x 2,956,800 B."
+    }
    },
    "capacity": {
     "estimate": true,
@@ -3462,7 +3471,16 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "10,10,10,10"
+    "pp_partition": "10,10,10,10",
+    "kv_tier_seqs": {
+     "max_num_seqs": 16,
+     "min_gib_per_rank": 4,
+     "restore_unit_rows": 151,
+     "host_row_bytes": 2956800,
+     "capture_cap": 32,
+     "status": "untested",
+     "basis": "Experimental --swarm cap: 16 sessions on TP2 x PP4 + EP (DCP=2, 10,10,10,10 split) with host-RAM KV tier at >= 4 GiB per rank (32g per server), capture_cap 32, and balanced PP4 decode microbatches. Restore unit: ceil(262144 / 1792) + 4 GDP rows = 151 rows x 2,956,800 B."
+    }
    },
    "capacity": {
     "estimate": true,
@@ -3621,7 +3639,16 @@
     "recoverssm_status": "On with MTP (--use-replayssm).",
     "prefill_workspace_factor": 2,
     "max_logits_mb": 256,
-    "pp_partition": "20,20"
+    "pp_partition": "20,20",
+    "kv_tier_seqs": {
+     "max_num_seqs": 16,
+     "min_gib_per_rank": 4,
+     "restore_unit_rows": 297,
+     "host_row_bytes": 1478400,
+     "capture_cap": 32,
+     "status": "tested",
+     "basis": "Tested on 8 x GA102 24 GB (225 W, 2026-12-23): --swarm auto-configured 16 seats, 32g host-RAM KV tier (4 GiB/rank, 2,905 blocks/rank, mlock ok), capture_cap 32, and PP_DECODE_BALANCE=1 (with ADAPTIVE_MTP=1, SPLIT_HEAD=1); T3 c=1 4K 224.9 tok/s (10.40 ms/step), T4 c=8 962.2 tok/s (17.60 ms gap), c=16 1,378.4 tok/s (86.2/stream, 24.84 ms gap, cold_pf 9,717 tok/s), min_free 4,009.0 MiB, 0 preemptions, 0 runtime JIT warnings. Restore unit: ceil(262144 / 896) + 4 GDP rows = 297 rows x 1,478,400 B."
+    }
    },
    "capacity": {
     "estimate": true,
