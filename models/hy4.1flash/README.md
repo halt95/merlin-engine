@@ -11,6 +11,7 @@ Headline numbers, 4× RTX 3090 (`hy4.1flash-quad-3090`):
 - 133.2 tok/s one stream, 404.2 tok/s 8 at once (eight 16K conversations), 262K context ([bench card](../../benchmarks/2026-12-24/Hy4.1-Flash-BENCH-CARD.md); thinking on)
 - One stream at about 130K / 262K: 114.1 / 113.5 tok/s
 - Thinking off on the same card: 93.9 / 84.1 / 73.6 tok/s at about 4K / 130K / 262K; source code as the prompt 119.7 / 108.2 / 103.3 tok/s at 32K / 131K / 258K
+- KV pool: 609,398 tokens (2 × 262K or 4 × 131K)
 - GSM8K-200: 198, thinking off
 
 Links: [Hugging Face](https://huggingface.co/halt95/Hy4.1-flash-W4A16-Merlin) (from [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash))

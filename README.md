@@ -94,11 +94,11 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 - Bench cards: [Nemotron 3.5 Super VL](benchmarks/2026-11-12/Super-VL-BENCH-CARD.md) · [Ornith 1.5](benchmarks/2026-11-21/Ornith-1.5-BENCH-CARD.md)
 
 **Hy4.1 Flash** (DFly2.1)
-- 4× RTX 3090: 133.2 tok/s one stream, 404.2 tok/s 8 at once, 262K context.
+- 4× RTX 3090: 133.2 tok/s one stream, 404.2 tok/s 8 at once, 609,398-token KV pool, 262K context.
 - Bench card: [Hy4.1 Flash](benchmarks/2026-12-24/Hy4.1-Flash-BENCH-CARD.md)
 
 **Hy4 Flash**
-- 4× RTX 3090: 112 tok/s one stream, 254 tok/s 8 at once, 262K context.
+- 4× RTX 3090: 112 tok/s one stream, 254 tok/s 8 at once, 609,398-token KV pool, 262K context.
 - Bench card: [Hy4 Flash](benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md)
 
 **Inkling 2 Mini**
