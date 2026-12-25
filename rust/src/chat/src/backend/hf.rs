@@ -74,6 +74,7 @@ impl HfChatBackend {
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
             )?
+            .map(|info| info.with_max_image_pixels(options.max_image_pixels))
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
@@ -101,13 +102,23 @@ impl HfChatBackend {
         if renderer != RendererSelection::Hf && options.chat_template.is_some() {
             return Err(Error::UnsupportedChatTemplateOption { renderer });
         }
+        let is_qwen4 = matches!(
+            &output_parsers,
+            OutputParsers::Default(parsers)
+                if parsers.tool_call_parser_name() == Some("qwen4")
+                    || parsers.reasoning_parser_name() == Some("qwen4")
+        );
         let chat_renderer: DynChatRenderer = match renderer {
             RendererSelection::Auto => unreachable!("renderer auto should be resolved above"),
-            RendererSelection::Hf => Arc::new(HfChatRenderer::load(
-                &files,
-                options,
-                multimodal_render_info,
-            )?),
+            RendererSelection::Hf => Arc::new(
+                HfChatRenderer::load(
+                    &files,
+                    options,
+                    multimodal_render_info,
+                    Some(tokenizer.clone()),
+                )?
+                .with_qwen4_template_kwargs(is_qwen4),
+            ),
             RendererSelection::DeepSeekV32 => Arc::new(DeepSeekV32ChatRenderer::new(
                 options.default_chat_template_kwargs,
             )),
@@ -201,10 +212,12 @@ impl ChatBackend for HfChatBackend {
     ) -> Result<DynChatOutputProcessor> {
         Ok(match &self.output_parsers {
             OutputParsers::Harmony => Box::new(HarmonyChatOutputProcessor::new(request)?),
-            OutputParsers::Default(parsers) => Box::new(DefaultChatOutputProcessor::new(
+            OutputParsers::Default(parsers) => Box::new(DefaultChatOutputProcessor::new_with_options(
                 request,
                 parsers,
                 options.tool_strict_level,
+                options.strict_ws_cap,
+                options.qwen3_literal_spans,
             )?),
         })
     }
@@ -365,11 +378,14 @@ mod tests {
                 chat_template_content_format: Default::default(),
                 chat_template: chat_template.map(str::to_string),
                 trust_request_chat_template: false,
+                sanitize_control_tokens: false,
+                extra_control_tokens: Vec::new(),
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
                 skip_tokenizer_init: false,
                 hf_token: None,
+                max_image_pixels: None,
             },
             test_tokenizer(),
         )
@@ -898,6 +914,7 @@ mod tests {
                 &mut request_with_user_text("hello"),
                 NewChatOutputProcessorOptions {
                     tool_strict_level: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1024,6 +1041,7 @@ mod tests {
                     &mut request,
                     NewChatOutputProcessorOptions {
                         tool_strict_level: None,
+                        ..Default::default()
                     },
                 )
                 .err()

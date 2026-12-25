@@ -34,6 +34,7 @@ from vllm.v1.engine.utils import (
     exit_1_on_engine_failure,
     get_engine_process_shutdown_timeout,
 )
+from vllm.v1.utils import resolve_serve_rust_frontend_path
 
 from .launcher import NoSignalServer
 from .utils.server_utils import get_uvicorn_log_config
@@ -271,7 +272,7 @@ def _run_vllm_dp_server(child_args: argparse.Namespace) -> None:
     # This process does not go through
     # `vllm serve`, so its engine core's failure is turned into exit code 1 here.
     with exit_1_on_engine_failure():
-        if envs.VLLM_USE_RUST_FRONTEND and envs.VLLM_RUST_FRONTEND_PATH:
+        if resolve_serve_rust_frontend_path(child_args):
             _run_rust_vllm_dp_server(child_args)
         else:
             _run_python_vllm_dp_server(child_args)

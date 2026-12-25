@@ -12,7 +12,8 @@ pub use vllm_parser::tool::{
     DeepSeekV41ToolParser, Glm45MoeToolParser, Glm47MoeToolParser, Granite4ToolParser,
     HermesToolParser, Internlm2ToolParser, KimiK2ToolParser, Llama3JsonToolParser, MiMoToolParser,
     MinimaxM2ToolParser, MinimaxM3ToolParser, MistralToolParser, Qwen3CoderToolParser,
-    Qwen3JsonToolParser, SeedOssToolParser, Step5ToolParser, ToolParser, ToolParserError,
+    Qwen3JsonToolParser, Qwen4ToolParser, SeedOssToolParser, Step5ToolParser, ToolParser,
+    ToolParserError,
 };
 
 use crate::parser::ParserFactory;
@@ -44,6 +45,8 @@ pub mod names {
     pub const QWEN3_JSON: &str = "qwen3_json";
     // An alias of `qwen3_coder` for the same XML format.
     pub const QWEN3_XML: &str = "qwen3_xml";
+    // Qwen4 shares the Qwen3 XML tool-call framing.
+    pub const QWEN4: &str = "qwen4";
     pub const SEED_OSS: &str = "seed_oss";
     pub const STEP5: &str = "step5";
 }
@@ -91,6 +94,7 @@ impl ToolParserFactory {
             .register_parser::<MistralToolParser>(names::MISTRAL)
             .register_parser::<Qwen3CoderToolParser>(names::QWEN3_CODER)
             .register_parser::<Qwen3CoderToolParser>(names::QWEN3_XML)
+            .register_parser::<Qwen4ToolParser>(names::QWEN4)
             .register_parser::<Qwen3JsonToolParser>(names::QWEN3_JSON)
             .register_parser::<Step5ToolParser>(names::STEP5)
             .register_parser::<SeedOssToolParser>(names::SEED_OSS);
@@ -101,6 +105,7 @@ impl ToolParserFactory {
             .register_pattern("mimo-v2", names::MIMO)
             .register_pattern("qwen3-coder", names::QWEN3_CODER)
             .register_pattern("qwen3.5", names::QWEN3_CODER)
+            .register_pattern("qwen4", names::QWEN4)
             .register_pattern("qwq", names::QWEN3_JSON)
             .register_pattern("qwen2.5", names::QWEN3_JSON)
             .register_pattern("qwen3", names::QWEN3_JSON)
@@ -145,6 +150,31 @@ impl ToolParserFactory {
         T: ToolParser + 'static,
     {
         self.register_creator(name, Arc::new(T::create))
+    }
+
+    /// Construct a parser from an exact name, optionally enabling Merlin
+    /// Qwen3/Qwen4 literal-span rules (`MERLIN_QWEN3_LITERAL_SPANS`).
+    pub fn create_with_options(
+        &self,
+        name: &str,
+        tools: &[ChatTool],
+        tokenizer: DynTokenizer,
+        qwen3_literal_spans: bool,
+    ) -> crate::Result<Box<dyn ToolParser>> {
+        if qwen3_literal_spans {
+            match name {
+                names::QWEN3_CODER | names::QWEN3_XML => {
+                    return Ok(Box::new(Qwen3CoderToolParser::with_literal_spans(
+                        tools, true,
+                    )));
+                }
+                names::QWEN4 => {
+                    return Ok(Box::new(Qwen4ToolParser::with_literal_spans(tools, true)));
+                }
+                _ => {}
+            }
+        }
+        self.create(name, tools, tokenizer)
     }
 
     /// Construct a parser from an exact name.

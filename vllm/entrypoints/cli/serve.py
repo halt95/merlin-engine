@@ -33,6 +33,7 @@ from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 from vllm.v1.utils import (
     APIServerProcessManager,
     RustFrontendProcessManager,
+    resolve_serve_rust_frontend_path,
     wait_for_completion_or_failure,
 )
 
@@ -64,9 +65,7 @@ class ServeSubcommand(CLISubcommand):
             uvloop.run(serve_grpc(args))
             return
 
-        rust_frontend_path = (
-            envs.VLLM_RUST_FRONTEND_PATH if envs.VLLM_USE_RUST_FRONTEND else None
-        )
+        rust_frontend_path = resolve_serve_rust_frontend_path(args)
 
         if args.headless:
             if args.api_server_count is not None and args.api_server_count > 0:
@@ -300,9 +299,7 @@ def run_headless(args: argparse.Namespace):
 
 def run_multi_api_server(args: argparse.Namespace):
     assert not args.headless
-    rust_frontend_path = (
-        envs.VLLM_RUST_FRONTEND_PATH if envs.VLLM_USE_RUST_FRONTEND else None
-    )
+    rust_frontend_path = resolve_serve_rust_frontend_path(args)
     num_api_servers: int = args.api_server_count
     assert num_api_servers > 0
 
