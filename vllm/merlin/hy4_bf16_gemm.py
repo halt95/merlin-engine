@@ -156,29 +156,60 @@ def _log_once(reason):
         )
 
 
+def wrap_skinny(stock):
+    """Wrap stock _gemm_impl with CuTe DSL SM86 dispatch (preserving stock attr)."""
+    def routed(layer, x, w, bias=None):
+        if bias is None:
+            return torch.ops.vllm.hy4_sm86_skinny_gemm(x, w)
+        return stock(layer, x, w, bias)
+
+    routed._hy4_bf16_gemm_wrapped = stock
+    return routed
+
+
 def install(owner):
     # Freeze dispatch before compilation/capture. Off does not walk modules,
     # import/register Triton ops, inspect CUDA, or replace a stock callable.
     from vllm.merlin.envs import read_registered
-    if not read_registered("MERLIN_HY4_BF16_GEMM"):
+    bf16_enabled = bool(read_registered("MERLIN_HY4_BF16_GEMM"))
+    skinny_requested = bool(read_registered("MERLIN_HY4_SKINNY_GEMM"))
+    if not bf16_enabled and not skinny_requested:
         return
-    reason = inert_reason()
-    _log_once(reason)
-    if reason is not None:
+    bf16_active = False
+    if bf16_enabled:
+        reason = inert_reason()
+        _log_once(reason)
+        bf16_active = reason is None
+    if bf16_active:
+        from vllm.merlin import hy4_bf16_gemm_kernels  # noqa: F401
+    skinny_active = False
+    if skinny_requested:
+        from vllm.merlin.hy4_skinny_gemm import (
+            has_plan as has_skinny_plan,
+            hy4_skinny_enabled,
+            request_warmup_for_weight,
+            set_bf16_fallback,
+        )
+        skinny_active = hy4_skinny_enabled()
+        set_bf16_fallback(bf16_active)
+    if not bf16_active and not skinny_active:
         return
-    from vllm.merlin import hy4_bf16_gemm_kernels  # noqa: F401
     from vllm.merlin.stock_gemm import is_stock_unquantized_gemm
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     for layer in owner.modules():
         method = getattr(layer, "quant_method", None)
         # 0.35's CUDA stock GEMM is cuda_unquantized_gemm, not 0.32's
         # default_unquantized_gemm (stock_gemm.py).
+        weight = getattr(layer, "weight", None)
         if (type(method) is UnquantizedLinearMethod
                 and getattr(layer, "prefix", "").endswith(SUFFIXES)
-                and is_stock_unquantized_gemm(
-                    method._gemm_impl, getattr(layer, "weight", None))):
-            method._gemm_impl = wrap_linear(method._gemm_impl, True)
-    if hasattr(owner, "mla_attn"):
+                and is_stock_unquantized_gemm(method._gemm_impl, weight)):
+            if skinny_active and has_skinny_plan(weight):
+                request_warmup_for_weight(weight)
+                method._gemm_impl = wrap_skinny(method._gemm_impl)
+            elif bf16_active:
+                method._gemm_impl = wrap_linear(method._gemm_impl, True)
+    if hasattr(owner, "mla_attn") and bf16_active:
         owner.mla_attn._hy4_bf16_gemm = True
 
 
