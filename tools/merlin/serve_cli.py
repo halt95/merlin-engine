@@ -777,11 +777,11 @@ def _nemochonk_ram_gib(reg: dict[str, Any], tier: int, cards: int) -> float:
 
 
 def _kv_cache_row_refusal(reg: dict[str, Any], p: dict[str, Any], inv: pf.Inventory) -> str | None:
-    """Why NemoChonk with the KV RAM cache on cannot take row ``p``: the cache runs on one row only, so automatic
-    selection must not move to another one when that row is refused (too little host RAM, too few cards)."""
-    if reg["model"] != "nemochonk" or inv.kv_tier_gib <= 0 or p["id"] == NC.KV_TIER_ROW:
+    """Why NemoChonk with the KV RAM cache on cannot take row ``p``: the cache runs on supported layouts only, so
+    automatic selection must not move to another one when that row is refused (too little host RAM, too few cards)."""
+    if reg["model"] != "nemochonk" or inv.kv_tier_gib <= 0 or NC.kv_tier_supported(p):
         return None
-    return f"the KV RAM cache runs on {NC.KV_TIER_ROW} only; --kv-ram-cache 0 serves the other layouts"
+    return "the KV RAM cache runs on supported TP2xPP2(DCP=2), TP4xPP2, and TP2xPP4(DCP=2) NemoChonk rows only; --kv-ram-cache 0 serves the other layouts"
 
 
 def _ram_family(reg: dict[str, Any], row: dict[str, Any]) -> str:
@@ -1466,8 +1466,7 @@ KV_TIER_UNTESTED = {"27b": "KV RAM cache on the 27B: experimental (RecoverSSM pa
                     "ornith": "KV RAM cache on Ornith 1.5: untested ⚫ (the engine accepts it on the RecoverSSM path; "
                               "its hardware qualification has not run yet)",
                     "inkling2-mini": "Inkling KV RAM cache and swarm: untested; restore qualification pending",
-                    "nemochonk": "NemoChonk KV RAM cache: experimental (RAM level only, DCP=2 on nemochonk-pp2tp2-3090; "
-                                 "tested at 32g per server)",
+                    "nemochonk": "NemoChonk KV RAM cache: experimental (RAM level only; TP2 x PP2 DCP=2, TP4 x PP2, and TP2 x PP4 DCP=2)",
                     "muse-glimmer": "KV RAM cache on Muse Glimmer 1.5: experimental (tested at 32g on two and 96g on four RTX 3090)"}
 # Above this --kv-ram-cache total (GiB per server) the plan adds an untested note. 48 GiB is the largest size with a
 # recorded run on a row without a swarm cap; a row with one was tested at its swarm size (min_gib_per_rank x ranks,
