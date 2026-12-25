@@ -594,8 +594,6 @@ def _validate_kv_ram_cache(L, plan, flags):
             raise L.ConfigRefusal(tier_refusal(
                 f"the extra argument {arg!r} ({name}) is refused with the cache on: it sets the KV geometry or "
                 "connector the cache is qualified on; use the launcher's knobs (DCP, PP_PARTITION, KV_BYTES)"))
-    if (plan.caller_env.get("ADAPTIVE_MTP") or "0").strip() == "1":
-        raise L.ConfigRefusal(tier_refusal(f"ADAPTIVE_MTP=1 is refused with the cache on (tested with fixed K={SPEC_K} only)"))
     want = {"--tensor-parallel-size": str(KV_TIER_TP), "--pipeline-parallel-size": str(KV_TIER_PP),
             "--enable-expert-parallel": "on", "--decode-context-parallel-size": KV_TIER_DCP,
             "--cp-kv-cache-interleave-size": str(DCP_INTERLEAVE), "--use-replayssm": "on"}
@@ -615,12 +613,13 @@ def _validate_kv_ram_cache(L, plan, flags):
         if flag in flags:
             raise L.ConfigRefusal(tier_refusal(f"{flag} is refused with the cache on"))
     spec = json.loads(flags.get("--speculative-config", "{}"))
-    # The drafter the cache is qualified with: MTP at K=SPEC_K. The launcher's merge and the lane's
-    # MTP rule refuse other values first today; the cache keeps its own check, so it holds if either changes.
-    if spec.get("method") != "mtp" or spec.get("num_speculative_tokens") != SPEC_K:
-        raise L.ConfigRefusal(tier_refusal(
-            f"the final speculative method={spec.get('method')!r} num_speculative_tokens="
-            f"{spec.get('num_speculative_tokens')!r} is refused: the cache is qualified with MTP K={SPEC_K} only"))
+    # The drafter the cache is qualified with: fixed MTP K=SPEC_K or the exact
+    # approved adaptive K=3/2 schedule (kv_tier_spec_refusal).
+    max_seqs_raw = flags.get("--max-num-seqs", "")
+    max_seqs = int(max_seqs_raw) if max_seqs_raw.isdigit() else None
+    spec_why = kv_tier_spec_refusal(spec, max_num_seqs=max_seqs)
+    if spec_why is not None:
+        raise L.ConfigRefusal(tier_refusal(spec_why))
     for key, value in KV_TIER_DRAFT_KEYS.items():
         if spec.get(key) is not None and spec.get(key) != value:
             raise L.ConfigRefusal(tier_refusal(
