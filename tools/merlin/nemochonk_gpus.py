@@ -240,8 +240,8 @@ def chunk_problem(s, chunk, w8a16):
 # refusal: (env name, layouts it is proven on).
 LAYOUT_LEVERS = (
     ("MERLIN_NEMOCHONK_PAIR_REDUCE", "TP2", lambda tp, pp, ep: tp == 2),
-    ("VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD", "TP2 x PP2 + EP", lambda tp, pp, ep: (tp, pp, ep) == (2, 2, True)),
-    ("MERLIN_NEMOCHONK_C1_HEAD", "TP2 x PP2 + EP", lambda tp, pp, ep: (tp, pp, ep) == (2, 2, True)),
+    ("VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD", "TP2/TP4 x PP2 or TP2 x PP4 + EP", lambda tp, pp, ep: (tp, pp, ep) in ((2, 2, True), (4, 2, True), (2, 4, True))),
+    ("MERLIN_NEMOCHONK_C1_HEAD", "TP2/TP4 x PP2 or TP2 x PP4 + EP", lambda tp, pp, ep: (tp, pp, ep) in ((2, 2, True), (4, 2, True), (2, 4, True))),
 )
 
 

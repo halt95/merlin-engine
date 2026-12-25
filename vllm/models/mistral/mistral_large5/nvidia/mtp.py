@@ -393,6 +393,12 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             linears: list[LinearBase] = [self.model.eagle_linear]
             for layer in self.model.layers.values():
                 linears.extend((layer.self_attn.qkv_proj, layer.self_attn.o_proj))
+                indexer = getattr(layer.self_attn, "indexer", None)
+                if indexer is not None:
+                    for attr in ("wq_b", "wk_weights_proj"):
+                        mod = getattr(indexer, attr, None)
+                        if isinstance(mod, LinearBase):
+                            linears.append(mod)
                 if isinstance(layer.mlp, MistralLatentMoE):
                     linears.extend(
                         (
@@ -400,6 +406,12 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                             layer.mlp.routed_expert_up_proj,
                         )
                     )
+                    shared = getattr(layer.mlp, "shared_experts", None)
+                    if shared is not None:
+                        for attr in ("w1", "w2"):
+                            mod = getattr(shared, attr, None)
+                            if isinstance(mod, LinearBase):
+                                linears.append(mod)
             install_mtp_skinny_gemm(*linears)
 
 

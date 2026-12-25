@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""NemoChonk MTP on PP2 x TP2. The two ranks of each PP pair project
-disjoint quarters of the vocabulary. Only the owner of a request needs its
-full logits, both for Gumbel sampling now and for verification next step.
+"""NemoChonk MTP on PP2 x TP2 / TP4. The two ranks of each PP pair project
+disjoint halves of each TP rank's vocabulary shard. Only the owner of a request
+needs its full logits, both for Gumbel sampling now and for verification next step.
 """
 
 import torch
@@ -26,24 +26,31 @@ def project(hidden, weight):
     return torch.mm(hidden, weight.t(), out_dtype=torch.float32)
 
 
-def owner_logits(near, far, rank, exchange):
+def owner_logits(near, far, rank, exchange, tp_size=2):
     """Match DraftLogitsCache.assign: pack by TP owner, cache by request slot."""
     if near.dtype != torch.float32 or far.dtype != torch.float32:
         raise ValueError("NemoChonk split logits must stay FP32")
     n = near.shape[0]
-    splits = [(n + 1) // 2, n // 2]
+    splits = [
+        (n - i + tp_size - 1) // tp_size if n > i else 0 for i in range(tp_size)
+    ]
     packed = torch.cat(
-        [torch.cat((near[i::2], far[i::2]), dim=1) for i in range(2)]
+        [
+            torch.cat((near[i::tp_size], far[i::tp_size]), dim=1)
+            for i in range(tp_size)
+        ]
     )
     return exchange(packed, splits, splits[rank])
 
 
-def restore_order(tokens, n, gather):
-    """Equal-size token gather even when the last request belongs to rank 0."""
-    width = (n + 1) // 2
+def restore_order(tokens, n, gather, tp_size=2):
+    """Equal-size token gather even when trailing requests leave ranks empty."""
+    width = (n + tp_size - 1) // tp_size
     if tokens.numel() < width:
-        tokens = torch.cat((tokens, tokens.new_zeros(1)))
-    return gather(tokens, dim=0).view(2, width).t().reshape(-1)[:n]
+        tokens = torch.cat(
+            (tokens, tokens.new_zeros(width - tokens.numel()))
+        )
+    return gather(tokens, dim=0).view(tp_size, width).t().reshape(-1)[:n]
 
 
 class NemoDraftHead(FourCardDraftHead):
@@ -59,8 +66,8 @@ class NemoDraftHead(FourCardDraftHead):
     # False on steps where no request samples a token it needs (mid-prefill).
     step_samples = True
 
-    def __init__(self, vllm_config, device):
-        super().__init__(vllm_config, device)
+    def __init__(self, vllm_config, device, cpu_group=None):
+        super().__init__(vllm_config, device, cpu_group=cpu_group)
         import vllm.envs as envs
 
         self.c1 = bool(envs.MERLIN_NEMOCHONK_C1_HEAD)  # strict 0/1, default off
@@ -265,12 +272,14 @@ class NemoDraftHead(FourCardDraftHead):
         head, lp = model.lm_head, model.logits_processor
         weight = head.weight
         cache = speculator.draft_logits
-        self.rank = get_tp_group().rank_in_group
+        tp = get_tp_group()
+        self.rank = tp.rank_in_group
+        self.tp_size = tp.world_size
         if (
             weight.dtype != torch.bfloat16
             or weight.shape != (self.split.per_partition, self.hidden_size)
             or not weight.is_contiguous()
-            or head.tp_size != 2
+            or head.tp_size != self.tp_size
             or head.shard_indices.num_org_vocab_padding
             or head.shard_indices.org_vocab_start_index != self.rank * weight.shape[0]
             or lp.head_dtype != torch.float32
@@ -361,14 +370,22 @@ class NemoDraftHead(FourCardDraftHead):
 
         spec = self.speculator
         local, peer = self.quarters(hidden_states)
-        logits = owner_logits(local, peer, self.rank, all_to_all_vocab_shards)
-        if n == 1 and self.rank == 1:
-            # No owned row. Match TP0's token gather without a zero-grid launch.
+        logits = owner_logits(
+            local, peer, self.rank, all_to_all_vocab_shards, tp_size=self.tp_size
+        )
+        if self.rank >= n:
+            # No owned row. Match owning ranks' token gather without a zero-grid launch.
             empty = logits.new_empty(0, dtype=torch.int64)
-            return restore_order(empty, n, tensor_model_parallel_all_gather)
+            return restore_order(
+                empty, n, tensor_model_parallel_all_gather, tp_size=self.tp_size
+            )
+        # .clone() guarantees 16B-aligned pointers even for 1-element odd-rank
+        # slices (avoiding Triton's unaligned _gumbel_sample_kernel recompile).
+        owner_idx = idx_mapping[self.rank :: self.tp_size].clone()
+        owner_pos = sample_src_positions[self.rank :: self.tp_size].clone()
         tokens = gumbel_sample(
-            logits, idx_mapping[self.rank::2], temperature, seeds,
-            sample_src_positions[self.rank::2],
+            logits, owner_idx, temperature, seeds,
+            owner_pos,
             apply_temperature=True,
             is_drafting=True,
             logits_cache=draft_logits.values,
@@ -378,6 +395,8 @@ class NemoDraftHead(FourCardDraftHead):
             step_keyed_draft_step=draft_step if spec.step_keyed_rng else None,
         )
         if not self.announced:
-            logger.info("NemoChonk first split draft: %d rows, TP rank %d", n, self.rank)
+            logger.info("NemoChonk first split draft: %d rows, TP rank %d/%d", n, self.rank, self.tp_size)
             self.announced = True
-        return restore_order(tokens, n, tensor_model_parallel_all_gather)
+        return restore_order(
+            tokens, n, tensor_model_parallel_all_gather, tp_size=self.tp_size
+        )

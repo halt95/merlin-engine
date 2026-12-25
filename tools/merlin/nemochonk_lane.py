@@ -890,8 +890,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     # Trunk W8A16 and the GDP fused verify (lever #4): no bundle, one word each, both engine switches.
     w8a16_trunk, _ = _lever_word(L, p["id"], original, "W8A16_TRUNK")
     split_head, split_head_said = _lever_word(L, p["id"], original, "SPLIT_HEAD")
-    if split_head == "1" and (tp, pp) != (2, 2):
-        raise L.ConfigRefusal(f"SPLIT_HEAD=1 needs TP2 x PP2 ({PP2TP2_ROW}); {p['id']} has TP{tp} x PP{pp}")
+    if split_head == "1" and (tp, pp) not in ((2, 2), (4, 2), (2, 4)):
+        raise L.ConfigRefusal(f"SPLIT_HEAD=1 needs TP2/TP4 x PP2 or TP2 x PP4 ({PP2TP2_ROW}); {p['id']} has TP{tp} x PP{pp}")
     if split_head == "1" and not (draft and speed == "1"):
         if split_head_said:
             raise L.ConfigRefusal("SPLIT_HEAD=1 needs SPEC=mtp and SPEED_BATCH=1 (it splits the MTP head's sampled drafts)")
