@@ -96,6 +96,7 @@ Set with `VAR=value merlin serve ...`. An exported value wins over the profile's
 | `P2P` | auto | `on` or `off` picks the P2P row |
 | `PLE_TABLE` | `fp8` | `bf16` serves the Qwen4 BF16 table pack |
 | `CHAT_TEMPLATE`, `USE_CKPT_TEMPLATE` | the recipe's template | `CHAT_TEMPLATE=<file>` serves another chat template; `USE_CKPT_TEMPLATE=1` uses the checkpoint's own template and sampling, `0` the recipe's |
+| `GENERATION_OVERRIDE` | the recipe's sampling; `{"min_p":0.1}` on Hy4.1 Flash and Hy4 Flash | the server's sampling defaults as a JSON object, laid over the checkpoint's own; `none` leaves them out. Not read for Nemotron Super VL, Inkling 2 Mini and Muse Glimmer |
 | `QWEN4_ROUTE` | by checkpoint name | `27b` or `flash-next`: which recipe serves a Qwen 4 checkpoint whose class name is not recognised (untested route; calibrate with `SCALES=`, size with `KV_BYTES=auto`) |
 | `MERLIN_READY_BANNER` | on | `0` turns off the `Ready` line |
 | `MERLIN_SCRIPT_GUARD` | `off` | `latin` keeps Chinese, Japanese and Korean characters out of the replies ([below](#script-guard)) |

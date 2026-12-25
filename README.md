@@ -114,7 +114,7 @@ Manual install and wheel pins: [Setup](docs/SETUP.md).
 - **More context in the same VRAM:** embedding tables live in host RAM, so the cards hold more KV cache.
 - **FP8 KV cache on Ampere,** with our own kernels for cards without native FP8.
 - **Built for agents:** follow-up turns resume from cache, even with more conversations open than the cache holds.
-- **Speculative decoding on by default:** DFlash2 on the Qwen4-35B-A3B lanes (default, abliterated and ThinkingCap), with lookup drafting for repeated text, and on Muse Glimmer; MTP on the Flash-Next and 27B families and NemoChonk.
+- **Speculative decoding on by default:** DFlash2 on the Qwen4-35B-A3B lanes (default, abliterated and ThinkingCap), with lookup drafting for repeated text, and on Muse Glimmer; MTP on the Flash-Next and 27B families and NemoChonk; DFly2.1 on Hy4.1 Flash and DFly2 on Hy4 Flash.
 - **KV RAM cache:** evicted prefixes stay in host RAM and are restored on the next turn.
 - **Swarm mode:** a higher session cap, backed by the KV RAM cache.
 - **Vision, reasoning and tool calling** on every model, plus video on Muse Glimmer. On Hy4.1 Flash and Hy4 Flash images are [off until switched on](docs/how-to-serve.md#pictures-on-hy4-flash-and-hy41-flash).

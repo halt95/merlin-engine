@@ -4,7 +4,7 @@ Meta's 30B multimodal model ([`meta-models/Muse-Glimmer-1.5-30B`](https://huggin
 
 Merlin serves it in its own [4-bit pack](https://huggingface.co/halt95/Muse-Glimmer-1.5-30B-W4A16-Merlin) (rotated GPTQ: MLP, attention and output head), with the embedding table in host RAM. The files are 4-bit; Merlin calculates the MLP, attention and output head with INT8 activations by default, and quality was measured that way.
 
-- **Hardware:** two or four RTX 3090, tested with CUDA peer-to-peer (`nvidia-smi topo -p2p r` shows `OK`), Linux x86_64. One 24 GB card has no profile. Without peer-to-peer, two and four RTX 3090 have a calculated profile only, never run. Profiles for other cards carry calculated sizes: [hardware](../../docs/merlin/hardware-matrix.md).
+- **Hardware:** two or four RTX 3090, tested with CUDA peer-to-peer (`nvidia-smi topo -p2p r` shows `OK`), Linux x86_64. One 24 GB card has no profile. Without peer-to-peer, two and four RTX 3090 have calculated, untested profiles; the one for two cards had one smoke test. Profiles for other cards carry calculated sizes: [hardware](../../docs/merlin/hardware-matrix.md).
 - **Install:** `./setup.sh --model muse-glimmer` downloads the pack and the DFlash2 drafter (5.5 GB), checks every file and starts the server.
 - **Licence:** Apache-2.0 for the model, the pack and the drafter, with Meta's [usage policy](licenses/USAGE_POLICY.md) (texts in [`licenses/`](licenses)). The engine is Apache-2.0 ([LICENSE](../../LICENSE)).
 
