@@ -401,8 +401,8 @@ def _validate_swarm_block(pid, p):
         errors.append(f"{pid}: serve.kv_tier_seqs requires a supported KV-tier layout ({sorted(KV_TIER_LAYOUTS)})")
     cap = gate.get("max_num_seqs")
     row_seqs = int(s.get("max_num_seqs", 1))
-    if type(cap) is not int or not row_seqs < cap <= SEATS_CAP:
-        errors.append(f"{pid}: kv_tier_seqs.max_num_seqs must be an int in {row_seqs + 1}..{SEATS_CAP}")
+    if type(cap) is not int or not row_seqs < cap <= SWARM_SEATS_CAP:
+        errors.append(f"{pid}: kv_tier_seqs.max_num_seqs must be an int in {row_seqs + 1}..{SWARM_SEATS_CAP}")
     for key in ("min_gib_per_rank", "restore_unit_rows", "host_row_bytes"):
         v = gate.get(key)
         if type(v) is not int or v < 1:
