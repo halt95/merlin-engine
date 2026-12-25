@@ -952,9 +952,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
             and pool_only != "1" and not caller_pin):
         raise L.ConfigRefusal(f"{p['id']}: this row's KV pin was sized without the split draft head, which takes card memory of its own: "
                               "with SPLIT_HEAD=1 pass KV_BYTES=<bytes> measured with it, or POOL_ONLY=1 for a profiling boot")
-    base_pin = int(swarm_gate["kv_cache_memory"]) if (swarm and swarm_gate and swarm_gate.get("kv_cache_memory")) else int(s["kv_cache_memory"])
-    if swarm and swarm_gate and swarm_gate.get("kv_cache_memory") and not caller_pin:
-        pin = str(base_pin)
+    base_pin = int(s["kv_cache_memory"])  # the pin this build chose before any smaller-card lowering
     if (s.get("kv_pin_status") == PIN_MEASURED and pool_only != "1" and not caller_pin
             and (w8a16_trunk, split_head) != ("1", "1")):
         if (w8a16_trunk, split_head) not in MEASURED_PINS:
