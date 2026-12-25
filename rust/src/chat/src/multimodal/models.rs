@@ -19,23 +19,35 @@ use super::MmModality;
 
 mod hy_v4_vl;
 mod inkling2;
+pub(super) mod mistral_pixtral;
 mod muse_spark;
 mod step3_vl;
 
 /// Specs for models that `llm-multimodal` does not have yet, one model per
 /// submodule.
 static SPECS: &[&dyn ModelProcessorSpec] = &[
-    &step3_vl::Step3VLVisionSpec, // Step3-VL, Step5-VL
-    &muse_spark::MuseSparkSpec,   // MuseSpark (image + video + audio)
-    &hy_v4_vl::Hy4VLSpec,         // HY4-VL (image + video)
-    &inkling2::Inkling2Spec,      // Inkling2 (image)
+    &step3_vl::Step3VLVisionSpec,          // Step3-VL, Step5-VL
+    &muse_spark::MuseSparkSpec,            // MuseSpark (image + video + audio)
+    &hy_v4_vl::Hy4VLSpec,                  // HY4-VL (image + video)
+    &inkling2::Inkling2Spec,               // Inkling2 (image)
+    &mistral_pixtral::MistralPixtralSpec,  // Tekken-only Pixtral (NemoChonk)
 ];
+
+/// Whether images in a multi-image request must be preprocessed one at a time
+/// rather than padded into one batch (upstream vLLM PR #76862).
+pub(super) fn preprocesses_images_separately(metadata: &ModelMetadata<'_>) -> bool {
+    matches!(
+        metadata.config_model_type(),
+        Some("mistral3" | "llava" | "pixtral")
+    )
+}
 
 /// `(model_type, target model_type)` pairs for checkpoints that reuse another
 /// family's `llm-multimodal` spec unchanged. The target spec still sees this
 /// model's own metadata.
 const MODEL_TYPE_ALIASES: &[(&str, &str)] = &[
     ("kimi_k31", "kimi_k3"), // Kimi K3.1 ships K3's vision tower and preprocessing unchanged.
+    ("qwen4_moe", "qwen3_vl"), // Qwen4-MoE shares Qwen3-VL / Qwen4-Exp's vision tower and preprocessing.
 ];
 
 /// `(model_type, modality, item count)` caps per prompt for a modality that
@@ -51,6 +63,7 @@ const DEFAULT_ITEM_LIMITS: &[(&str, MmModality, usize)] = &[
     ("qwen3_5", MmModality::Video, 32),
     ("qwen3_5_moe", MmModality::Video, 32),
     ("qwen4_exp", MmModality::Video, 32),
+    ("qwen4_moe", MmModality::Video, 32),
 ];
 
 /// The default item cap per prompt for `modality` of a loaded model, if its

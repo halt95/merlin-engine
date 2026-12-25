@@ -2,23 +2,42 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::format::{AnyTokensFormat, Format, TokenFormat, TokenValue};
 
 use super::{
-    DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
-    Result,
+    DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningError,
+    ReasoningParser, Result,
 };
+use crate::output_grammar::{self, OutputGrammarContext};
+
+const THINK_START: &str = "[THINK]";
+const THINK_END: &str = "[/THINK]";
 
 /// Reasoning parser for Mistral models using `[THINK]`/`[/THINK]` delimiters.
 pub struct MistralReasoningParser {
     inner: DelimitedReasoningParser,
+    think_start_id: u32,
+    think_end_id: u32,
 }
 
 impl MistralReasoningParser {
     /// Create a Mistral reasoning parser backed by the shared delimited state machine.
     pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
+        let think_start_id = tokenizer.token_to_id(THINK_START).ok_or_else(|| {
+            ReasoningError::MissingToken {
+                token: THINK_START.to_string(),
+            }
+        })?;
+        let think_end_id = tokenizer.token_to_id(THINK_END).ok_or_else(|| {
+            ReasoningError::MissingToken {
+                token: THINK_END.to_string(),
+            }
+        })?;
         Ok(Self {
-            inner: DelimitedReasoningParserBuilder::new(tokenizer, "[THINK]", "[/THINK]")
+            inner: DelimitedReasoningParserBuilder::new(tokenizer, THINK_START, THINK_END)
                 .build()?,
+            think_start_id,
+            think_end_id,
         })
     }
 }
@@ -39,6 +58,33 @@ impl ReasoningParser for MistralReasoningParser {
     /// tokens would drop from the decoded text.
     fn preserve_special_tokens(&self) -> bool {
         true
+    }
+
+    fn wrap_visible_format(
+        &self,
+        _ctx: &OutputGrammarContext<'_>,
+        visible: &Format,
+    ) -> output_grammar::Result<Option<Format>> {
+        if self.inner.prompt_closed_reasoning() {
+            return Ok(Some(visible.clone()));
+        }
+        let body = Format::AnyTokens(AnyTokensFormat {
+            exclude_tokens: vec![TokenValue::Id(self.think_end_id.into())],
+            max_tokens: None,
+        });
+        let end = Format::Token(TokenFormat {
+            token: TokenValue::Id(self.think_end_id.into()),
+        });
+        if self.inner.in_reasoning() {
+            return Ok(Some(Format::sequence(vec![body, end, visible.clone()])));
+        }
+        let start = Format::Token(TokenFormat {
+            token: TokenValue::Id(self.think_start_id.into()),
+        });
+        Ok(Some(Format::sequence(vec![
+            Format::optional(Format::sequence(vec![start, body, end])),
+            visible.clone(),
+        ])))
     }
 
     fn push(&mut self, delta: DecodedText) -> Result<ReasoningDelta> {

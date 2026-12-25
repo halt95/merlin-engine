@@ -30,6 +30,9 @@ pub struct HfTokenizerConfig {
     /// The Hugging Face `response_template`: a declarative description of the
     /// model's output protocol, executed by the `hf` unified parser.
     pub response_template: Option<serde_json::Value>,
+    /// Optional explicit list of added tokens that `sanitize_control_tokens`
+    /// encodes as plain text in client content (Transformers 5.20+).
+    pub chat_control_tokens: Option<Vec<String>>,
 }
 
 /// The `chat_template` field of `tokenizer_config.json`: one template, or the
@@ -386,6 +389,122 @@ pub fn load_model_config(path: Option<&Path>) -> Result<ModelConfig> {
     read_json_file(path)
 }
 
+/// Load the model-side config from `config.json`, falling back to synthesizing
+/// a minimal HF-compatible config object from Mistral's `params.json`.
+pub fn load_model_config_with_fallback(
+    config_path: Option<&Path>,
+    params_path: Option<&Path>,
+) -> Result<ModelConfig> {
+    if config_path.is_some() {
+        return load_model_config(config_path);
+    }
+    let Some(params_path) = params_path else {
+        return Ok(ModelConfig::default());
+    };
+    let value = synthesize_config_from_params(params_path)?;
+    serde_json::from_value(value).map_err(|error| {
+        Error::Tokenizer(format!(
+            "failed to interpret synthesized config from {}: {}",
+            params_path.display(),
+            error.as_report()
+        ))
+    })
+}
+
+/// Map the minimal metadata subset of a Mistral `params.json` checkpoint into
+/// the HF-style JSON layout expected by `vllm-text` and `vllm-chat`.
+///
+/// Mirrors the vision wrapper of `vllm/models/mistral/mistral_large5/config_remap.py`
+/// (`_remap_ml5_vision_args`).
+pub fn synthesize_config_from_params(params_path: &Path) -> Result<Value> {
+    let raw: Value = read_json_file(Some(params_path))?;
+    let obj = raw.as_object().ok_or_else(|| {
+        Error::Tokenizer(format!(
+            "expected JSON object in {}",
+            params_path.display()
+        ))
+    })?;
+
+    let mut text_config = Map::new();
+    if let Some(vocab_size) = obj.get("vocab_size").and_then(Value::as_u64) {
+        text_config.insert("vocab_size".to_string(), Value::from(vocab_size));
+    }
+    if let Some(num_experts) = obj
+        .get("moe")
+        .and_then(Value::as_object)
+        .and_then(|moe| moe.get("num_experts"))
+        .and_then(Value::as_u64)
+    {
+        text_config.insert("num_experts".to_string(), Value::from(num_experts));
+    }
+
+    let vision_raw = obj
+        .get("vision_encoder")
+        .and_then(Value::as_object)
+        .cloned()
+        .or_else(|| {
+            let mm = obj.get("multimodal")?.as_object()?;
+            if let Some(enc) = mm.get("vision_encoder_args").and_then(Value::as_object) {
+                let mut merged = enc.clone();
+                for (old_name, new_name) in [
+                    ("use_mlp_bias", "adapter_bias"),
+                    ("mm_projector_id", "mm_projector_id"),
+                    (
+                        "projector_gelu_tanh_approximate",
+                        "projector_gelu_tanh_approximate",
+                    ),
+                    ("spatial_merge_size", "spatial_merge_size"),
+                    (
+                        "add_pre_mm_projector_layer_norm",
+                        "add_pre_mm_projector_layer_norm",
+                    ),
+                ] {
+                    if let Some(v) = mm.get(old_name) {
+                        merged.insert(new_name.to_string(), v.clone());
+                    }
+                }
+                if !merged.contains_key("image_size")
+                    && let Some(max_size) = merged.get("max_image_size").cloned()
+                {
+                    merged.insert("image_size".to_string(), max_size);
+                }
+                if !merged.contains_key("image_token_id")
+                    && let Some(id) = mm.get("image_token_id").cloned()
+                {
+                    merged.insert("image_token_id".to_string(), id);
+                }
+                Some(merged)
+            } else {
+                Some(mm.clone())
+            }
+        });
+
+    if let Some(mut vision) = vision_raw {
+        if !vision.contains_key("image_size")
+            && let Some(max_size) = vision.get("max_image_size").cloned()
+        {
+            vision.insert("image_size".to_string(), max_size);
+        }
+        vision
+            .entry("model_type".to_string())
+            .or_insert_with(|| Value::String("pixtral".to_string()));
+        let mut wrapped = Map::new();
+        wrapped.insert("model_type".to_string(), Value::String("pixtral".to_string()));
+        if let Some(id) = vision.get("image_token_id").cloned() {
+            wrapped.insert("image_token_index".to_string(), id);
+        }
+        if let Some(merge) = vision.get("spatial_merge_size").cloned() {
+            wrapped.insert("spatial_merge_size".to_string(), merge);
+        }
+        wrapped.insert("text_config".to_string(), Value::Object(text_config));
+        wrapped.insert("vision_config".to_string(), Value::Object(vision));
+        Ok(Value::Object(wrapped))
+    } else {
+        text_config.insert("model_type".to_string(), Value::String("mistral".to_string()));
+        Ok(Value::Object(text_config))
+    }
+}
+
 fn read_json_file<T>(path: Option<&Path>) -> Result<T>
 where
     T: for<'de> Deserialize<'de> + Default,
@@ -602,6 +721,46 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.vocab_size().unwrap(), 151936);
+    }
+
+    #[test]
+    fn params_json_synthesizes_pixtral_and_text_only_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("params.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "vocab_size": 262144,
+                "moe": { "num_experts": 512 },
+                "vision_encoder": {
+                    "image_token_id": 10,
+                    "image_break_token_id": 12,
+                    "image_end_token_id": 13,
+                    "patch_size": 14,
+                    "max_image_size": 1540,
+                    "spatial_merge_size": 2
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let synth = super::synthesize_config_from_params(&path).unwrap();
+        assert_eq!(synth["model_type"], "pixtral");
+        assert_eq!(synth["image_token_index"], 10);
+        assert_eq!(synth["spatial_merge_size"], 2);
+        assert_eq!(synth["vision_config"]["image_size"], 1540);
+        let cfg = super::load_model_config_with_fallback(None, Some(&path)).unwrap();
+        assert_eq!(cfg.model_type(), Some("pixtral"));
+        assert_eq!(cfg.vocab_size().unwrap(), 262144);
+        assert!(cfg.is_moe());
+        assert_eq!(cfg.num_experts(), 512);
+
+        let text_path = dir.path().join("params_text.json");
+        std::fs::write(&text_path, r#"{"vocab_size": 131072}"#).unwrap();
+        let text_cfg = super::load_model_config_with_fallback(None, Some(&text_path)).unwrap();
+        assert_eq!(text_cfg.model_type(), Some("mistral"));
+        assert_eq!(text_cfg.vocab_size().unwrap(), 131072);
+        assert!(!text_cfg.is_moe());
     }
 
     #[test]

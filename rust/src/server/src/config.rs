@@ -46,6 +46,70 @@ pub const DEFAULT_MAX_N_SEQUENCES: i64 = 16384;
 /// Python's `VLLM_MAX_COMPLETION_PROMPTS`.
 pub const DEFAULT_MAX_COMPLETION_PROMPTS: i64 = 1024;
 
+/// Default upper bound on items in one `/generative_scoring` request
+/// (`MERLIN_GENERATIVE_SCORING_MAX_ITEMS`).
+pub const DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_ITEMS: usize = 32;
+
+/// Default upper bound on total tokens in one `/generative_scoring` request
+/// (`MERLIN_GENERATIVE_SCORING_MAX_TOKENS`).
+pub const DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_TOKENS: usize = 32_768;
+
+/// Default whitespace-run cap for strict tool structural tags
+/// (`VLLM_MERLIN_STRICT_WS_CAP`).
+pub const DEFAULT_MERLIN_STRICT_WS_CAP: i32 = 64;
+
+/// Effort value sent when an Anthropic Messages request disables thinking
+/// (`--anthropic-disabled-thinking-effort`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnthropicDisabledThinkingEffort {
+    /// Probe the chat template once per server (`none`, falling back to `low`).
+    #[default]
+    Auto,
+    None,
+    Minimal,
+    Low,
+}
+
+impl AnthropicDisabledThinkingEffort {
+    /// Explicit effort string override, or `None` when [`Self::Auto`] should probe.
+    pub fn explicit_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::None => Some("none"),
+            Self::Minimal => Some("minimal"),
+            Self::Low => Some("low"),
+        }
+    }
+}
+
+impl fmt::Display for AnthropicDisabledThinkingEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+        })
+    }
+}
+
+impl FromStr for AnthropicDisabledThinkingEffort {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "none" => Ok(Self::None),
+            "minimal" => Ok(Self::Minimal),
+            "low" => Ok(Self::Low),
+            other => Err(format!(
+                "invalid anthropic disabled thinking effort `{other}`; expected one of: auto, none, minimal, low"
+            )),
+        }
+    }
+}
+
 /// How the HTTP or gRPC server obtains its listening socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum HttpListenerMode {
@@ -127,6 +191,17 @@ pub struct ApiServerOptions {
     /// accepts no other level there.
     #[educe(Default(expression = Some(LogLevel::Debug)))]
     pub request_body_log_level: Option<LogLevel>,
+    /// Upper bound on items in one `/generative_scoring` request
+    /// (`MERLIN_GENERATIVE_SCORING_MAX_ITEMS`, default 32).
+    #[educe(Default(expression = DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_ITEMS))]
+    pub merlin_generative_scoring_max_items: usize,
+    /// Upper bound on total tokens in one `/generative_scoring` request
+    /// (`MERLIN_GENERATIVE_SCORING_MAX_TOKENS`, default 32768).
+    #[educe(Default(expression = DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_TOKENS))]
+    pub merlin_generative_scoring_max_tokens: usize,
+    /// Effort sent when Anthropic Messages disables thinking
+    /// (`--anthropic-disabled-thinking-effort`, default `auto`).
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
 }
 
 /// The Decisions API read strategies the Rust frontend implements, named
@@ -415,6 +490,10 @@ pub struct ServerConfig {
     pub reasoning_effort_map: HashMap<ReasoningEffort, String>,
     /// Whether requests may supply their own chat template.
     pub trust_request_chat_template: bool,
+    /// Encode control tokens found in user-supplied chat content as plain text.
+    pub sanitize_control_tokens: bool,
+    /// Additional added tokens included in the control-token sanitization set.
+    pub extra_control_tokens: Vec<String>,
     /// Whether request-level tools are left out of the prompt when
     /// `tool_choice` is `none`.
     pub exclude_tools_when_tool_choice_none: bool,
@@ -423,6 +502,15 @@ pub struct ServerConfig {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Maximum decoded pixels of an image or video frame (`VLLM_MAX_IMAGE_PIXELS`).
+    /// `None` disables the limit.
+    pub max_image_pixels: Option<u64>,
+    /// Optional cap on consecutive whitespace runs in strict tool structural tags
+    /// (`VLLM_MERLIN_STRICT_WS_CAP`, valid range `1..=128`, default `Some(64)`).
+    pub strict_ws_cap: Option<i32>,
+    /// Whether Qwen3/Qwen4 tool parsers apply Merlin literal-span rules
+    /// (`MERLIN_QWEN3_LITERAL_SPANS`, default `true` in CLI).
+    pub qwen3_literal_spans: bool,
     /// How to serialize `message.content` for chat-template rendering.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional maximum number of top log probabilities accepted by the
@@ -501,6 +589,9 @@ pub struct EngineCoreConfig {
     /// Profiler mode that registers `/start_profile` and `/stop_profile`
     /// routes when present.
     pub profiler: Option<String>,
+    /// Timeout after which `/health` probes a silent single engine with active
+    /// requests (`VLLM_MERLIN_HEALTH_STALL_S`). `None` disables the watchdog.
+    pub health_stall_timeout: Option<Duration>,
 }
 
 impl ServerConfig {

@@ -332,6 +332,14 @@ fn serve_args_forward_python_flags_with_separator() {
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
+                        sanitize_control_tokens: true,
+                        extra_control_tokens: None,
+                        merlin_generative_scoring_max_items: None,
+                        merlin_generative_scoring_max_tokens: None,
+                        anthropic_disabled_thinking_effort: Auto,
+                        merlin_health_stall_s: None,
+                        merlin_strict_ws_cap: None,
+                        merlin_qwen3_literal_spans: None,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
@@ -2436,7 +2444,7 @@ fn serve_args_reject_unknown_renderer_value() {
     .unwrap_err();
 
     expect![[r#"
-        error: invalid value 'definitely_missing' for '--tokenizer-mode <RENDERER>': unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next)
+        error: invalid value 'definitely_missing' for '--tokenizer-mode <RENDERER>': unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next, mistral)
 
         For more information, try '--help'.
     "#]]
@@ -2549,6 +2557,7 @@ fn frontend_args_accept_json() {
                     engine_start_index: 0,
                     engine_count: 1,
                     data_parallel_size: None,
+                    validate_only: false,
                     runtime: SharedRuntimeArgs {
                         model: ModelArgs {
                             id: "Qwen/Qwen3-0.6B",
@@ -2583,6 +2592,14 @@ fn frontend_args_accept_json() {
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
+                        sanitize_control_tokens: true,
+                        extra_control_tokens: None,
+                        merlin_generative_scoring_max_items: None,
+                        merlin_generative_scoring_max_tokens: None,
+                        anthropic_disabled_thinking_effort: Auto,
+                        merlin_health_stall_s: None,
+                        merlin_strict_ws_cap: None,
+                        merlin_qwen3_literal_spans: None,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
@@ -3056,6 +3073,60 @@ fn frontend_args_json_accepts_supported_non_default_fields() {
     assert!(args.runtime.language_model_only);
     assert_eq!(args.runtime.max_logprobs, Some(-1));
     assert_eq!(args.runtime.shutdown_timeout, 3);
+}
+
+#[test]
+fn frontend_args_json_accepts_nemochonk_mistral_config() {
+    let args_json = serde_json::json!({
+        "model_tag": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "served_model_name": ["nemochonk-nano"],
+        "tokenizer_mode": "mistral",
+        "config_format": "mistral",
+        "load_format": "mistral",
+        "reasoning_parser": "mistral",
+        "tool_call_parser": "mistral",
+        "enable_auto_tool_choice": true,
+        "kv_cache_dtype": "fp8_ds_mla",
+        "use_replayssm": true,
+        "speculative_config": {"method": "mtp", "num_speculative_tokens": 3},
+        "max_model_len": 262144,
+        "limit_mm_per_prompt": {"image": 4}
+    })
+    .to_string();
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--validate-only",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "999999",
+        "--output-listener-fd",
+        "999998",
+        "--args-json",
+        &args_json,
+    ])
+    .unwrap();
+
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    assert!(args.validate_only);
+    assert_eq!(args.runtime.renderer, RendererSelection::Mistral);
+    assert_eq!(
+        args.runtime.reasoning_parser,
+        ParserSelection::Explicit("mistral".to_string())
+    );
+    assert_eq!(
+        args.runtime.tool_call_parser,
+        ParserSelection::Explicit("mistral".to_string())
+    );
+    assert_eq!(
+        args.runtime.limit_mm_per_prompt[&MmModality::Image].count(),
+        Some(4)
+    );
+    args.into_config().validate().unwrap();
 }
 
 #[test]
@@ -3596,7 +3667,6 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         // frontend does not honor them.
         ["--media-fetch-max-retries", "3"],
         ["--media-url-allow-redirects", "0"],
-        ["--max-image-pixels", "178956970"],
         ["--max-audio-decode-duration-s", "600"],
         ["--max-audio-decode-bytes", "0"],
         ["--video-loader-backend", "opencv_dynamic"],
@@ -3628,7 +3698,9 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
         "invalid JSON arguments: video_loader_backend (VLLM_VIDEO_LOADER_BACKEND): unknown variant `identity`, expected `opencv`"
     ]
     .assert_eq(&json(serde_json::json!({ "video_loader_backend": "identity" })).unwrap_err());
-    expect!["invalid JSON arguments: max_image_pixels (VLLM_MAX_IMAGE_PIXELS): argument is not implemented in Rust frontend yet"].assert_eq(&json(serde_json::json!({ "max_image_pixels": 1 })).unwrap_err());
+    json(serde_json::json!({ "max_image_pixels": 16777216 })).unwrap();
+    json(serde_json::json!({ "max_image_pixels": 0 })).unwrap();
+    json(serde_json::json!({ "max_image_pixels": -1 })).unwrap();
 
     // The render server fetches media too, and reads the same variables.
     let render = |flags: &[&str]| {
@@ -3636,11 +3708,17 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
             .map(drop)
             .map_err(|error| error.to_string())
     };
-    render(&["--media-connector", "http", "--media-cache", "/tmp/media"]).unwrap();
-    for flags in [["--media-connector", "custom"], ["--max-image-pixels", "1"]] {
-        let error = render(&flags).unwrap_err();
-        assert!(error.contains(flags[0]), "{flags:?}: {error}");
-    }
+    render(&[
+        "--media-connector",
+        "http",
+        "--media-cache",
+        "/tmp/media",
+        "--max-image-pixels",
+        "16777216",
+    ])
+    .unwrap();
+    let error = render(&["--media-connector", "custom"]).unwrap_err();
+    assert!(error.contains("--media-connector"), "{error}");
 }
 
 #[test]
@@ -3930,6 +4008,27 @@ fn frontend_args_json_rejects_mm_processor_cache_type() {
 }
 
 #[test]
+fn frontend_args_json_allows_zero_mm_processor_cache_gb() {
+    let args_json = r#"{"model_tag":"Qwen/Qwen3-0.6B","mm_processor_cache_gb":0}"#;
+    let parsed = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "4",
+        "--output-listener-fd",
+        "5",
+        "--args-json",
+        args_json,
+    ]);
+    assert!(parsed.is_ok(), "{parsed:?}");
+
+    let serve = parse_serve_flags(&["--mm-processor-cache-gb", "0"]).unwrap();
+    assert_eq!(serve.runtime.mm_processor_cache_gb, 0.0);
+}
+
+#[test]
 fn frontend_args_json_validates_mm_processor_cache_options() {
     for (cache_args, expected) in [
         (r#""mm_processor_cache_gb":-1"#, "must be non-negative"),
@@ -4170,6 +4269,14 @@ fn serve_args_accept_handshake_aliases() {
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
+                        sanitize_control_tokens: true,
+                        extra_control_tokens: None,
+                        merlin_generative_scoring_max_items: None,
+                        merlin_generative_scoring_max_tokens: None,
+                        anthropic_disabled_thinking_effort: Auto,
+                        merlin_health_stall_s: None,
+                        merlin_strict_ws_cap: None,
+                        merlin_qwen3_literal_spans: None,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
@@ -4496,9 +4603,18 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 default_chat_template_kwargs: None,
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
+                sanitize_control_tokens: true,
+                extra_control_tokens: [],
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                max_image_pixels: Some(
+                    178956970,
+                ),
+                strict_ws_cap: Some(
+                    64,
+                ),
+                qwen3_literal_spans: true,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4526,6 +4642,9 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     request_body_log_level: Some(
                         Debug,
                     ),
+                    merlin_generative_scoring_max_items: 32,
+                    merlin_generative_scoring_max_tokens: 32768,
+                    anthropic_disabled_thinking_effort: Auto,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -4582,6 +4701,9 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 disable_request_id_randomization: false,
                 manages_engine: true,
                 profiler: None,
+                health_stall_timeout: Some(
+                    120s,
+                ),
             },
         }
     "#]]
@@ -4658,9 +4780,18 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 default_chat_template_kwargs: None,
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
+                sanitize_control_tokens: true,
+                extra_control_tokens: [],
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                max_image_pixels: Some(
+                    178956970,
+                ),
+                strict_ws_cap: Some(
+                    64,
+                ),
+                qwen3_literal_spans: true,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4688,6 +4819,9 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     request_body_log_level: Some(
                         Debug,
                     ),
+                    merlin_generative_scoring_max_items: 32,
+                    merlin_generative_scoring_max_tokens: 32768,
+                    anthropic_disabled_thinking_effort: Auto,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -4740,6 +4874,9 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 disable_request_id_randomization: false,
                 manages_engine: true,
                 profiler: None,
+                health_stall_timeout: Some(
+                    120s,
+                ),
             },
         }
     "#]]
@@ -4923,9 +5060,18 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 default_chat_template_kwargs: None,
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
+                sanitize_control_tokens: true,
+                extra_control_tokens: [],
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                max_image_pixels: Some(
+                    178956970,
+                ),
+                strict_ws_cap: Some(
+                    64,
+                ),
+                qwen3_literal_spans: true,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4953,6 +5099,9 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     request_body_log_level: Some(
                         Debug,
                     ),
+                    merlin_generative_scoring_max_items: 32,
+                    merlin_generative_scoring_max_tokens: 32768,
+                    anthropic_disabled_thinking_effort: Auto,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -5005,6 +5154,9 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 disable_request_id_randomization: false,
                 manages_engine: false,
                 profiler: None,
+                health_stall_timeout: Some(
+                    120s,
+                ),
             },
         }
     "#]]
@@ -5269,4 +5421,204 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         panic!("expected render args")
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
+}
+
+#[test]
+fn merlin_frontend_args_defaults_overrides_and_validation() {
+    use vllm_server::AnthropicDisabledThinkingEffort;
+
+    let parse_json = |value: serde_json::Value| {
+        let mut args = serde_json::json!({ "model_tag": "Qwen/Qwen3-0.6B" });
+        args.as_object_mut()
+            .unwrap()
+            .extend(value.as_object().unwrap().clone());
+        parse_runtime_args_json(&args.to_string())
+    };
+
+    // Defaults when nothing is passed.
+    let defaults = parse_json(serde_json::json!({})).unwrap();
+    assert_eq!(
+        defaults.media.resolved_max_image_pixels(),
+        Some(178_956_970)
+    );
+    let listener = || HttpListenerMode::BindTcp {
+        host: "127.0.0.1".to_string(),
+        port: 8000,
+    };
+    let server_cfg = defaults.server_config(listener(), None);
+    assert_eq!(server_cfg.max_image_pixels, Some(178_956_970));
+    assert_eq!(server_cfg.strict_ws_cap, Some(64));
+    assert!(server_cfg.qwen3_literal_spans);
+    assert_eq!(
+        server_cfg.api_server_options.merlin_generative_scoring_max_items,
+        32
+    );
+    assert_eq!(
+        server_cfg.api_server_options.merlin_generative_scoring_max_tokens,
+        32_768
+    );
+    assert_eq!(
+        server_cfg.api_server_options.anthropic_disabled_thinking_effort,
+        AnthropicDisabledThinkingEffort::Auto
+    );
+    let engine_cfg = defaults.engine_core_config(
+        TransportMode::Bootstrapped {
+            input_listener_fd: 3,
+            output_listener_fd: 4,
+            engine_start_index: 0,
+            engine_count: 1,
+            data_parallel_size: 1,
+            ready_timeout: Duration::from_secs(10),
+        },
+        vllm_server::CoordinatorMode::None,
+        false,
+    );
+    assert_eq!(engine_cfg.health_stall_timeout, Some(Duration::from_secs(120)));
+
+    // Explicit valid overrides via JSON.
+    let custom = parse_json(serde_json::json!({
+        "max_image_pixels": 0,
+        "merlin_generative_scoring_max_items": 8,
+        "merlin_generative_scoring_max_tokens": 4096,
+        "anthropic_disabled_thinking_effort": "minimal",
+        "merlin_health_stall_s": 0,
+        "merlin_strict_ws_cap": 128,
+        "merlin_qwen3_literal_spans": false,
+    }))
+    .unwrap();
+    let cfg = custom.server_config(listener(), None);
+    assert_eq!(cfg.max_image_pixels, None);
+    assert_eq!(cfg.strict_ws_cap, Some(128));
+    assert!(!cfg.qwen3_literal_spans);
+    assert_eq!(cfg.api_server_options.merlin_generative_scoring_max_items, 8);
+    assert_eq!(
+        cfg.api_server_options.merlin_generative_scoring_max_tokens,
+        4096
+    );
+    assert_eq!(
+        cfg.api_server_options.anthropic_disabled_thinking_effort,
+        AnthropicDisabledThinkingEffort::Minimal
+    );
+    let engine_cfg = custom.engine_core_config(
+        TransportMode::Bootstrapped {
+            input_listener_fd: 3,
+            output_listener_fd: 4,
+            engine_start_index: 0,
+            engine_count: 1,
+            data_parallel_size: 1,
+            ready_timeout: Duration::from_secs(10),
+        },
+        vllm_server::CoordinatorMode::None,
+        false,
+    );
+    assert_eq!(engine_cfg.health_stall_timeout, None);
+
+    // Invalid values fail at boot.
+    for bad in [
+        serde_json::json!({"merlin_strict_ws_cap": 0}),
+        serde_json::json!({"merlin_strict_ws_cap": -1}),
+        serde_json::json!({"merlin_strict_ws_cap": 129}),
+        serde_json::json!({"merlin_generative_scoring_max_items": 0}),
+        serde_json::json!({"merlin_generative_scoring_max_tokens": 0}),
+        serde_json::json!({"anthropic_disabled_thinking_effort": "high"}),
+    ] {
+        assert!(parse_json(bad.clone()).is_err(), "expected error for {bad}");
+    }
+
+    // CLI flag acceptance on render.
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "Qwen/Qwen3-0.6B",
+        "--max-image-pixels",
+        "-1",
+        "--merlin-strict-ws-cap",
+        "1",
+        "--merlin-qwen3-literal-spans",
+        "0",
+    ])
+    .unwrap();
+    let Command::Render(render_args) = cli.command else {
+        panic!("expected render args");
+    };
+    let render_cfg = render_args.into_config();
+    assert_eq!(render_cfg.max_image_pixels, None);
+    assert_eq!(render_cfg.strict_ws_cap, Some(1));
+    assert!(!render_cfg.qwen3_literal_spans);
+
+    // CLI rejects VLLM_MERLIN_STRICT_WS_CAP=0.
+    assert!(
+        Cli::try_parse_from([
+            "vllm-rs",
+            "render",
+            "Qwen/Qwen3-0.6B",
+            "--merlin-strict-ws-cap",
+            "0",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn frontend_validate_only_accepts_supported_and_rejects_unsupported() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--validate-only",
+        "--listen-fd",
+        "0",
+        "--input-listener-fd",
+        "0",
+        "--output-listener-fd",
+        "0",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","max_image_pixels":16777216,"merlin_strict_ws_cap":64,"anthropic_disabled_thinking_effort":"none"}"#,
+    ])
+    .unwrap();
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    assert!(args.validate_only);
+    let config = args.into_config();
+    config.server.validate().unwrap();
+    config.engine_core.validate(&config.server).unwrap();
+
+    // Unsupported flag fails at parse time before sockets are touched.
+    assert!(
+        Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--validate-only",
+            "--listen-fd",
+            "0",
+            "--input-listener-fd",
+            "0",
+            "--output-listener-fd",
+            "0",
+            "--args-json",
+            r#"{"model_tag":"Qwen/Qwen3-0.6B","allowed_local_media_path":"/tmp"}"#,
+        ])
+        .is_err()
+    );
+
+    // Cross-field failure fails validate().
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--validate-only",
+        "--listen-fd",
+        "0",
+        "--input-listener-fd",
+        "0",
+        "--output-listener-fd",
+        "0",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_log_outputs":true}"#,
+    ])
+    .unwrap();
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    let config = args.into_config();
+    assert!(config.server.validate().is_err());
 }

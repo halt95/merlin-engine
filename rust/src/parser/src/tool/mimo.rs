@@ -13,6 +13,8 @@ const MIMO_CONFIG: QwenCoderConfig = QwenCoderConfig {
     next_tool_call_start: "<tool_call>",
     tool_call_end: "</tool_call>",
     trim_parameter_newlines: false,
+    lenient_inner_tags: false,
+    literal_spans: false,
 };
 
 /// MiMo V2 uses Qwen Coder's XML grammar with unframed content and parameter values.

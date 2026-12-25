@@ -16,7 +16,7 @@ use crate::error::{ApiError, bail_invalid_query};
 use crate::state::AppState;
 
 pub async fn health(State(state): State<Arc<AppState>>) -> StatusCode {
-    if state.llm().is_healthy() {
+    if state.llm().check_health().await {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE

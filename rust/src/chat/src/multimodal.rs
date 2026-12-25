@@ -60,6 +60,10 @@ pub use self::timing::{mm_request_span, mm_timing_layer};
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<(MmKwargsItem, Arc<PromptReplacement>)>;
 
+/// Default maximum decoded pixels of an image or video frame, matching Python's
+/// `vllm/envs.py` (`VLLM_MAX_IMAGE_PIXELS`, PIL's `MAX_IMAGE_PIXELS`).
+pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 178_956_970;
+
 /// Resolved multimodal support for one loaded model.
 #[derive(Clone)]
 pub struct MultimodalModelInfo {
@@ -76,6 +80,9 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    /// Maximum decoded pixels of an image or video frame (`VLLM_MAX_IMAGE_PIXELS`).
+    /// `None` disables the limit.
+    max_image_pixels: Option<u64>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -186,6 +193,9 @@ struct ResolvedMultimodalSpec {
     /// differs from the per-modality default (e.g. `"patches"` for
     /// DeepSeek-V4.1 images).
     encoder_input_key: Option<String>,
+    /// Whether each item is preprocessed individually rather than padded into
+    /// one batch (upstream vLLM PR #76862 for Pixtral/Mistral3/LLaVA).
+    separate_items: bool,
 }
 
 impl ResolvedMultimodalSpec {
@@ -196,6 +206,7 @@ impl ResolvedMultimodalSpec {
             field_layouts: raw.encoder_field_layouts_for(modality),
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
+            separate_items: false,
         }
     }
 
@@ -454,6 +465,51 @@ struct FetchedMedia {
     audio_uuids: Vec<Option<String>>,
 }
 
+/// Reject an image or video frame whose pixel count exceeds `max_pixels`.
+fn check_image_pixels(width: u32, height: u32, max_pixels: Option<u64>) -> Result<()> {
+    if let Some(max) = max_pixels {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > max {
+            return Err(Error::ImagePixelsExceeded {
+                width,
+                height,
+                pixels,
+                max,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Enforce `VLLM_MAX_IMAGE_PIXELS` on every fetched image and video frame.
+fn validate_fetched_image_pixels(fetched: &FetchedMedia, max_pixels: Option<u64>) -> Result<()> {
+    let Some(max) = max_pixels else {
+        return Ok(());
+    };
+    for frame in &fetched.images {
+        let image = frame.image()?;
+        check_image_pixels(image.width(), image.height(), Some(max))?;
+    }
+    for clip in &fetched.videos {
+        if let Some(rgb_video) = clip.rgb_video()
+            && let Ok(frame_refs) = rgb_video.frame_refs()
+        {
+            for frame in &frame_refs {
+                check_image_pixels(frame.width, frame.height, Some(max))?;
+            }
+            continue;
+        }
+        for frame in clip
+            .materialized_frames()
+            .map_err(|error| multimodal!("{error}"))?
+            .iter()
+        {
+            check_image_pixels(frame.width(), frame.height(), Some(max))?;
+        }
+    }
+    Ok(())
+}
+
 /// One modality's preprocessed output, ready for the shared expansion and
 /// feature-assembly tail.
 struct PreparedMedia {
@@ -527,7 +583,32 @@ impl MultimodalModelInfo {
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
     ) -> Result<Option<Self>> {
-        let config = match files.config {
+        Self::from_paths_with_mistral_fallbacks(
+            model_id,
+            model_type,
+            files,
+            None,
+            None,
+            tokenizer,
+            limit_mm_per_prompt,
+            mm_processor_kwargs,
+        )
+    }
+
+    /// Like [`Self::from_paths`], additionally deriving Pixtral model and
+    /// preprocessor configs from `tekken.json` / `params.json` when HF
+    /// `config.json` is absent (matching `smg-project/smg` PR #12996).
+    pub fn from_paths_with_mistral_fallbacks(
+        model_id: String,
+        mut model_type: Option<String>,
+        files: MultimodalConfigFiles<'_>,
+        params_path: Option<&Path>,
+        tekken_path: Option<&Path>,
+        tokenizer: DynTokenizer,
+        limit_mm_per_prompt: MmLimitPerPrompt,
+        mm_processor_kwargs: &HashMap<String, serde_json::Value>,
+    ) -> Result<Option<Self>> {
+        let mut config = match files.config {
             Some(path) => {
                 let text = fs::read_to_string(path)
                     .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
@@ -536,12 +617,32 @@ impl MultimodalModelInfo {
             }
             None => serde_json::Value::Object(Default::default()),
         };
-        let image_config = load_preprocessor_config(
+        let mut image_config = load_preprocessor_config(
             files.preprocessor_config,
             "preprocessor_config.json",
             files.processor_config,
             "image_processor",
         )?;
+        if files.config.is_none()
+            && image_config.is_none()
+            && (tekken_path.is_some() || params_path.is_some())
+            && let Some((derived_config, derived_pp)) =
+                models::mistral_pixtral::mistral_pixtral_config_from_tekken_and_params(
+                    tekken_path,
+                    params_path,
+                )
+                .map_err(|error| multimodal!("failed to derive Pixtral config: {error}"))?
+        {
+            model_type = derived_config
+                .get("model_type")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            config = derived_config;
+            image_config = Some(CheckpointProcessorConfig {
+                source: "tekken.json/params.json".to_owned(),
+                config: derived_pp,
+            });
+        }
         let video_config = load_preprocessor_config(
             files.video_preprocessor_config,
             "video_preprocessor_config.json",
@@ -706,7 +807,20 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            max_image_pixels: Some(DEFAULT_MAX_IMAGE_PIXELS),
         }))
+    }
+
+    /// Override the maximum decoded pixels allowed for each image or video frame.
+    /// Pass `None` to disable the limit.
+    pub fn with_max_image_pixels(mut self, max_image_pixels: Option<u64>) -> Self {
+        self.max_image_pixels = max_image_pixels;
+        self
+    }
+
+    /// Configured maximum decoded pixels per image or video frame (`None` = unlimited).
+    pub fn max_image_pixels(&self) -> Option<u64> {
+        self.max_image_pixels
     }
 
     /// The error for a request carrying `modality`, which no lane serves.
@@ -752,7 +866,10 @@ impl MultimodalModelInfo {
             context
                 .resolve_vision_processor(raw_spec, &preprocessor_config, Modality::Image)?
                 .map(|processor| VisionModalitySupport {
-                    spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Image),
+                    spec: ResolvedMultimodalSpec {
+                        separate_items: models::preprocesses_images_separately(&context.metadata()),
+                        ..ResolvedMultimodalSpec::new(raw_spec, Modality::Image)
+                    },
                     placeholder,
                     processor,
                     config: preprocessor_config,
@@ -1236,6 +1353,7 @@ impl MultimodalModelInfo {
         self.validate_mm_limits(&media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
         let fetched = self.fetch_media(media_parts).await?;
+        validate_fetched_image_pixels(&fetched, self.max_image_pixels)?;
 
         let mut prepared = Vec::new();
         if !fetched.images.is_empty() {
@@ -2119,6 +2237,110 @@ mod tests {
                 (false, 259, 302, vec![1200, 3 * 16 * 16]),
             ]
         );
+    }
+
+    /// Tekken-only Mistral Pixtral keeps differently sized images unpadded as
+    /// separate engine items under wire key `"images"` and expands `[IMG]` /
+    /// `[IMG_BREAK]` / `[IMG_END]` placeholders to exact grid counts.
+    #[tokio::test]
+    async fn mistral_pixtral_images_of_different_sizes_are_unpadded_under_images_key() {
+        use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tekken_path = dir.path().join("tekken.json");
+        std::fs::write(
+            &tekken_path,
+            r#"{
+                "config": {"version": "v15"},
+                "image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2},
+                "special_tokens": [
+                    {"rank": 10, "token_str": "[IMG]", "is_control": true},
+                    {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": true},
+                    {"rank": 13, "token_str": "[IMG_END]", "is_control": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let tokenizer: DynTokenizer = Arc::new(
+            TestTokenizer::new()
+                .with_special_token("[IMG]", 266)
+                .with_special_token("[IMG_BREAK]", 268)
+                .with_special_token("[IMG_END]", 269),
+        );
+        let info = MultimodalModelInfo::from_paths_with_mistral_fallbacks(
+            "nemochonk".to_string(),
+            None,
+            MultimodalConfigFiles {
+                config: None,
+                preprocessor_config: None,
+                processor_config: None,
+                video_preprocessor_config: None,
+            },
+            None,
+            Some(&tekken_path),
+            tokenizer,
+            HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap()
+        .expect("pixtral multimodal info");
+
+        // 1x1 PNG snaps to one 28x28 merged patch cell (1x1 grid).
+        let tiny = MediaContentPart::ImageUrl {
+            url: ONE_PIXEL_PNG.to_string().into(),
+            detail: None,
+            uuid: Some("tiny".to_string()),
+            max_long_side_pixel: None,
+        };
+
+        // Rendered prompt marker token ID is 266 in TestTokenizer; replacement
+        // tokens come from tekken.json's image_token_index (10, 12, 13).
+        let mut tokens = vec![266, 11, 266];
+        let features = info
+            .prepare_multimodal(
+                vec![tiny, png_640x480()],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(features.len(), 2);
+        let mut shapes = Vec::new();
+        for feature in &features {
+            let data = feature.data.as_ref().unwrap();
+            assert!(
+                data.contains_key("images"),
+                "expected wire key 'images', got {:?}",
+                data.keys().collect::<Vec<_>>()
+            );
+            assert!(!data.contains_key("pixel_values"));
+            let Some(MmKwargValue::Tensor(tensor)) = data["images"].data.as_ref() else {
+                panic!("images should be a tensor");
+            };
+            shapes.push((
+                feature.mm_position.offset,
+                feature.mm_position.length,
+                tensor.shape.clone(),
+            ));
+        }
+
+        // 28x28 -> 1x1 merged patch grid: [IMG], [IMG_END] (len 2).
+        // 640x480 -> snapped to 504x644 (18x23 merged patches): 18 * (23 + 1) = 432 tokens.
+        assert_eq!(
+            shapes,
+            vec![
+                (0, 2, vec![3, 28, 28]),
+                (3, 432, vec![3, 504, 644]),
+            ]
+        );
+        assert_eq!(&tokens[..3], &[10, 13, 11]);
+        assert_eq!(tokens[3..].iter().filter(|&&t| t == 10).count(), 18 * 23);
+        assert_eq!(tokens[3..].iter().filter(|&&t| t == 12).count(), 17);
+        assert_eq!(tokens.last(), Some(&13));
     }
 
     /// The template's `<video>` text becomes the video placeholder token
@@ -3351,5 +3573,117 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn check_image_pixels_enforces_cap_and_handles_overflow() {
+        use super::check_image_pixels;
+
+        // Under and exactly at the cap succeed.
+        assert!(check_image_pixels(100, 100, Some(10_001)).is_ok());
+        assert!(check_image_pixels(100, 100, Some(10_000)).is_ok());
+
+        // Over the cap fails with an actionable 400-class error message.
+        let err = check_image_pixels(101, 100, Some(10_000)).unwrap_err();
+        assert!(err.kind().is_invalid_request(), "{:?}", err.kind());
+        let msg = err.to_string();
+        assert!(msg.contains("101x100"), "{msg}");
+        assert!(msg.contains("10100 pixels"), "{msg}");
+        assert!(msg.contains("10000 pixels"), "{msg}");
+        assert!(msg.contains("VLLM_MAX_IMAGE_PIXELS"), "{msg}");
+
+        // None disables the limit.
+        assert!(check_image_pixels(u32::MAX, u32::MAX, None).is_ok());
+
+        // Overflow safety: u32::MAX * u32::MAX fits cleanly in u64.
+        let err = check_image_pixels(u32::MAX, u32::MAX, Some(100)).unwrap_err();
+        assert!(err.to_string().contains("18446744065119617025 pixels"));
+    }
+
+    #[tokio::test]
+    async fn validate_fetched_image_pixels_checks_images_and_videos() {
+        use ::image::{DynamicImage, Rgb, RgbImage};
+        use llm_multimodal::{
+            VideoSource,
+            types::{DecodedRgbFrame, DecodedRgbVideo},
+        };
+
+        use super::{FetchedMedia, VideoClip, validate_fetched_image_pixels};
+
+        let mut png = Vec::new();
+        ::image::RgbImage::from_pixel(8, 8, Rgb([10, 20, 30]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        let info = qwen3_vl_info();
+        let fetched = info
+            .fetch_media(vec![MediaContentPart::ImageData {
+                data: png,
+                mime_type: Some("image/png".to_string()),
+                uuid: None,
+                detail: None,
+            }])
+            .await
+            .unwrap();
+        assert!(validate_fetched_image_pixels(&fetched, Some(64)).is_ok());
+        assert!(validate_fetched_image_pixels(&fetched, None).is_ok());
+        let err = validate_fetched_image_pixels(&fetched, Some(63)).unwrap_err();
+        assert!(err.to_string().contains("8x8 (64 pixels)"), "{err}");
+
+        // RGB video fast path.
+        let frame_len = 3 * 10 * 10;
+        let rgb_video = DecodedRgbVideo::new(
+            bytes::Bytes::from(vec![0; frame_len]),
+            vec![DecodedRgbFrame {
+                width: 10,
+                height: 10,
+                offset: 0,
+                len: frame_len,
+            }],
+        );
+        let rgb_clip = Arc::new(VideoClip::new_rgb_with_sample_fps(
+            rgb_video,
+            bytes::Bytes::new(),
+            VideoSource::InlineBytes,
+            "rgb-clip".to_owned(),
+            1.0,
+        ));
+        let fetched_rgb_video = FetchedMedia {
+            images: vec![],
+            image_uuids: vec![],
+            videos: vec![rgb_clip],
+            video_uuids: vec![None],
+            audios: vec![],
+            audio_uuids: vec![],
+        };
+        assert!(validate_fetched_image_pixels(&fetched_rgb_video, Some(100)).is_ok());
+        let err = validate_fetched_image_pixels(&fetched_rgb_video, Some(99)).unwrap_err();
+        assert!(err.to_string().contains("10x10 (100 pixels)"), "{err}");
+
+        // Materialized video frames fallback path.
+        let mat_clip = Arc::new(VideoClip::new_with_sample_fps(
+            vec![DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                12,
+                10,
+                Rgb([0, 0, 0]),
+            ))],
+            bytes::Bytes::new(),
+            VideoSource::InlineBytes,
+            "mat-clip".to_owned(),
+            1.0,
+        ));
+        let fetched_mat_video = FetchedMedia {
+            images: vec![],
+            image_uuids: vec![],
+            videos: vec![mat_clip],
+            video_uuids: vec![None],
+            audios: vec![],
+            audio_uuids: vec![],
+        };
+        assert!(validate_fetched_image_pixels(&fetched_mat_video, Some(120)).is_ok());
+        let err = validate_fetched_image_pixels(&fetched_mat_video, Some(119)).unwrap_err();
+        assert!(err.to_string().contains("12x10 (120 pixels)"), "{err}");
     }
 }

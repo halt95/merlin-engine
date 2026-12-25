@@ -11,10 +11,12 @@ use vllm_text::Prompt;
 use vllm_text::backend::hf::{
     HfChatTemplate, HfSpecialTokens, HfTokenizerConfig, ResolvedModelFiles, load_tokenizer_config,
 };
+use vllm_text::tokenizer::DynTokenizer;
 
 use self::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption as ContentFormatOption, ProbeContext,
 };
+use self::sanitize::ControlTokenSanitizer;
 use self::template::{CompiledChatTemplate, TemplateContext, request_template_fuel};
 use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
@@ -27,31 +29,93 @@ mod developer;
 mod error;
 mod format;
 mod generation;
+mod sanitize;
 mod template;
 mod tojson;
 
+pub use sanitize::parse_extra_control_tokens;
 pub use template::{load_chat_template, resolve_chat_template};
 
 pub use self::format::ChatTemplateContentFormatOption;
+
+fn json_truthy(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Null => false,
+        JsonValue::Bool(b) => *b,
+        JsonValue::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        JsonValue::String(s) => !s.is_empty(),
+        JsonValue::Array(a) => !a.is_empty(),
+        JsonValue::Object(o) => !o.is_empty(),
+    }
+}
 
 /// Extract the effective chat-template kwargs visible to the renderer from the request,
 /// using the provided defaults as the base.
 fn effective_template_kwargs(
     default_template_kwargs: &HashMap<String, JsonValue>,
     request: &ChatRequest,
+    normalize_qwen4_kwargs: bool,
 ) -> HashMap<String, JsonValue> {
     let mut kwargs = default_template_kwargs.clone();
     kwargs.extend(request.chat_options.template_kwargs.clone());
+
+    if normalize_qwen4_kwargs {
+        // Typed request field wins over default/kwarg, matching HF precedence.
+        if let Some(reasoning_effort) = &request.chat_options.reasoning_effort {
+            kwargs.insert(
+                "reasoning_effort".to_string(),
+                serde_json::json!(reasoning_effort),
+            );
+        }
+        // Mirror `vllm/parser/qwen4.py:qwen4_template_kwargs`.
+        let thinking = kwargs.remove("thinking").filter(|v| !v.is_null());
+        if let Some(val) = thinking {
+            kwargs.insert("enable_thinking".to_string(), JsonValue::Bool(json_truthy(&val)));
+        } else if let Some(val) = kwargs.get("enable_thinking").cloned()
+            && !val.is_null()
+        {
+            kwargs.insert("enable_thinking".to_string(), JsonValue::Bool(json_truthy(&val)));
+        }
+        if matches!(
+            kwargs.get("reasoning_effort").and_then(JsonValue::as_str),
+            Some("off" | "none")
+        ) {
+            kwargs.remove("reasoning_effort");
+            kwargs.insert("enable_thinking".to_string(), JsonValue::Bool(false));
+        }
+        if kwargs.get("enable_thinking") == Some(&JsonValue::Bool(false)) {
+            kwargs.remove("reasoning_effort");
+        } else if let Some(mapped) = match kwargs.get("reasoning_effort").and_then(JsonValue::as_str)
+        {
+            Some("medium") => Some("high"),
+            Some("minimal") => Some("low"),
+            _ => None,
+        } {
+            kwargs.insert(
+                "reasoning_effort".to_string(),
+                JsonValue::String(mapped.to_string()),
+            );
+        }
+        return kwargs;
+    }
+
+    if let Some(thinking) = kwargs.get("thinking").and_then(JsonValue::as_bool)
+        && !request.chat_options.template_kwargs.contains_key("enable_thinking")
+    {
+        kwargs.insert("enable_thinking".to_string(), serde_json::json!(thinking));
+    }
 
     if let Some(reasoning_effort) = &request.chat_options.reasoning_effort {
         kwargs.insert(
             "reasoning_effort".to_string(),
             serde_json::json!(reasoning_effort),
         );
-        if !request.chat_options.template_kwargs.contains_key("enable_thinking") {
+        if !request.chat_options.template_kwargs.contains_key("enable_thinking")
+            && !request.chat_options.template_kwargs.contains_key("thinking")
+        {
             kwargs.insert(
                 "enable_thinking".to_string(),
-                serde_json::json!(reasoning_effort.as_str() != Some("none")),
+                serde_json::json!(!matches!(reasoning_effort.as_str(), Some("none" | "off"))),
             );
         }
     }
@@ -85,6 +149,19 @@ pub struct HfChatRenderer {
     trust_request_chat_template: bool,
     /// Fuel budget for request-supplied templates; `None` disables it.
     request_template_fuel: Option<u64>,
+    /// Tokenizer used when `sanitize_control_tokens` is enabled.
+    tokenizer: Option<DynTokenizer>,
+    /// Optional explicit `chat_control_tokens` from `tokenizer_config.json`.
+    chat_control_tokens: Option<Vec<String>>,
+    /// Additional Merlin control tokens (`VLLM_MERLIN_EXTRA_CONTROL_TOKENS`).
+    extra_control_tokens: Vec<String>,
+    /// Precompiled sanitizer for `default_template`.
+    default_sanitizer: Option<ControlTokenSanitizer>,
+    /// Precompiled sanitizer for `tool_use_template`.
+    tool_use_sanitizer: Option<ControlTokenSanitizer>,
+    /// Apply Qwen4 `thinking`/`reasoning_effort` normalization matching
+    /// `vllm/parser/qwen4.py:qwen4_template_kwargs`.
+    normalize_qwen4_kwargs: bool,
 }
 
 impl HfChatRenderer {
@@ -111,6 +188,12 @@ impl HfChatRenderer {
                 std::env::var_os("VLLM_CHAT_TEMPLATE_FUEL").as_deref(),
             )
             .map_err(|error| Error::ChatTemplate(error.to_report_string()))?,
+            tokenizer: None,
+            chat_control_tokens: None,
+            extra_control_tokens: Vec::new(),
+            default_sanitizer: None,
+            tool_use_sanitizer: None,
+            normalize_qwen4_kwargs: false,
         };
         renderer.default_template =
             template.map(|template| renderer.compile_template(template, None)).transpose()?;
@@ -152,15 +235,55 @@ impl HfChatRenderer {
         self
     }
 
+    /// Normalize `thinking`, `enable_thinking`, and `reasoning_effort` kwargs
+    /// using Qwen4 rules (`vllm/parser/qwen4.py:qwen4_template_kwargs`).
+    pub fn with_qwen4_template_kwargs(mut self, enabled: bool) -> Self {
+        self.normalize_qwen4_kwargs = enabled;
+        self
+    }
+
+    /// Enable control-token sanitization using `tokenizer`, optional
+    /// `chat_control_tokens` from `tokenizer_config.json`, and optional Merlin
+    /// `extra_control_tokens`.
+    pub fn with_control_token_sanitizer(
+        mut self,
+        tokenizer: DynTokenizer,
+        chat_control_tokens: Option<Vec<String>>,
+        extra_control_tokens: Vec<String>,
+    ) -> Self {
+        self.default_sanitizer = self.default_template.as_ref().and_then(|tmpl| {
+            ControlTokenSanitizer::new(
+                tokenizer.clone(),
+                tmpl.source(),
+                chat_control_tokens.as_deref(),
+                &extra_control_tokens,
+            )
+        });
+        self.tool_use_sanitizer = self.tool_use_template.as_ref().and_then(|tmpl| {
+            ControlTokenSanitizer::new(
+                tokenizer.clone(),
+                tmpl.source(),
+                chat_control_tokens.as_deref(),
+                &extra_control_tokens,
+            )
+        });
+        self.tokenizer = Some(tokenizer);
+        self.chat_control_tokens = chat_control_tokens;
+        self.extra_control_tokens = extra_control_tokens;
+        self
+    }
+
     /// Create a renderer from the given model files and loading options.
     pub fn load(
         files: &ResolvedModelFiles,
         options: LoadModelBackendsOptions,
         multimodal: Option<MultimodalRenderInfo>,
+        tokenizer: Option<DynTokenizer>,
     ) -> Result<Self> {
         let HfTokenizerConfig {
             special_tokens,
             chat_template,
+            chat_control_tokens,
             ..
         } = load_tokenizer_config(files.tokenizer_config_path.as_deref())?;
         let mut template = chat_template
@@ -203,7 +326,7 @@ impl HfChatRenderer {
             }
         }
 
-        Ok(Self::new(
+        let renderer = Self::new(
             template,
             options.default_chat_template_kwargs,
             special_tokens,
@@ -211,7 +334,19 @@ impl HfChatRenderer {
         )?
         .with_tool_use_template(tool_use_template)?
         .with_multimodal(multimodal)
-        .with_trust_request_chat_template(options.trust_request_chat_template))
+        .with_trust_request_chat_template(options.trust_request_chat_template);
+        let renderer = if options.sanitize_control_tokens
+            && let Some(tokenizer) = tokenizer
+        {
+            renderer.with_control_token_sanitizer(
+                tokenizer,
+                chat_control_tokens,
+                options.extra_control_tokens,
+            )
+        } else {
+            renderer
+        };
+        Ok(renderer)
     }
 
     /// Apply the chat template to one chat request, rendering the prompt string
@@ -235,23 +370,39 @@ impl HfChatRenderer {
             .map(|template| self.compile_template(template.clone(), self.request_template_fuel))
             .transpose()
             .map_err(request_template_error)?;
-        let model_template = if request.tools().is_empty() {
-            None
-        } else {
-            self.tool_use_template.as_ref()
-        }
-        .or(self.default_template.as_ref());
-        let template = override_template
-            .as_ref()
-            .or(model_template)
-            .ok_or(Error::MissingChatTemplate)?;
+        let (template, override_sanitizer, prebuilt_sanitizer) =
+            if let Some(ref ov) = override_template {
+                let san = self.tokenizer.as_ref().and_then(|tok| {
+                    ControlTokenSanitizer::new(
+                        tok.clone(),
+                        ov.source(),
+                        self.chat_control_tokens.as_deref(),
+                        &self.extra_control_tokens,
+                    )
+                });
+                (ov, san, None)
+            } else if !request.tools().is_empty() && self.tool_use_template.is_some() {
+                (
+                    self.tool_use_template.as_ref().unwrap(),
+                    None,
+                    self.tool_use_sanitizer.as_ref(),
+                )
+            } else {
+                (
+                    self.default_template.as_ref().ok_or(Error::MissingChatTemplate)?,
+                    None,
+                    self.default_sanitizer.as_ref(),
+                )
+            };
+        let sanitizer = override_sanitizer.as_ref().or(prebuilt_sanitizer);
 
-        self.apply_chat_template_inner(template, request)
+        self.apply_chat_template_inner(template, sanitizer, request)
     }
 
     fn apply_chat_template_inner(
         &self,
         effective_template: &CompiledChatTemplate,
+        sanitizer: Option<&ControlTokenSanitizer>,
         request: &ChatRequest,
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
@@ -270,24 +421,44 @@ impl HfChatRenderer {
             None
         };
 
-        let tools = (!request.tools().is_empty()).then(|| to_template_tools(request.tools()));
+        let mut tools = (!request.tools().is_empty()).then(|| to_template_tools(request.tools()));
+        let mut documents_owned = None;
+        let should_sanitize = sanitizer.is_some_and(|san| {
+            san.needs_sanitization(&messages, tools.as_deref(), request.documents.as_deref())
+        });
+        if should_sanitize {
+            documents_owned = request.documents.clone();
+            sanitizer.unwrap().mark_inputs(
+                &mut messages,
+                tools.as_deref_mut(),
+                documents_owned.as_deref_mut(),
+            );
+        }
         trace!(
             message_count = messages.len(),
             ?content_format,
             ?messages,
             ?tools,
+            should_sanitize,
             "applying chat template"
         );
 
-        let effective_template_kwargs =
-            effective_template_kwargs(&self.default_template_kwargs, request);
+        let effective_template_kwargs = effective_template_kwargs(
+            &self.default_template_kwargs,
+            request,
+            self.normalize_qwen4_kwargs,
+        );
         let prompt = effective_template
             .apply(TemplateContext {
                 messages: &messages,
                 add_generation_prompt: request.chat_options.add_generation_prompt(),
                 continue_final_message: request.chat_options.continue_final_message(),
                 tools: tools.as_deref(),
-                documents: request.documents.as_deref(),
+                documents: if should_sanitize {
+                    documents_owned.as_deref()
+                } else {
+                    request.documents.as_deref()
+                },
                 template_kwargs: Some(&effective_template_kwargs),
                 special_tokens: self.special_tokens.as_ref(),
             })
@@ -308,8 +479,18 @@ impl HfChatRenderer {
             prompt, "rendered chat template prompt"
         );
 
+        let prompt = if should_sanitize {
+            Prompt::TokenIds(
+                sanitizer
+                    .unwrap()
+                    .encode_marked_chat(&prompt, request.add_special_tokens)?,
+            )
+        } else {
+            Prompt::Text(prompt)
+        };
+
         Ok(RenderedPrompt {
-            prompt: Prompt::Text(prompt),
+            prompt,
             media_order: None,
             effective_template_kwargs,
         })
@@ -1841,6 +2022,86 @@ mod tests {
                 request.chat_options.template_kwargs
             );
         }
+    }
+
+    #[test]
+    fn qwen4_template_kwargs_normalizes_effort_and_thinking_off() {
+        let template = concat!(
+            "{%- if enable_thinking is defined and enable_thinking is false and reasoning_effort is defined -%}",
+            "{{ raise_exception('cannot pass both') }}",
+            "{%- endif -%}",
+            "{{ enable_thinking|default('unset') }}|{{ reasoning_effort|default('unset') }}",
+        );
+        let defaults = HashMap::from([(
+            "reasoning_effort".to_string(),
+            Value::String("high".to_string()),
+        )]);
+        let renderer = HfChatRenderer::new(
+            Some(template.to_string()),
+            defaults.clone(),
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap()
+        .with_qwen4_template_kwargs(true);
+
+        // `enable_thinking=false` drops the server default `reasoning_effort="high"`.
+        let mut req = sample_request(vec![ChatMessage::user("hello")]);
+        req.chat_options
+            .template_kwargs
+            .insert("enable_thinking".to_string(), Value::Bool(false));
+        let rendered = renderer.render(&req).unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("False|unset".to_string()));
+        assert!(!rendered.effective_template_kwargs.contains_key("reasoning_effort"));
+
+        // `thinking: 0` wins over `enable_thinking: true` and drops `reasoning_effort`.
+        let mut req = sample_request(vec![ChatMessage::user("hello")]);
+        req.chat_options
+            .template_kwargs
+            .insert("thinking".to_string(), serde_json::json!(0));
+        req.chat_options
+            .template_kwargs
+            .insert("enable_thinking".to_string(), Value::Bool(true));
+        let rendered = renderer.render(&req).unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("False|unset".to_string()));
+
+        // `reasoning_effort="off"` / `"none"` disable thinking and drop the effort.
+        for off in ["off", "none"] {
+            let mut req = sample_request(vec![ChatMessage::user("hello")]);
+            req.chat_options.reasoning_effort = Some(EffortValue::from(off));
+            let rendered = renderer.render(&req).unwrap();
+            assert_eq!(rendered.prompt, Prompt::Text("False|unset".to_string()));
+            assert_eq!(
+                rendered.effective_template_kwargs.get("enable_thinking"),
+                Some(&Value::Bool(false))
+            );
+            assert!(!rendered.effective_template_kwargs.contains_key("reasoning_effort"));
+        }
+
+        // `medium -> high`, `minimal -> low`.
+        for (input, expected) in [("medium", "high"), ("minimal", "low"), ("xhigh", "xhigh")] {
+            let mut req = sample_request(vec![ChatMessage::user("hello")]);
+            req.chat_options.reasoning_effort = Some(EffortValue::from(input));
+            let rendered = renderer.render(&req).unwrap();
+            assert_eq!(rendered.prompt, Prompt::Text(format!("unset|{expected}")));
+            assert_eq!(
+                rendered.effective_template_kwargs.get("reasoning_effort"),
+                Some(&Value::String(expected.to_string()))
+            );
+        }
+
+        // Non-Qwen4 renderer (flash-next) keeps `medium` unchanged.
+        let non_qwen4 = HfChatRenderer::new(
+            Some("{{ reasoning_effort|default('unset') }}".to_string()),
+            defaults,
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let mut req = sample_request(vec![ChatMessage::user("hello")]);
+        req.chat_options.reasoning_effort = Some(EffortValue::from("medium"));
+        let rendered = non_qwen4.render(&req).unwrap();
+        assert_eq!(rendered.prompt, Prompt::Text("medium".to_string()));
     }
 
     #[test]
