@@ -1612,6 +1612,9 @@ class EngineCoreProc(EngineCore):
 
             self.addresses = addresses
             self.process_input_queue_block = True
+            # Opt-in idle-only coalesce wait
+            # (<= 2 ms), 0.0 = off.
+            self._idle_batch_wait_s = envs.MERLIN_IDLE_BATCH_WAIT_MS / 1000.0
             self._init_data_parallel(vllm_config)
 
             super().__init__(
@@ -2134,6 +2137,7 @@ class EngineCoreProc(EngineCore):
             self._handle_client_request(*self._deferred_inputs.popleft())
 
         waited = False
+        woke_from_idle_add = False
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
@@ -2159,6 +2163,8 @@ class EngineCoreProc(EngineCore):
                         block=block, timeout=idle_wait
                     )
                 self._handle_client_request(*req)
+
+                woke_from_idle_add = req[0] == EngineCoreRequestType.ADD
             except queue.Empty:
                 if idle_wait is not None:
                     idle_streaming.evict_expired(self.scheduler)
@@ -2169,6 +2175,26 @@ class EngineCoreProc(EngineCore):
 
         if waited:
             logger.debug("EngineCore loop active.")
+
+        # Only after waking from true idle
+        # (nothing running, nothing queued, nothing in batch_queue) on an ADD,
+        # wait at most _idle_batch_wait_s (<= 2 ms) for a second request,
+        # ending immediately when one arrives.
+        idle_batch_wait_s = getattr(self, "_idle_batch_wait_s", 0.0)
+        if (
+            woke_from_idle_add
+            and idle_batch_wait_s > 0.0
+            and self.process_input_queue_block
+            and self.is_running()
+            and self.has_work()
+            and self.input_queue.empty()
+        ):
+            try:
+                with get_watch_dog().disable():
+                    req = self.input_queue.get(block=True, timeout=idle_batch_wait_s)
+                self._handle_client_request(*req)
+            except queue.Empty:
+                pass
 
         # Handle any more client requests.
         while not self.input_queue.empty():

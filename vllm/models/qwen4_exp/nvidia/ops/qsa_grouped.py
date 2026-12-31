@@ -10,7 +10,8 @@ the two dots with M = GROUP_SIZE (8) padded to the 16-row MMA tile. In a
 1K-row prefill chunk adjacent rows of one request select largely the same
 compressed blocks, so most of that gather and decode is repeated per row.
 
-This path groups ``ROWS`` (8) consecutive query rows into one program:
+This path groups ``ROWS`` consecutive query rows into one program (8; 4 when
+more than 8 query heads share a KV head, see ``grouped_rows_for``):
 
 1. ``_qsa_group_keys_kernel``: each row's selected compressed blocks (the
    columns ``k * CR`` of the expand kernel's packed buffer, ``k < count // CR``)
@@ -76,6 +77,18 @@ DEFAULT_NUM_STAGES = 1
 #: MTP draft's short calls).
 MIN_GROUPED_ROWS = 256
 _INT32_MAX = 2**31 - 1
+#: Largest MMA M (rows x padded query heads) of one program. Its FP32
+#: accumulator is M x HEAD_DIM over 8 warps: 64 x 256 (Qwen4-35B, 8 heads per
+#: KV head) is 64 values per thread. Flash-Next on TP2 has 12 heads per KV head,
+#: padded to 16: 8 rows would be M = 128 and 128 values per thread for the
+#: accumulator alone, so it groups 4 rows.
+MAX_BLOCK_M = 64
+
+
+def grouped_rows_for(group_size: int) -> int:
+    """Query rows per program for ``group_size`` query heads per KV head."""
+    padded = 1 << max(group_size - 1, 0).bit_length()
+    return max(1, min(GROUP_ROWS, MAX_BLOCK_M // padded))
 
 
 @lru_cache(maxsize=1)
@@ -84,6 +97,21 @@ def grouped_prefill_on() -> bool:
     import vllm.envs as envs
 
     return bool(envs.MERLIN_QWEN4_QSA_SPARSE_PREFILL)
+
+
+@lru_cache(maxsize=1)
+def grouped_prefill_explicit_on() -> bool:
+    """Whether ``MERLIN_QWEN4_QSA_SPARSE_PREFILL`` was explicitly set to 1.
+
+    Official Qwen 4 uses ``grouped_prefill_on()`` (default on). Flash-Next
+    (``qwen4_exp``) stays on the stock kernel when unset until a box A/B
+    flips its default, and enters the grouped kernel only when set to 1."""
+    import os
+
+    import vllm.envs as envs
+
+    on = bool(envs.MERLIN_QWEN4_QSA_SPARSE_PREFILL)
+    return on and os.environ.get("MERLIN_QWEN4_QSA_SPARSE_PREFILL") == "1"
 
 
 @lru_cache(maxsize=1)
@@ -127,10 +155,12 @@ def grouped_supported(
     num_cache_blocks: int,
     group_size: int,
     head_dim: int,
-    rows_per_group: int = GROUP_ROWS,
+    rows_per_group: int | None = None,
     min_rows: int = MIN_GROUPED_ROWS,
 ) -> bool:
     """CPU-only dispatch predicate (no device reads)."""
+    if rows_per_group is None:
+        rows_per_group = grouped_rows_for(group_size)
     if not use_prefill_config or compress_ratio is None or num_rows < min_rows:
         return False
     if compress_ratio & (compress_ratio - 1) or page_size % compress_ratio:
@@ -598,7 +628,7 @@ def qsa_sparse_grouped_attention(
     kv_dtype: int,
     compress_ratio: int,
     *,
-    rows_per_group: int = GROUP_ROWS,
+    rows_per_group: int | None = None,
     block_u: int = DEFAULT_BLOCK_U,
     num_splits: int | None = None,
     num_warps: int = DEFAULT_NUM_WARPS,
@@ -612,6 +642,8 @@ def qsa_sparse_grouped_attention(
     num_kv_heads = k_cache.shape[2]
     group_size = q.shape[1] // num_kv_heads
     head_dim = q.shape[2]
+    if rows_per_group is None:
+        rows_per_group = grouped_rows_for(group_size)
     selection_width = logical_indices.shape[1] - 1
     block_topk = block_topk_of(selection_width, compress_ratio)
     assert block_topk is not None
@@ -700,7 +732,19 @@ def qsa_sparse_grouped_attention(
         partial_lse = torch.empty(
             (num_splits, num_rows, q.shape[1]), dtype=torch.float32, device=device
         )
-    _qsa_sparse_grouped_kernel[(num_groups, num_kv_heads, num_splits)](
+    # MERLIN_QWEN4_QSA_INT16_UNPACK (off: the kernel itself)
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int16
+
+    attention_kernel = qsa_int16.grouped(
+        _qsa_sparse_grouped_kernel,
+        kv_dtype,
+        q.stride()[:2],
+        k_cache,
+        v_cache,
+        num_rows=num_rows,
+        use_prefill_config=True,
+    )
+    attention_kernel[(num_groups, num_kv_heads, num_splits)](
         q,
         k_cache,
         v_cache,
@@ -818,10 +862,17 @@ def warmup_grouped(
         group_size=num_query_heads // num_kv_heads,
         head_dim=head_dim,
     ):
+        logger.info(
+            "MERLIN_QWEN4_QSA_SPARSE_PREFILL: %d query heads over %d KV heads, "
+            "head dim %d is not a grouped shape; prefill keeps the per-row kernel.",
+            num_query_heads,
+            num_kv_heads,
+            head_dim,
+        )
         return ()
-    splits = grouped_split_profiles(num_kv_heads, max_num_rows)
+    rows = grouped_rows_for(num_query_heads // num_kv_heads)
+    splits = grouped_split_profiles(num_kv_heads, max_num_rows, rows)
     device = key_cache.device
-    rows = GROUP_ROWS
     q = torch.zeros(
         (rows, num_query_heads, head_dim), dtype=torch.bfloat16, device=device
     )
@@ -858,6 +909,8 @@ def warmup_grouped(
                 num_splits=num_splits,
             )
     logger.info(
-        "Warmed up Qwen4 grouped-row QSA sparse prefill (splits %s).", splits
+        "Warmed up Qwen4 grouped-row QSA sparse prefill (%d rows per group, splits %s).",
+        rows,
+        splits,
     )
     return splits

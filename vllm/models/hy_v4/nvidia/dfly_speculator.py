@@ -69,6 +69,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_pp_safe_draft_load_config
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm.merlin import hy4_argmax_ipc
 from vllm.merlin import hy4_dfly_head_batch
 
 from ..common.dfly_inputs import (
@@ -366,6 +367,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
     def _validate_local_argmax_reduction(self) -> None:
         super()._validate_local_argmax_reduction()
         if not (self.use_local_argmax_reduction and self.use_logit_correction):
+            hy4_argmax_ipc.install(None, local_pick=False)
             return
         lc = self.model.model.dfly_layers.logit_correction
         assert lc is not None
@@ -382,6 +384,8 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             "+ vocab_parallel_argmax",
             lc.out_proj.output_size_per_partition,
         )
+
+        self.model.argmax_ipc = hy4_argmax_ipc.install(self.device, local_pick=True)
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # Match the draft logits_processor head_dtype

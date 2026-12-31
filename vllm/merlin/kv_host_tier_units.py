@@ -28,7 +28,11 @@ walker's reclaim reach goes after the running-twin duplicates and before
 LRU. With waiting last (``MERLIN_KV_HOST_TIER__EVICT_WAITING_LAST``,
 default on) the units a request in the waiting queue will use (by their
 exclusive rows) go after every unclaimed unit, the furthest back in the
-queue first; the order above holds inside each part. There is no
+queue first; the order above holds inside each part. With near duplicates
+last (``MERLIN_KV_HOST_TIER__EVICT_NEAR_DUPLICATES_LAST``, default off) the
+last class is reached only when nothing else frees a row, the copies whose
+GPU pages are reused furthest ahead go first, and none goes for pages that
+are reused later than its own. There is no
 retention interval. Lost units' exclusive host copies are
 unkeyed; there is no fragment directory or cross-tier value order.
 """
@@ -42,7 +46,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from itertools import compress
+from itertools import chain, compress, filterfalse, repeat
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -276,6 +280,35 @@ class DupFirstCounters:
     dup_first_draw_vetoes: int = 0
 
 
+NEAR_LAST_ENV = "MERLIN_KV_HOST_TIER__EVICT_NEAR_DUPLICATES_LAST"
+# ``UnitTable.reuse_position`` of pages the GPU cannot hand out now (pinned),
+# and ``UnitTable.plan``'s ``before`` that takes no near duplicate at all.
+NEVER_REUSED = 1 << 62
+
+
+@dataclass
+class NearDupCounters:
+    """Near duplicates last (``UnitTable.near_last``; None with it off, so
+    nothing of this is exported then). A near duplicate is a unit whose rows
+    to free all duplicate GPU pages, one of them pinned or among the next
+    reclaims:
+
+    * ``near_dup_put_off``: units a plan left for its last stage;
+    * ``near_dup_refused``: units a plan did not take because their GPU pages
+      are reused no later than the pages the room was for;
+    * ``near_dup_evicted_units`` / ``_rows``: taken in the last stage (a
+      successor's own predecessor is not counted);
+    * ``near_dup_shared_fits``: checks that found room for a start because a
+      page several units in progress share counts once
+      (``WriteBack._over_host``), the start or its preview in the gate."""
+
+    near_dup_put_off: int = 0
+    near_dup_refused: int = 0
+    near_dup_evicted_units: int = 0
+    near_dup_evicted_rows: int = 0
+    near_dup_shared_fits: int = 0
+
+
 # Queue-rank buckets of a claimed victim,
 # split where the GPU side stops protecting waiters (16 pinned, 32 looked
 # at: ``KVCacheManager.MAX_PINNED_WAITERS`` / ``MAX_INSPECTED_WAITERS``).
@@ -356,8 +389,7 @@ class PlanCostCounters:
     unowned_rebuilds: int = 0  # unit-less row list rebuilds
     struct_bumps: int = 0  # ``_bump`` (structure and directory versions)
     gpu_bumps: int = 0  # ``_bump_gpu`` (directory version only)
-    idle_lists: int = 0  # idle ownerless row lists rebuilt (queue moved)
-    idle_order_walks: int = 0  # ... that walked the queue for their order
+    idle_lists: int = 0  # idle ownerless rows brought up to date (rows moved)
     idle_rows_cached: int = 0  # ``idle_rows`` answered from the list
     lone_views: int = 0  # lone-mode candidate views built
     witness_classes: int = 0  # class reads settled by an absent-key witness
@@ -556,12 +588,105 @@ class EvictionPlan:
         return not self.victims
 
 
+# The most keys one segment holds (``_Segment``): one row gone or copied twice
+# puts only its own segment back on per-row reads.
+SEGMENT_KEYS = 32
+
+
+class _Segment:
+    """Keys with one owner set, ``users``: the units keying them, stored once
+    for all of those units (24-agent swarm test: ~1,000 units each list the
+    shared prompt's ~1.4k rows). A segment is cut in two where a new unit
+    holds only a part of it (``UnitTable._split_segment``), so a key's owners
+    are its segment's. Its keys are in no unit's order: what lists a unit's
+    rows or members goes by ``UnitTable.ordered``.
+
+    ``settled``: each key sits on exactly one host row and that row carries
+    no other key. Every row's owner set is then ``users``, so ownership,
+    absence and tracking are answered once for the segment.
+    ``UnitTable._sync_structure`` ends it when a marked key or row touches
+    the segment; readers then go row by row again."""
+
+    __slots__ = ("keys", "users", "settled", "row_ids", "owner_set",
+                 "tried_sv", "absent_ver", "absent")
+
+    def __init__(self, keys: tuple) -> None:
+        self.keys = keys
+        self.users: set[int] = gc_untrack(set())
+        self.settled = False
+        self.row_ids: tuple[int, ...] = ()
+        self.owner_set: frozenset[int] | None = None  # None: read ``users``
+        self.tried_sv = -1  # the structure version settling failed at
+        self.absent_ver = -1
+        self.absent = False
+
+
+class _IdleRows:
+    """The idle ownerless host rows (``UnitTable._idle_ownerless``) in free
+    queue order. ``at`` holds a queued row's place: the queue appends at its
+    tail and prepends at its head only, so a place is a number that rises at
+    the tail and falls at the head. ``moved``: rows whose references, queue
+    membership or ownership changed since the last read."""
+
+    __slots__ = ("at", "head", "tail", "moved", "order", "place")
+
+    def __init__(self, queue) -> None:
+        self.at: dict[int, int] = {}
+        self.head = self.tail = 0
+        self.moved: set[int] = set()
+        self.order: list[tuple[int, int]] = []  # sorted (place, row)
+        self.place: dict[int, int] = {}  # row -> its place in ``order``
+        self.append(queue.iter_blocks_after(None))
+
+    def append(self, blocks) -> None:
+        at, n = self.at, self.tail
+        for b in blocks:
+            n += 1
+            at[b.block_id] = n
+        self.tail = n
+
+    def prepend(self, blocks) -> None:
+        at = self.at
+        n = self.head = self.head - len(blocks)
+        for b in blocks:
+            at[b.block_id] = n
+            n += 1
+
+    def refresh(self, rows, idle) -> None:
+        """Read ``rows`` again: ``idle(row)`` says whether each belongs."""
+        order, place, at = self.order, self.place, self.at
+        gone, new = [], []
+        for r in rows:
+            old, now = place.get(r), (at[r] if idle(r) else None)
+            if old == now:
+                continue
+            if old is not None:
+                gone.append((old, r))
+                del place[r]
+            if now is not None:
+                new.append((now, r))
+                place[r] = now
+        if len(gone) + len(new) > 32:
+            if gone:
+                gone = set(gone)
+                order = [e for e in order if e not in gone]
+            order.extend(new)
+            order.sort()
+            self.order = order
+        else:
+            for e in gone:
+                del order[bisect.bisect_left(order, e)]
+            for e in new:
+                bisect.insort(order, e)
+
+
 @dataclass
 class _Candidate:
     """One unit's eviction view, cached per (directory version, step)."""
 
     uid: int
-    rows: tuple[KVCacheBlock, ...]  # unique host rows of the unit
+    # Unique host rows of the unit: ``rows`` (None: listed from ``parts``).
+    _rows: tuple[KVCacheBlock, ...] | None
     # Owners of each row (aliases included): ``owners``. None: re-read from
     # the table's row owners on first use (``UnitTable._fill_owners``).
     _owners: tuple[frozenset[int], ...] | None
@@ -606,7 +731,10 @@ class _Candidate:
     epoch: int = 0
     scan_mru: bool = False
     # The ids of ``rows``, in order (the structure's row-user index diffs).
-    row_ids: tuple[int, ...] = ()
+    _row_ids: tuple[int, ...] | None = None
+    # The rows as the unit's settled segments and tuples of the ids of its
+    # other rows, in no order (``UnitTable._derive``).
+    parts: tuple = ()
     # The distinct owner sets of the shared rows (owners beyond this unit):
     # a plan's take after other victims went (``UnitTable._gained_sets``)
     # and the units a victim's release reaches (``_gainers``) read these,
@@ -622,9 +750,33 @@ class _Candidate:
     # only these three fields of every unit listing the row; they are
     # re-read when a plan needs them, not for every such unit at each sync.
     @property
+    def row_ids(self) -> tuple[int, ...]:
+        if self._row_ids is None:
+            if self._rows is None:
+                t = self._tbl  # no row moved since the derivation
+                self._row_ids = t._host_row_ids(t.units[self.uid])
+            else:
+                self._row_ids = tuple(b.block_id for b in self._rows)
+        return self._row_ids
+
+    def listed(self) -> Iterable[int]:
+        """The ids of ``rows`` in no order, as of the derivation: safe to read
+        when the table moved since (``row_ids`` needs a current structure)."""
+        return chain.from_iterable(
+            p.row_ids if type(p) is _Segment else p for p in self.parts
+        )
+
+    @property
+    def rows(self) -> tuple[KVCacheBlock, ...]:
+        if self._rows is None:
+            blocks = self._tbl.host_pool.blocks
+            self._rows = tuple(map(blocks.__getitem__, self.row_ids))
+        return self._rows
+
+    @property
     def owners(self) -> tuple[frozenset[int], ...]:
         if self._owners is None:
-            self._tbl._fill_owners(self)
+            self._owners = self._tbl._row_owners(self)
         return self._owners
 
     @owners.setter
@@ -634,7 +786,7 @@ class _Candidate:
     @property
     def others(self) -> frozenset[int]:
         if self._others is None:
-            self._tbl._fill_owners(self)
+            self._others = frozenset().union(*self.shared_sets) - {self.uid}
         return self._others
 
     @others.setter
@@ -797,7 +949,7 @@ class UnitTable:
 
         self.gpu_pool = gpu_pool
         self.host_pool = host_pool
-        # Set by the NVMe tier (KVD-3) only:
+        # Set by the NVMe tier only:
         # whether a unit has a complete disk copy. None: tier off.
         self.disk_saved: Callable[[RestoreUnit], bool] | None = None
         self.disk_counts: dict[str, int] = {
@@ -899,6 +1051,24 @@ class UnitTable:
             read_registered("MERLIN_KV_HOST_TIER__GUARD_REQUIRED_KEYS")
         )
 
+        # Near duplicates last (``1``; unset or ``0`` = the order without it).
+        # Reads the reclaim lookahead that only duplicates first notes.
+        near_last = bool(read_registered(NEAR_LAST_ENV))
+        self.near_last = near_last and self.dup_first
+        if near_last and not self.dup_first:
+            from vllm.merlin.stand_down import stand_down
+
+            stand_down(
+                logger, NEAR_LAST_ENV,
+                "MERLIN_KV_HOST_TIER__EVICT_DUPLICATES_FIRST is 0",
+                "the host eviction order without it",
+            )
+        # GPU block id -> its place in the lookahead of ``_near``.
+        self._near_pos: dict[int, int] = {}
+        self.near_dup_counters: NearDupCounters | None = (
+            NearDupCounters() if self.near_last else None
+        )
+
         # Waiting last (``1`` or unset; ``0`` = the order without it): the
         # rows a request in the waiting queue will use are evicted after
         # every unclaimed unit, the furthest back in the queue first. A
@@ -926,18 +1096,13 @@ class UnitTable:
         self._claim_front = 0  # preempted re-claims count down (the front)
         self._claim_version = 0
         self._claim_marked: set[int] = set()  # units whose claim may differ
-        # Step-cost switches, each default off:
-        # - MERLIN_KV_TIER_TOUCH_INDEX: boundary-key index for _touch_units
-        # - MERLIN_KV_TIER_ANCHOR_INDEX: single-anchor index for record_finished
-        # - MERLIN_KV_TIER_DEFER_CLAIM: defer claim_waiting until request waits
-        self._touch_index_on = switch_on("MERLIN_KV_TIER_TOUCH_INDEX")
-        self._anchor_index_on = switch_on("MERLIN_KV_TIER_ANCHOR_INDEX")
+        # MERLIN_KV_TIER_DEFER_CLAIM (default off): defer claim_waiting until
+        # the request waits.
         self._defer_claim_on = switch_on("MERLIN_KV_TIER_DEFER_CLAIM")
         self._deferred_claims: dict[str, tuple[int, Any, bool]] = {}
         self._parity_claims: dict[str, tuple[int, tuple, Any]] = {}
         self._boundary_units: dict[object, set[int]] = {}
         self._unit_boundary_hashes: dict[int, tuple] = {}
-        self._boundary_fallback: set[int] = gc_untrack(set())
         self._anchor_units: dict[object, set[int]] = {}
         self._unit_anchor: dict[int, object] = {}
         self._anchorless_units: set[int] = gc_untrack(set())
@@ -1003,7 +1168,12 @@ class UnitTable:
         self._dirty_rows: set[int] = set()
         self._dirty_full = True
         self._cand_of: dict[int, _Candidate] = {}
-        self._row_users: dict[int, set[int]] = {}
+        # The segment (``_Segment``) of each key, each unit's layout (its
+        # segments and its recurrent endpoints), and the segments whose units
+        # changed since the last structure sync.
+        self._segment_of: dict[BlockHashWithGroupId, _Segment] = {}
+        self._layouts: dict[int, tuple] = {}
+        self._dirty_segs: set[_Segment] = set()
         self._row_keys: dict[int, tuple] = {}
         # 24-agent swarm test: key -> the rows whose ``_row_keys`` list it
         # (kept with ``_row_keys``), so a sync that moved keys reads their
@@ -1048,12 +1218,12 @@ class UnitTable:
         # 24-agent swarm test: host row id -> "a key of it is absent from the
         # GPU directory", per directory version (``_live_class``).
         self._absent_memo: tuple[int, dict[int, bool]] = (-1, {})
-        self._unowned_cache: tuple[int, list[KVCacheBlock]] | None = None
+        # The idle ownerless rows in queue order (``_IdleRows``), once a queue
+        # walk has established them.
+        self._idle: _IdleRows | None = None
         # ``_queue_epoch`` moves before every mutation of the host free queue
         # and of the host eviction groups (``_watch_host_queue``): with the
-        # structure version it fixes ``_idle_ownerless`` for every row. Per
-        # (structure version, queue epoch): the idle ownerless rows, and
-        # their free-queue order once asked for (``_idle_list``).
+        # structure version it fixes ``_idle_ownerless`` for every row.
         self._queue_epoch = 0
         # The host blocks the free
         # queue moved since the leased flags last read them (lost past a cap:
@@ -1063,9 +1233,6 @@ class UnitTable:
         self._queue_log_lost = False
         self._leased: list | None = None
         self._leased_version = 0
-        self._idle_cache: tuple[tuple[int, int], list[KVCacheBlock], bool] | None = (
-            None
-        )
         # Host row id -> (primary key, alias set, alias count, keys): the
         # ``_keys_of`` memo, validated against the row on every read.
         self._host_keys: dict[int, tuple] = {}
@@ -1120,7 +1287,9 @@ class UnitTable:
         # ``_units_of_hashes`` reads one entry per hash instead of one key
         # per hash per group (99 groups on Inkling: 0.18 s a waiting
         # admission's claim release at swarm sizes, CPU).
+        # A segment's keys are not in it: ``_plain_segs`` names the segments.
         self._plain_units: dict[object, dict[int, int]] = {}
+        self._plain_segs: dict[object, set[_Segment]] = {}
         # Loss diag (``on_gpu_dirty_reclaim``): cumulative, never reset.
         self.missed_by_kind: dict[str, int] = {}
         self.missed_units = 0
@@ -1286,12 +1455,208 @@ class UnitTable:
         """A published predecessor kept until its successor publishes."""
         return unit_id in self._superseded_by
 
-    def gpu_members(self, unit: RestoreUnit) -> list[KVCacheBlock]:
-        """The unit's GPU-resident members, endpoints last (the walker issues
-        the whole list; a missing member is host-resident or lost)."""
-        out: list[KVCacheBlock] = []
-        tail: list[KVCacheBlock] = []
-        seen: set[int] = set()
+    def layout(self, unit: RestoreUnit) -> tuple:
+        """The unit's keys as ``_Segment``s and a tuple of its recurrent
+        endpoints, in no order."""
+        got = self._layouts.get(unit.uid)
+        return (tuple(self.ordered(unit)),) if got is None else got
+
+    def _link_segments(self, unit: RestoreUnit) -> tuple:
+        """Lay ``unit``'s keys out as segments, sharing those other units
+        hold and cutting the ones it holds a part of. Returns its own keys:
+        the recurrent endpoints (each boundary's alone), in no segment."""
+        uid, seg_of, eps = unit.uid, self._segment_of, unit.endpoints
+        held: dict[_Segment, list] = {}
+        new: dict[object, list] = {}  # by page: later turns drop whole pages
+        own: list = []
+        for k in self.ordered(unit):
+            if k in eps:
+                own.append(k)
+                self._plain_link(k, uid)
+                continue
+            seg = seg_of.get(k)
+            if seg is None:
+                new.setdefault(get_block_hash(k), []).append(k)
+            else:
+                held.setdefault(seg, []).append(k)
+        parts: list = []
+        for seg, keys in held.items():
+            if len(keys) < len(seg.keys):
+                seg = self._split_segment(seg, set(keys))
+            parts.append(seg)
+        run: list = []
+        for keys in (*new.values(), ()):
+            if run and (not keys or len(run) + len(keys) > SEGMENT_KEYS):
+                for i in range(0, len(run), SEGMENT_KEYS):
+                    seg = _Segment(tuple(run[i:i + SEGMENT_KEYS]))
+                    self._index_segment(seg)
+                    parts.append(seg)
+                run = []
+            run += keys
+        for seg in parts:
+            seg.users.add(uid)
+        if own:
+            parts.append(tuple(own))
+        self._layouts[uid] = tuple(parts)
+        return own
+
+    def _index_segment(self, seg: _Segment) -> None:
+        """``seg`` is the segment of its keys (``_segment_of``), and one of
+        their plain hashes (``_plain_segs``)."""
+        for k in seg.keys:
+            self._segment_of[k] = seg
+            if get_group_id(k) in self._kind:
+                self._plain_segs.setdefault(get_block_hash(k), set()).add(seg)
+
+    def _unindex_plain(self, seg: _Segment, keys) -> None:
+        """``seg`` holds ``keys`` no more."""
+        for plain in {get_block_hash(k) for k in keys if get_group_id(k) in self._kind}:
+            segs = self._plain_segs[plain]
+            segs.discard(seg)
+            if not segs:
+                del self._plain_segs[plain]
+
+    def _split_segment(self, seg: _Segment, out: set) -> _Segment:
+        """Move ``seg``'s keys ``out`` to a new segment, returned, with the
+        same units and the same state. No unit's rows or owners change."""
+        inside = [k in out for k in seg.keys]
+        outside = [not x for x in inside]
+        cut = _Segment(tuple(compress(seg.keys, inside)))
+        cut.users.update(seg.users)
+        seg.keys = tuple(compress(seg.keys, outside))
+        self._unindex_plain(seg, cut.keys)
+        self._index_segment(cut)
+        self._index_segment(seg)  # a plain hash may have a key on both sides
+        if seg.settled:
+            cut.settled = True
+            cut.row_ids = tuple(compress(seg.row_ids, inside))
+            seg.row_ids = tuple(compress(seg.row_ids, outside))
+            cut.owner_set = seg.owner_set
+        seg.absent_ver = -1
+        cut.tried_sv = seg.tried_sv
+        if seg in self._dirty_segs:
+            self._dirty_segs.add(cut)
+        for uid in seg.users:
+            self._layouts[uid] = (cut, *self._layouts[uid])
+            if seg.settled:  # the structure's candidate lists it
+                c = self._cand_of.get(uid)
+                if c is not None and seg in c.parts:
+                    c.parts = (cut, *c.parts)
+        return cut
+
+    def _unlink_segments(self, uid: int) -> None:
+        for seg in self._layouts.pop(uid, ()):
+            if type(seg) is tuple:
+                for k in seg:
+                    self._plain_unlink(k, uid)
+                continue
+            seg.users.discard(uid)
+            if seg.users:
+                continue
+            self._unsettle(seg)
+            for k in seg.keys:
+                del self._segment_of[k]
+            self._unindex_plain(seg, seg.keys)
+
+    def owner_set_view(self, owners, gpu_of: dict) -> tuple[list, list, set, set]:
+        """For the units ``owners`` together: their GPU members (each unit's
+        ``gpu_members`` in turn, first occurrence first) and those blocks'
+        ids, the ids of their host rows, and their keys (read only).
+        ``gpu_of``: the ids ``_gpu_block`` gave this walk (None: no block),
+        kept by the caller. C-level passes: a swarm walk views ~50 units of
+        ~1.4k keys a step."""
+        if gpu_of.get(None) != self._gpu_version:
+            gpu_of.clear()
+            gpu_of[None] = self._gpu_version
+        ids: dict = {}
+        for unit in owners:
+            order = self._members_order(unit)
+            got = list(map(gpu_of.get, order, repeat(-1)))
+            if -1 in got:
+                for i, k in enumerate(order):
+                    if got[i] == -1:
+                        b = self._gpu_block(k)
+                        got[i] = gpu_of[k] = None if b is None else b.block_id
+            ids.update(dict.fromkeys(got))
+        ids.pop(None, None)
+        ids = list(ids)
+        ukeys = (
+            owners[0].keys if len(owners) == 1
+            else set().union(*[u.keys for u in owners])
+        )
+        members = list(map(self.gpu_pool.blocks.__getitem__, ids))
+        return members, ids, self.host_rows_of(owners), ukeys
+
+    def host_rows_of(self, units) -> set[int]:
+        """The ids of the host rows of ``units`` together."""
+        get = self.host_pool.cached_block_hash_to_block._cache.get
+        out: set = set()
+        done: set = set()
+        for unit in units:
+            for p in self.layout(unit):
+                if type(p) is _Segment:
+                    if p in done:
+                        continue
+                    done.add(p)
+                    p = p.keys
+                out.update(map(get, p))
+        out.discard(None)
+        return out
+
+    def _settle(self, seg: _Segment) -> bool:
+        """Settle ``seg`` (``_Segment``) if the directory and the unit keys
+        allow it now. Called by a structure sync only."""
+        if seg.tried_sv == self._struct_version:
+            return False
+        seg.tried_sv = self._struct_version
+        n, key_units = len(seg.users), self._key_units
+        for k in seg.keys:
+            if len(key_units.get(k, ())) != n:
+                return False
+        host = self.host_pool
+        copies = host.cached_block_hash_to_block.get_blocks
+        found = []
+        for k in seg.keys:
+            got = copies(k)
+            if len(got) != 1:
+                return False
+            keys = self._keys_of(host, got[0])
+            if len(keys) != 1:
+                return False
+            found.append((got[0].block_id, keys))
+        row_keys, row_owner = self._row_keys, self._row_owner
+        for k, (r, keys) in zip(seg.keys, found):
+            if row_keys.get(r) != keys:
+                self._forget_row_keys(r)
+                row_keys[r] = keys
+                self._key_rows.setdefault(k, set()).add(r)
+            row_owner.pop(r, None)
+        seg.row_ids = tuple(r for r, _ in found)
+        seg.owner_set = None
+        seg.absent_ver = -1
+        seg.settled = True
+        return True
+
+    def _unsettle(self, seg: _Segment | None) -> None:
+        """Back to one owner set per row. The set may already hold units
+        linked or dropped since the last sync: each is a marked unit, which
+        the sync derives whole and takes out of the old set anyway."""
+        if seg is None or not seg.settled:
+            return
+        seg.settled = False
+        o = frozenset(seg.users)
+        for r in seg.row_ids:
+            self._row_owner[r] = o
+
+    def _segment_owners(self, seg: _Segment) -> frozenset[int]:
+        """The owner set of every row of the settled ``seg``."""
+        o = seg.owner_set
+        if o is None:
+            o = frozenset(seg.users)
+            o = seg.owner_set = self._owner_intern.setdefault(o, o)
+        return o
+
+    def _members_order(self, unit: RestoreUnit) -> list[BlockHashWithGroupId]:
         # The key order is immutable per unit: sorted once.
         order = self._key_order.get(unit.uid)
         if order is None:
@@ -1299,7 +1664,15 @@ class UnitTable:
             order = self._key_order[unit.uid] = sorted(
                 self.ordered(unit), key=lambda k: k in unit.endpoints
             )
-        for key in order:
+        return order
+
+    def gpu_members(self, unit: RestoreUnit) -> list[KVCacheBlock]:
+        """The unit's GPU-resident members, endpoints last (the walker issues
+        the whole list; a missing member is host-resident or lost)."""
+        out: list[KVCacheBlock] = []
+        tail: list[KVCacheBlock] = []
+        seen: set[int] = set()
+        for key in self._members_order(unit):
             block = self._gpu_block(key)
             if block is None or block.block_id in seen:
                 continue
@@ -1325,7 +1698,8 @@ class UnitTable:
         return tuple(ids)
 
     def is_host_complete(self, unit: RestoreUnit) -> bool:
-        return all(self._host_block(k) is not None for k in unit.required)
+        on_host = self.host_pool.cached_block_hash_to_block._cache.__contains__
+        return all(map(on_host, unit.required))
 
     # -- recording --------------------------------------------------------------
 
@@ -1556,7 +1930,7 @@ class UnitTable:
             frozenset(present_optional),
             self._recorded_uid(
                 required,
-                order[-1] if self._anchor_index_on and order else None,
+                order[-1] if order else None,
             ),
             order,
         )
@@ -1662,7 +2036,10 @@ class UnitTable:
         )
         self._next_uid += 1
         keys = self.ordered(unit)  # A total order, never set order
-        self._bump("record", uids=(unit.uid,), keys=keys)
+        own = self._link_segments(unit)
+        self._bump(
+            "record", uids=(unit.uid,), keys=own, segs=self._layouts[unit.uid]
+        )
         # Supersede older units this one contains (the session's next turn).
         # A turn's unit keys the full-attention page holding its boundary by
         # a covering key inside that page; the next turn keys the same page
@@ -1689,28 +2066,9 @@ class UnitTable:
         # from it; its landed rows pass to the successor).
         keep_preds: set[int] = set()
         kept: RestoreUnit | None = None
-        if self._anchor_index_on:
-            superseded, on_chain = self._find_supersede_candidates_indexed(
-                unit, request, found, keep
-            )
-            if _kts._STEPCOST_PARITY:
-                ref_sup, ref_on = self._find_supersede_candidates_ref(
-                    unit, keys, request, found, keep
-                )
-                if (
-                    [u.uid for u in superseded] != [u.uid for u in ref_sup]
-                    or [u.uid for u in on_chain] != [u.uid for u in ref_on]
-                ):
-                    raise AssertionError(
-                        f"anchor index parity mismatch at uid={unit.uid} "
-                        f"boundary={unit.boundary}: "
-                        f"got=({[u.uid for u in superseded]}, {[u.uid for u in on_chain]}) "
-                        f"vs ref=({[u.uid for u in ref_sup]}, {[u.uid for u in ref_on]})"
-                    )
-        else:
-            superseded, on_chain = self._find_supersede_candidates_ref(
-                unit, keys, request, found, keep
-            )
+        superseded, on_chain = self._find_supersede_candidates(
+            unit, request, found, keep
+        )
         if on_chain:
             # Kept unless an exactly contained unit lies between it and this
             # boundary. One at this boundary (a retry or identical regenerate
@@ -1745,7 +2103,7 @@ class UnitTable:
             # Shared with a unit that stays (a fork), through this key or any
             # alias of its host block: out of that unit's group.
             host = self._host_block(key)
-            if host is not None and self._block_owners(host):
+            if host is not None and self.has_unit(host):
                 groups.leave(host)
             self._key_link(key, unit.uid)
         self.units[unit.uid] = unit
@@ -1807,9 +2165,13 @@ class UnitTable:
         self, unit: RestoreUnit, block_hashes: Sequence | None = None
     ) -> None:
         """Index ``unit`` by its FULL-attention boundary plain hash(es) for
-        ``TierPlans._touch_units`` (``MERLIN_KV_TIER_TOUCH_INDEX``)."""
-        if not self._touch_index_on:
-            return
+        ``TierPlans._touch_units``.
+
+        A unit without its exact boundary key (a covering key proves the
+        page) is on no request's chain at its boundary, so it is not indexed.
+        A unit promoted from the disk tier has no request chain: its manifest
+        order is chain order, so the last key of each FULL group is its
+        boundary key or that covering key; the caller re-checks ``on_chain``."""
         b = unit.boundary
         hbs = max(1, self.hash_block_size)
         if b <= 0 or b % hbs != 0 or not self._full:
@@ -1826,16 +2188,16 @@ class UnitTable:
                 ):
                     hashes.append(h)
         else:
-            # adopt_unit (NVMe promotion) has no request chain to read the
-            # boundary hash from: the unit's last FULL key need not be its
-            # boundary key (a covering key), so it is always a candidate
-            # (exact; ``_touch_units_indexed`` re-checks ``on_chain``).
-            self._boundary_fallback.add(unit.uid)
-            return
+            missing = {g.group_id for g in self._full}
+            for k in reversed(self.ordered(unit)):
+                if get_group_id(k) in missing:
+                    missing.discard(get_group_id(k))
+                    hashes.append(get_block_hash(k))
+                    if not missing:
+                        break
         if not hashes:
-            self._boundary_fallback.add(unit.uid)
             return
-        htup = tuple(hashes)
+        htup = tuple(dict.fromkeys(hashes))
         self._unit_boundary_hashes[unit.uid] = htup
         bu = self._boundary_units
         for h in htup:
@@ -1845,9 +2207,6 @@ class UnitTable:
             s.add(unit.uid)
 
     def _boundary_remove(self, uid: int) -> None:
-        if not self._touch_index_on:
-            return
-        self._boundary_fallback.discard(uid)
         htup = self._unit_boundary_hashes.pop(uid, None)
         if htup is None:
             return
@@ -1873,17 +2232,12 @@ class UnitTable:
         for got in map(bu.get, block_hashes[:n]):
             if got:
                 uids.update(got)
-        if self._boundary_fallback:
-            uids.update(self._boundary_fallback)
         units = self.units
         return [units[uid] for uid in sorted(uids) if uid in units]
 
     def _anchor_add(self, unit: RestoreUnit) -> None:
         """Index ``unit`` under one anchor key (its deepest non-endpoint FULL
-        key, else deepest non-endpoint key) for ``record_finished``
-        (``MERLIN_KV_TIER_ANCHOR_INDEX``)."""
-        if not self._anchor_index_on:
-            return
+        key, else deepest non-endpoint key) for ``record_finished``."""
         rest = unit.rest
         if not rest:
             self._anchorless_units.add(unit.uid)
@@ -1912,8 +2266,6 @@ class UnitTable:
         s.add(unit.uid)
 
     def _anchor_remove(self, uid: int) -> None:
-        if not self._anchor_index_on:
-            return
         self._anchorless_units.discard(uid)
         h = self._unit_anchor.pop(uid, None)
         if h is None:
@@ -1925,53 +2277,30 @@ class UnitTable:
             if not s:
                 del au[h]
 
-    def _find_supersede_candidates_ref(
-        self,
-        unit: RestoreUnit,
-        keys: Sequence[BlockHashWithGroupId],
-        request: Request,
-        found: UnitManifest,
-        keep: UnitId | None,
-    ) -> tuple[list[RestoreUnit], list[RestoreUnit]]:
-        older: set[int] = set()
-        for key in keys:
-            older.update(self._key_units.get(key, ()))
-        chain: set | None = None
-        superseded: list[RestoreUnit] = []
-        on_chain: list[RestoreUnit] = []
-        unit_keys = unit.keys
-        for uid in sorted(older):
-            if uid == keep:
-                continue
-            old = self.units[uid]
-            rest = old.rest
-            if rest <= unit_keys:
-                superseded.append(old)
-                continue
-            if old.boundary >= unit.boundary:
-                continue
-            if chain is None:
-                chain = set(request.block_hashes[
-                    : found.boundary // max(1, self.hash_block_size)])
-            if self._prefix_on_chain(old, unit, chain):
-                on_chain.append(old)
-        return superseded, on_chain
-
-    def _find_supersede_candidates_indexed(
+    def _find_supersede_candidates(
         self,
         unit: RestoreUnit,
         request: Request,
         found: UnitManifest,
         keep: UnitId | None,
     ) -> tuple[list[RestoreUnit], list[RestoreUnit]]:
+        """The older units ``unit`` contains (``superseded``) and those that
+        are a prefix of its request (``on_chain``), each in uid order. Their
+        anchor key lies on the request's hashes: below the boundary, or in
+        the page of the anchor's group that holds it (a covering key)."""
         hbs = max(1, self.hash_block_size)
         block_hashes = request.block_hashes
         boundary_idx = found.boundary // hbs
-        max_bs = max((g.block_size for g in self.groups), default=hbs)
-        reach = found.boundary + max(
-            (self.group_margin(g) for g in self.groups), default=0
+        # Per group: a page size need not divide the largest one, so the
+        # largest page's end can lie below another group's covering key.
+        cover_tokens = max(
+            (
+                ((found.boundary + self.group_margin(g) - 1) // g.block_size + 1)
+                * g.block_size
+                for g in self.groups
+            ),
+            default=0,
         )
-        cover_tokens = ((reach - 1) // max_bs + 1) * max_bs if reach > 0 else 0
         cover_idx = min(
             len(block_hashes), max(boundary_idx, (cover_tokens + hbs - 1) // hbs)
         )
@@ -2185,7 +2514,11 @@ class UnitTable:
             self.host_pool.free_blocks(rows)
 
     def _drop_unit(self, unit: RestoreUnit) -> None:
-        self._bump("drop_unit", uids=(unit.uid,), keys=self.ordered(unit))
+        parts = self.layout(unit)
+        self._bump(
+            "drop_unit", uids=(unit.uid,), segs=parts,
+            keys=chain.from_iterable(p for p in parts if type(p) is tuple),
+        )
         if self._dup_first_pending:
             self._dup_first_settle(unit.uid, "retired")  # no loss recorded
         if self._fallback or self._fallback_of:
@@ -2239,16 +2572,16 @@ class UnitTable:
             owners = self._key_units.get(key)
             if owners is not None and unit.uid in owners:
                 owners.discard(unit.uid)
-                self._plain_unlink(key, unit.uid)
                 if not owners:
                     del self._key_units[key]
                     if self._index_hub is not None:
                         self._index_hub.on_key_unit_presence(key, False)
+        self._unlink_segments(unit.uid)
         if self._index_hub is not None:
             self._index_hub.on_unit_dropped(unit.uid)
 
     def _key_link(self, key: BlockHashWithGroupId, uid: int) -> None:
-        """``uid`` keys ``key`` (``_key_units`` and its plain-hash index)."""
+        """``uid`` keys ``key`` (``_key_units``)."""
         owners = self._key_units.get(key)
         if owners is None:
             # uid sets hold ints only: hidden from the cyclic GC.
@@ -2258,6 +2591,8 @@ class UnitTable:
         owners.add(uid)
         if len(owners) == 1 and self._index_hub is not None:
             self._index_hub.on_key_unit_presence(key, True)
+
+    def _plain_link(self, key: BlockHashWithGroupId, uid: int) -> None:
         if get_group_id(key) in self._kind:
             per = self._plain_units.setdefault(get_block_hash(key), {})
             per[uid] = per.get(uid, 0) + 1
@@ -2305,7 +2640,7 @@ class UnitTable:
         # back: only a unit's own rows wait for its publication.
         return block.block_id not in self._visible and bool(self._block_owners(block))
 
-    def adopt_unit(  # (KVD-4)
+    def adopt_unit(
         self,
         boundary: int,
         order: Sequence[BlockHashWithGroupId],
@@ -2332,11 +2667,14 @@ class UnitTable:
         unit = RestoreUnit(self._next_uid, boundary, required, eps, order=order)
         self._next_uid += 1
         keys = self.ordered(unit)
-        self._bump("record", uids=(unit.uid,), keys=keys)
+        own = self._link_segments(unit)
+        self._bump(
+            "record", uids=(unit.uid,), keys=own, segs=self._layouts[unit.uid]
+        )
         groups = self.host_pool.evict_groups
         for key in keys:
             host = self._host_block(key)
-            if host is not None and self._block_owners(host):
+            if host is not None and self.has_unit(host):
                 groups.leave(host)
             self._key_link(key, unit.uid)
         self.units[unit.uid] = unit
@@ -2347,7 +2685,7 @@ class UnitTable:
         self._epoch_has_recorded = True
         return unit
 
-    def discard_staged(self, unit: RestoreUnit) -> None:  # (KVD-6)
+    def discard_staged(self, unit: RestoreUnit) -> None:
         """Drop a unit adopted by a fused disk fill that was never published
         (the fill failed or its epoch ended). The caller un-keys its rows."""
         if unit.uid in self._published:
@@ -2576,13 +2914,19 @@ class UnitTable:
             else:
                 self._queue_log_lost = True
 
-        def logged(name, moved):
+        def logged(name, moved, place=None):
             fn = getattr(queue, name)
 
             def wrapped(*args, _fn=fn, **kwargs):
                 self._queue_epoch += 1
                 out = _fn(*args, **kwargs)
-                note(moved(args, kwargs, out))
+                blocks = moved(args, kwargs, out)
+                note(blocks)
+                idle = self._idle
+                if idle is not None:
+                    if place is not None:
+                        place(idle, blocks)
+                    idle.moved.update([b.block_id for b in blocks])
                 return out
 
             setattr(queue, name, wrapped)
@@ -2596,60 +2940,65 @@ class UnitTable:
         logged("popleft", lambda a, k, out: (out,))
         logged("popleft_n", lambda a, k, out: out)
         logged("remove", first)
-        logged("append", first)
-        logged("prepend_n", first_list)
-        logged("append_n", first_list)
+        logged("append", first, _IdleRows.append)
+        logged("prepend_n", first_list, _IdleRows.prepend)
+        logged("append_n", first_list, _IdleRows.append)
         watch(self.host_pool.evict_groups, (
             "register", "leave", "leave_many", "clear", "_break",
         ))
 
-    def _idle_list(self, ordered: bool) -> list[KVCacheBlock] | None:
-        """The idle ownerless rows (``_idle_ownerless``), in free-queue order
-        when ``ordered``; None until a full queue walk has cached the
-        unit-less rows of this structure version (``_unowned_cache``: a
-        tier with many idle rows keeps the early-stopping walks). Cached
-        per (structure version, queue epoch): ownership is structure, refs,
-        queue membership and eviction groups move only with the epoch."""
+    def _idle_list(self) -> list[tuple[int, int]] | None:
+        """The idle ownerless rows (``_idle_ownerless``) as ``(place, row)``
+        in free-queue order; None until a queue walk has established them
+        (``_cache_unowned``: a tier with many idle rows keeps the
+        early-stopping walks). From then on only the rows the queue moved
+        and the rows whose ownership a structure sync read again are looked
+        at. A row in an eviction group has an owner, so groups decide nothing
+        once the structure is current (``_verify_structure``)."""
         if self._synced_sv != self._struct_version:
             self._sync_structure()
-        sv = self._struct_version
-        unowned = self._unowned_cache
-        if unowned is None or unowned[0] != sv:
+        idle, unowned = self._idle, self._unowned_rows
+        if idle is None or unowned is None:
             return None
-        key = (sv, self._queue_epoch)
-        got = self._idle_cache
-        if got is None or got[0] != key:
+        moved = idle.moved
+        if moved:
             self.plan_cost.idle_lists += 1
-            grouped = self.host_pool.evict_groups._block_group
-            rows = [
-                b for b in unowned[1]
-                if b.ref_cnt == 0 and b.prev_free_block is not None
-                and b.block_id not in grouped
+            blocks = self.host_pool.blocks
+
+            def is_idle(r: int) -> bool:
+                b = blocks[r]
+                return (
+                    r in unowned and b.ref_cnt == 0
+                    and b.prev_free_block is not None
+                )
+
+            idle.refresh(moved, is_idle)
+            moved.clear()
+        if _kts._STEPCOST_PARITY:
+            want = [
+                b.block_id
+                for b in self.host_pool.free_block_queue.iter_blocks_after(None)
+                if self._idle_ownerless(b)
             ]
-            got = self._idle_cache = (key, rows, len(rows) < 2)
-        if ordered and not got[2]:
-            # Their queue order: walk from the head until all are met.
-            self.plan_cost.idle_order_walks += 1
-            want = {b.block_id for b in got[1]}
-            rows = []
-            for block in self.host_pool.free_block_queue.iter_blocks_after(None):
-                if block.block_id in want:
-                    rows.append(block)
-                    if len(rows) == len(want):
-                        break
-            got = self._idle_cache = (key, rows, True)
-        return got[1]
+            got = [r for _, r in idle.order]
+            if got != want:
+                raise AssertionError(
+                    f"idle row parity: got={got[:20]} ({len(got)}) "
+                    f"ref={want[:20]} ({len(want)})"
+                )
+        return idle.order
 
     def _cache_unowned(self) -> None:
-        """A walk met every queued row: cache the unit-less rows (queued or
-        not: a pinned row re-enters the queue with no bump) for the next
-        counts and lists of this structure version."""
+        """A walk met every queued row, or gave up on a long run of owned
+        ones: keep the unit-less rows (queued or not) and the idle ones among
+        them current from here (``_sync_structure``, ``_watch_host_queue``)."""
         self.plan_cost.unowned_rebuilds += 1
-        rows = [
-            b for b in self.host_pool.blocks if not b.is_null and not self._owned(b)
-        ]
-        self._unowned_rows = {b.block_id for b in rows}
-        self._unowned_cache = (self._struct_version, rows)
+        self._unowned_rows = {
+            b.block_id for b in self.host_pool.blocks
+            if not b.is_null and not self._owned(b)
+        }
+        self._idle = _IdleRows(self.host_pool.free_block_queue)
+        self._idle.moved.update(self._unowned_rows)
 
     def idle_count(self, limit: int) -> int:
         """``len(self.idle_rows(limit))``. A count needs no queue order. Until
@@ -2659,7 +3008,7 @@ class UnitTable:
         self.plan_cost.idle_counts += 1
         if limit <= 0:
             return 0
-        rows = self._idle_list(False)
+        rows = self._idle_list()
         if rows is not None:
             return min(limit, len(rows))
         n = 0
@@ -2679,7 +3028,7 @@ class UnitTable:
                 # current) and count from them.
                 self.plan_cost.idle_walk_caches += 1
                 self._cache_unowned()
-                rows = self._idle_list(False)
+                rows = self._idle_list()
                 if rows is not None:
                     return min(limit, len(rows))
                 break
@@ -2697,10 +3046,12 @@ class UnitTable:
         out: list[KVCacheBlock] = []
         if limit <= 0:
             return out
-        rows = self._idle_list(True)
+        rows = self._idle_list()
         if rows is not None:
             self.plan_cost.idle_rows_cached += 1
-            for block in rows:
+            blocks = self.host_pool.blocks
+            for _, r in rows:
+                block = blocks[r]
                 if not (skip and skip(block)):
                     out.append(block)
                     if len(out) >= limit:
@@ -2722,21 +3073,24 @@ class UnitTable:
                 # order, ``skip`` called on the same ones).
                 self.plan_cost.idle_walk_caches += 1
                 self._cache_unowned()
-                if self._idle_list(True) is not None:
+                if self._idle_list() is not None:
                     return self.idle_rows(limit, skip)
                 break
         self._cache_unowned()
         return out
 
-    def can_reserve(self, need_rows: int, step: int) -> bool:
+    def can_reserve(self, need_rows: int, step: int, *, before: int = -1) -> bool:
         """Whether ``need_rows`` idle ownerless rows exist now or a plan
         can make them (honours ``lone_victims``). Evicts nothing and moves
         no counter (a gate poll is not a plan); like every plan
-        it first runs the deferred un-key work (``flush``)."""
+        it first runs the deferred un-key work (``flush``). ``before``: as
+        in ``plan``."""
         if need_rows <= 0:
             return True
+
+        near = {"before": before} if self.near_last else {}
         return self.plan(
-            need_rows, step, displace_published=True, count=False
+            need_rows, step, displace_published=True, count=False, **near
         ).satisfied
 
     def front_rows(
@@ -2824,7 +3178,8 @@ class UnitTable:
     # -- eviction: plan / apply (iface ``EvictionPolicy``) ------------------
 
     def _bump(
-        self, site: str = "", *, uids=(), keys=(), rows=(), full: bool = False
+        self, site: str = "", *, uids=(), keys=(), rows=(), segs=(),
+        full: bool = False,
     ) -> None:
         """Units, keys or host ownership changed: the candidate index is
         stale (rebuilt on the next plan, never per call).
@@ -2854,6 +3209,9 @@ class UnitTable:
             self._dirty_keys.update(keys)
         if rows:
             self._dirty_rows.update(rows)
+        for seg in segs:  # a unit's layout: its own runs are in ``keys``
+            if type(seg) is _Segment:
+                self._dirty_segs.add(seg)
 
     def _bump_gpu(self) -> None:
         """The GPU directory changed (a key added or removed): duplicate
@@ -2958,16 +3316,16 @@ class UnitTable:
             return []
         ids = ids if isinstance(ids, (set, frozenset)) else set(ids)
         cache = self.gpu_pool.cached_block_hash_to_block
+        host = self.host_pool.cached_block_hash_to_block._cache
         out: list[int] = []
         for uid, early in self._dup_first_pending.items():
             unit = self.units.get(uid)
             if unit is None:
                 continue
-            for key in self.ordered(unit):
-                if (
-                    key in early or key not in unit.required
-                    or self._host_block(key) is not None
-                ):
+            # Nearly every key has a host copy (a swarm unit has ~1.4k keys):
+            # those go in one C-level pass.
+            for key in filterfalse(host.__contains__, self.ordered(unit)):
+                if key in early or key not in unit.required:
                     continue
                 twins = cache.get_blocks(key)
                 if twins and all(b.block_id in ids for b in twins):
@@ -3048,20 +3406,82 @@ class UnitTable:
 
         seen: set[int] = set()
         near: set[int] = set()
+        pos: dict[int, int] = {}
         if reach[1] > 0:
             groups = self.gpu_pool.evict_groups
             for block, _keyed, destroyed in iter_pool_reclaims(
                 self.gpu_pool, reach[1]
             ):
+                if self.near_last:
+                    at = len(seen)
+                    pos.setdefault(block.block_id, at)
+                    for b in destroyed:
+                        pos.setdefault(b.block_id, at)
                 seen.add(block.block_id)
                 seen.update(b.block_id for b in destroyed)
                 gid = groups._block_group.get(block.block_id)
                 if gid is not None:
                     near.update(m.block_id for m in groups._groups.get(gid, ()))
         near |= seen
+        if self.near_last:
+            # The rest of a broken session group follows the lookahead.
+            for bid in near:
+                pos.setdefault(bid, len(seen))
+            self._near_pos = pos
         out = frozenset(near)
         self._near = (reach[0], reach[1], out, frozenset(seen))
         return out
+
+    # -- near duplicates last -----------------
+
+    def reuse_position(self, blocks: Iterable[KVCacheBlock], step: int) -> int:
+        """How far ahead the GPU reuses the first of the pages ``blocks``: its
+        place in ``step``'s reclaim lookahead (0 = the next reclaim), one
+        past the lookahead for a free page behind it, ``NEVER_REUSED`` when
+        every page is pinned. -1 without a lookahead for ``step``: as
+        ``plan``'s ``before`` it sets no limit."""
+        if self._near_reclaim(step) is None:
+            return -1
+        pos = self._near_pos
+        behind = self._near_behind()
+        return min(
+            (pos.get(b.block_id, behind) for b in blocks if b.ref_cnt == 0),
+            default=NEVER_REUSED,
+        )
+
+    def _near_behind(self) -> int:
+        """The place of a free page behind the lookahead: after every place
+        in it (``_near_reclaim`` gives a group's rest ``len(seen)``)."""
+        return len(self._near_pos) + 1
+
+    def _rows_position(self, rows: Iterable[KVCacheBlock], step: int) -> int:
+        """``reuse_position`` of the GPU twins of the host ``rows``."""
+        got = self.reuse_position(self._gpu_twins(rows), step)
+        return NEVER_REUSED if got < 0 else got
+
+    def _unit_position(self, cand: _Candidate, step: int, memo: dict) -> int:
+        """``_rows_position`` of all of ``cand``'s rows. ``memo``: per plan,
+        the place of each shared owner set (as ``_group_class``)."""
+        out = self._rows_position(cand.exclusive, step)
+        for o in cand.shared_sets:
+            got = memo.get(o)
+            if got is None:
+                got = memo[o] = self._rows_position(self._group_rows(cand, o), step)
+            out = min(out, got)
+        return out
+
+    def _unit_early(self, cand: _Candidate, step: int, memo: dict) -> bool:
+        """``_take_early`` of all of ``cand``'s rows. ``memo``: per plan, the
+        answer for each shared owner set (as ``_unit_position``)."""
+        if cand.exclusive and not self._take_early(cand.exclusive, step):
+            return False
+        for o in cand.shared_sets:
+            got = memo.get(o)
+            if got is None:
+                got = memo[o] = self._take_early(self._group_rows(cand, o), step)
+            if not got:
+                return False
+        return True
 
     def _is_early(self, c: _Candidate, near: frozenset[int]) -> bool:
         """``c`` (an imminent-twin duplicate) may go before LRU: every GPU
@@ -3795,14 +4215,26 @@ class UnitTable:
             self._drop_claim(rid)
             self._parity_claims.pop(rid, None)
 
-    def _units_of_hashes(self, hashes: Iterable) -> set[int]:
-        """Every unit keying one of ``hashes`` in any group."""
-        plain = self._plain_units
-        out: set[int] = set()
+    def _segments_of_hashes(self, hashes: Iterable) -> tuple[set, set]:
+        """The segments keying one of ``hashes`` in any group, and the units
+        with a recurrent endpoint keying one."""
+        plain, plain_segs = self._plain_units, self._plain_segs
+        own: set[int] = set()
+        segs: set[_Segment] = set()
         for h in hashes:
             got = plain.get(h)
             if got:
-                out.update(got)
+                own.update(got)
+            of = plain_segs.get(h)
+            if of:
+                segs |= of
+        return segs, own
+
+    def _units_of_hashes(self, hashes: Iterable) -> set[int]:
+        """Every unit keying one of ``hashes`` in any group."""
+        segs, out = self._segments_of_hashes(hashes)
+        for seg in segs:
+            out |= seg.users
         return out
 
     def _mark_claims(self, uids: set[int]) -> None:
@@ -3864,6 +4296,16 @@ class UnitTable:
         wc = self.waiting_counters
         published, cand_of = self._published, self._cand_of
         mine = set(hashes)
+        if not self._dirty_full:
+            # ``excl_keys`` is of the last structure sync. A segment two units
+            # not marked since hold had both then, so no exclusive row: only
+            # the units of the others are read (every unit of a swarm keys an
+            # arrival's prompt).
+            segs, uids = self._segments_of_hashes(hashes)
+            marked = self._dirty_uids
+            for seg in segs:
+                if len(seg.users) <= len(marked) + 1 and len(seg.users - marked) < 2:
+                    uids |= seg.users
         for uid in uids:
             c = cand_of.get(uid)
             if uid in published and c is not None and any(
@@ -3923,11 +4365,11 @@ class UnitTable:
             if self._claim_of_keys(c.excl_keys) is None:
                 continue
             units += 1
-            for b in c.rows:
-                if b.block_id in rows:
+            for r in c.listed():
+                if r in rows:
                     continue
-                rows.add(b.block_id)
-                keys = row_keys.get(b.block_id, ())
+                rows.add(r)
+                keys = row_keys.get(r, ())
                 if keys:
                     tokens += size.get(get_group_id(keys[0]), 0)
         return {
@@ -3967,61 +4409,92 @@ class UnitTable:
         (None: assembling, or no host row). Records the rows it lists."""
         if uid in self._held:
             return None  # assembling: its landed rows are held (ref > 0)
-        ids = self._host_row_ids(unit)
-        if not ids:
-            return None
-        return self._build(uid, ids, tuple(map(self.host_pool.blocks.__getitem__, ids)))
+        get = self.host_pool.cached_block_hash_to_block._cache.get
+        parts: list = []
+        seen: set = {None}
+        for p in self.layout(unit):
+            if type(p) is _Segment:
+                if p.settled or self._settle(p):
+                    parts.append(p)  # no other key of the unit names its rows
+                    continue
+                p = p.keys
+            ids = set(map(get, p)) - seen
+            if ids:
+                seen |= ids
+                parts.append(tuple(ids))
+        return self._build(uid, tuple(parts)) if parts else None
 
-    def _build(
-        self, uid: int, ids: tuple[int, ...], rows: tuple[KVCacheBlock, ...]
-    ) -> _Candidate:
-        """A candidate listing host rows ``ids`` (``rows``), with each row's
-        owners now. ``_sync_structure`` calls it alone for a unit whose keys
-        sit on the same host rows as at its last derivation."""
-        # Each row's owners and keys are the row's, not the unit's: read
-        # once per structure version (``_sync_structure`` drops a marked
-        # row's), shared by every unit listing the row (24-agent swarm test).
-        row_owner = self._row_owner
-        owners = list(map(row_owner.get, ids))
-        if None in owners:
-            for i, o in enumerate(owners):
-                if o is None:
-                    owners[i] = self._owner_set(rows[i])
-        owners = tuple(owners)
-        me = frozenset((uid,))
-        distinct = set(owners)
-        excl = {o for o in distinct if o <= me}
-        if excl:
-            exclusive = tuple(compress(rows, map(excl.__contains__, owners)))
-        else:
-            exclusive = ()
+    def _build(self, uid: int, parts: tuple) -> _Candidate:
+        """A candidate listing the host rows ``parts`` names, with each row's
+        owners now."""
+        distinct, own = self._owner_sets(uid, parts)
+        exclusive: tuple = ()
+        if own:
+            blocks = self.host_pool.blocks
+            ids: set = set()
+            for p in parts:
+                if type(p) is _Segment:
+                    if self._segment_owners(p) in own:
+                        ids.update(p.row_ids)
+                else:
+                    ids.update([r for r in p if self._owners_at(r) in own])
+            exclusive = tuple([
+                blocks[r] for r in self._host_row_ids(self.units[uid]) if r in ids
+            ])
         row_keys = self._row_keys
         return _Candidate(
-            uid, rows, owners, "", 0, False, False, 0,
+            uid, None, None, "", 0, False, False, 0,
             exclusive=exclusive,
             excl_keys=tuple(row_keys[b.block_id] for b in exclusive),
-            _others=frozenset().union(*distinct) - me,
-            row_ids=ids,
-            _shared=tuple(o for o in distinct if o not in excl),
+            _others=None,
+            parts=parts,
+            _shared=tuple(o for o in distinct if o not in own),
             _tbl=self,
         )
+
+    def _owner_sets(self, uid: int, parts: tuple) -> tuple[dict, set]:
+        """The distinct owner sets of the rows ``parts`` names, and those of
+        them that hold no unit but ``uid``. Each row's owners are the row's,
+        not the unit's: read once per structure version (``_sync_structure``
+        drops a marked row's), once per settled segment."""
+        row_owner = self._row_owner
+        distinct: dict = {}
+        for p in parts:
+            if type(p) is _Segment:
+                if p.settled:
+                    distinct[self._segment_owners(p)] = None
+                    continue
+                p = p.row_ids
+            got = dict.fromkeys(map(row_owner.get, p))
+            if None in got:
+                got = dict.fromkeys(map(self._owners_at, p))
+            distinct.update(got)
+        me = {uid}
+        return distinct, {o for o in distinct if o <= me}
+
+    def _row_owners(self, c: _Candidate) -> tuple[frozenset[int], ...]:
+        """Each row's owners, in ``c.rows`` order."""
+        of: dict = {}
+        for p in c.parts:
+            if type(p) is not _Segment:
+                of.update(zip(p, map(self._owners_at, p)))
+            elif p.settled:
+                of.update(dict.fromkeys(p.row_ids, self._segment_owners(p)))
+            else:
+                of.update(zip(p.row_ids, map(self._owners_at, p.row_ids)))
+        return tuple(map(of.__getitem__, c.row_ids))
+
+    def _owners_at(self, r: int) -> frozenset[int]:
+        """Host row ``r``'s owner set."""
+        o = self._row_owner.get(r)
+        return self._owner_set(self.host_pool.blocks[r]) if o is None else o
 
     def _fill_owners(self, c: _Candidate) -> None:
         """Re-read ``c``'s owner fields from the row owners now (an
         owner-only change since its derivation: its rows, keys and exclusive
         rows are unchanged, ``_sync_structure``)."""
-        rows = c.rows
-        owners = list(map(self._row_owner.get, c.row_ids))
-        if None in owners:
-            for i, o in enumerate(owners):
-                if o is None:
-                    owners[i] = self._owner_set(rows[i])
-        owners = tuple(owners)
-        me = frozenset((c.uid,))
-        distinct = set(owners)
-        c._owners = owners
-        c._others = frozenset().union(*distinct) - me
-        c._shared = tuple(o for o in distinct if not o <= me)
+        distinct, own = self._owner_sets(c.uid, c.parts)
+        c._shared = tuple(o for o in distinct if o not in own)
 
     def _forget_row_keys(self, r: int) -> None:
         """Drop row ``r``'s ``_row_keys`` entry and its ``_key_rows`` marks."""
@@ -4050,6 +4523,10 @@ class UnitTable:
                     key_rows[k] = {r}
                 else:
                     got.add(r)
+        elif len(ks) == 1:
+            seg = self._segment_of.get(ks[0])
+            if seg is not None and seg.settled:
+                return self._segment_owners(seg)
         key_units = self._key_units
         o = frozenset().union(*[key_units.get(k, ()) for k in ks])
         o = self._owner_intern.setdefault(o, o)
@@ -4089,7 +4566,8 @@ class UnitTable:
             cost.struct_rebuilds += 1
             self._incr_ok = False
             track_incr = False
-            row_users = self._row_users = {}
+            for seg in self._segment_of.values():
+                seg.settled = False
             self._row_keys = {}
             self._key_rows = {}
             self._row_owner = {}
@@ -4098,21 +4576,18 @@ class UnitTable:
                 c = self._derive(uid, unit)
                 if c is not None:
                     cand_of[uid] = c
-                    for r in c.row_ids:
-                        ru = row_users.get(r)
-                        if ru is None:
-                            ru = row_users[r] = gc_untrack(set())
-                        ru.add(uid)
             self._owned_memo = (sv, {})
             self._absent_memo = (-1, {})
             self._unowned_rows = None
-            self._unowned_cache = None
+            self._idle = None
         else:
             cost.struct_updates += 1
             track_incr = self._incr_candidates and self._incr_ok
             host = self.host_pool
             key_units = self._key_units
-            row_users, row_keys = self._row_users, self._row_keys
+            # A unit listing a row owns a key of it, as ``_row_keys`` last
+            # read them: ``_key_units`` is the row-user index.
+            row_keys = self._row_keys
             rows = set(self._dirty_rows)
             affected = set(self._dirty_uids)
             # Units whose
@@ -4130,6 +4605,27 @@ class UnitTable:
             # row (the key's unit set changed); a row marked itself (hold,
             # hand over, registration, re-keying...) is derived whole.
             key_rows: set[int] = set()
+            # Segments first: one whose rows and keys are unmarked changes
+            # its owner set only.
+            segment_of = self._segment_of
+            for r in rows:
+                for k in (*row_keys.get(r, ()), *self._keys_of(host, blocks[r])):
+                    self._unsettle(segment_of.get(k))
+            for k in self._dirty_keys:
+                self._unsettle(segment_of.get(k))
+            for seg in self._dirty_segs:
+                if seg.settled:
+                    # Its rows, their keys and absence stay. With two or more
+                    # unmarked units it was and is shared; a single one may
+                    # gain or lose exclusive rows.
+                    rest = seg.users - dirty_uids
+                    if len(rest) >= 2:
+                        owner_only |= rest
+                    else:
+                        affected |= rest
+                    seg.owner_set = None
+                else:
+                    self._dirty_keys.update(seg.keys)
             if self._dirty_keys:
                 copies = host.cached_block_hash_to_block.get_blocks
                 moved = []
@@ -4158,7 +4654,6 @@ class UnitTable:
                         for b in copies(k):
                             rows.add(b.block_id)
             for r in rows:
-                affected |= row_users.get(r, set())
                 for k in row_keys.get(r, ()):
                     affected |= key_units.get(k, set())
                 for k in self._keys_of(host, blocks[r]):
@@ -4193,7 +4688,6 @@ class UnitTable:
                         row_owner[r] = got[0]
                         continue
                 rows.add(r)
-                affected |= row_users.get(r, set())
                 for k in row_keys.get(r, ()):
                     affected |= key_units.get(k, set())
             # A marked row's keys and owners are read again (``_owner_set``)
@@ -4208,7 +4702,7 @@ class UnitTable:
                 if c is not None:
                     c._owners = c._others = c._shared = None
             for uid in affected:
-                old = cand_of.pop(uid, None)
+                cand_of.pop(uid, None)
                 unit = units.get(uid)
                 c = self._derive(uid, unit) if unit is not None else None
                 if c is not None:
@@ -4219,28 +4713,6 @@ class UnitTable:
                 elif track_incr:
                     self._incr_removed.add(uid)
                     self._incr_rederived.discard(uid)
-                old_ids = old.row_ids if old is not None else ()
-                new_ids = c.row_ids if c is not None else ()
-                if old_ids == new_ids:
-                    continue
-                keep = set(new_ids)
-                for r in old_ids:
-                    if r in keep:
-                        continue
-                    users = row_users.get(r)
-                    if users is not None:
-                        users.discard(uid)
-                        if not users:
-                            del row_users[r]
-                            self._forget_row_keys(r)
-                            row_owner.pop(r, None)
-                had = set(old_ids)
-                for r in new_ids:
-                    if r not in had:
-                        ru = row_users.get(r)
-                        if ru is None:
-                            ru = row_users[r] = gc_untrack(set())
-                        ru.add(uid)
             cost.struct_units += len(affected)
             memo = self._owned_memo[1]
             unowned = self._unowned_rows
@@ -4249,17 +4721,18 @@ class UnitTable:
                 memo.pop(r, None)
                 absent.pop(r, None)  # its keys may have changed
             self._owned_memo = (sv, memo)
-            if unowned is not None and self._unowned_cache is not None:
+            if unowned is not None:
+                self._idle.moved.update(rows)
                 for r in rows:
                     b = blocks[r]
                     if not b.is_null and not self._block_owners(b):
                         unowned.add(r)
                     else:
                         unowned.discard(r)
-                self._unowned_cache = (sv, [blocks[r] for r in sorted(unowned)])
         self._dirty_uids = set()
         self._dirty_keys = set()
         self._dirty_rows = set()
+        self._dirty_segs = set()
         self._dirty_full = False
         last_use, published = self._last_use, self._published
         abandoned, rank = self._abandoned, self.policy.rank
@@ -4309,11 +4782,12 @@ class UnitTable:
 
     def _verify_structure(self, out: list[_Candidate]) -> None:
         """Debug (tests): the incremental structure equals a full one."""
-        saved = (self._row_users, self._row_keys, self._row_owner, self._owner_intern)
-        saved_kr = self._key_rows
-        self._key_rows = {}
-        self._row_users, self._row_keys, self._row_owner = {}, {}, {}
-        self._owner_intern = {}
+        saved = (self._layouts, self._row_keys, self._row_owner,
+                 self._owner_intern, self._key_rows)
+        # No layouts: every row on its own, no segment.
+        self._layouts, self._row_keys, self._row_owner = {}, {}, {}
+        self._owner_intern, self._key_rows = {}, {}
+        segment_of, self._segment_of = self._segment_of, {}
         try:
             full = []
             for uid, unit in self.units.items():
@@ -4326,11 +4800,12 @@ class UnitTable:
                     c.covered = self._is_covered(uid)
                     c.reused = uid in self._reused
                     c.epoch = self._unit_epoch.get(uid, 0)
+                    c.owners, c.others  # read while the scratch state is up
                     full.append(c)
         finally:
-            (self._row_users, self._row_keys, self._row_owner,
-             self._owner_intern) = saved
-            self._key_rows = saved_kr
+            (self._layouts, self._row_keys, self._row_owner,
+             self._owner_intern, self._key_rows) = saved
+            self._segment_of = segment_of
 
         def view(cs):
             return [(c.uid, tuple(b.block_id for b in c.rows), c.owners,
@@ -4351,11 +4826,15 @@ class UnitTable:
             )
             raise AssertionError(f"incremental structure diverged: {first}"[:600])
         # 24-agent swarm test: the row indexes the incremental sync keeps.
-        users: dict[int, set[int]] = {}
-        for c in out:
-            for r in c.row_ids:
-                users.setdefault(r, set()).add(c.uid)
-        assert users == self._row_users, "row-user index diverged"
+        for uid, unit in self.units.items():
+            got_keys = chain.from_iterable(
+                p.keys if type(p) is _Segment else p for p in self._layouts[uid]
+            )
+            assert sorted(got_keys) == sorted(unit.keys), f"layout of {uid}"
+        for k, seg in self._segment_of.items():
+            assert k in seg.keys and self._key_units[k] == seg.users
+            if seg.settled:
+                assert seg.owner_set is None or seg.owner_set == seg.users
         fresh = {r: o for c in full for r, o in zip(c.row_ids, c.owners)}
         assert all(
             o == fresh[r] for r, o in self._row_owner.items() if r in fresh
@@ -4383,14 +4862,6 @@ class UnitTable:
                 if not b.is_null and not self._block_owners(b)
             }
             assert self._unowned_rows == want_rows, "unit-less row set diverged"
-        cache = self._unowned_cache
-        if cache is not None and cache[0] == self._struct_version:
-            want = sorted(
-                b.block_id for b in self.host_pool.blocks
-                if not b.is_null and not self._block_owners(b)
-            )
-            got = [b.block_id for b in self._unowned_cache[1]]
-            assert got == want, "unit-less rows diverged"
 
     def _live_class(self, c: _Candidate) -> str:
         """``self._victim_class(c.exclusive)``, read now, with the cached keys.
@@ -4432,12 +4903,26 @@ class UnitTable:
             memo = self._absent_memo = (dv, {})
         absent = memo[1]
         host = self.host_pool
-        for b in c.rows:
-            r = b.block_id
-            if r not in absent:
-                keys = self._keys_of(host, b)
-                absent[r] = not keys or any(get(k) is None for k in keys)
-        return any(map(absent.__getitem__, c.row_ids))
+        for p in c.parts:
+            if type(p) is _Segment:
+                if p.settled:  # each row's one key is the segment's
+                    if p.absent_ver != dv:
+                        p.absent_ver = dv
+                        p.absent = any(get(k) is None for k in p.keys)
+                    if p.absent:
+                        return True
+                    continue
+                p = p.row_ids
+            for r in p:
+                got = absent.get(r)
+                if got is None:
+                    keys = self._keys_of(host, host.blocks[r])
+                    got = absent[r] = (
+                        not keys or any(get(k) is None for k in keys)
+                    )
+                if got:
+                    return True
+        return False
 
     @staticmethod
     def _fold_class(classes) -> str:
@@ -4457,11 +4942,23 @@ class UnitTable:
 
     @staticmethod
     def _group_rows(cand: _Candidate, o: frozenset) -> list:
-        """``cand``'s rows whose owner set is ``o``, in row order (one C-level
-        pass; unequal sets differ by size or cached hash). Every unit
-        listing a row is in its owner set, so a set's rows are the same for
-        each candidate holding it."""
-        return list(compress(cand.rows, map(o.__eq__, cand.owners)))
+        """``cand``'s rows whose owner set is ``o``, in no order (unequal
+        sets differ by size or cached hash). Every unit listing a row is in
+        its owner set, so a set's rows are the same for each candidate
+        holding it."""
+        t = cand._tbl
+        if t is None:
+            return list(compress(cand.rows, map(o.__eq__, cand.owners)))
+        ids: list = []
+        for p in cand.parts:
+            if type(p) is not _Segment:
+                ids.extend([r for r in p if t._owners_at(r) == o])
+            elif p.settled:
+                if t._segment_owners(p) == o:
+                    ids.extend(p.row_ids)
+            else:
+                ids.extend([r for r in p.row_ids if t._owners_at(r) == o])
+        return list(map(t.host_pool.blocks.__getitem__, ids))
 
     def _group_class(self, cand, o, gcls) -> str:
         cls = gcls.get(o)
@@ -4501,7 +4998,7 @@ class UnitTable:
         me = cand.uid
         out = set()
         for o in cand.shared_sets:
-            if not o.isdisjoint(gone):
+            if len(o) <= len(gone) + 1 and not o.isdisjoint(gone):
                 rest = o - gone
                 if not rest or rest == {me}:
                     out.add(o)
@@ -4519,9 +5016,10 @@ class UnitTable:
             return []
         out = []
         for o in c.shared_sets:
-            rest = o - gone
-            if len(rest) == 1:
-                out.extend(rest)
+            if len(o) <= len(gone) + 1:
+                rest = o - gone
+                if len(rest) == 1:
+                    out.extend(rest)
         return out
 
     def _leased_flags(self) -> dict[int, bool]:
@@ -4707,6 +5205,7 @@ class UnitTable:
         displace_published: bool = True,
         for_units: Iterable[UnitId] = (),
         count: bool = True,
+        before: int = -1,
     ) -> EvictionPlan:
         """Selection of host victims for ``need_rows`` rows: it evicts
         nothing (``apply`` does), but first runs the deferred un-key work
@@ -4732,6 +5231,16 @@ class UnitTable:
         flag on they also decide whether protected units may be displaced.
         The plan may be short (``satisfied`` False); ``apply`` it only when
         it is satisfied.
+
+        with ``near_last`` on, a near
+        duplicate (``NearDupCounters``) is taken only once nothing else frees
+        a row, groups of units that share all their rows included, wherever
+        the order above lists it; the one reused furthest ahead goes first.
+        ``before``: the ``reuse_position`` of the GPU pages the room is for.
+        A near duplicate whose own pages are reused no later is not taken:
+        its copy is needed first. So no two copies can evict each other in
+        turn, and a page at the head of the free queue is never refused for
+        one behind it. -1 = no limit (the room is for no GPU page).
         """
         self.flush()
         # A probe counts into a scratch copy.
@@ -4798,6 +5307,29 @@ class UnitTable:
         # (owner set -> ``_victim_class`` of its rows), read once per plan:
         # a swarm's shared prompt is one group every candidate lists.
         gcls: dict = {}
+        # (place, unit) of the near duplicates
+        # left for the last stage; whether that stage has begun.
+        near_last = self.near_last
+        near_open = False
+        near_dups: list[tuple[int, _Candidate]] = []
+        gpos: dict = {}
+        gearly: dict = {}
+
+        nd = self.near_dup_counters if count else None
+
+        def near_stays(cand: _Candidate, place: int) -> bool:
+            """Whether near duplicate ``cand`` is not taken now: refused
+            (``before``), or put off to the last stage."""
+            if place <= before:
+                if nd is not None:
+                    nd.near_dup_refused += 1
+                return True
+            if near_open:
+                return False
+            if nd is not None:
+                nd.near_dup_put_off += 1
+            near_dups.append((place, cand))
+            return True
 
         # The loop body, unchanged,
         # as a function the indexed first pass calls too.
@@ -4816,7 +5348,7 @@ class UnitTable:
             # ``o - gone`` is ``o``, so the rows to take are exactly the
             # cached exclusive rows, none of which another victim can
             # have freed (each is owned by this unit alone).
-            same = gone.isdisjoint(cand.others)
+            same = not gone or all(map(gone.isdisjoint, cand.shared_sets))
             gained = ()
             if same:
                 take = cand.exclusive
@@ -4859,6 +5391,16 @@ class UnitTable:
                     bypassed = True
                     note("protected", 0)
                     return
+                if (
+                    near_last and rows_cls == CLASS_IMMINENT_DUP and not own
+                    and not self._unit_early(cand, step, gearly)
+                    and near_stays(cand, self._unit_position(cand, step, gpos))
+                ):
+                    # It gives up all its rows,
+                    # so all are judged, by the guard of the take path below.
+                    # The place alone does not tell: pinned pages have none
+                    # in the lookahead, and neither have early ones.
+                    return
                 retry.append(cand)
                 return
             if not all(self._row_free_now(b) for b in take):
@@ -4899,7 +5441,16 @@ class UnitTable:
                 return
             if self._cf_only and self._cf_excluded(cand, cls, preferred):
                 return
-            if cand.early and not late and cls == CLASS_IMMINENT_DUP:
+            if near_last and cls == CLASS_IMMINENT_DUP and not own:
+                # Judged on the rows it frees
+                # now, also at a place in the order of another class (a unit
+                # with no row of its own is listed as LRU until its co-owners
+                # have gone).
+                if (cand.early and same) or self._take_early(take, step):
+                    early.append(cand.uid)
+                elif near_stays(cand, self._rows_position(take, step)):
+                    return
+            elif cand.early and not late and cls == CLASS_IMMINENT_DUP:
                 # The guard on the rows this
                 # take frees (an earlier victim may have left it a shared or
                 # alias row whose twin is near); a take that fails it goes
@@ -4918,7 +5469,8 @@ class UnitTable:
 
         # The first pass outside lone
         # mode visits only what the skip index cannot settle.
-        indexed = not self._lone_mode
+        indexed, first = not self._lone_mode, True
+        grown: list = [0, set()]  # ``_later_pass``
         while idle + len(freed) < need_rows:
             progress = False
             retry = []
@@ -4930,12 +5482,19 @@ class UnitTable:
                     victims, c, gone,
                 )
                 bypassed = bypassed or self._first_pass_bypassed
-            else:
+            elif first:  # lone mode, or the last stage begins
                 for cand in remaining:
                     if idle + len(freed) >= need_rows:
                         break
                     self.plan_cost.cands_visited += 1
                     visit(cand)
+            else:
+                retry = self._later_pass(
+                    remaining, retry, visit,
+                    lambda: idle + len(freed) >= need_rows,
+                    victims, grown, gone,
+                )
+            first = False
             if deferred:
                 late, deferred[:] = list(deferred), []
                 for cand in late:
@@ -4965,6 +5524,15 @@ class UnitTable:
                             f"zero-gain blocker parity: got={blockers} ref={ref}"
                         )
                 if not blockers:
+                    if near_dups and not near_open:
+                        # The last stage. Its
+                        # units were put off, not left with nothing to take,
+                        # so this pass visits every unit: ``_later_pass``
+                        # would skip them.
+                        near_open = first = True
+                        near_dups.sort(key=self._near_order)
+                        remaining = retry + [x for _, x in near_dups]
+                        continue
                     break
                 if not self._take_blockers(
                     [x for x in retry if x.uid in blockers],
@@ -4981,6 +5549,7 @@ class UnitTable:
                 alt = self.plan(
                     need_rows, step, displace_published=displace_published,
                     for_units=for_units, count=False,
+                    **({"before": before} if near_last else {}),
                 )
             finally:
                 self._cf_only = False
@@ -5001,6 +5570,16 @@ class UnitTable:
                     self._lone_mode,
                 )
         return plan
+
+    def _near_order(self, item: tuple[int, _Candidate]) -> tuple:
+        """The order of ``plan``'s last stage:
+        reused furthest ahead first, then last use; units a waiting request
+        claims after the others, as in every class (``_waiting_last``)."""
+        place, c = item
+        claimed = self.waiting_last and c.claim is not None
+        return (
+            int(claimed), -c.claim if claimed else 0, -place, c.last_use, c.uid,
+        )
 
     def _zero_gain_blockers(self, retry, ready, freed, gone) -> set[int] | None:
         """``plan``'s zero-gain blocker choice (``_zero_gain_blockers_ref``),
@@ -5029,11 +5608,10 @@ class UnitTable:
         free_now = self._row_free_now
         for x in retry:
             xu = x.uid
-            owners = x.owners
             # A unit none of whose distinct owner sets could qualify is
             # skipped without its row loop (box scale: ~400 retry units x
             # ~1.2k rows of the same shared-prompt owner set).
-            for o in set(owners):
+            for o in x.shared_sets:
                 live, out = read(o)
                 if out and (len(out) > 1 or xu not in out):
                     continue
@@ -5043,7 +5621,7 @@ class UnitTable:
                 continue
             best_n = -1
             best_live: frozenset | None = None
-            for b, o in zip(x.rows, owners):
+            for b, o in zip(x.rows, x.owners):
                 if b.block_id in freed or not free_now(b):
                     continue
                 live, out = read(o)
@@ -5086,26 +5664,25 @@ class UnitTable:
         re-planning: 1 s a call, a 324 s step). Their lane and admission
         permissions were judged on all their rows (``visit``); a taken row
         pinned since ends the release (False: nothing listed for it)."""
+        ok = True
         for x in blockers:
-            xu = x.uid
-            # ``(o - gone) <= {x}``: short-circuits at the first live
-            # owner other than ``x`` (a shared prompt row: at once).
+            alone = self._gained_sets(x, gone)
             take = [
                 b for b, o in zip(x.rows, x.owners)
-                if b.block_id not in freed
-                and not any(u != xu and u not in gone for u in o)
-            ]
+                if b.block_id not in freed and (o in alone or len(o) == 1)
+            ] if alone else [b for b in x.exclusive if b.block_id not in freed]
             if take and not all(self._row_free_now(b) for b in take):
-                return False
+                ok = False
+                break
             victims.append(x.uid)
             gone.add(x.uid)
-            retry.remove(x)
             if take:
                 ids = [b.block_id for b in take]
                 rows.extend(ids)
                 freed.update(ids)
                 classes[self._victim_class(take)] += len(ids)
-        return True
+        retry[:] = [x for x in retry if x.uid not in gone]
+        return ok
 
     @staticmethod
     def _cf_excluded(cand: _Candidate, cls: str, preferred) -> bool:
@@ -5193,6 +5770,47 @@ class UnitTable:
                         if j is not None and j > nxt:
                             heapq.heappush(extra, j)
 
+    def _later_pass(
+        self, remaining, retry, visit, satisfied, victims, grown, gone,
+    ) -> list:
+        """A pass of ``plan`` over ``remaining``, the units the pass before
+        left with nothing to take, visiting only those whose take grew since
+        (``_gainers`` of the victims released since): any other one is where
+        that pass left it, eligible with nothing to take. Returns the next
+        ``retry`` (``retry``: where ``visit`` appends). ``grown``: the
+        victims already read, and the units they grew that this plan's next
+        pass visits (24-agent swarm test: ~30 passes over ~900 units, half of
+        a 2 s step)."""
+        seen, due = grown
+        for v in victims[seen:]:
+            due.update(self._gainers(v, gone))
+        pos = {x.uid: i for i, x in enumerate(remaining)}
+        heap = [pos[u] for u in due if u in pos]
+        due.clear()
+        heapq.heapify(heap)
+        visited: set[int] = set()
+        while heap and not satisfied():
+            at = heapq.heappop(heap)
+            if at in visited:
+                continue
+            visited.add(at)
+            before = len(victims)
+            self.plan_cost.cands_visited += 1
+            visit(remaining[at])
+            for v in victims[before:]:
+                for u in self._gainers(v, gone):
+                    j = pos.get(u, -1)
+                    if j > at:
+                        heapq.heappush(heap, j)
+                    else:
+                        due.add(u)
+        grown[0] = len(victims)
+        again = {x.uid for x in retry}
+        return [
+            x for i, x in enumerate(remaining)
+            if i not in visited or x.uid in again
+        ]
+
     def apply(self, plan: EvictionPlan) -> int:
         """Evict ``plan``'s victims in order; returns the rows made idle
         (front-queued). Each victim loses exactly its exclusive rows at its
@@ -5219,9 +5837,7 @@ class UnitTable:
                     c.evict_apply_mismatch += 1
                     continue
                 members = self.host_members(unit)
-                within = self._owned_within
-                allowed = applied | {uid}
-                take = [b for b in members if within(b, allowed)]
+                take = self._members_within(unit, applied | {uid})
                 if any(
                     b.block_id not in planned or not self._row_free_now(b)
                     for b in take
@@ -5289,6 +5905,11 @@ class UnitTable:
                         for b in take:
                             for k in self._keys_of(host, b):
                                 pending.setdefault(k, False)
+                    elif self.near_dup_counters is not None and not own:
+
+                        nd = self.near_dup_counters
+                        nd.near_dup_evicted_units += 1
+                        nd.near_dup_evicted_rows += len(take)
                 else:
                     self.policy.on_evict(uid, self._private_keys(unit))
                     if (
@@ -5326,7 +5947,7 @@ class UnitTable:
                     # GPU still holds it; the supersede completes now.
                     if cls == CLASS_LRU:
                         # A unit with an NVMe
-                        # copy is evicted to disk, not lost (KVD-3).
+                        # copy is evicted to disk, not lost.
                         if not self._saved_on_disk(unit):
                             self._count_lost(unit)
                         self._record_loss(unit)
@@ -5400,14 +6021,28 @@ class UnitTable:
                 return False
         return True
 
+    def _members_within(self, unit: RestoreUnit, allowed: set) -> list[KVCacheBlock]:
+        """``host_members(unit)`` with no owner outside ``allowed``
+        (``_owned_within``). A segment another unit holds has none: that unit
+        owns every row carrying one of its keys."""
+        get = self.host_pool.cached_block_hash_to_block._cache.get
+        blocks, within = self.host_pool.blocks, self._owned_within
+        ids: set = set()
+        for p in self.layout(unit):
+            if type(p) is not _Segment:
+                ids.update(map(get, p))
+            elif p.users <= allowed:
+                ids.update(map(get, p.keys))
+        return [
+            blocks[r] for r in self._host_row_ids(unit)
+            if r in ids and within(blocks[r], allowed)
+        ]
+
     def _exclusive(self, unit: RestoreUnit) -> list[KVCacheBlock]:
         """The unit's host blocks no other unit depends on through any of
         their keys: exclusivity is physical, since eviction un-keys a block
         with every alias it carries."""
-        return [
-            b for b in self.host_members(unit)
-            if self._owned_within(b, {unit.uid})
-        ]
+        return self._members_within(unit, {unit.uid})
 
     def _ungroup_host(self, unit: RestoreUnit) -> None:
         groups = self.host_pool.evict_groups
@@ -5617,7 +6252,7 @@ class UnitTable:
         )
 
     def _saved_on_disk(self, unit: RestoreUnit) -> bool:
-        """With the NVMe tier on (``disk_saved`` set, KVD-3): ``unit`` has a
+        """With the NVMe tier on (``disk_saved`` set): ``unit`` has a
         complete copy on disk, so its host eviction counts
         ``disk_counts["host_evicted_to_disk"]`` instead of ``units_lost``.
         Always False with the tier off."""
@@ -5635,7 +6270,7 @@ class UnitTable:
         ``units_lost``, and ``units_lost_covered_early`` when it was a
         covered kept predecessor. The miss cause is unchanged (a returning
         retry of that boundary did lose it)."""
-        # An NVMe copy saves it (KVD-3).
+        # An NVMe copy saves it.
         if self._saved_on_disk(unit):
             return
         self._count_lost(unit)
@@ -5878,11 +6513,14 @@ class UnitTable:
         self.replay_records.clear()
         self._key_order.clear()
         self._ordered_cache.clear()
+        self._segment_of.clear()
+        self._layouts.clear()
+        self._dirty_segs.clear()
         self._key_units.clear()
         self._plain_units.clear()
+        self._plain_segs.clear()
         self._boundary_units.clear()
         self._unit_boundary_hashes.clear()
-        self._boundary_fallback.clear()
         self._anchor_units.clear()
         self._unit_anchor.clear()
         self._anchorless_units.clear()

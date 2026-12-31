@@ -25,6 +25,8 @@ Record row layout (``replay[blk, g, t, :]``, ``HPG = HL // G`` heads per group):
 
 import torch
 
+from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 from vllm.model_executor.layers.mamba.ops import mamba_ssm
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
     softplus,
@@ -36,7 +38,11 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+logger = init_logger(__name__)
+
 MAMBA2_RECOVERSSM_RECORD_DTYPE = torch.float32
+# Opt-in strict 0/1 switch for sm_86 Q=5 (K=4) verify config
+SM86_Q5_CONFIG_ENV = "MERLIN_MAMBA2_SM86_Q5_CONFIG"
 
 # Measured sm_86 FP32 verify launch winners (1x RTX 3090 @ 220 W,
 # HL=64, G=8, P=64, N=128, Q=4, B in {1, 8}): m16_w2_s2 beats the fallback m4_w4_s2
@@ -45,6 +51,13 @@ MAMBA2_RECOVERSSM_RECORD_DTYPE = torch.float32
 _SM86_VERIFY_CONFIGS: dict[tuple[int, int, int], tuple[int, int, int]] = {
     # (headdim P, dstate N, spec_query_len Q): (BLOCK_SIZE_M, num_warps, num_stages)
     (64, 128, 4): (16, 2, 2),
+}
+
+# Opt-in sm_86 Q=5 (K=4) verify config, gated behind
+# MERLIN_MAMBA2_SM86_Q5_CONFIG=1.
+_SM86_VERIFY_Q5_CONFIGS: dict[tuple[int, int, int], tuple[int, int, int]] = {
+    # (headdim P, dstate N, spec_query_len Q): (BLOCK_SIZE_M, num_warps, num_stages)
+    (64, 128, 5): (16, 2, 2),
 }
 
 
@@ -70,15 +83,56 @@ def mamba2_verify_launch_config(
 
     On ``sm_86``, measured FP32 verify shapes use the tuned winner from
     ``_SM86_VERIFY_CONFIGS`` across all batch sizes and head counts (matching
-    how the existing SSU table transfers configs for a shape). Other GPUs and
-    unmeasured shapes keep ``try_get_optimal_ssm_config`` with Triton's default
-    ``num_stages`` (returned as ``None``).
+    how the existing SSU table transfers configs for a shape). When
+    ``MERLIN_MAMBA2_SM86_Q5_CONFIG=1`` is set, the opt-in ``Q=5`` (``K=4``)
+    entry from ``_SM86_VERIFY_Q5_CONFIGS`` is enabled on ``sm_86``. Other GPUs
+    and unmeasured shapes keep ``try_get_optimal_ssm_config`` with Triton's
+    default ``num_stages`` (returned as ``None``).
     """
     # `override_ssm_config` (tuning benchmark) wins, as in try_get_optimal_ssm_config
-    if mamba_ssm._ssm_config_override is None and _is_sm86_cuda():
-        tuned = _SM86_VERIFY_CONFIGS.get((headdim, dstate, spec_query_len))
-        if tuned is not None:
-            return tuned
+    if mamba_ssm._ssm_config_override is None:
+        is_sm86 = _is_sm86_cuda()
+        if is_sm86:
+            tuned = _SM86_VERIFY_CONFIGS.get((headdim, dstate, spec_query_len))
+            if tuned is not None:
+                return tuned
+        # Opt-in sm_86 Q=5 (K=4) verify launch config
+        import vllm.envs as envs
+
+        if envs.MERLIN_MAMBA2_SM86_Q5_CONFIG:
+            if not is_sm86:
+                stand_down(
+                    logger,
+                    SM86_Q5_CONFIG_ENV,
+                    "device is not sm_86",
+                    "try_get_optimal_ssm_config",
+                )
+            else:
+                q5_tuned = _SM86_VERIFY_Q5_CONFIGS.get(
+                    (headdim, dstate, spec_query_len)
+                )
+                if q5_tuned is not None:
+                    logger.info_once(
+                        "%s=1: sm_86 Q=5 Mamba-2 RecoverSSM verify config ACTIVE "
+                        "(P=%d, N=%d, Q=%d -> BLOCK_SIZE_M=%d, num_warps=%d, "
+                        "num_stages=%d)",
+                        SM86_Q5_CONFIG_ENV,
+                        headdim,
+                        dstate,
+                        spec_query_len,
+                        q5_tuned[0],
+                        q5_tuned[1],
+                        q5_tuned[2],
+                        scope="process",
+                    )
+                    return q5_tuned
+                stand_down(
+                    logger,
+                    SM86_Q5_CONFIG_ENV,
+                    "shape is not (P=64, N=128, Q=5)",
+                    "try_get_optimal_ssm_config",
+                    detail=f"P={headdim}, N={dstate}, Q={spec_query_len}",
+                )
     block_m, num_warps = try_get_optimal_ssm_config(
         headdim, dstate, rows, nheads, "float32", is_blackwell
     )
@@ -183,11 +237,28 @@ def _recoverssm_mamba2_verify_kernel(
     out_ptr += pid_h * stride_out_head
     if state_idx <= null_block_id:
         # Graph padding / freed row: deterministic zeros, no record.
+        # Zero both freed active tokens (t < query_len)
+        # and trailing zero-length FULL-graph padding slots (query_len == 0,
+        # pad_tok >= eos_c) so torch.empty() ssm_output never leaks stale or NaN
+        # padding rows into GatedRMSNorm, out_proj, or MoE routing.
+        zeros = tl.zeros([BLOCK_SIZE_M], dtype=tl.float32)
+        pad_base = pid_b.to(tl.int64) * SPEC_QUERY_LEN
         for t in tl.static_range(SPEC_QUERY_LEN):
             tl.store(
-                out_ptr + (bos + t) * stride_out_token + offs_m * stride_out_dim,
-                tl.zeros([BLOCK_SIZE_M], dtype=tl.float32),
+                out_ptr + (bos_c + t) * stride_out_token + offs_m * stride_out_dim,
+                zeros,
                 mask=(t < query_len) & mask_m,
+            )
+            pad_tok = pad_base + t
+            tl.store(
+                out_ptr + pad_tok * stride_out_token + offs_m * stride_out_dim,
+                zeros,
+                mask=(
+                    (query_len == 0)
+                    & (pad_tok >= eos_c)
+                    & (pad_tok < num_tokens)
+                    & mask_m
+                ),
             )
         return
 

@@ -78,8 +78,8 @@ class _State:
         self._masked: torch.Tensor | None = None
 
     def masked_columns(self, token_ids: torch.Tensor | None, local_vocab: int) -> torch.Tensor | None:
-        """This shard's columns of --masked-token-ids, looked up once. Muse only: Qwen 4 keeps its path."""
-        if token_ids is None or self.env != MUSE_ENV:
+        """This shard's columns of --masked-token-ids, looked up once."""
+        if token_ids is None:
             return None
         if self._masked is None:
             from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -233,15 +233,18 @@ def batch_k_max_reason(
 
     All rows greedy: 1 (argmax). All rows sampled: their largest top_k, only
     with the exact sampled-verify mask (a mixed or greedy batch takes another
-    top-k path) and k <= MAX_K. Rows a logits stage may rewrite, or with min_p,
-    are refused (their surviving set is not a function of the raw top-k).
+    top-k path) and k <= MAX_K. Rows with min_p in [0, 1] are allowed when the
+    batch satisfies those rules: each shard's rank-1 max is inside top-M, so
+    the min_p threshold is exact, -inf entries stay -inf, and min_p only cuts
+    a suffix of the sorted top-k set. Rows a logits stage may rewrite are
+    refused (their surviving set is not a function of the raw top-k).
     """
     if temperature.size == 0:
         return None, "no sampling rows"
     if np.any(stage_rows):
         return None, _STAGE_ROW
-    if np.any(min_p != 0.0):
-        return None, "a row sets min_p"
+    if not np.all((min_p >= 0.0) & (min_p <= 1.0)):
+        return None, "a row sets invalid min_p"
     if np.all(temperature == 0.0):
         return 1, None
     if np.any(temperature == 0.0):
@@ -421,6 +424,76 @@ def _holds_every_step(runner: Any, reason: str | None) -> bool:
 
         return parse_env_script_guard() is not None
     return reason is not None and reason == _server_refusal(runner)
+
+
+def prebuild_topk(runner: Any) -> None:
+    """Last stage, at the end of the model load: build or load FlashInfer's top-k module.
+
+    Flash-Next uses this module only in the sparse verify. Left to its first call, it was built
+    inside a warm-up step (204 s on two RTX 3090) while the first stage waited for that step, and
+    the PLE worker ends the start after 120 s (MERLIN_QWEN4_PLE_GPU_READY). The load is the last
+    point where no rank is ahead: the engine sends the warm-up only once every rank has loaded.
+    In ``kernel_warmup`` the first stage would already go on to the steps.
+    """
+    setattr(runner, _STATE_ATTR, None)  # a second load brings a new head
+    state = _state(runner)
+    if state is None or state.env != ENV:
+        return
+    if _server_refusal(runner) is not None or _holds_every_step(runner, _STAGE_ROW):
+        return  # no step of this server takes the sparse path
+
+    from vllm.model_executor.layers.logits_processor import _topk
+
+    weight = state.lm_head.weight
+    local_vocab = int(weight.shape[0])
+    logger.info(
+        "%s: building or loading FlashInfer's top-k module before the warm-up. The first time "
+        "this is a compile on the CPU and can take several minutes; later starts load it.",
+        state.env,
+    )
+    with torch.inference_mode():
+        row = torch.zeros((1, local_vocab), dtype=weight.dtype, device=runner.device)
+        _topk(row, candidate_count(1, local_vocab))
+
+
+def prebuild_sampling(runner: Any) -> None:
+    """Last stage, at the end of the model load: build or load FlashInfer's sampling module.
+
+    With MERLIN_QWEN4_PLE_GPU_READY the PLE worker ends the start after 120 s. The first user of
+    this module is warm-up step 1 (the sampled prefill), where the first build (90 s on our box,
+    longer on a slower CPU or beside another build) stands inside a step. Same reason for the load
+    as for the top-k module above. ``flashinfer_sample`` is the sampler's own call; all its forms
+    (top-k, top-p, both) are in the one module.
+    """
+    from vllm.v1.ple_offload.connector import gpu_ready_requested
+
+    if not gpu_ready_requested(runner.vllm_config):
+        return
+    sampler = runner.sampler
+    if not getattr(sampler, "use_flashinfer", False):
+        return  # this server samples without FlashInfer
+
+    from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sample
+
+    logger.info(
+        "MERLIN_QWEN4_PLE_GPU_READY: building or loading FlashInfer's sampling module before the "
+        "warm-up. The first time this is a compile on the CPU and can take several minutes; later "
+        "starts load it."
+    )
+    with torch.inference_mode():
+        # The dtypes of a sampled step: FP32 processed logits, INT32 top_k, FP32 top_p.
+        logits = torch.zeros(
+            (1, sampler.sampling_states.vocab_size), dtype=torch.float32, device=runner.device
+        )
+        k = torch.full((1,), 50, dtype=torch.int32, device=runner.device)
+        p = torch.full((1,), 0.9, dtype=torch.float32, device=runner.device)
+        flashinfer_sample(logits, k, p)
+
+
+def prebuild_jit(runner: Any) -> None:
+    """The model runner's one call: every FlashInfer module that must not be built in a step."""
+    prebuild_topk(runner)
+    prebuild_sampling(runner)
 
 
 def maybe_sparse_verify_logits(

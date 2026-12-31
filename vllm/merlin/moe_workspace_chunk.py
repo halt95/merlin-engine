@@ -45,14 +45,18 @@ def is_chunked(m: int, chunk: int) -> bool:
 
 
 def marlin_workspace_shapes(
-    m: int, n: int, k: int, topk: int, chunk: int
+    m: int, n: int, k: int, topk: int, chunk: int, cache2: int | None = None
 ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
     """``MarlinExperts.workspace_shapes``: the stock shapes, or with chunking
-    workspace1 = output rows (M x K) + one chunk's cache, flat."""
+    workspace1 = output rows (M x K) + one chunk's cache, flat. ``cache2`` is
+    the columns workspace1 reserves per (token, top-k slot), stock max(N, K);
+    vllm/merlin/moe_tight_workspace.py passes N."""
+    if cache2 is None:
+        cache2 = max(n, k)
     if not is_chunked(m, chunk):
-        return (m * topk, max(n, k)), (m * topk * max(2 * n, k),), (m, k)
+        return (m * topk, cache2), (m * topk * max(2 * n, k),), (m, k)
     return (
-        (m * k + chunk * topk * max(n, k),),
+        (m * k + chunk * topk * cache2,),
         (chunk * topk * max(2 * n, k),),
         (m, k),
     )

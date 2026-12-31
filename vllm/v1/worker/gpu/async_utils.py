@@ -126,8 +126,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         copy_stream: torch.Stream,
         check_ep_fault: bool,
         pending_aux_output: "PendingAuxOutput | None",
-        num_drafted_tokens_per_req: torch.Tensor | None = None,
-        num_verified_tokens_per_req: torch.Tensor | None = None,
+        # An array was counted on the host.
+        num_drafted_tokens_per_req: torch.Tensor | np.ndarray | None = None,
+        num_verified_tokens_per_req: torch.Tensor | np.ndarray | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
@@ -163,13 +164,15 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
             self.num_drafted_tokens_per_req_np = (
                 async_copy_to_np(num_drafted_tokens_per_req)
-                if num_drafted_tokens_per_req is not None
-                else None
+
+                if isinstance(num_drafted_tokens_per_req, torch.Tensor)
+                else num_drafted_tokens_per_req
             )
             self.num_verified_tokens_per_req_np = (
                 async_copy_to_np(num_verified_tokens_per_req)
-                if num_verified_tokens_per_req is not None
-                else None
+
+                if isinstance(num_verified_tokens_per_req, torch.Tensor)
+                else num_verified_tokens_per_req
             )
             self.sampling_mask_tensors: SamplingMaskTensors | None = None
             if sampler_output.sampling_mask_tensors is not None:

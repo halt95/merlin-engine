@@ -32,6 +32,7 @@ import torch.nn as nn
 
 import vllm.envs as envs
 import vllm.merlin.grammar_step_diag as step_diag
+import vllm.merlin.step_stamps as step_stamps
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -56,15 +57,17 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.merlin import kv_commit_acks, kv_host_tier
+from vllm.merlin import draft_counts
 from vllm.merlin import hy4_pp_lookahead
 from vllm.merlin.flashinfer_smallq import (
     note_event,
     plan_identity,
 )
 from vllm.merlin import four_card_draft_head
+from vllm.merlin import qwen4_final_layer_kv
 from vllm.merlin.dspark_memory import inkling2_dense_history, is_inkling2
 from vllm.merlin.inkling2_argmax import try_vocab_parallel_sample
-from vllm.merlin.qwen4_sparse_verify import maybe_sparse_verify_logits, note_skip
+from vllm.merlin.qwen4_sparse_verify import maybe_sparse_verify_logits, note_skip, prebuild_jit
 from vllm.merlin.inkling2_kv_groups import (
     ring_block_table_width as _ring_block_table_width,
     ring_boot_message as _ring_boot_message,
@@ -221,7 +224,7 @@ from vllm.v1.worker.gpu.spec_decode.utils import (
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.gpu.target_seq_lens import (
-    TargetSeqLensSnapshot,
+    build_target_seq_lens,
 )
 from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
@@ -374,6 +377,9 @@ def _host_embed_tables(runner) -> None:
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    # Set at KV init (knob-off: None).
+    _draft_counts: draft_counts.HostDraftCounts | None = None
+
     _pp_look = None  # also on runners built bare
     _post_verify_tail_graph = None  # likewise
 
@@ -548,17 +554,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Pooling models.
         self.is_pooling_model = self.model_config.runner_type == "pooling"
         self.pooling_runner: PoolingRunner | None = None
+        step_stamps.arm(
+            self.device, self.is_last_pp_rank and not self.is_pooling_model
+        )
 
         self.step_timing = StepTimingCollector()
-        self._target_seq_lens: TargetSeqLensSnapshot | None = None
-        if envs.VLLM_TARGET_SEQ_LENS_ASYNC:
-            self._target_seq_lens = TargetSeqLensSnapshot(
-                self.max_num_reqs, pin_memory=torch.cuda.is_available()
-            )
-            logger.info(
-                "VLLM_TARGET_SEQ_LENS_ASYNC: verify builds take exact seq_lens from a pinned "
-                "post_update snapshot (no seq_lens.cpu() behind the draft steps)"
-            )
+        # Pp-target-seq-lens
+        self._target_seq_lens = build_target_seq_lens(self)
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -576,6 +578,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec = self.vllm_config.speculative_config
             if spec is not None and spec.uses_dynamic_speculative_decoding():
                 self.pp_handler.width_check = StageWidthCheck()
+            if not self.is_last_pp_rank:
+                self.pp_handler.seq_lens = self._target_seq_lens
         # None unless MERLIN_HY4_PP_LOOKAHEAD is on.
         self._pp_look = hy4_pp_lookahead.create(self)
         # Standalone post-verify tail CUDA graph;
@@ -856,6 +860,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 device=self.device,
                 mask_stride=self.decode_query_len,
             )
+            prebuild_jit(self)
 
         if self.is_pooling_model and self.is_last_pp_rank:
             self.pooling_runner = PoolingRunner(self.model, self.vllm_config)
@@ -882,6 +887,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         get_offloader().post_init()
+
+        # None when off
+        self._final_layer_kv = qwen4_final_layer_kv.build(self)
 
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             compile_model_with_stock_torch(self.model, self.vllm_config)
@@ -1104,6 +1112,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if self.speculator is not None:
             self.speculator.pcp_manager = self.pcp_manager
+
+        self._draft_counts = draft_counts.maybe_create(self)
         initialize_mamba_ssu_backend(
             self.vllm_config.mamba_config,
             self.kv_cache_config,
@@ -1878,6 +1888,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self._lookup_hook is not None:
                 self._lookup_hook.add_request(req_index, new_req_data)
 
+            if self._draft_counts is not None:
+                self._draft_counts.add_request(req_index)
+
             if self.pooling_runner is not None:
                 assert new_req_data.pooling_params is not None
                 self.pooling_runner.add_request(
@@ -1914,6 +1927,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if scheduler_output.scheduled_new_reqs:
             self.req_states.apply_staged_writes()
+            seq_lens = getattr(self.pp_handler, "seq_lens", None)
+            if seq_lens is not None:
+                seq_lens.admit(self.req_states, scheduler_output.scheduled_new_reqs)
             self.model_state.apply_staged_writes()
             if self.sampler is not None:
                 self.sampler.apply_staged_writes()
@@ -3084,6 +3100,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         look_output = None
         if self._pp_look is not None and not dummy_run:
             look_output = self._pp_look.reuse(self, batch_desc, smallq_identity)
+        if not dummy_run:
+            step_stamps.begin(
+                input_batch.num_tokens,
+                input_batch.num_reqs,
+                batch_desc.cg_mode == CUDAGraphMode.FULL,
+            )
         if look_output is not None:
             model_output = look_output
         elif batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -3139,7 +3161,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    # A prompt chunk
+                    # nobody reads only writes the final layer's caches.
+                    with qwen4_final_layer_kv.target_step(
+                        self, scheduler_output, input_batch, dummy_run
+                    ):
+                        model_output = self.model(**model_inputs)
 
         # The model has consumed every PLE output, so the CPU worker may reuse
         # the registered buffers for the next request.
@@ -3192,6 +3219,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else scheduler_output.skip_drafts
         )
         step_diag.forward_end()
+        step_stamps.mark(step_stamps.FORWARD_END)
         # The step's draft kind, for propose.
         note_step_kind(self.speculator, scheduler_output)
         # Suffix steps skip the head trip
@@ -3454,7 +3482,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # capture, then post_forward
             defer_state_tail=defer_state_tail,
         )
-        if self._target_seq_lens is not None and self.pp_handler is None:
+        if self._target_seq_lens is not None:
             # Same stream, right behind post_update and before the drafts: the copy
             # completes long before the next verify build needs it.
             self._target_seq_lens.capture(
@@ -3488,6 +3516,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            step_stamps.mark(step_stamps.DRAFT_START)
             # Build incremental lookup plan before propose.
             propose_num_spec = num_spec_tokens
             lookup_plan = None
@@ -3497,7 +3526,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     num_spec_tokens,
                     dp_sync_state=dp_sync_state,
                 )
-            with self.draft_context():
+            with (
+                self.draft_context(),
+                qwen4_final_layer_kv.draft_step(self, propose_num_spec),
+            ):
                 draft_tokens = self.speculator.propose(
                     input_batch,
                     attn_metadata,
@@ -3514,6 +3546,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            step_stamps.mark(step_stamps.DRAFT_END)
             # Post-propose lookup draft override.
             if self._lookup_hook is not None and lookup_plan is not None:
                 draft_tokens = self._lookup_hook.post_propose(
@@ -3523,6 +3556,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     num_sampled,
                     self.req_states.last_sampled_tokens,
                     num_spec_tokens,
+                )
+                # Did the GPU check of a copy run?
+                step_stamps.mark(
+                    step_stamps.LOOKUP_END, bool(lookup_plan.async_cands)
                 )
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
@@ -3534,6 +3571,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+
+            if self._draft_counts is not None:
+                self._draft_counts.proposed(
+                    input_batch.idx_mapping_np, num_spec_tokens
+                )
             if self.adaptive_verification is not None:
                 # Attribute lookup confidences instead of inner drafter's.
                 conf_probs = self.speculator.draft_token_confidence_probs
@@ -3574,12 +3616,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
+        step_stamps.mark(step_stamps.STEP_END)
 
         return async_output
 
     def _get_num_drafted_and_verified(
         self, input_batch: InputBatch
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        # Arrays when counted on the host
+    ) -> tuple[torch.Tensor | np.ndarray | None, torch.Tensor | np.ndarray | None]:
         """Drafted and verified draft tokens per request.
 
         Must run before the drafter overwrites the draft tokens being verified.
@@ -3591,6 +3635,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch, None, None
                 )
             return None, None
+        # The same numbers without a launch.
+        if self._draft_counts is not None:
+            return self._draft_counts.counts(
+                input_batch.idx_mapping_np, input_batch.num_draft_tokens_per_req
+            )
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
@@ -3658,6 +3707,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
         self.req_states.nct_epoch += 1
+        seq_lens = getattr(self.pp_handler, "seq_lens", None)
+        if seq_lens is not None:
+            seq_lens.advance(input_batch)
 
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
@@ -3680,6 +3732,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         topk_counters.maybe_log(force=True)
         # A still-deferred e2-toggles line goes out now, 'uninit' and all.
         e2_toggles.maybe_emit(force=True)
+        step_stamps.close()
         from vllm.merlin import cold_experts
 
         cold_experts.adaptive_report(once=True)  # swap totals: after the sync, before teardown

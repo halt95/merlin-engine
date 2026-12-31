@@ -154,17 +154,17 @@ class _PendingPleOffloadRequest:
 
 
 def gpu_ready_requested(vllm_config: VllmConfig) -> bool:
-    """MERLIN_QWEN4_PLE_GPU_READY applies: switch on, official Qwen 4 config
-    (Flash-Next ``qwen4_exp`` keeps the 3.0.2.5 request path) and the fault
-    harness disarmed (its two-frame requests stay on the request thread)."""
+    """MERLIN_QWEN4_PLE_GPU_READY applies: switch on, official Qwen 4 or
+    Flash-Next (``qwen4_exp`` family) config, and the fault harness disarmed
+    (its two-frame requests stay on the request thread)."""
     if not envs.MERLIN_QWEN4_PLE_GPU_READY or _FAULT is not None:
         return False
-    from vllm.flashnext_family import is_official_qwen4_model_type
+    from vllm.flashnext_family import is_official_qwen4_model_type, model_types
 
     model_config = getattr(vllm_config, "model_config", None)
     text = getattr(model_config, "hf_text_config", None)
     model_type = str(getattr(text, "model_type", "") or "")
-    return is_official_qwen4_model_type(model_type)
+    return is_official_qwen4_model_type(model_type) or model_type in model_types()
 
 
 class PleOffloadConnector:

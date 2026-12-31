@@ -246,13 +246,13 @@ class RecoverSSMState:
             return
 
         # Allow PP0 deferred commits to replay
-        # captured deferred commit graphs when MERLIN_NEMOCHONK_POST_VERIFY_TAIL_GRAPH=1.
+        # captured deferred commit graphs (NemoChonk tail or Mamba-2).
         if deferred:
-            from vllm.merlin.nemochonk.post_verify_tail_graph import (
-                post_verify_tail_graph_enabled,
+            from vllm.v1.worker.gpu.model_states.recoverssm_commit_graph import (
+                deferred_commit_graph_enabled,
             )
 
-            if post_verify_tail_graph_enabled() and self._commit_graphs.run(
+            if deferred_commit_graph_enabled(step) and self._commit_graphs.run(
                 step,
                 num_sampled,
                 idx_mapping,

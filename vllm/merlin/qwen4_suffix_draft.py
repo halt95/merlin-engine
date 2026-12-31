@@ -243,6 +243,8 @@ def apply_engine_width(vllm_config: VllmConfig) -> None:
     if eligible(vllm_config, MUSE_MODEL_TYPES):
         _apply_muse(vllm_config)
         return
+    if eligible(vllm_config):
+        dflash_short_block.check_qwen4_config(qwen4_adaptive_w.switch_on())
     if not switch_on():
         if qwen4_adaptive_w.switch_on() and eligible(vllm_config):
             raise ValueError(

@@ -766,8 +766,11 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         workspace2 = (M * topk * max(2 * N, K),)
         output = (M, K)
         # (vllm/merlin/moe_workspace_chunk.py)
-        from vllm.merlin import moe_workspace_chunk as mwc
-        shapes = mwc.marlin_workspace_shapes(M, N, K, topk, mwc.chunk_tokens_for(self))
+        # Here cache2 can be N columns wide.
+        from vllm.merlin import moe_tight_workspace, moe_workspace_chunk as mwc
+        width = moe_tight_workspace.cache2_width(self, N, K)
+        chunk = mwc.chunk_tokens_for(self)
+        shapes = mwc.marlin_workspace_shapes(M, N, K, topk, chunk, width)
         workspace1, workspace2, output = shapes
 
         return (workspace1, workspace2, output)

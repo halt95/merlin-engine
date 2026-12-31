@@ -483,6 +483,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             ),
         )
 
+
+    def _draft_inputs_embeds(self, input_ids: torch.Tensor) -> torch.Tensor | None:
+        """The query rows' embeddings; None leaves the lookup to the model."""
+        return None
+
     @torch.inference_mode()
     def _run_model(
         self,
@@ -503,10 +508,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             batch_descriptor=batch_descriptor,
             is_padding=self.input_buffers.is_padding[:num_tokens],
         ):
+            input_ids = self.input_buffers.input_ids[:num_tokens]
             last_hidden_states = self.model(
-                input_ids=self.input_buffers.input_ids[:num_tokens],
+                input_ids=input_ids,
                 positions=self.input_buffers.positions[:num_tokens],
-                inputs_embeds=None,
+                inputs_embeds=self._draft_inputs_embeds(input_ids),
             )
         return last_hidden_states
 

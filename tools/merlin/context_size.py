@@ -45,6 +45,22 @@ def vllm_size(value: str) -> int:
     return int(value)
 
 
+def decimal_note(value: str) -> str | None:
+    """The line that says what a lower-case suffix on --max-model-len (or MAXLEN) means, else None: there ``512k`` is
+    vLLM's decimal 512,000, while --context 512k is 524,288."""
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([kmgt])", str(value).strip())
+    if not match:
+        return None
+    number, suffix = match.groups()
+    note = (f"context: --max-model-len/MAXLEN {number}{suffix} is a decimal figure, {vllm_size(value):,} tokens "
+            "(vLLM's rule)")
+    if "." in number:
+        return note
+    binary = f"{number}{suffix.upper()}"
+    also = f" and --context {number}{suffix}" if suffix in "km" else ""
+    return f"{note}; {binary}{also} mean{'' if also else 's'} {vllm_size(binary):,}"
+
+
 def context_args(size: str | int | None, extra: list[str], flags: dict) -> list[str]:
     if size is None:
         return list(extra)
@@ -177,7 +193,7 @@ def _resolve(plan, flags: dict) -> tuple[int, int | None, int | None]:
         if expected is not None and actual is not None and str(expected) != actual:
             raise ValueError(f"context: {flag} changes the pool geometry; use a matching profile")
     partition = plan.caller_env.get("PP_PARTITION")
-    expected_partition = (plan.profile.get("layout", {}) if q4 else dfl or plan.profile.get("layout", {})).get("partition")
+    expected_partition = (dfl or {}).get("partition") or plan.profile.get("layout", {}).get("partition")
     if partition and expected_partition and partition != ",".join(map(str, expected_partition)):
         raise ValueError("context: PP_PARTITION changes the pool geometry; use a matching profile")
     pin = vllm_size(pin)

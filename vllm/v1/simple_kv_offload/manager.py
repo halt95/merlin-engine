@@ -506,7 +506,7 @@ class SimpleCPUOffloadScheduler:
         )
         if self.tier_plans is not None:
             self.tier_runtime.extra_counters = self.tier_plans.log_counters
-        # The NVMe L3 under the tier (KVD-2..4).
+        # The NVMe L3 under the tier.
         # Off (MERLIN_KV_DISK_TIER_GIB unset): no attribute is set.
         from vllm.merlin import kv_disk_tier
 

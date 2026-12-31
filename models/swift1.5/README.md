@@ -1,25 +1,26 @@
-# Swift 1.5 · Merlin 3.0.3.3
+# Swift 1.5 · Merlin 3.0.3.4
 
 W4A16 build of [UkisAI's Swift 1.5](https://huggingface.co/ukisai/Swift1.5-Qwen3.8-Flash-Next) post-train (the Flash-Next Merlin checkpoint with Swift's 300 changed dense tensors transplanted), on the Merlin engine (vLLM 0.35.0). An independent derivative made by halt95, not made, reviewed or endorsed by UkisAI or Qwen.
 
 - **Hardware:** 4× RTX 3090 24 GB with P2P.
 - **Checkpoint:** [halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Qwen3.8-Flash-Next-W4A16-Merlin).
-- **Serve:** `merlin serve swift1.5` (install per [SETUP](../../docs/SETUP.md); manual route below).
+- **New machine:** `git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./setup.sh --model swift1.5` installs Merlin, downloads and checks the pack and starts the server ([SETUP](../../docs/SETUP.md)).
+- **Serve:** `merlin serve swift1.5 <dir>` with Merlin installed; manual route below.
 
 ## Numbers
 
-Merlin 3.0.2.1 ([bench card, 2026-11-12](../../benchmarks/2026-11-12/Swift1.5-BENCH-CARD.md)), not re-measured since, 4× RTX 3090, thinking on at medium:
+Merlin 3.0.3.4, 4× RTX 3090 (220 W, PCIe Gen4), thinking on at reasoning effort medium ([bench card, 2026-12-31](../../benchmarks/2026-12-30/Swift1.5-BENCH-CARD.md)):
 
 | Measurement | Result |
 |---|---|
-| Decode, 4K / 131K / 262K prompt | 180 / 185 / 182 tok/s |
-| Cold prefill, 10K / 100K / 262K prompt | 6,604 / 6,964 / 6,793 tok/s |
-| 8 agents × 16K conversations, thinking on / off | 688 / 661 tok/s |
-| KV pool | 886,980 tokens |
+| Decode, 4K / 131K / 262K prompt | 195 / 194 / 178 tok/s |
+| Cold prefill, 10K / 100K / 262K prompt | 7,175 / 8,582 / 8,588 tok/s |
+| 8 agents × 16K conversations, thinking on / off | 690 / 649 tok/s |
+| KV pool | 980,346 tokens printed at boot |
 
 ## Qualification status
 
-Tested on the reference 4× RTX 3090 host only. The shipped 8 MP stage-0 margin is 544 MiB, 20 MiB above the 524 MiB floor; it is no guarantee for larger images, other layouts or other hardware. Other hardware rows are untested (see [hardware](../../docs/merlin/hardware-matrix.md)). [Swift1.5-Huihui](../swift1.5-huihui/README.md) inherits the heavy results.
+Tested on the reference 4× RTX 3090 host only. With an 8 MP picture beside a cold 262K prompt at least 670 MiB stay free per card (2026-12-27), and with `--spec dflash2` and a cold 131K prompt 640 MiB (2026-12-31), against a floor of 524 MiB; that is no guarantee for larger images, other layouts or other hardware. Other hardware rows are untested (see [hardware](../../docs/merlin/hardware-matrix.md)). [Swift1.5-Huihui](../swift1.5-huihui/README.md) has its own card and shares this memory reading.
 
 ## Quick start
 
@@ -50,10 +51,10 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/jso
 
 | Setting | Generated Swift profile |
 |---|---|
-| Profile | `fn-swift1.5-quad-3090` (select explicitly; automatic selection chooses Flash-Next) |
+| Profile | `fn-swift1.5-quad-3090` (with `merlin serve swift1.5 <dir>` or `./setup.sh --model swift1.5`) |
 | Layout | TP2 × PP2 + EP, layer partition 25,23 |
 | Context | 262,144 tokens per request, 8 sequences |
-| KV | FP8 E4M3, `--kv-cache-memory-bytes 4095737856` per card; [Swift-specific scales](scales/kv_scales-swift-e4m3.json) |
+| KV | FP8 E4M3, `--kv-cache-memory-bytes 4525129728` per card; [Swift-specific scales](scales/kv_scales-swift-e4m3.json) |
 | Images | up to 42; 8,388,608 pixels per image by default (`IMG_CAP_PX`) |
 | MTP | K=3, BF16 full-vocabulary head |
 | Thinking | on at `medium` (`xhigh` per request) |
@@ -61,7 +62,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/jso
 | Endpoint | `127.0.0.1:8000`; `HOST`, `PORT`, `MODEL_NAME` override it |
 | Template | Froggeric's `froggeric-qwen-v22.5.jinja` (in [`../qwen38-27b/templates/`](../qwen38-27b/templates)); `CHAT_TEMPLATE=<path>` serves another |
 
-Other options as in [Flash-Next](../flash-next/README.md#options); other hardware rows: `merlin serve swift1.5 --profile <name>` ([hardware](../../docs/merlin/hardware-matrix.md)).
+Other options as in [Flash-Next](../flash-next/README.md#options); other hardware rows: `merlin serve swift1.5 <dir> --profile <name>` ([hardware](../../docs/merlin/hardware-matrix.md)).
 
 ## Known limits
 

@@ -7,12 +7,19 @@ distinct ``rope_theta`` at 262K, 128 MiB at 1M; 64 MiB / 256 MiB per card
 for sparse + SWA) with a 128-byte FP32 ``inv_freq`` buffer and per-step
 cos/sin calculation inside an opaque custom op, then calls the stock
 ``rotary_embedding`` kernel with step-local indices ``0..num_tokens-1``.
-Bitwise identical to cached ``RotaryEmbedding`` when ``MERLIN_HY4_ROPE_ON_THE_FLY=1``;
-off leaves stock ``get_rope`` untouched.
+Off leaves stock ``get_rope`` untouched.
+
+Hy4 Flash (``MERLIN_HY4_ROPE_ON_THE_FLY=1``): the rows equal the table's bit for bit on a
+card for all 1,048,576 positions (RTX 3090, 2026-12-27), and replies were the same on four
+RTX 3090.
+Muse Glimmer (``MERLIN_MUSE_ROPE_ON_THE_FLY=1``): the rows and the rotation are equal too,
+but the compiled model gave other replies (two RTX 3090, 2026-12-27). Starts with equal settings can differ
+too, so the cause is open.
 """
 
 from __future__ import annotations
 
+import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -29,6 +36,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 ENV_NAME = "MERLIN_HY4_ROPE_ON_THE_FLY"
+MUSE_ENV_NAME = "MERLIN_MUSE_ROPE_ON_THE_FLY"
 
 
 class _RopeForwardScope:
@@ -165,10 +173,9 @@ class OnTheFlyRotaryEmbedding(RotaryEmbedding):
     """Default RotaryEmbedding that computes per-step cos/sin on the fly.
 
     Avoids allocating the ``[max_position_embeddings, rotary_dim]`` cache
-    table while producing bitwise-identical cos/sin rows and rotated Q/K
-    tensors (same ``inv_freq``, same FP32 outer product + ``cos``/``sin`` +
+    table: same ``inv_freq``, same FP32 outer product + ``cos``/``sin`` +
     ``cat`` + cast, and same ``ops.rotary_embedding`` / ``forward_static``
-    rotation kernel).
+    rotation kernel. What that was compared on: see the top of this file.
     """
 
     def __init__(
@@ -340,6 +347,92 @@ class OnTheFlyRotaryEmbedding(RotaryEmbedding):
         cos, sin = cos_sin.chunk(2, dim=-1)
         return cos, sin
 
+    def apply_cos_sin(
+        self,
+        cos_sin: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        step_pos: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Rotate ``query`` (and ``key``) with precomputed per-step ``cos_sin``
+        rows using the same op dispatch as stock ``RotaryEmbedding`` so compiled
+        Inductor, eager CUDA ``vllm_c`` and CPU paths all match the table
+        bit-for-bit."""
+        if cos_sin.dtype != query.dtype:
+            cos_sin = cos_sin.to(query.dtype)
+        if step_pos is None:
+            step_pos = torch.arange(
+                cos_sin.shape[0], device=cos_sin.device, dtype=torch.int64
+            )
+        if query.is_cuda:
+            from vllm import ir
+
+            compiling = torch.compiler.is_compiling()
+            if key is None:
+                query_out = ir.ops.rotary_embedding_query_only.maybe_inplace(
+                    step_pos,
+                    query,
+                    self.head_size,
+                    cos_sin,
+                    self.is_neox_style,
+                )
+                if compiling:
+                    return query_out, None
+                if query_out is not query:
+                    query.copy_(query_out)
+                return query, None
+            query_out, key_out = ir.ops.rotary_embedding.maybe_inplace(
+                step_pos,
+                query,
+                key,
+                self.head_size,
+                cos_sin,
+                self.is_neox_style,
+            )
+            if compiling:
+                return query_out, key_out
+            if query_out is not query:
+                query.copy_(query_out)
+                key.copy_(key_out)
+            return query, key
+        if (
+            self._forward_method == self.forward_cpu
+            and not torch.compiler.is_compiling()
+            and not torch._subclasses.fake_tensor.is_fake(query)
+        ):
+            from vllm import _custom_ops as ops
+
+            ops.rotary_embedding(
+                step_pos,
+                query,
+                key,
+                self.head_size,
+                cos_sin,
+                self.is_neox_style,
+            )
+            return query, key
+        from vllm import ir
+
+        if key is None:
+            return (
+                ir.ops.rotary_embedding_query_only(
+                    step_pos,
+                    query,
+                    self.head_size,
+                    cos_sin,
+                    self.is_neox_style,
+                ),
+                None,
+            )
+        return ir.ops.rotary_embedding(
+            step_pos,
+            query,
+            key,
+            self.head_size,
+            cos_sin,
+            self.is_neox_style,
+        )
+
 
 def get_hy4_rope(
     head_size: int,
@@ -390,6 +483,175 @@ def get_hy4_rope(
                 f"{partial_rotary_factor=} must be between 0.0 and 1.0"
             )
         rotary_dim = int(head_size * partial_rotary_factor)
+    return OnTheFlyRotaryEmbedding(
+        head_size=head_size,
+        rotary_dim=rotary_dim,
+        max_position_embeddings=max_position,
+        base=base,
+        is_neox_style=is_neox_style,
+        dtype=dtype,
+    )
+
+
+def muse_rope_on_the_fly_enabled() -> bool:
+    """Strict 0/1 check for MERLIN_MUSE_ROPE_ON_THE_FLY (default off)."""
+    from vllm.merlin.envs import read_registered
+
+    return bool(read_registered(MUSE_ENV_NAME))
+
+
+def _muse_rope_rotation_path_enabled() -> bool:
+    """Whether a Muse rotation path with matching arithmetic is active."""
+    from vllm.merlin.envs import read_registered
+
+    return bool(
+        read_registered("MERLIN_MUSE_ROPE_ONCE")
+        or read_registered("MERLIN_MUSE_QK_ROPE_FUSE")
+    )
+
+
+def is_muse_dflash_target(vllm_config: Any = None) -> bool:
+    """True when the current VllmConfig targets Muse Glimmer.
+
+    Callers must check ``muse_rope_on_the_fly_enabled()`` first so the
+    default-off path never touches config lookup.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.v1.qwen35_series import MUSE_GLIMMER_ARCHS
+
+    cfg = (
+        vllm_config
+        if vllm_config is not None
+        else get_current_vllm_config_or_none()
+    )
+    if cfg is None:
+        return False
+    spec_cfg = getattr(cfg, "speculative_config", None)
+    target = getattr(spec_cfg, "target_model_config", None)
+    if target is None:
+        target = getattr(cfg, "model_config", None)
+    return getattr(target, "architecture", None) in MUSE_GLIMMER_ARCHS
+
+
+def get_muse_rope(
+    head_size: int,
+    max_position: int,
+    rope_parameters: dict[str, Any] | None = None,
+    is_neox_style: bool = True,
+    dtype: torch.dtype | None = None,
+    layer_rope_theta: float | None = None,
+) -> RotaryEmbedding:
+    """Build Muse Glimmer RoPE: on-the-fly when MERLIN_MUSE_ROPE_ON_THE_FLY=1,
+    else stock ``get_rope``.
+
+    Fails closed (logs a warning via ``stand_down`` and returns stock
+    ``get_rope``) if neither ``MERLIN_MUSE_ROPE_ONCE`` nor
+    ``MERLIN_MUSE_QK_ROPE_FUSE`` is on, if
+    rope scaling is not plain 1-D ``default``, if M-RoPE / FoPE is configured,
+    or if ``rope_theta`` / ``layer_rope_theta`` is not a positive finite number
+    matching ``rope_parameters``.
+    """
+    if not muse_rope_on_the_fly_enabled():
+        return get_rope(
+            head_size,
+            max_position=max_position,
+            rope_parameters=rope_parameters,
+            is_neox_style=is_neox_style,
+            dtype=dtype,
+        )
+    if not _muse_rope_rotation_path_enabled():
+        stand_down(
+            logger,
+            MUSE_ENV_NAME,
+            "requires MERLIN_MUSE_ROPE_ONCE=1 or MERLIN_MUSE_QK_ROPE_FUSE=1",
+            "the stock RoPE with a table for the whole context",
+        )
+        return get_rope(
+            head_size,
+            max_position=max_position,
+            rope_parameters=rope_parameters,
+            is_neox_style=is_neox_style,
+            dtype=dtype,
+        )
+    params = rope_parameters or {}
+    scaling_type = params.get("rope_type", "default")
+    if (
+        scaling_type != "default"
+        or "mrope_section" in params
+        or params.get("use_fope", False)
+    ):
+        stand_down(
+            logger,
+            MUSE_ENV_NAME,
+            "the model's RoPE is not the plain 1-D kind (scaled, M-RoPE or FoPE)",
+            "the stock RoPE with a table for the whole context",
+            detail=f"rope_type={scaling_type!r}",
+        )
+        return get_rope(
+            head_size,
+            max_position=max_position,
+            rope_parameters=rope_parameters,
+            is_neox_style=is_neox_style,
+            dtype=dtype,
+        )
+    base = params.get("rope_theta", 10000)
+    if (
+        not isinstance(base, (int, float))
+        or isinstance(base, bool)
+        or not math.isfinite(base)
+        or base <= 0
+    ):
+        stand_down(
+            logger,
+            MUSE_ENV_NAME,
+            "rope_theta is not a positive finite number",
+            "the stock RoPE with a table for the whole context",
+            detail=f"rope_theta={base!r}",
+        )
+        return get_rope(
+            head_size,
+            max_position=max_position,
+            rope_parameters=rope_parameters,
+            is_neox_style=is_neox_style,
+            dtype=dtype,
+        )
+    if layer_rope_theta is not None and (
+        not isinstance(layer_rope_theta, (int, float))
+        or isinstance(layer_rope_theta, bool)
+        or not math.isfinite(layer_rope_theta)
+        or layer_rope_theta <= 0
+        or float(layer_rope_theta) != float(base)
+    ):
+        stand_down(
+            logger,
+            MUSE_ENV_NAME,
+            "layer_rope_theta is not positive or differs from rope_parameters rope_theta",
+            "the stock RoPE with a table for the whole context",
+            detail=f"layer_rope_theta={layer_rope_theta!r}, rope_theta={base!r}",
+        )
+        return get_rope(
+            head_size,
+            max_position=max_position,
+            rope_parameters=rope_parameters,
+            is_neox_style=is_neox_style,
+            dtype=dtype,
+        )
+    if dtype is None:
+        dtype = torch.get_default_dtype()
+    if rotary_dim := params.get("rope_dim", None):
+        pass
+    else:
+        partial_rotary_factor = params.get("partial_rotary_factor", 1.0)
+        if partial_rotary_factor <= 0.0 or partial_rotary_factor > 1.0:
+            raise ValueError(
+                f"{partial_rotary_factor=} must be between 0.0 and 1.0"
+            )
+        rotary_dim = int(head_size * partial_rotary_factor)
+    logger.info_once(
+        "%s=1 active: cos/sin of each step's positions instead of a table for %d positions",
+        MUSE_ENV_NAME,
+        max_position,
+    )
     return OnTheFlyRotaryEmbedding(
         head_size=head_size,
         rotary_dim=rotary_dim,

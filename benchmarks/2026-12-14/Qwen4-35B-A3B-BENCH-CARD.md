@@ -52,7 +52,7 @@ Tokens per step on the 2 × same-day A/B (DFlash2, 8 streams at 4K, 24 fixed tex
 | 4 × RTX 3090 (TP2 × PP2 + EP) | 10 coding agents, AGG | 952.3 | — | 943.3 to 961.3 | 95.2 |
 | 4 × RTX 3090 (TP2 × PP2 + EP) | 2 streams at 32K, SUM | 516.3 | — | 498.6 to 546.5 | 258.2 |
 
-Short coding prompts (~65 tokens in, 1,024 out, 2 × RTX 3090): 1 agent 432.1 tok/s, 8 agents 1,380.2 tok/s (the short coding prompts on the release tree, one boot, median of three; 8 agents = total tokens / wall time).
+Short coding prompts (~65 tokens in, 1,024 out, 2 × RTX 3090): 1 agent 432.1 tok/s, 8 agents 1,380.2 tok/s (the short coding prompts on the release tree, one boot, median of three sends; 1 agent: one prompt, sent three times; 8 agents: 8 different prompts, total tokens / wall time).
 
 Release-build runs of 2026-12-15 at the 24-seat defaults (DFlash2). Coding agents: 4K target, 3,712 prompt tokens, 1,024 output tokens (forced), thinking off, two runs each; per stream is the value divided by the agents. The 2 × 8 coding agents read 1,166.9 tok/s SUM and 765.9 AGG; 10 coding agents are AGG, and a 2 × boot with 10 seats instead of 24 read 727.0 (702.5 to 751.5). 2 streams at 32K: two concurrent cold 32,378-token prompts, 256 tokens out, three repeats, median SUM; median cold first token over the six observations (two streams in each of the three repeats) 3.571 s on 2 × (3.564 to 3.581) and 2.249 s on the quad (2.231 to 2.255).
 

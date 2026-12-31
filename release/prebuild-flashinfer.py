@@ -10,8 +10,10 @@ nvcc on the CPU: no GPU and no CUDA context are used.
 
 It uses FlashInfer's own generator functions and its own build step (``JitSpec.build``), so the module names, build
 files, flags and cache folder are the ones the engine computes at run time; nothing is copied and no FlashInfer source
-is changed. If anything differs from what the server will have, the server simply builds that module itself. Run it with
-the Python of the installed venv, in the environment ``merlin serve`` will have (setup passes it):
+is changed. ``model_info`` is the one entry that is not a FlashInfer module: vLLM's own table of model properties, which
+the first start otherwise fills by importing the model twice in processes of their own (22 to 31 s). If
+anything differs from what the server will have, the server simply builds that module itself. Run it with the Python of
+the installed venv, in the environment ``merlin serve`` will have (setup passes it):
 
     <venv>/bin/python -I release/prebuild-flashinfer.py --arch 8.6 [--modules topk,sampling] [--jobs N] [--dry-run]
 
@@ -50,31 +52,45 @@ RAM_SHARE = 0.5  # the share of the free memory the compiler jobs may use
 @dataclass(frozen=True)
 class Module:
     name: str  # FlashInfer's module name = its cache folder name
-    generator: str  # "<flashinfer module>:<function>": FlashInfer's own, called with no arguments
-    when: str  # "always", or "ipc": the launch uses the PCIe IPC all-reduce (VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1)
+    generator: str  # "<flashinfer module>:<function>": FlashInfer's own
+    when: str  # "always", "ipc": the launch uses the PCIe IPC all-reduce (VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1), "muse"
     why: str  # where it was seen built at first start
+    args: tuple = ()  # the generator's arguments; a name of a torch dtype stands for that dtype
+
+
+def _muse_attention(sliding_window: bool) -> tuple:
+    """FA2, BF16 queries and outputs, FP8 KV, 128-wide heads, no RoPE inside, no soft cap: Muse's two kinds of layer."""
+    return ("fa2", "bfloat16", "float8_e4m3fn", "bfloat16", "int32", 128, 128, 0, sliding_window, False, False)
 
 
 # One table. Order = heaviest first, so the long builds start first. Evidence: the first-start logs of the Qwen4-35B-A3B
 # rows on 2 x RTX 3090 (3.0.3.0 and 3.0.3.1, default DFlash2 start), and 17 older first-start logs of other lanes (every
 # one with FlashInfer JIT builds shows sampling; the ones with 2 or 4 cards also pcie_ipc_comm and trtllm_utils; one-card
-# lanes show sampling only). A lane that is not in these logs gets the two "always" modules and nothing else.
+# lanes show sampling only; four Hy4 Flash logs of 11-26 and 11-27 with P2P show sampling, pcie_ipc_comm and
+# trtllm_utils). A lane that is not in these logs gets the two "always" modules and nothing else.
 MODULES = (
     Module("topk", "flashinfer.jit.topk:gen_topk_module", "always",
            "built on the first start of both Qwen4-35B-A3B rows (204 s, the longest); the other lanes' older logs predate it"),
     Module("sampling", "flashinfer.jit.sampling:gen_sampling_module", "always",
            "built on the first start in every log read, every lane (90 s)"),
+    Module("muse_attention", "flashinfer.jit.attention.modules:_gen_batch_prefill_primary_module", "muse",
+           "built on every first start of Muse Glimmer, two and four cards (22 s)", _muse_attention(False)),
+    Module("muse_attention_window", "flashinfer.jit.attention.modules:_gen_batch_prefill_primary_module", "muse",
+           "built on every first start of Muse Glimmer, two and four cards (22 s)", _muse_attention(True)),
     Module("pcie_ipc_comm", "flashinfer.jit.comm:gen_pcie_ipc_comm_module", "ipc",
            "built on the first start of every 2- and 4-card log (the PCIe IPC all-reduce); never in a one-card log (10 s)"),
     Module("trtllm_utils", "flashinfer.jit.tllm_utils:gen_trtllm_utils_module", "ipc",
            "built by the all-reduce autotune on every log that builds pcie_ipc_comm (15 to 27 s)"),
 )
 BY_NAME = {m.name: m for m in MODULES}
+MODEL_INFO = "model_info"  # not a FlashInfer module: see fill_model_info
+MODEL_INFO_S = 300  # it takes about half a minute; without a limit one hanging import would hold setup --no-start forever
 
 
-def modules_for(ipc: bool) -> list[Module]:
-    """The modules a launch needs: the "always" ones, and the PCIe IPC ones when the launch uses that all-reduce."""
-    return [m for m in MODULES if m.when == "always" or (m.when == "ipc" and ipc)]
+def modules_for(ipc: bool, muse: bool = False) -> list[Module]:
+    """The modules a launch needs: the "always" ones, the PCIe IPC ones when the launch uses that all-reduce, and the
+    attention modules of Muse Glimmer when that is the model."""
+    return [m for m in MODULES if m.when == "always" or (m.when == "ipc" and ipc) or (m.when == "muse" and muse)]
 
 
 def arch_list(inventory_archs: list[str | None]) -> tuple[list[str], str | None]:
@@ -131,16 +147,49 @@ def free_memory() -> int | None:
 # ---------------------------------------------------------------------------------------------------------------------
 # one module (--one): runs in its own process
 # ---------------------------------------------------------------------------------------------------------------------
+def fill_model_info() -> int:
+    """vLLM's own function (``fill_model_info_cache``) in the server's environment: it writes one small file per model
+    class under VLLM_CACHE_ROOT, each with the checksum of the model's code, so a start with other code does not use it.
+    Best effort: what is missing afterwards is read by the first start, as before."""
+    t0 = time.monotonic()
+    code = "from vllm.model_executor.models.registry import ModelRegistry; ModelRegistry.fill_model_info_cache()"
+    # No card is visible to it: it reads properties of classes, and an import that opened a card would take memory there
+    # while the server measures it. Safe path: a checkout in the folder setup was called in is not the installed engine.
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONSAFEPATH": "1"}
+    p = subprocess.Popen([sys.executable, "-c", code], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         start_new_session=True)
+    try:
+        p.wait(MODEL_INFO_S)
+    except subprocess.TimeoutExpired:
+        _signal_group(p.pid, signal.SIGKILL)  # with the process it started itself
+        p.wait()
+    print(f"RESULT built {time.monotonic() - t0:.1f}", flush=True)
+    return 0
+
+
+def spec_of(name: str) -> object:
+    """FlashInfer's own build description of a module, from its generator."""
+    import importlib
+
+    m = BY_NAME[name]
+    module, func = m.generator.split(":")
+    args = m.args
+    if args:
+        import torch
+
+        args = tuple(getattr(torch, a, a) if isinstance(a, str) else a for a in args)
+    return getattr(importlib.import_module(module), func)(*args)
+
+
 def build_one(name: str) -> int:
     """FlashInfer's generator for ``name``, its lock, ``ninja -n``, then its own ``build``. Prints ``SO <path>`` and
     ``LOCK <path>`` first and ``RESULT present`` or ``RESULT built <seconds>`` last; an error exits 1 with its text on
     stderr."""
-    import importlib
-
+    if name == MODEL_INFO:
+        return fill_model_info()
     from filelock import FileLock
 
-    module, func = BY_NAME[name].generator.split(":")
-    spec = getattr(importlib.import_module(module), func)()
+    spec = spec_of(name)
     so = spec.jit_library_path
     print(f"SO {so}", flush=True)
     print(f"LOCK {spec.lock_path}", flush=True)
@@ -173,6 +222,7 @@ class Orchestrator:
         self.results: dict[str, str] = {}
         self.started: dict[str, float] = {}
         self.stopping = threading.Event()
+        self.turns = threading.Semaphore(max(1, jobs))  # every module has one job of its own: no more modules than jobs
 
     def _worker(self, name: str, env: dict[str, str]) -> None:
         self.started[name] = time.time()
@@ -219,7 +269,8 @@ class Orchestrator:
                 os.mkfifo(fifo, 0o600)
                 keep = os.open(fifo, os.O_RDWR)  # open for the whole run: the pool never reads end-of-file
                 try:
-                    os.write(keep, b"+" * max(0, self.jobs - len(self.names)))  # each ninja has one job of its own
+                    ninjas = len(set(self.names) - {MODEL_INFO})
+                    os.write(keep, b"+" * max(0, self.jobs - ninjas))  # each ninja has one job of its own
                     env = dict(os.environ)
                     env.pop("MAX_JOBS", None)  # ninja's -j would override the shared pool; it never changes a build file
                     env["MAKEFLAGS"] = f" -j{self.jobs} --jobserver-auth=fifo:{fifo}"
@@ -240,7 +291,7 @@ class Orchestrator:
 
     def _run_all(self, env: dict[str, str], parallel: bool) -> None:
         if parallel:
-            threads = [threading.Thread(target=self._worker, args=(n, env), daemon=True) for n in self.names]
+            threads = [threading.Thread(target=self._take_turn, args=(n, env), daemon=True) for n in self.names]
             for t in threads:
                 t.start()
             while any(t.is_alive() for t in threads):
@@ -255,6 +306,11 @@ class Orchestrator:
             if self.stopping.is_set():
                 break
             self._worker(n, env)
+
+    def _take_turn(self, name: str, env: dict[str, str]) -> None:
+        with self.turns:
+            if not self.stopping.is_set():
+                self._worker(name, env)
 
     def stop(self) -> None:
         """Stop every module build: SIGTERM to its process group (ninja stops its compilers and removes the output it was
@@ -350,14 +406,14 @@ def _tree_with_start_times() -> dict[int, int | None]:
 
 def dry_run(names: list[str], jobs: int) -> int:
     """What would be built and where, from FlashInfer's own specs; builds nothing."""
-    import importlib
-
     from flashinfer.jit import env as jit_env
 
     print(f"FlashInfer cache {jit_env.FLASHINFER_JIT_DIR}; {len(names)} modules; {jobs} compiler jobs")
     for name in names:
-        module, func = BY_NAME[name].generator.split(":")
-        spec = getattr(importlib.import_module(module), func)()
+        if name == MODEL_INFO:
+            print(f"  {name}: would fill what is missing")
+            continue
+        spec = spec_of(name)
         print(f"  {name}: {'built' if spec.jit_library_path.is_file() else 'would build'}  ({BY_NAME[name].why})")
     return 0
 
@@ -382,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.one:
         return build_one(args.one)
     names = [n for n in (args.modules.split(",") if args.modules else [m.name for m in MODULES]) if n]
-    unknown = [n for n in names if n not in BY_NAME]
+    unknown = [n for n in names if n not in BY_NAME and n != MODEL_INFO]
     if unknown:
         print(f"error: unknown module {', '.join(unknown)}; the table has {', '.join(BY_NAME)}", file=sys.stderr)
         return 2

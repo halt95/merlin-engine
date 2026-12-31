@@ -8,6 +8,7 @@ two 2026-10-12 cards.
 
 | date | card | release |
 |---|---|---|
+| 2026-12-30 | [Merlin 3.0.3.4](2026-12-30/README.md) | Merlin 3.0.3.4 (vLLM 0.35; new cards for the Qwen3.8 Flash-Next family, Hy4.1 Flash, Muse Glimmer 1.5, NemoChonk Nano, Nemotron 3.5 Super VL, Ornith 1.5, the Qwen3.8-27B family and the Qwen4 family; every other model keeps its latest dated card) |
 | 2026-12-24 | [Merlin 3.0.3.3: Hy4.1 Flash](2026-12-24/Hy4.1-Flash-BENCH-CARD.md) | Merlin 3.0.3.3 (vLLM 0.35; Hy4.1 Flash new in 3.0.3.3 on four RTX 3090; every other model keeps its 3.0.3.2 or earlier card) |
 | 2026-12-24 | [Merlin 3.0.3.2: Muse Glimmer 1.5 30B](2026-12-24/README.md) | Merlin 3.0.3.2 (vLLM 0.35; Muse Glimmer new in 3.0.3.2 on two and four RTX 3090; every other model keeps its 3.0.3.1 or earlier card) |
 | 2026-12-21 | [Merlin 3.0.3.1: NemoChonk Nano 95B-A7B and ThinkingCap-Qwen4-35B-A3B](2026-12-21/README.md) | Merlin 3.0.3.1 (vLLM 0.35; NemoChonk new in 3.0.3.1 on four and three RTX 3090; ThinkingCap-Qwen4-35B-A3B on four and two; Qwen4-35B-A3B and the abliterated pack keep their 3.0.3.0 cards, as does every other model) |

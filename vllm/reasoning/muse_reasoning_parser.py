@@ -78,6 +78,9 @@ _HOLDBACK_MARKERS = (_EOM, _EOT, _ASSISTANT_TURN_OPEN, "<|message|>")
 _OPEN_TAIL_HEADER_RE = re.compile(r"[\s](?:t|to|to=[^\s<]*)$")
 # The opening of the next message at the end of a body that was left without <|eom|>: framing, not text.
 _TAIL_TURN_OPEN_RE = re.compile(r"<\|start\|>assistant\s*$")
+# The header in front of a ``<|message|>``, and the most tokens it can take.
+_OPEN_HEADER_RE = re.compile(r"(?:<\|start\|>assistant\s*)?to=[^\s<]+$")
+_HEADER_TOKENS = 64
 
 
 def _answer_without_recipient(text: str) -> str | None:
@@ -224,7 +227,7 @@ class MuseReasoningParser(ReasoningParser):
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
         """Count reasoning-body tokens, excluding header and marker tokens."""
         if self._glimmer_compat:
-            return super().count_reasoning_tokens(token_ids)
+            return self._count_glimmer_reasoning(list(token_ids))
         if self._marker_ids is None:
             vocab = self.vocab
             boundaries = {vocab[m] for m in (_EOM, _EOT, "<|start|>") if m in vocab}
@@ -246,6 +249,45 @@ class MuseReasoningParser(ReasoningParser):
                 header_start = i + 1
             elif in_reasoning:
                 count += 1
+        return count
+
+    # reasoning_tokens was always 0
+    def _count_glimmer_reasoning(self, ids: list[int]) -> int:
+        """Tokens of the ``to=self`` bodies, cut as ``_classify_bodies`` cuts them: a body ends at
+        ``<|eom|>`` or ``<|eot|>``, at the next header that names a recipient, or with the reply. Any
+        other marker inside a body is text. A cut reply counts what it has thought so far."""
+        vocab = self.vocab
+        message_id = vocab.get("<|message|>")
+        end_ids = {vocab[m] for m in (_EOM, _EOT) if m in vocab}
+
+        def before(end: int, first: int, framing: re.Pattern[str]) -> tuple[int, str]:
+            """Where the framing that closes ``ids[first:end]`` starts, and its text ("" without one)."""
+            match = framing.search(self.model_tokenizer.decode(ids[first:end]))
+            if match is None:
+                return end, ""
+            start = end - 1
+            while start > first and len(self.model_tokenizer.decode(ids[start:end])) < len(match.group()):
+                start -= 1
+            return start, match.group()
+
+        count = 0
+        body: int | None = None  # where the open to=self body starts
+        last = 0  # the token after the last marker that ended something
+        for i, token_id in enumerate(ids):
+            if token_id == message_id:
+                start, header = before(i, max(last, i - _HEADER_TOKENS), _OPEN_HEADER_RE)
+                if not header:
+                    continue
+                if body is not None:
+                    count += start - body
+                body = i + 1 if header.endswith("to=self") else None
+                last = i + 1
+            elif token_id in end_ids:
+                if body is not None:
+                    count += i - body
+                body, last = None, i + 1
+        if body is not None:
+            count += before(len(ids), max(body, len(ids) - _HEADER_TOKENS), _TAIL_TURN_OPEN_RE)[0] - body
         return count
 
     @classmethod

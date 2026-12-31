@@ -761,6 +761,8 @@ class Attention(nn.Module, AttentionLayerBase):
                 and spec_config is not None
                 and spec_config.speculator_config.projects_context_kv
             ):
+                from vllm.merlin.kv_prompt_tail import draft_tail_margin
+
                 # The DFlash context-KV writer skips null block-table entries.
                 return DFlashSlidingWindowManager.layer_config(
                     spec,
@@ -768,6 +770,9 @@ class Attention(nn.Module, AttentionLayerBase):
                     num_speculative_tokens=vllm_config.num_speculative_tokens,
                     max_in_flight_steps=vllm_config.max_concurrent_batches,
                     num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                    prompt_tail_margin=draft_tail_margin(
+                        vllm_config, self.sliding_window
+                    ),
                 )
             return SlidingWindowManager.layer_config(
                 spec, sliding_window=self.sliding_window

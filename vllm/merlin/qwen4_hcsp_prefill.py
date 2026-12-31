@@ -44,18 +44,41 @@ numerically equivalent, not bitwise equal (the same class of difference as
 ordinary co-batching), so a row's logits can depend on what it shares a step
 with. For that reason the boot also refuses ``VLLM_BATCH_INVARIANT=1``.
 
+Kernel tuning: Inductor picks the tile size of each compiled Triton kernel once,
+on the first step the module runs, and stores it with the compiled code. That
+step is the KV profile's, of prompt size, where some choices are too close to
+tell apart: on an RTX 3090 the two seen for ``mul_silu_slice``, a kernel every
+layer runs, take 10.5 and 10.8 us at 3,648 tokens, but 2.1 and 3.9 us at 64. So
+the pick is chance, and decode may keep the slow one.
+``MERLIN_QWEN4_HCSP_DECODE_TUNE=1`` (strict 0/1, default 0; not measured on
+serving speed) runs one replicated step of decode size before the others.
+``MERLIN_QWEN4_HCSP_DECODE_TUNE_TOKENS`` sets that size, 0 (default) takes the
+largest decode step. Both are compile-cache factors, but only with the prefill
+switch on, so a cache tuned on a prompt step is not loaded.
+
 Memory: the KV profile runs one SP dummy step at ``max_num_batched_tokens``
 and, with the switch on, one replicated dummy step at ``threshold - 1`` tokens
 (``profile_replicated_step``), so the peak of both layouts sizes the pool. The
 replicated layout holds the full-M HC state, the SP layout only M/TP of it, so
 the largest replicated step is the one the SP profile cannot see.
 
-Switches (read at model build; neither is a compile-cache factor, because the
+Pipeline stages: the split stays inside a stage. What crosses a stage boundary
+is complete rows on every TP rank in both layouts, so the PP transport, the
+runner's persistent buffers and the aux-tap relay do not know about it: a stage
+that receives takes its shard of ``hidden_states`` on entry
+(``shard_intermediate_hidden``), a stage that sends gathers its rows, and the
+DFlash2 stream-mean taps it took, on exit (``gather_intermediate_outputs``).
+Both run inside the SP entry; ``Qwen4ExpModel`` must not do the same again.
+
+Switches (read at model build; none is a compile-cache factor, because the
 replicated module's graph does not change and the SP module has its own model
 tag):
 
 * ``MERLIN_QWEN4_HCSP_PREFILL`` strict 0/1, default 0.
 * ``MERLIN_QWEN4_HCSP_PREFILL_MIN_TOKENS`` positive int, default 2048.
+* ``MERLIN_QWEN4_HCSP_PREFILL_PP`` strict 0/1, default 0: allows the split at
+  PP>1, on Flash-Next (``qwen4_exp``) only. Without it, and on the official
+  Qwen 4 models, PP>1 is refused at boot.
 """
 
 from __future__ import annotations
@@ -71,13 +94,18 @@ import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.logger import init_logger
 from vllm.merlin.stand_down import stand_down
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm.sequence import IntermediateTensors
 
 logger = init_logger(__name__)
 
 ENV_SWITCH = "MERLIN_QWEN4_HCSP_PREFILL"
 ENV_MIN_TOKENS = "MERLIN_QWEN4_HCSP_PREFILL_MIN_TOKENS"
+ENV_PP = "MERLIN_QWEN4_HCSP_PREFILL_PP"
 MODEL_TAG = "qwen4_hcsp_prefill"
 LOG_TAG = "HCSP-PREFILL"
+ENV_DECODE_TUNE = "MERLIN_QWEN4_HCSP_DECODE_TUNE"
+ENV_DECODE_TUNE_TOKENS = "MERLIN_QWEN4_HCSP_DECODE_TUNE_TOKENS"
 
 # Same dims as Qwen4ExpModel's decorator (the test pins the two together).
 DYNAMIC_ARG_DIMS: dict[str, int] = {
@@ -102,6 +130,25 @@ def min_tokens() -> int:
     return int(envs.MERLIN_QWEN4_HCSP_PREFILL_MIN_TOKENS)
 
 
+def pp_requested() -> bool:
+    return bool(envs.MERLIN_QWEN4_HCSP_PREFILL_PP)
+
+
+def is_qwen4_exp_config(vllm_config: Any) -> bool:
+    """True only for Flash-Next (``qwen4_exp``), never official Qwen 4."""
+    from vllm.flashnext_family import CANONICAL_MODEL_TYPES
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return False
+    for cfg_attr in ("hf_text_config", "hf_config"):
+        cfg = getattr(model_config, cfg_attr, None)
+        model_type = str(getattr(cfg, "model_type", "") or "")
+        if model_type:
+            return model_type in CANONICAL_MODEL_TYPES
+    return False
+
+
 def should_shard_step(num_tokens: int, threshold: int) -> bool:
     """The per-step decision: SP layout iff the step has >= threshold tokens.
 
@@ -119,17 +166,72 @@ def max_decode_step_tokens(vllm_config: Any) -> int:
     return seqs * (1 + spec)
 
 
+def decode_tune_requested() -> bool:
+    return bool(envs.MERLIN_QWEN4_HCSP_DECODE_TUNE)
+
+
+def decode_tune_tokens(vllm_config: Any, peak: int) -> int | None:
+    """Size of the decode-sized start-up step, None for no such step; raises on
+    a size that isn't one.
+
+    ``peak`` is the replicated profile step it has to run before. One token is
+    refused as well: Dynamo would fix the token axis at 1.
+    """
+    explicit = int(envs.MERLIN_QWEN4_HCSP_DECODE_TUNE_TOKENS)
+    if not decode_tune_requested():
+        if explicit:
+            stand_down(
+                logger,
+                ENV_DECODE_TUNE_TOKENS,
+                f"{ENV_DECODE_TUNE} is not 1",
+                "start-up without a decode-sized step",
+            )
+        return None
+    decode = max_decode_step_tokens(vllm_config)
+    capture = int(
+        getattr(vllm_config.compilation_config, "max_cudagraph_capture_size", 0) or 0
+    )
+    if explicit:
+        largest = min(max(decode, capture), peak - 1)
+        if not 2 <= explicit <= largest:
+            raise ValueError(
+                f"{ENV_DECODE_TUNE_TOKENS}={explicit} is not a decode size here: "
+                f"use 2 to {largest}, or 0 for the largest decode step"
+            )
+        return explicit
+    auto = min(decode, capture) if capture else decode
+    if not 2 <= auto < peak:
+        stand_down(
+            logger,
+            ENV_DECODE_TUNE,
+            "no decode step is smaller than the profile step",
+            "start-up without a decode-sized step",
+            detail=f"decode {decode}, profile {peak} tokens",
+        )
+        return None
+    return auto
+
+
 def resolve_threshold(vllm_config: Any) -> int | None:
     """The SP threshold for this boot, None when off; raises on a bad layout."""
+    pp_opt_in = pp_requested()
     if not requested():
+        if pp_opt_in:
+            stand_down(
+                logger,
+                ENV_PP,
+                f"{ENV_SWITCH} is off",
+                "no prompt step is split",
+            )
         return None
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size != 1:
-        raise ValueError(
-            f"{ENV_SWITCH}=1 requires PP=1 (the HC/PLE SP layout, like "
-            f"--enable-hc-sp, is refused at PP>1), got "
-            f"PP={parallel.pipeline_parallel_size}"
-        )
+        if not pp_opt_in or not is_qwen4_exp_config(vllm_config):
+            raise ValueError(
+                f"{ENV_SWITCH}=1 requires PP=1 (the HC/PLE SP layout, like "
+                f"--enable-hc-sp, is refused at PP>1 unless {ENV_PP}=1 on "
+                f"qwen4_exp), got PP={parallel.pipeline_parallel_size}"
+            )
     if parallel.enable_hc_sp or parallel.use_sequence_parallel_moe:
         raise ValueError(
             f"{ENV_SWITCH}=1 is the prefill-only form of --enable-hc-sp; it "
@@ -144,6 +246,13 @@ def resolve_threshold(vllm_config: Any) -> int | None:
             "the whole prompt step on one card",
         )
         return None
+    if pp_opt_in and parallel.pipeline_parallel_size == 1:
+        stand_down(
+            logger,
+            ENV_PP,
+            "there is only one pipeline stage",
+            f"the split as {ENV_SWITCH}=1 alone sets it",
+        )
     if parallel.use_ubatching:
         raise ValueError(
             f"{ENV_SWITCH}=1 cannot be combined with microbatching (DBO / "
@@ -283,12 +392,68 @@ def shard_complete_rows(rows: torch.Tensor) -> torch.Tensor:
     takes the same way on its non-reducing branch (FP8 rows move as int8).
     """
     from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
-    from vllm.models.common.ops.sequence_parallel import sp_shard
 
     dtype = rows.dtype
     if is_fp8(rows):
         rows = rows.view(torch.int8)
     return sp_shard(rows).view(dtype)
+
+
+def shard_intermediate_hidden(
+    intermediate_tensors: IntermediateTensors,
+) -> IntermediateTensors:
+    """Shard incoming PP ``hidden_states`` to this TP rank's SP rows.
+
+    Relayed upstream aux tensors stay full-M, and a fresh ``IntermediateTensors``
+    wrapper is returned so the runner's persistent buffers are never mutated.
+    """
+    tensors = {
+        k: (sp_shard(v) if k == "hidden_states" else v)
+        for k, v in intermediate_tensors.tensors.items()
+    }
+    return IntermediateTensors(tensors)
+
+
+def gather_intermediate_outputs(
+    out: IntermediateTensors,
+    full_num_tokens: int,
+    *,
+    gather_aux: bool,
+    aux_key_prefix: str = "aux_hidden_states_",
+) -> IntermediateTensors:
+    """Gather a non-last PP stage's SP outputs back to full-M replicated rows.
+
+    Packs ``hidden_states`` with any local sharded aux tensors (DFlash2
+    ``streams_mean`` taps) into one ``sp_all_gather`` so the PP wire contract
+    stays full-M replicated for both SP and replicated steps.
+    """
+    hidden = out.tensors["hidden_states"]
+    aux_keys = (
+        [k for k in out.tensors if k.startswith(aux_key_prefix)]
+        if gather_aux
+        else []
+    )
+    if aux_keys:
+        sizes = [hidden.shape[-1]] + [out.tensors[k].shape[-1] for k in aux_keys]
+        packed = torch.cat(
+            [hidden] + [out.tensors[k] for k in aux_keys], dim=-1
+        )
+        gathered = sp_all_gather(packed)[:full_num_tokens]
+        parts = gathered.split(sizes, dim=-1)
+        tensors = dict(out.tensors)
+        tensors["hidden_states"] = parts[0].contiguous()
+        for key, part in zip(aux_keys, parts[1:]):
+            tensors[key] = part.contiguous()
+        return IntermediateTensors(tensors)
+    tensors = {
+        k: (
+            sp_all_gather(v)[:full_num_tokens].contiguous()
+            if k == "hidden_states"
+            else v
+        )
+        for k, v in out.tensors.items()
+    }
+    return IntermediateTensors(tensors)
 
 
 # ---------------------------------------------------------------------------
@@ -310,16 +475,22 @@ class Qwen4HCSPPrefillForward(nn.Module):
         backbone: nn.Module | None = None,
         threshold: int = 0,
         moe_block_cls: type | None = None,
+        pp_shard_in: bool = False,
+        pp_gather_out: bool = False,
     ) -> None:
         super().__init__()
         assert backbone is not None and moe_block_cls is not None
         object.__setattr__(self, "_backbone", backbone)
         self.threshold = threshold
         self._moe_block_cls = moe_block_cls
+        self._pp_shard_in = pp_shard_in
+        self._pp_gather_out = pp_gather_out
         self.sp_steps = 0
         self.replicated_steps = 0
         self.min_sp_tokens = 0
         self.max_replicated_tokens = 0
+        # Set by ``build``: the decode-sized start-up step, None for none.
+        self.decode_tune_tokens: int | None = None
 
     def forward(
         self,
@@ -331,7 +502,9 @@ class Qwen4HCSPPrefillForward(nn.Module):
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: Any = None,
     ) -> Any:
-        return self._backbone._forward_impl(
+        if self._pp_shard_in and intermediate_tensors is not None:
+            intermediate_tensors = shard_intermediate_hidden(intermediate_tensors)
+        out = self._backbone._forward_impl(
             input_ids,
             positions,
             intermediate_tensors,
@@ -341,6 +514,19 @@ class Qwen4HCSPPrefillForward(nn.Module):
             deepstack_input_embeds,
             hc_sp=True,
         )
+        if self._pp_gather_out:
+            return gather_intermediate_outputs(
+                out,
+                positions.shape[-1],
+                gather_aux=(
+                    getattr(self._backbone, "dflash_tap", "streams_mean")
+                    != "block_input"
+                ),
+                aux_key_prefix=getattr(
+                    self._backbone, "AUX_HIDDEN_STATE_KEY", "aux_hidden_states_"
+                ),
+            )
+        return out
 
     def reduce_plan(self) -> list[tuple[Any, str, Any, Any]]:
         """The switched fields of the live modules, rebuilt per SP call.
@@ -388,6 +574,15 @@ def build(
     threshold = resolve_threshold(vllm_config)
     if threshold is None:
         return None
+    pp_size = int(vllm_config.parallel_config.pipeline_parallel_size)
+    pp_shard_in = False
+    pp_gather_out = False
+    if pp_size > 1:
+        from vllm.distributed import get_pp_group
+
+        pp = get_pp_group()
+        pp_shard_in = not pp.is_first_rank
+        pp_gather_out = not pp.is_last_rank
     from vllm.compilation.backends import set_model_tag
 
     with set_model_tag(MODEL_TAG):
@@ -397,11 +592,19 @@ def build(
             backbone=lm.model,
             threshold=threshold,
             moe_block_cls=moe_block_cls,
+            pp_shard_in=pp_shard_in,
+            pp_gather_out=pp_gather_out,
         )
     # Refuses an uncovered layer (dense, Mega-MoE) at boot, not mid-serve.
     plan = entry.reduce_plan()
+    pp_note = (
+        f", PP={pp_size} with {ENV_PP}=1: this stage splits its input={pp_shard_in}, "
+        f"gathers its output={pp_gather_out}"
+        if pp_size > 1
+        else ""
+    )
     logger.info(
-        "%s on: %s=1, SP layout on steps of >= %d tokens (TP=%d; pure "
+        "%s on: %s=1, SP layout on steps of >= %d tokens (TP=%d%s; pure "
         "decode/verify steps max %d tokens, capture max %s); every smaller step "
         "runs the replicated module unchanged; decode/verify rows batched into "
         "a step of >= %d tokens take the SP layout with it; %d switched fields",
@@ -409,11 +612,14 @@ def build(
         ENV_SWITCH,
         threshold,
         vllm_config.parallel_config.tensor_parallel_size,
+        pp_note,
         max_decode_step_tokens(vllm_config),
         getattr(vllm_config.compilation_config, "max_cudagraph_capture_size", None),
         threshold,
         len(plan),
     )
+    # Here and not in the profile, so a wrong size fails before the weights load.
+    entry.decode_tune_tokens = decode_tune_tokens(vllm_config, threshold - 1)
     return entry
 
 
@@ -443,21 +649,41 @@ def profile_replicated_step(runner: Any, randomize_inputs: bool) -> int | None:
     """Run the replicated-layout dummy step of the KV profile (see the module).
 
     Called by the runner's ``profile_run`` before its main dummy step, so the
-    larger SP step's outputs are not alive during this one. Returns the token
-    count run, None when the switch is off (a no-op).
+    larger SP step's outputs are not alive during this one. With
+    ``MERLIN_QWEN4_HCSP_DECODE_TUNE=1`` a decode-sized step runs first. Returns
+    the profile step's token count, None when the switch is off (a no-op).
     """
+    entry = find_entry(runner.model)
     n = replicated_profile_tokens(runner.model, runner.max_num_tokens)
-    if n is None:
+    if entry is None or n is None:
+        if decode_tune_requested():
+            stand_down(
+                logger,
+                ENV_DECODE_TUNE,
+                "this start splits no prompt step",
+                "start-up without a decode-sized step",
+            )
         return None
-    hidden_states, sample_hidden_states = runner._dummy_run(
-        n,
-        skip_attn=True,
-        skip_eplb=True,
-        is_profile=True,
-        randomize_inputs=randomize_inputs,
-    )
-    del hidden_states, sample_hidden_states
-    torch.accelerator.synchronize()
+    sizes = [n]
+    if entry.decode_tune_tokens is not None:
+        sizes.insert(0, entry.decode_tune_tokens)
+        logger.info(
+            "%s decode-tune: %s=1, start-up runs a step of %d tokens before the "
+            "one of %d, so kernels compiled now are tuned at a decode size",
+            LOG_TAG,
+            ENV_DECODE_TUNE,
+            *sizes,
+        )
+    for tokens in sizes:
+        hidden_states, sample_hidden_states = runner._dummy_run(
+            tokens,
+            skip_attn=True,
+            skip_eplb=True,
+            is_profile=True,
+            randomize_inputs=randomize_inputs,
+        )
+        del hidden_states, sample_hidden_states
+        torch.accelerator.synchronize()
     return n
 
 
@@ -478,19 +704,28 @@ def forward_backbone(
 
 __all__ = [
     "DYNAMIC_ARG_DIMS",
+    "ENV_DECODE_TUNE",
+    "ENV_DECODE_TUNE_TOKENS",
     "ENV_MIN_TOKENS",
+    "ENV_PP",
     "ENV_SWITCH",
     "Qwen4HCSPPrefillForward",
     "build",
     "build_reduce_plan",
+    "decode_tune_requested",
+    "decode_tune_tokens",
     "find_entry",
     "forward_backbone",
+    "gather_intermediate_outputs",
+    "is_qwen4_exp_config",
     "max_decode_step_tokens",
     "moe_skip_final_all_reduce_under_sp",
+    "pp_requested",
     "profile_replicated_step",
     "replicated_profile_tokens",
     "resolve_threshold",
     "shard_complete_rows",
+    "shard_intermediate_hidden",
     "should_shard_step",
     "sp_reduce_view",
 ]

@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 
-"""NVMe KV tier: an L3 under the host-RAM tier (cards KVD-2, KVD-3, KVD-4).
+"""NVMe KV tier: an L3 under the host-RAM tier.
 
 Switch: ``MERLIN_KV_DISK_TIER_GIB`` > 0 (GiB per rank), with the host-RAM
 tier on (``MERLIN_KV_HOST_TIER_GIB`` > 0) and ``MERLIN_KV_DISK_TIER_DIR``.
 Unset, nothing here is constructed: the scheduler manager and the worker keep
 ``disk_tier`` absent and the metadata fields stay empty.
 
-The on-disk format, integrity checks, unit index and budget are KVD-1
-(``kv_disk_tier_store``). This module wires them into the tier:
+The on-disk format, integrity checks, unit index and budget are in
+``kv_disk_tier_store``. This module wires them into the tier:
 
-* **Worker (KVD-2).** ``DiskTierWorker`` owns one ``DiskRowStore`` per rank
+* **Worker.** ``DiskTierWorker`` owns one ``DiskRowStore`` per rank
   over the host arena (the mmap arena is page aligned; a row slice is
   O_DIRECT-aligned when its stride is a 4 KiB multiple, else the store
   bounces). The namespace fields come from the scheduler in the first
@@ -20,7 +20,7 @@ The on-disk format, integrity checks, unit index and budget are KVD-1
   host row, one wave per unit), ``disk_delete``. Results go back per rank in
   ``SimpleCPUOffloadWorkerMetadata.disk_reports``.
 
-* **Scheduler spill + L3 eviction (KVD-3).** ``DiskTierScheduler`` picks
+* **Scheduler spill + L3 eviction.** ``DiskTierScheduler`` picks
   spill candidates from the host eviction order (``UnitTable.plan``, the
   next published units RAM would evict). A spilling unit holds a ref on each
   of its host rows (the RAM tier's lease rule: ``plan`` skips a unit with a
@@ -32,7 +32,7 @@ The on-disk format, integrity checks, unit index and budget are KVD-1
   from RAM with a disk copy counts ``host_evicted_to_disk``, not
   ``units_lost``.
 
-* **Promote + persistence (KVD-4).** A waiting request whose hash chain hits
+* **Promote + persistence.** A waiting request whose hash chain hits
   a disk unit deeper than what GPU/RAM hold is held (``TierPlans.admit``
   returns "wait") while the unit's rows are read into reserved host rows.
   On the all-rank fill ack the rows are keyed and the unit is published as
@@ -135,7 +135,7 @@ class DiskTierConfig:
     # At start: how long reading the model's files for the folder key may take (0: as long as it takes).
     key_timeout_s: float = 30.0
     allow_buffered: bool = False
-    # KVD-6 (fused restore) and KVD-7 (GDN endpoint compaction) sub-switches,
+    # Fused restore and GDN endpoint compaction sub-switches,
     # both default off (nothing here changes with them off).
     fused: bool = False
     fused_chunk_rows: int = kdf.DEFAULT_CHUNK_ROWS
@@ -180,7 +180,7 @@ class DiskTierConfig:
         )
 
     def fused_config(self) -> kdf.FusedConfig | None:
-        """The KVD-6 pipeline config, None with ``__FUSED`` off."""
+        """The fused restore's pipeline config, None with ``__FUSED`` off."""
         if not self.fused:
             return None
         return kdf.FusedConfig(self.fused_chunk_rows, self.fused_window, self.fused_min_rows,
@@ -189,7 +189,7 @@ class DiskTierConfig:
     def worker_init(self, ns_fields: Mapping[str, object],
                     compact_info: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """The ``disk_init`` payload every rank opens its store from.
-        ``compact_info`` (KVD-7, ``collect_compact_info``) rides along only
+        ``compact_info`` (``collect_compact_info``) rides along only
         with ``__COMPACT=1``; the worker builds the ``CompactSpec`` from it
         over its own arena layout."""
         out: dict[str, Any] = {
@@ -393,6 +393,23 @@ def _weight_samples(fd: int, size: int, path: str) -> tuple[bytes, list[tuple[in
     return head, samples
 
 
+def _index_names(model: str) -> set[str]:
+    """The files that the model folder's own index names; none without an index. Raises OSError for an index that
+    cannot be read and for a name that leaves the folder: what is behind it is not this model's."""
+    path = os.path.join(model, "model.safetensors.index.json")
+    try:
+        with open(path, "rb") as f:
+            names = set(map(str, json.load(f)["weight_map"].values()))
+    except FileNotFoundError:
+        return set()
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise OSError(f"{model}: model.safetensors.index.json is not a valid index") from e
+    for name in sorted(names):
+        if os.path.isabs(name) or os.path.normpath(name).split(os.sep)[0] == os.pardir:
+            raise OSError(f"{path} names a file outside the model folder: {name[:200]!r}")
+    return names
+
+
 def _weights_identity(model: str | None) -> str:
     """The weights in a model folder: a pack that is built again in its folder can have the same config, the same
     index and the same file sizes.
@@ -413,14 +430,7 @@ def _weights_identity(model: str | None) -> str:
     t0 = time.monotonic()
     present = {n for n in os.listdir(model)
                if n.endswith(WEIGHT_SUFFIXES) and not os.path.isdir(os.path.join(model, n))}
-    names = set(present)
-    try:
-        with open(os.path.join(model, "model.safetensors.index.json"), "rb") as f:
-            names.update(map(str, json.load(f)["weight_map"].values()))
-    except FileNotFoundError:
-        pass
-    except (ValueError, KeyError, TypeError, AttributeError) as e:
-        raise OSError(f"{model}: model.safetensors.index.json is not a valid index") from e
+    names = present | _index_names(model)
     if not names:
         return "none"
     h = hashlib.sha256()
@@ -464,11 +474,7 @@ def _files_state(model: str) -> dict[str, tuple[int, int, int] | None]:
     """Size, time of the last change of the content and of the last change at all of each weights and JSON
     file (None: only the index names it), without hidden ones such as merlin's own check mark. The last one can't be set back, as cp -p and tar do with the other."""
     names = {n for n in os.listdir(model) if n.endswith((*WEIGHT_SUFFIXES, ".json")) and not n.startswith(".")}
-    try:
-        with open(os.path.join(model, "model.safetensors.index.json"), "rb") as f:
-            names.update(map(str, json.load(f)["weight_map"].values()))
-    except FileNotFoundError:
-        pass
+    names |= _index_names(model)
     out: dict[str, tuple[int, int, int] | None] = {}
     for name in sorted(names):
         try:
@@ -638,6 +644,20 @@ ENV_NOT_IN_KEY: dict[str, tuple[str, ...]] = {
         "MERLIN_KV_DISK_TIER__FUSED_WINDOW", "MERLIN_KV_DISK_TIER__COMPACT_AUDIT",
         "MERLIN_KV_DISK_TIER__COMPACT_STRICT",
         "MERLIN_KV_DISK_TIER__COMPACT",  # its folders have a key of their own (kds.COMPACT_NS_FIELDS)
+    ),
+    # A server with these on already keeps rows of both kinds in one cache: short steps, and all steps while a
+    # session decodes, are neither widened nor split. The launcher drops them when the user sets another LPT or CHUNK.
+    "how many prompt tokens a step takes, and whether a card pair shares its work": (
+        "VLLM_MERLIN_PREFILL_RUNS_IDLE_CHUNK_TOKENS", "MERLIN_QWEN4_HCSP_PREFILL", "MERLIN_QWEN4_HCSP_PREFILL_PP",
+        "MERLIN_QWEN4_HCSP_PREFILL_MIN_TOKENS",
+    ),
+    # The launcher sets these four by the number of seats. The head turns the drafter's last state into drafts. A start with
+    # it split over four cards splits steps of up to 8 requests only, so its cache already holds rows from steps of both kinds.
+    "how many seats the start has": (
+        "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD",  # where the draft head runs: it reads the drafter's state and writes no KV
+        "MERLIN_FOUR_CARD_DRAFT_GRAPHS",  # whether that head is inside the recorded draft step or follows it
+        "MERLIN_FOUR_CARD_HEAD_PP_COMM",  # which communicator carries that head's exchange
+        "MERLIN_PROMPT_STEPS_TO",  # steps before the server is ready, whose requests end there
     ),
     "in the key as a field of its own": (
         "VLLM_QSA_KV_SCALES", "MERLIN_INKLING2_KV_SCALES", "MERLIN_QWEN4_QSA_V_HEADROOM",
@@ -971,6 +991,10 @@ def collect_ns_fields(vllm_config: Any, kv_cache_config: Any, hash_block_size: i
         "device_capability": capability,
         "model_slug": os.path.basename(str(model).rstrip("/")) or "model",
     }
+    # The stored compressed indexer keys were rounded by
+    # one rotary or the other. Only when on, so that folders written with it off keep their name.
+    if (os.environ if environ is None else environ).get("VLLM_MERLIN_QSA_ROPE_FP32") == "1":
+        fields["qsa_rope_fp32"] = "1"
     # NONE_HASH is set by init_none_hash(), which the 0.35 EngineCore runs AFTER the
     # scheduler (and so this tier) is built. It is read lazily: here only when it is
     # already set; else ``DiskTierScheduler`` adds it at first use (never a refusal).
@@ -995,7 +1019,7 @@ def none_hash_hex() -> str | None:
 
 
 def collect_compact_info(kv_cache_config: Any) -> dict[str, Any] | None:
-    """KVD-7: what a worker needs to build the ``CompactSpec`` over its own
+    """What a worker needs to build the ``CompactSpec`` over its own
     arena layout. ``groups``: ``gid -> [MambaSpec.state_content_size_bytes,
     layer names]`` for every recurrent (GDN) group; ``tensor_layers``: layer
     name -> the layers that share its arena tensor. None: no such group."""
@@ -1233,7 +1257,7 @@ class _Fill:
     t0: float
     acks: dict[int, tuple[list, dict]] = field(default_factory=dict)
     done: bool = False
-    # KVD-6 (fused restore). ``fused``: None (the serial fill), "pending" (rows
+    # Fused restore. ``fused``: None (the serial fill), "pending" (rows
     # keyed and the unit staged, waiting for the owner's load transfer), "sent"
     # (the worker runs the chunked read + H2D). ``unit``: the staged unit;
     # ``aliased``: (key, host block) alias keys inserted onto rows that were
@@ -1294,7 +1318,7 @@ class DiskTierScheduler:
                  compact_info: Mapping[str, Any] | None = None, off: str = "") -> None:
         self.cfg = cfg
         self.compact_info = dict(compact_info) if compact_info else None
-        # Per-rank row bytes by group (KVD-7: a compacted GDN row is smaller).
+        # Per-rank row bytes by group (a compacted GDN row is smaller).
         self.gid_bytes: list[dict[int, int]] = []
         self._fused_cfg: kdf.FusedConfig | None = cfg.fused_config()
         self._cstats: dict[int, dict[str, float]] = {}
@@ -1355,7 +1379,7 @@ class DiskTierScheduler:
         self._last_log = clock()
         self._logged: tuple | None = None
         self._hook_units: Any = None
-        # KVD-6 slot-in (fused restore, option a): called once per finished
+        # Fused restore, option a: called once per finished
         # fill as listener(fill, ok, unit) after the rows were keyed and the
         # unit published (ok) or released (not ok). ``fill.got`` are the
         # host rows (row order ``fill.need``), ``fill.txn`` the I/O txn.
@@ -1423,7 +1447,7 @@ class DiskTierScheduler:
         return self._txn
 
     def _row_total(self, gid: int) -> int:
-        """On-disk bytes of one row of ``gid`` summed over the ranks (KVD-7:
+        """On-disk bytes of one row of ``gid`` summed over the ranks (compaction:
         a compacted GDN row is smaller than the plain row)."""
         return sum(gb.get(int(gid), rb) for gb, rb in zip(self.gid_bytes, self.row_bytes)) \
             if self.gid_bytes else sum(self.row_bytes)
@@ -1612,7 +1636,7 @@ class DiskTierScheduler:
             lock.release()
         self._locks.clear()
 
-    # -- boot (KVD-4 persistence)
+    # -- boot (persistence)
     def _go_live(self) -> None:
         reps = [self._init.get(r, {}) for r in range(self.ranks)]
         refused = [(r, rep.get("reason", "")) for r, rep in enumerate(reps)
@@ -1702,12 +1726,18 @@ class DiskTierScheduler:
                             rep.get("file_bytes", 0))
 
     def _last_folder(self) -> tuple[str, Mapping[str, Any]] | None:
-        """(name, key fields) of the folder that a server used last for this model with another key."""
+        """(name, key fields) of the folder that a server used last for this model with another key. One that can't be
+        read, such as one another server is deleting, is named and passed over."""
         top, slug = os.path.dirname(self.ns_dir), self.ns_fields.get("model_slug")
         found: tuple[float, str, Mapping[str, Any]] | None = None
         try:
-            for name in os.listdir(top):
-                path = os.path.join(top, name)
+            names = os.listdir(top)
+        except OSError as e:
+            logger.warning("KV disk tier: the other cache folders in %s could not be read: %s", top, e)
+            return None
+        for name in names:
+            path = os.path.join(top, name)
+            try:
                 if path == self.ns_dir or not os.path.isdir(path) or kds.guarding_dir(path) != path:
                     continue  # guarding_dir: a plain, finished folder of this cache
                 with open(os.path.join(path, kds.NAMESPACE_FILE), encoding="utf-8") as f:
@@ -1715,8 +1745,8 @@ class DiskTierScheduler:
                 at = max(os.stat(p).st_mtime for p in (path, path + kds.LOCK_SUFFIX) if os.path.exists(p))
                 if fields.get("model_slug") == slug and (found is None or at > found[0]):
                     found = at, name, fields
-        except (OSError, ValueError, KeyError) as e:
-            logger.warning("KV disk tier: the other cache folders in %s could not be read: %s", top, e)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                logger.warning("KV disk tier: the cache folder %s could not be read: %s: %s", path, type(e).__name__, e)
         return None if found is None else found[1:]
 
     def _because(self, last: tuple[str, Mapping[str, Any]]) -> str:
@@ -1841,7 +1871,7 @@ class DiskTierScheduler:
         for r, keys in enumerate(self.index.take_row_deletes()):
             self._queue_delete(r, keys)
 
-    # -- spill (KVD-3)
+    # -- spill
     def _spill_scan(self, step: int) -> None:
         index = self.index
         units = self._units()
@@ -2092,7 +2122,7 @@ class DiskTierScheduler:
             "and what is on disk is still read. Nothing is written for %.0f s, then it is tried again "
             "(failed spills so far: %d)", self.cfg.root, why, self._write_retry_s, self.c["spill_fail"])
 
-    # -- promote (KVD-4)
+    # -- promote
     def hold(self, request: Request, step: int) -> bool:
         """True: keep ``request`` waiting this step (a disk fill for it is in
         flight). Called by ``TierPlans.admit`` before the plan resolves."""
@@ -2122,7 +2152,7 @@ class DiskTierScheduler:
                 st.txn = None
                 return False
             if f.fused and f.owner == rid:
-                return False  # KVD-6: admitted through the plan, never held
+                return False  # fused restore: admitted through the plan, never held
             if now > st.deadline:
                 self.c["fill_timeout"] += 1
                 st.txn = None
@@ -2145,7 +2175,7 @@ class DiskTierScheduler:
         return not fuse
 
     def fill_for(self, request_id: str) -> _Fill | None:
-        """The in-flight fill this request waits on (KVD-6), else None."""
+        """The in-flight fill this request waits on, else None."""
         st = self._req.get(request_id)
         return self._fills.get(st.txn) if st is not None and st.txn is not None else None
 
@@ -2239,7 +2269,7 @@ class DiskTierScheduler:
             f.acks = {r: ([], {}) for r in range(self.ranks)}
             self._fill_done(self._fills.pop(txn), step)
             return None
-        if not defer:  # KVD-6 holds the read back until the owner's load transfer exists
+        if not defer:  # the fused restore holds the read back until the owner's load transfer exists
             self._out_fill[txn] = self._fill_items(f)
         self.c["fill_issued"] += 1
         return txn
@@ -2271,7 +2301,7 @@ class DiskTierScheduler:
         held = [b for _, b in f.present]
         if failed or index is None or units is None or self.state != "live" or _weights_changed:
             if f.unit is not None:
-                self._unstage(f)  # KVD-6: keyed early, so the keys go before the rows are freed
+                self._unstage(f)  # fused restore: keyed early, so the keys go before the rows are freed
             # never keyed: undefined bytes stay unseen
             self._release("read", f, ((rows[i], f.got[j]) for j, i in enumerate(f.need)))
             pool.free_blocks(held)
@@ -2345,7 +2375,7 @@ class DiskTierScheduler:
         self.c["bytes_r"] += sum(self._row_total(rows[i][0]) for i in f.need)
         self._notify(f, True, unit)
 
-    # -- fused restore (KVD-6, option a)
+    # -- fused restore (option a)
     #
     # A head-of-queue request is not held. Its fill's host rows are keyed and
     # the unit adopted at once, but not published: ``UnitTable.is_staged`` hides
@@ -2548,7 +2578,7 @@ class DiskTierScheduler:
         )
         if self._hook_units is not None:
             out.update(self._hook_units.disk_counts)
-        for cs in self._cstats.values():  # KVD-7 counters, summed over the ranks
+        for cs in self._cstats.values():  # compaction counters, summed over the ranks
             for k, v in cs.items():
                 out[k] = out.get(k, 0) + v
         return out
@@ -2619,7 +2649,7 @@ _KEPT_ARENAS: list[list[Any]] = []  # host arenas that a hung disk call still us
 
 
 class DiskTierWorker:
-    """Worker half (KVD-2): one ``DiskRowStore`` per rank over the host
+    """Worker half: one ``DiskRowStore`` per rank over the host
     arena. Opens on the first ``disk_init`` metadata; never touches CUDA."""
 
     def __init__(self, cpu_kv_caches: Mapping[str, Any], rank: int) -> None:
@@ -2633,7 +2663,7 @@ class DiskTierWorker:
         self._dq: queue.Queue = queue.Queue()
         self._dthread: threading.Thread | None = None
         self._closed_txns: dict[str, dict[int, tuple]] = {"w": {}, "r": {}}
-        # KVD-6: the fused restore runner (needs an H2D issuer from the copy backend).
+        # The fused restore runner (needs an H2D issuer from the copy backend).
         self._h2d: Callable[[Sequence[int], Sequence[int]], Any] | None = None
         self.fused: kdf.FusedWorkerHooks | None = None
         self._fused_event_of: dict[int, int] = {}  # txn -> load event
@@ -2889,7 +2919,7 @@ class DiskTierWorker:
         return out or None
 
     def _compact_stats(self) -> dict[str, float] | None:
-        """KVD-7 counters (cumulative), only when they changed."""
+        """Compaction counters (cumulative), only when they changed."""
         store = self.store
         st = dict(self._fs)
         if store is not None and isinstance(store, kdc.CompactRowStore):

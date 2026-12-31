@@ -2133,9 +2133,11 @@ class VllmConfig:
 
         # Widen the engine draft width and
         # install the two-width batch schedule before the dynamic-SD checks.
-        from vllm.merlin import qwen4_suffix_draft
+        # Opt-in bounded-row adaptive K (default off).
+        from vllm.merlin import hy41_adaptive_k, qwen4_suffix_draft
 
         qwen4_suffix_draft.apply_engine_width(self)
+        hy41_adaptive_k.configure(self)
         self._maybe_disable_dynamic_sd_for_data_parallel()
 
         if (

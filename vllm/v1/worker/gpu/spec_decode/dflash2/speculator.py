@@ -210,6 +210,18 @@ class DFlash2Speculator(DFlashSpeculator):
         )
         self.four_card_head: Any = None
         self._four_card_sample_hidden: torch.Tensor | None = None
+        # MERLIN_DFLASH2_ONE_MASK_ROW: the query rows'
+        # embeddings at one address, for every pass and CUDA graph.
+        from vllm.merlin.draft_trims import one_mask_row_on
+
+        self._query_embeds: torch.Tensor | None = None
+        if one_mask_row_on():
+            self._query_embeds = torch.zeros(
+                self._query_pad_tokens,
+                self.draft_model_config.get_hidden_size(),
+                dtype=self.dtype,
+                device=device,
+            )
 
     def attach_four_card_head(self, head: Any) -> None:
         # The eager post-replay sampling
@@ -272,6 +284,21 @@ class DFlash2Speculator(DFlashSpeculator):
         # distribution; -inf because the cache kernel writes only the K
         # candidates.
         return torch.float32, -float("inf")
+
+    # MERLIN_DFLASH2_ONE_MASK_ROW
+    def _draft_inputs_embeds(self, input_ids: torch.Tensor) -> torch.Tensor | None:
+        from vllm.merlin.draft_trims import embed_draft_block, one_mask_row_on
+
+        if not one_mask_row_on():
+            return None
+        assert self._query_embeds is not None
+        return embed_draft_block(
+            self.model.embed_input_ids,
+            input_ids,
+            self.num_query_per_req,
+            self.parallel_drafting_token_id,
+            self._query_embeds,
+        )
 
     def _generate_draft(
         self,

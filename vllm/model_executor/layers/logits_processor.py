@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """A layer that compute logits from hidden_stats."""
 
 from collections.abc import Callable
@@ -14,6 +15,10 @@ from vllm.distributed import (
     tensor_model_parallel_gather,
 )
 from vllm.logger import init_logger
+from vllm.merlin.draft_trims import (
+    gather_topk_packed,
+    packed_topk_on,
+)
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -317,8 +322,14 @@ class LogitsProcessor(PluggableLayer):
         ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
 
         if lm_head.tp_size > 1:
-            values = tensor_model_parallel_all_gather(values, dim=-1)
-            ids = tensor_model_parallel_all_gather(ids, dim=-1)
+            # MERLIN_DRAFT_PACKED_TOPK
+            if packed_topk_on():
+                values, ids = gather_topk_packed(
+                    values, ids, tensor_model_parallel_all_gather
+                )
+            else:
+                values = tensor_model_parallel_all_gather(values, dim=-1)
+                ids = tensor_model_parallel_all_gather(ids, dim=-1)
             values, selected = _topk(values, k)
             ids = ids.gather(-1, selected)
 

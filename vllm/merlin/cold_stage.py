@@ -34,7 +34,6 @@ With ``MERLIN_COLD_STAGE=1`` (on top of ``MERLIN_COLD_EXPERTS``):
 from __future__ import annotations
 
 import contextlib
-import logging
 import math
 import os
 from collections.abc import Iterable, Sequence
@@ -43,22 +42,35 @@ from typing import Any
 
 import torch
 
-logger = logging.getLogger("vllm.merlin.cold_stage")
+from vllm.logger import init_logger
+
+logger = init_logger("vllm.merlin.cold_stage")  # not logging.getLogger: its info_once knows no scope
 
 ENV_STAGE = "MERLIN_COLD_STAGE"
 ENV_BUDGET_MB = "MERLIN_COLD_STAGE_MB"
 ENV_MIN_HITS = "MERLIN_COLD_STAGE_MIN_HITS"
 ENV_MIN_TOKENS = "MERLIN_COLD_STAGE_MIN_TOKENS"
 ENV_BURST = "MERLIN_COLD_STAGE_BURST"
-ENV_NAMES = (ENV_STAGE, ENV_BUDGET_MB, ENV_MIN_HITS, ENV_MIN_TOKENS, ENV_BURST)
+ENV_PREFILL_OPT = "MERLIN_COLD_STAGE_PREFILL_OPT"
+ENV_NAMES = (
+    ENV_STAGE,
+    ENV_BUDGET_MB,
+    ENV_MIN_HITS,
+    ENV_MIN_TOKENS,
+    ENV_BURST,
+    ENV_PREFILL_OPT,
+)
 
 DEFAULT_BUDGET_MB = 48
 DEFAULT_MIN_HITS = 8
 DEFAULT_MIN_TOKENS = 33
 DEFAULT_BURST = 16
+# Explicit row threshold for MERLIN_COLD_STAGE_PREFILL_OPT=1: strictly eager
+# prefill chunks only (never fires on decode steps or small eager batches).
+PREFILL_OPT_MIN_ROWS = 64
 _MIB = 1 << 20
 
-_STATE: dict[str, Any] = {"settings": "unset"}
+_STATE: dict[str, Any] = {"settings": "unset", "prefill_opt": "unset"}
 _PROMO: dict[str, Any] = {"prefill_pending": False}
 _POOLS: dict[tuple, "DoubleBufferedStagePool | None"] = {}
 _STAT_KEYS = (
@@ -66,6 +78,7 @@ _STAT_KEYS = (
     "staged_batches",
     "staged_experts",
     "staged_hits",
+    "prefill_opt_calls",
     "tail_calls",
     "tail_experts",
     "tail_hits",
@@ -164,6 +177,54 @@ def enabled(environ: dict[str, str] | None = None) -> bool:
     return stage_settings(environ) is not None
 
 
+def _read_prefill_opt_env() -> bool:
+    """Read MERLIN_COLD_STAGE_PREFILL_OPT through ``vllm.envs``."""
+    import vllm.envs as envs
+
+    try:
+        return bool(envs.MERLIN_COLD_STAGE_PREFILL_OPT)
+    except AttributeError:
+        return _parse_switch(os.environ, ENV_PREFILL_OPT)
+
+
+def prefill_opt_enabled(environ: dict[str, str] | None = None) -> bool:
+    """True when ``MERLIN_COLD_STAGE_PREFILL_OPT=1`` (default False)."""
+    cache = environ is None
+    if cache and _STATE["prefill_opt"] != "unset":
+        return bool(_STATE["prefill_opt"])
+    out = _read_prefill_opt_env() if environ is None else _parse_switch(environ, ENV_PREFILL_OPT)
+    if cache:
+        _STATE["prefill_opt"] = out
+    return out
+
+
+def prefill_opt_active(num_tokens: int, capturing: bool = False) -> bool:
+    """True when ``MERLIN_COLD_STAGE_PREFILL_OPT=1`` applies to this prefill call.
+
+    Checks the opt-in env switch FIRST before any row-count or capture check so
+    default-OFF costs one cached boolean test and leaves base behavior untouched.
+    Activates strictly on eager prefill chunks with ``num_tokens >= PREFILL_OPT_MIN_ROWS``
+    (64), never on decode steps or under CUDA graph capture.
+    """
+    if not prefill_opt_enabled():
+        return False
+    if capturing or num_tokens < PREFILL_OPT_MIN_ROWS:
+        return False
+    return True
+
+
+def _stream_ctx(stream: Any) -> Any:
+    if stream is None:
+        return contextlib.nullcontext()
+    if isinstance(stream, torch.cuda.Stream):
+        return torch.cuda.stream(stream)
+    return stream if hasattr(stream, "__enter__") else contextlib.nullcontext()
+
+
+def _current_stream(dev: torch.device) -> Any:
+    return torch.cuda.current_stream(dev) if dev.type == "cuda" else None
+
+
 def stage_active(num_tokens: int, capturing: bool) -> bool:
     """True when an eager prefill call should run through the staging planner.
 
@@ -207,6 +268,7 @@ def reset_runtime_state() -> None:
 
 def clear() -> None:
     _STATE["settings"] = "unset"
+    _STATE["prefill_opt"] = "unset"
     _PROMO["prefill_pending"] = False
     _POOLS.clear()
     for k in _STAT_KEYS:
@@ -374,12 +436,28 @@ class _StageHalfBuffer:
         self.map_copied_ev = torch.cuda.Event() if is_cuda else None
         self.has_done_ev = False
         self.has_map_copied_ev = False
+        # Lazy index buffers for batched scale gather under MERLIN_COLD_STAGE_PREFILL_OPT=1.
+        self._slots = slots
+        self._device = device
+        self._is_cuda = is_cuda
+        self.loc_idx: torch.Tensor | None = None
+        self.loc_idx_host: torch.Tensor | None = None
+
+    def _ensure_loc_idx(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.loc_idx is None or self.loc_idx_host is None:
+            self.loc_idx = torch.empty((self._slots,), dtype=torch.long, device=self._device)
+            self.loc_idx_host = torch.empty(
+                (self._slots,), dtype=torch.long, device="cpu", pin_memory=self._is_cuda
+            )
+        return self.loc_idx, self.loc_idx_host
 
     def stage_batch(
         self,
         batch: tuple[tuple[int, int], ...],
         split: Any,
         copy_stream: torch.cuda.Stream | None,
+        *,
+        defer_scales: bool = False,
     ) -> None:
         if self.has_map_copied_ev and self.map_copied_ev is not None:
             with _gpu_sync_allowed():
@@ -387,26 +465,55 @@ class _StageHalfBuffer:
         for g in self.prev_globals:
             self.map_host[g] = -1
         self.prev_globals = [g for g, _ in batch]
-        for slot, (g, _loc) in enumerate(batch):
-            self.map_host[g] = slot
+        if defer_scales:
+            loc_idx, loc_idx_host = self._ensure_loc_idx()
+            for slot, (g, loc) in enumerate(batch):
+                self.map_host[g] = slot
+                loc_idx_host[slot] = loc
+        else:
+            for slot, (g, _loc) in enumerate(batch):
+                self.map_host[g] = slot
 
-        ctx = torch.cuda.stream(copy_stream) if copy_stream is not None else contextlib.nullcontext()
+        ctx = _stream_ctx(copy_stream)
         src_w1 = split.host_w1 if split.host_w1 is not None else split.master_w1
         src_w2 = split.host_w2 if split.host_w2 is not None else split.master_w2
         with ctx:
             if copy_stream is not None and self.has_done_ev and self.done_ev is not None:
                 copy_stream.wait_event(self.done_ev)
             self.expert_map.copy_(self.map_host, non_blocking=True)
+            if defer_scales:
+                n = len(batch)
+                if n > 0:
+                    loc_idx[:n].copy_(loc_idx_host[:n], non_blocking=True)
             if copy_stream is not None and self.map_copied_ev is not None:
                 self.map_copied_ev.record(copy_stream)
                 self.has_map_copied_ev = True
-            for slot, (_g, loc) in enumerate(batch):
-                self.w1[slot].copy_(src_w1[loc], non_blocking=True)
-                self.w2[slot].copy_(src_w2[loc], non_blocking=True)
-                self.s1[slot].copy_(split.scale1[loc], non_blocking=True)
-                self.s2[slot].copy_(split.scale2[loc], non_blocking=True)
+            if defer_scales:
+                for slot, (_g, loc) in enumerate(batch):
+                    self.w1[slot].copy_(src_w1[loc], non_blocking=True)
+                    self.w2[slot].copy_(src_w2[loc], non_blocking=True)
+            else:
+                for slot, (_g, loc) in enumerate(batch):
+                    self.w1[slot].copy_(src_w1[loc], non_blocking=True)
+                    self.w2[slot].copy_(src_w2[loc], non_blocking=True)
+                    self.s1[slot].copy_(split.scale1[loc], non_blocking=True)
+                    self.s2[slot].copy_(split.scale2[loc], non_blocking=True)
             if copy_stream is not None and self.ready_ev is not None:
                 self.ready_ev.record(copy_stream)
+
+    def gather_scales(self, split: Any, batch_len: int) -> None:
+        """Batched D2D gather of GPU-resident scales for ``batch_len`` staged experts.
+
+        Replaces ``2 * batch_len`` per-expert ``.copy_()`` launches with two in-place
+        ``torch.index_select(..., out=...)`` calls (zero extra allocations, bitwise
+        identical to per-slot copies). Caller must wait on ``map_copied_ev`` first.
+        """
+        if batch_len <= 0:
+            return
+        assert self.loc_idx is not None
+        idx = self.loc_idx[:batch_len]
+        torch.index_select(split.scale1, 0, idx, out=self.s1[:batch_len])
+        torch.index_select(split.scale2, 0, idx, out=self.s2[:batch_len])
 
 
 class DoubleBufferedStagePool:
@@ -442,6 +549,7 @@ class DoubleBufferedStagePool:
         self.budget_bytes = budget_bytes
         self.global_experts = global_experts
         self.device = device
+        self._is_cuda = is_cuda
         self.copy_stream = torch.cuda.Stream(device=device) if is_cuda else None
         self.buffers = (
             _StageHalfBuffer(
@@ -460,6 +568,74 @@ class DoubleBufferedStagePool:
         self.tail_prev_globals: list[int] = []
         self.tail_map_copied_ev = torch.cuda.Event() if is_cuda else None
         self.has_tail_map_copied_ev = False
+        # Lazy pinned host buffer and events for async cold_hits D2H overlap (0 GPU VRAM).
+        self.cold_hits_host: torch.Tensor | None = None
+        self.hits_ready_ev: Any = None
+        self.hits_copied_ev: Any = None
+        self.has_hits_copied_ev = False
+        self._hits_seq: int = 0
+
+    def ensure_async_hits(self) -> tuple[torch.Tensor, Any, Any]:
+        if self.cold_hits_host is None:
+            self.cold_hits_host = torch.empty(
+                (self.global_experts,),
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=self._is_cuda,
+            )
+        if self._is_cuda:
+            if self.hits_ready_ev is None:
+                self.hits_ready_ev = torch.cuda.Event()
+            if self.hits_copied_ev is None:
+                self.hits_copied_ev = torch.cuda.Event()
+        return self.cold_hits_host, self.hits_ready_ev, self.hits_copied_ev
+
+    def enqueue_cold_hits_d2h(
+        self,
+        cold_hits_i32: torch.Tensor,
+        main_stream: Any,
+    ) -> int:
+        """Queue non-blocking ``cold_hits`` D2H onto ``copy_stream`` without draining ``main_stream``.
+
+        Returns a monotonic generation token validated by ``finish_cold_hits_d2h``
+        so out-of-order ``plan_prefill`` calls on a shared pool cannot silently
+        consume another layer's hit counts.
+        """
+        hits_host, ready_ev, copied_ev = self.ensure_async_hits()
+        self._hits_seq += 1
+        seq = self._hits_seq
+        if self.copy_stream is not None and main_stream is not None:
+            if ready_ev is not None:
+                ready_ev.record(main_stream)
+            with _stream_ctx(self.copy_stream):
+                if ready_ev is not None:
+                    self.copy_stream.wait_event(ready_ev)
+                if cold_hits_i32.device.type == "cuda":
+                    cold_hits_i32.record_stream(self.copy_stream)
+                hits_host.copy_(cold_hits_i32, non_blocking=True)
+                if copied_ev is not None:
+                    copied_ev.record(self.copy_stream)
+                    self.has_hits_copied_ev = True
+        else:
+            hits_host.copy_(cold_hits_i32, non_blocking=False)
+            self.has_hits_copied_ev = False
+        return seq
+
+    def finish_cold_hits_d2h(self, expected_seq: int | None = None) -> list[int]:
+        """Complete the queued ``cold_hits`` D2H transfer and return per-expert counts."""
+        if expected_seq is not None and (expected_seq <= 0 or expected_seq != self._hits_seq):
+            raise RuntimeError(
+                "cold_stage async cold_hits generation mismatch: "
+                f"expected seq {expected_seq}, active pool seq is {self._hits_seq} "
+                "(shared pool cold_hits_host was overwritten or never enqueued "
+                "before run_staged consumed this plan)"
+            )
+        if self.has_hits_copied_ev and self.hits_copied_ev is not None:
+            with _gpu_sync_allowed():
+                self.hits_copied_ev.synchronize()
+            self.has_hits_copied_ev = False
+        assert self.cold_hits_host is not None
+        return self.cold_hits_host.tolist()
 
     def prepare_tail_map(
         self,
@@ -563,13 +739,17 @@ def preallocate_for_splits(splits: Sequence[Any], environ: dict[str, str] | None
 @dataclass
 class _StagedPrefill:
     pool: DoubleBufferedStagePool
-    plan: PrefillStagePlan
+    plan: PrefillStagePlan | None
     topk_ids: torch.Tensor
     block_size: int
     num_experts: int
     align: Any
     align_args: tuple
     align_kwargs: dict
+    prefill_opt: bool = False
+    min_hits: int = DEFAULT_MIN_HITS
+    pending_cold_hits: torch.Tensor | None = None
+    hits_seq: int = 0
 
 
 def _count_hits(topk_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
@@ -603,12 +783,38 @@ def plan_prefill(
     st = stage_settings()
     if st is None:
         return None
+    use_opt = prefill_opt_active(int(topk_ids.shape[0]))
+    if use_opt:
+        logger.info_once(
+            "%s=1 active: experts from host RAM are staged while the card computes, from %d rows",
+            ENV_PREFILL_OPT,
+            PREFILL_OPT_MIN_ROWS,
+            scope="process",  # whichever stage has the layers with experts in host RAM
+        )
     hits = record_prefill_hits(split, topk_ids, num_experts)
     pool = get_or_create_pool(split, st.budget_bytes)
     if pool is None:
         _STATS["uva_fallback_calls"] += 1
         return None
     cold_hits = torch.where(split.cold_map >= 0, hits, hits.new_zeros(()))
+    if use_opt:
+        cold_hits_i32 = cold_hits.to(dtype=torch.int32)
+        main_stream = _current_stream(split.master_w1.device)
+        hits_seq = pool.enqueue_cold_hits_d2h(cold_hits_i32, main_stream)
+        return _StagedPrefill(
+            pool=pool,
+            plan=None,
+            topk_ids=topk_ids,
+            block_size=block_size,
+            num_experts=num_experts,
+            align=align,
+            align_args=align_args,
+            align_kwargs=align_kwargs,
+            prefill_opt=True,
+            min_hits=st.min_hits,
+            pending_cold_hits=cold_hits_i32,
+            hits_seq=hits_seq,
+        )
     with _gpu_sync_allowed():
         cold_hits_host = cold_hits.to(dtype=torch.int32).to("cpu").tolist()
         if split.cold_map_host is None:
@@ -629,14 +835,164 @@ def plan_prefill(
     )
 
 
+def _run_staged_prefill_opt(
+    split: Any,
+    split_obj: Any,
+    staged: _StagedPrefill,
+    common: dict,
+    gemms: Any,
+    main_stream: Any,
+) -> None:
+    """Execute prefill staging under ``MERLIN_COLD_STAGE_PREFILL_OPT=1``.
+
+    1. Launch hot-expert GEMMs immediately on ``main_stream`` so async ``cold_hits``
+       D2H and host batch planning overlap with hot compute without draining the GPU.
+    2. Complete ``cold_hits`` D2H, plan batches, and launch ``batches[0]`` H2D on
+       ``copy_stream`` while hot GEMMs continue running.
+    3. For every staged batch, enforce the race-free ordering:
+       ``main_stream.wait_event(buf.map_copied_ev)`` -> ``staged.align(...)``
+       -> ``buf.gather_scales(...)`` -> ``main_stream.wait_event(buf.ready_ev)``
+       -> ``gemms(...)`` -> ``buf.done_ev.record(main_stream)``.
+    """
+    pool = staged.pool
+    _STATS["prefill_opt_calls"] += 1
+
+    if split_obj.hot is not None:
+        gemms(
+            **{
+                **common,
+                "w1": split.hot_w1,
+                "w2": split.hot_w2,
+                "w1_scale": split.hot_s1,
+                "w2_scale": split.hot_s2,
+                "expert_map": split.hot_map,
+                "sorted_token_ids": split_obj.hot[0],
+                "expert_ids": split_obj.hot[1],
+                "num_tokens_post_padded": split_obj.hot[2],
+            }
+        )
+
+    plan = staged.plan
+    if plan is None:
+        cold_hits_host = pool.finish_cold_hits_d2h(expected_seq=staged.hits_seq)
+        staged.pending_cold_hits = None
+        if split.cold_map_host is None:
+            with _gpu_sync_allowed():
+                split.cold_map_host = split.cold_map.to("cpu").tolist()
+        plan = plan_cold_batches(
+            cold_hits_host, split.cold_map_host, pool.slots_per_buf, staged.min_hits
+        )
+        staged.plan = plan
+
+    batches = plan.batches
+    if not batches and plan.tail:
+        _STATS["uva_fallback_calls"] += 1
+        st_ids, e_ids, ntp = staged.align(
+            staged.topk_ids,
+            staged.block_size,
+            staged.num_experts,
+            split.cold_map,
+            *staged.align_args,
+            **staged.align_kwargs,
+        )
+        gemms(
+            **{
+                **common,
+                "expert_map": split.cold_map,
+                "sorted_token_ids": st_ids,
+                "expert_ids": e_ids,
+                "num_tokens_post_padded": ntp,
+            }
+        )
+        return
+
+    if batches:
+        pool.buffers[0].stage_batch(
+            batches[0], split, pool.copy_stream, defer_scales=True
+        )
+        _STATS["staged_calls"] += 1
+        _STATS["staged_batches"] += len(batches)
+        _STATS["staged_experts"] += sum(len(b) for b in batches)
+        _STATS["staged_hits"] += plan.heavy_hits
+        for b_idx in range(len(batches)):
+            cur = b_idx & 1
+            if b_idx + 1 < len(batches):
+                nxt = (b_idx + 1) & 1
+                pool.buffers[nxt].stage_batch(
+                    batches[b_idx + 1], split, pool.copy_stream, defer_scales=True
+                )
+            buf = pool.buffers[cur]
+            # Race-free sequence: wait map_copied_ev BEFORE reading buf.expert_map/loc_idx,
+            # then run align + batched scale gather overlapped with weight H2D DMA,
+            # then wait ready_ev BEFORE launching Marlin GEMMs.
+            if main_stream is not None and buf.map_copied_ev is not None:
+                main_stream.wait_event(buf.map_copied_ev)
+            st_ids, e_ids, ntp = staged.align(
+                staged.topk_ids,
+                staged.block_size,
+                staged.num_experts,
+                buf.expert_map,
+                *staged.align_args,
+                **staged.align_kwargs,
+            )
+            buf.gather_scales(split, len(batches[b_idx]))
+            if main_stream is not None and buf.ready_ev is not None:
+                main_stream.wait_event(buf.ready_ev)
+            gemms(
+                **{
+                    **common,
+                    "w1": buf.w1,
+                    "w2": buf.w2,
+                    "w1_scale": buf.s1,
+                    "w2_scale": buf.s2,
+                    "expert_map": buf.expert_map,
+                    "sorted_token_ids": st_ids,
+                    "expert_ids": e_ids,
+                    "num_tokens_post_padded": ntp,
+                }
+            )
+            if main_stream is not None and buf.done_ev is not None:
+                buf.done_ev.record(main_stream)
+                buf.has_done_ev = True
+
+    if plan.tail:
+        _STATS["tail_calls"] += 1
+        _STATS["tail_experts"] += len(plan.tail)
+        _STATS["tail_hits"] += plan.tail_hits
+        tail_map = pool.prepare_tail_map(plan.tail, main_stream)
+        st_ids, e_ids, ntp = staged.align(
+            staged.topk_ids,
+            staged.block_size,
+            staged.num_experts,
+            tail_map,
+            *staged.align_args,
+            **staged.align_kwargs,
+        )
+        gemms(
+            **{
+                **common,
+                "expert_map": tail_map,
+                "sorted_token_ids": st_ids,
+                "expert_ids": e_ids,
+                "num_tokens_post_padded": ntp,
+            }
+        )
+    elif not batches:
+        _STATS["zero_cold_skips"] += 1
+
+
 def run_staged(split: Any, split_obj: Any, common: dict, gemms: Any) -> None:
     """Execute hot + double-buffered heavy cold batches + light UVA tail into ``common['output']``."""
     staged: _StagedPrefill = split_obj.staged
+    dev = split.master_w1.device
+    main_stream = _current_stream(dev)
+    if staged.prefill_opt:
+        _run_staged_prefill_opt(split, split_obj, staged, common, gemms, main_stream)
+        return
     pool = staged.pool
     plan = staged.plan
+    assert plan is not None
     batches = plan.batches
-    dev = split.master_w1.device
-    main_stream = torch.cuda.current_stream(dev) if dev.type == "cuda" else None
 
     if batches:
         pool.buffers[0].stage_batch(batches[0], split, pool.copy_stream)

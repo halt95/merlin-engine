@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 from collections.abc import Mapping
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.merlin.mm_budget import mm_budget_cache_key, mm_budget_once
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import (
     BaseMultiModalProcessorCache,
     processor_only_cache_from_config,
@@ -50,8 +53,20 @@ class MultiModalBudget:
         mm_registry: MultiModalRegistry,
         *,
         enable_cache: bool = True,
+        processor: BaseMultiModalProcessor | None = None,
     ) -> None:
         super().__init__()
+
+        # Processor and cache are built on
+        # first use when the numbers are already there.
+        once = mm_budget_once()
+        processor = processor if once else None
+        self._vllm_config = vllm_config
+        self._mm_registry = mm_registry
+        self._enable_cache = enable_cache
+        self._processor: BaseMultiModalProcessor | None = processor
+        self._cache: BaseMultiModalProcessorCache | None = None
+        self._cache_initialized = False
 
         self.model_config = model_config = vllm_config.model_config
         self.scheduler_config = scheduler_config = vllm_config.scheduler_config
@@ -59,15 +74,43 @@ class MultiModalBudget:
         self.max_model_len = model_config.max_model_len
         self.max_num_reqs = scheduler_config.max_num_seqs
 
+
+        mm_config = model_config.get_multimodal_config()
+        can_share_budget = (
+            once
+            and mm_registry is MULTIMODAL_REGISTRY
+            and mm_config is not None
+            and hasattr(mm_config, "precomputed_mm_budget")
+        )
+        cache_key = mm_budget_cache_key(vllm_config) if can_share_budget else None
+        cached_budget = mm_config.precomputed_mm_budget if can_share_budget else None
+        if (
+            isinstance(cached_budget, Mapping)
+            and cache_key is not None
+            and cached_budget.get("key") == cache_key
+        ):
+            self.mm_limits = dict(cached_budget["mm_limits"])
+            self.encoder_compute_budget = int(cached_budget["encoder_compute_budget"])
+            self.encoder_cache_size = int(cached_budget["encoder_cache_size"])
+            self.mm_max_toks_per_item = dict(cached_budget["mm_max_toks_per_item"])
+            self.mm_max_items_per_prompt: Mapping[str, int] = dict(
+                cached_budget["mm_max_items_per_prompt"]
+            )
+            self.mm_max_items_per_batch: Mapping[str, int] = dict(
+                cached_budget["mm_max_items_per_batch"]
+            )
+            return
+
         with set_default_torch_num_threads():  # Avoid hang during startup
             cache = (
                 processor_only_cache_from_config(vllm_config) if enable_cache else None
             )
-            processor = mm_registry.create_processor(model_config)
+            if processor is None:
+                processor = mm_registry.create_processor(model_config)
 
-            self.cache = cache
-            self.processor = processor
-            mm_config = model_config.get_multimodal_config()
+            self._cache = cache
+            self._cache_initialized = True
+            self._processor = processor
 
             supported_mm_limits = processor.info.supported_mm_limits
             self.mm_limits = mm_limits = processor.info.allowed_mm_limits
@@ -138,8 +181,40 @@ class MultiModalBudget:
             ) = self._get_max_items(modality, max_toks_per_item)
 
         self.mm_max_toks_per_item = tower_mm_max_toks_per_item
-        self.mm_max_items_per_prompt: Mapping[str, int] = mm_max_items_per_prompt
-        self.mm_max_items_per_batch: Mapping[str, int] = mm_max_items_per_batch
+
+        self.mm_max_items_per_prompt = mm_max_items_per_prompt
+        self.mm_max_items_per_batch = mm_max_items_per_batch
+
+        if can_share_budget and cache_key is not None:
+            mm_config.precomputed_mm_budget = {
+                "key": cache_key,
+                "mm_limits": dict(self.mm_limits),
+                "encoder_compute_budget": int(self.encoder_compute_budget),
+                "encoder_cache_size": int(self.encoder_cache_size),
+                "mm_max_toks_per_item": dict(self.mm_max_toks_per_item),
+                "mm_max_items_per_prompt": dict(self.mm_max_items_per_prompt),
+                "mm_max_items_per_batch": dict(self.mm_max_items_per_batch),
+            }
+
+    @property
+    def processor(self) -> BaseMultiModalProcessor:
+        if self._processor is None:
+            with set_default_torch_num_threads():  # Avoid hang during startup
+                self._processor = self._mm_registry.create_processor(
+                    self.model_config
+                )
+        return self._processor
+
+    @property
+    def cache(self) -> BaseMultiModalProcessorCache | None:
+        if not self._cache_initialized:
+            self._cache = (
+                processor_only_cache_from_config(self._vllm_config)
+                if self._enable_cache
+                else None
+            )
+            self._cache_initialized = True
+        return self._cache
 
     def _get_max_items(
         self,
@@ -280,5 +355,5 @@ class MultiModalBudget:
         return profiles
 
     def reset_cache(self) -> None:
-        if self.cache is not None:
-            self.cache.clear_cache()
+        if self._cache is not None:
+            self._cache.clear_cache()

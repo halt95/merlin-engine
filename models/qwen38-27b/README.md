@@ -4,7 +4,8 @@ Qwen3.8-27B and its [ThinkingCap](../thinkingcap/README.md) fine-tune (W4A16, AW
 
 - **Hardware:** 2× or 4× RTX 3090 24 GB with P2P (measured); one card takes 4 MP images.
 - **Checkpoints:** [halt95/Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/Qwen3.8-27B-W4A16-Merlin) (Apache-2.0) and [halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin) (BottleCap AI's fine-tune; [weights licence](#license); an independent derivative, not endorsed by BottleCap AI or Qwen).
-- **Serve:** `merlin serve 27b <dir>` (install per [SETUP](../../docs/SETUP.md); manual route in Quick start). Both checkpoints answer as `qwen38-27b` on port 8100, reasoning effort `medium` by default.
+- **New machine:** `git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./setup.sh --model 27b` (or `27b-thinkingcap`) installs Merlin, downloads and checks the pack and starts the server ([SETUP](../../docs/SETUP.md)).
+- **Serve:** `merlin serve 27b <dir>` with Merlin installed; manual route in Quick start. Both checkpoints answer as `qwen38-27b` on port 8100, reasoning effort `medium` by default.
 
 | Profile | Launchers |
 |---|---|
@@ -13,14 +14,14 @@ Qwen3.8-27B and its [ThinkingCap](../thinkingcap/README.md) fine-tune (W4A16, AW
 
 ## Numbers
 
-4× RTX 3090 (220 W, PCIe Gen4), thinking on at medium. TP4 is the Merlin 3.0.2.2 card ([2026-11-21](../../benchmarks/2026-11-21/Qwen3.8-27B-BENCH-CARD.md)); TP2 and 1 card are the Merlin 3.0.2.1 card ([2026-11-12](../../benchmarks/2026-11-12/Qwen3.8-27B-BENCH-CARD.md)).
+4× RTX 3090 (220 W, PCIe Gen4) with P2P, thinking on at medium. TP2 is the Merlin 3.0.3.4 card ([2026-12-30](../../benchmarks/2026-12-30/Qwen3.8-27B-BENCH-CARD.md), measured 2026-12-31); TP4 is the Merlin 3.0.3.4 card too (measured 2026-12-31); 1 card is the Merlin 3.0.2.1 card ([2026-11-12](../../benchmarks/2026-11-12/Qwen3.8-27B-BENCH-CARD.md)).
 
-| Measurement | TP4 (3.0.2.2) | TP2 (3.0.2.1) | 1 card (3.0.2.1) |
+| Measurement | TP4 (3.0.3.4) | TP2 (3.0.3.4) | 1 card (3.0.2.1) |
 |---|---|---|---|
-| Decode, 4K / 131K / 262K prompt | 316 / 296 / 267 tok/s | 248 / 197 / 160 tok/s | 131 / 102 / 75 tok/s |
-| Cold prefill, 10K / 100K / 262K prompt | 3,903 / 3,023 / 2,118 tok/s | 2,345 / 1,687 / 1,117 tok/s | 1,234 / 891 / 587 tok/s |
-| 8 agents × 16K, thinking on / off | 1,012 / 857 tok/s | 740 / 677 tok/s | n/a |
-| KV pool | 2,012,105 tokens | 817,926 tokens | 271,506 tokens |
+| Decode, 4K / 131K / 262K prompt | 313 / 290 / 238 tok/s | 245 / 186 / 141 tok/s | 131 / 102 / 75 tok/s |
+| Cold prefill, 10K / 100K / 262K prompt | 3,903 / 3,042 / 2,098 tok/s | 2,329 / 1,691 / 1,123 tok/s | 1,234 / 891 / 587 tok/s |
+| 8 agents × 16K, thinking on / off | 951 / 936 tok/s | 723 / 665 tok/s | n/a |
+| KV pool | 1,989,326 tokens | 817,926 tokens | 271,506 tokens |
 
 ## What you need
 
@@ -39,7 +40,7 @@ HF_HUB_DISABLE_TELEMETRY=1 venv/bin/hf download halt95/Qwen3.8-27B-W4A16-Merlin 
 MAX_PIXELS=8388608 MODEL=$PWD/ckpt models/qwen38-27b/serve.sh        # or serve-tp4.sh
 ```
 
-The server listens on `127.0.0.1:8100` (`HOST=0.0.0.0` exposes it; set `VLLM_API_KEY` then). A fresh compile cache takes several minutes. Wait for `Application startup complete` (pool 817,926 tokens on TP2, 2,012,105 on TP4), then send a real generation; do not use `/v1/models` as a health check.
+The server listens on `127.0.0.1:8100` (`HOST=0.0.0.0` exposes it; set `VLLM_API_KEY` then). A fresh compile cache takes several minutes. Wait for `Application startup complete` (pool 817,926 tokens on TP2, 1,989,326 on TP4), then send a real generation; do not use `/v1/models` as a health check.
 
 ```bash
 curl http://127.0.0.1:8100/v1/chat/completions -H 'Content-Type: application/json' \

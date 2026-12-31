@@ -500,6 +500,25 @@ class Qwen4ExpMTP(
     # Declared so the target keeps its input embedding on the last PP rank,
     # where the draft runs (see `spec_decode_needs_target_embed`).
     has_own_embed_tokens = False
+    # Fail loudly if any required MTP
+    # parameter is missing after shard filtering, including quantized models.
+    _strict_weights_track = True
+
+    @classmethod
+    def map_checkpoint_weight_name(cls, name: str) -> str | None:
+        return _remap_mtp_weight_name(name)
+
+    @classmethod
+    def is_unused_checkpoint_weight(cls, name: str) -> bool:
+        from vllm.merlin.skipped_shards import skip_unused_shards
+
+        if not skip_unused_shards():
+            return False
+        remapped = _remap_mtp_weight_name(name)
+        if remapped is None:
+            return True
+        return remapped.startswith(("lm_head.", "model.embed_tokens."))
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],

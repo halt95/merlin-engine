@@ -79,6 +79,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from ..common.unused_weights import is_unused_qwen4_target_weight
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ops.sequence_parallel import sp_reduce_scatter, sp_shard
@@ -695,6 +696,11 @@ class Qwen4ExpForCausalLM(
     )
     requires_raw_input_tokens = True
 
+    _strict_weights_track = True
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return is_unused_qwen4_target_weight(self, name)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
@@ -934,6 +940,11 @@ class Qwen4ExpForConditionalGeneration(
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
 
     requires_raw_input_tokens = True
+
+    _strict_weights_track = True
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return is_unused_qwen4_target_weight(self, name)
 
     packed_modules_mapping = Qwen3_5ForConditionalGeneration.packed_modules_mapping | {
         "kv_proj": ["key_proj", "value_proj"],

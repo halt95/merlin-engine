@@ -77,6 +77,25 @@ QWEN4_35B_A3B_V_HEADROOM: dict[int, tuple[float, float]] = {
 #: pack (sha256 73fa53f8..., one sidecar, the V scales are bit-identical), so this lane takes the default lane's table.
 #: The factors are the default pack's 1M V peaks; no 1M V peak was measured on the abliterated weights.
 QWEN4_35B_A3B_ABLITERATED_V_HEADROOM: dict[int, tuple[float, float]] = dict(QWEN4_35B_A3B_V_HEADROOM)
+#: ThinkingCap-Qwen4-35B-A3B (halt95/ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin), its own calibrated qsa_kv_scales.json (sha256 7abedad8...):
+#: QSA layer index -> (the pack's sidecar v_scale, V headroom factor). The factors are the default pack's; no 1M V peak was measured
+#: on ThinkingCap's weights. Calculated with the default pack's peaks on these scales, every layer stays at or under 0.66 of the ceiling.
+QWEN4_35B_A3B_THINKINGCAP_V_HEADROOM: dict[int, tuple[float, float]] = {
+    3: (0.01005161830357143, 4.0),
+    7: (0.018491908482142858, 2.0),
+    11: (0.2111607142857143, 2.0),
+    15: (0.0908482142857143, 2.0),
+    19: (0.0758091517857143, 4.0),
+    23: (0.1166294642857143, 4.0),
+    27: (0.10987723214285715, 4.0),
+    31: (0.04972098214285715, 4.0),
+    35: (0.04972098214285715, 2.0),
+    39: (0.027008928571428576, 2.0),
+}
+#: Every published Qwen4-35B-A3B pack's table; a pack takes the first one whose V scales it matches on every layer.
+#: tests/merlin_cpu/test_qwen4_qsa_v_headroom.py holds each models/qwen4*/scales file against these.
+V_HEADROOM_TABLES: tuple[dict[int, tuple[float, float]], ...] = (
+    QWEN4_35B_A3B_V_HEADROOM, QWEN4_35B_A3B_ABLITERATED_V_HEADROOM, QWEN4_35B_A3B_THINKINGCAP_V_HEADROOM)
 #: Relative tolerance of the sidecar match (the host copy is a Python float of
 #: the JSON value; the device tensor is fp32).
 _SCALE_RTOL = 1e-6
@@ -88,7 +107,7 @@ def _is_power_of_two(x: float) -> bool:
 
 
 assert all(_is_power_of_two(f) and f >= 1.0
-           for tab in (QWEN4_35B_A3B_V_HEADROOM, QWEN4_35B_A3B_ABLITERATED_V_HEADROOM) for _, f in tab.values())
+           for tab in V_HEADROOM_TABLES for _, f in tab.values())
 
 
 def switch_on() -> bool:
@@ -123,18 +142,18 @@ def v_headroom_factors(model_type: str, layers: Iterable[torch.nn.Module], names
         return {}
     wanted = set(names)
     by_name = {getattr(layer, "layer_name", None): layer for layer in layers}
-    # the release pack's table first, then the abliterated pack's (empty until its scales exist): a pack takes the first
-    # table whose V scales it matches on every layer
-    tables = [table] + ([t for t in (QWEN4_35B_A3B_ABLITERATED_V_HEADROOM,) if t] if table is QWEN4_35B_A3B_V_HEADROOM else [])
-    for tab in tables:
-        factors = _match_table(tab, wanted, by_name)
+    misses: list[str] = []
+    for tab in V_HEADROOM_TABLES if table is QWEN4_35B_A3B_V_HEADROOM else (table,):
+        factors = _match_table(tab, wanted, by_name, misses)
         if factors is not None:
             return factors
+    logger.info("%s=1: %s is not in the measured Qwen4-35B-A3B table; every V scale stays as the sidecar sets it", SWITCH, misses[0])
     return {}
 
 
-def _match_table(table: Mapping[int, tuple[float, float]], wanted: set[str], by_name: Mapping) -> dict[str, float] | None:
-    """The factors of ``table`` for ``wanted`` when every layer's sidecar V scale is the table's, else None (with a log)."""
+def _match_table(table: Mapping[int, tuple[float, float]], wanted: set[str], by_name: Mapping,
+                 misses: list[str]) -> dict[str, float] | None:
+    """The factors of ``table`` for ``wanted`` when every layer's sidecar V scale is the table's, else None (the layer goes to ``misses``)."""
     factors: dict[str, float] = {}
     for name in sorted(wanted):
         m = _LAYER_RE.search(name)
@@ -144,8 +163,7 @@ def _match_table(table: Mapping[int, tuple[float, float]], wanted: set[str], by_
             raise ValueError(f"V headroom: layer not found on this rank: {name!r}")
         v = _host_v_scale(layer)
         if entry is None or not math.isclose(v, entry[0], rel_tol=_SCALE_RTOL, abs_tol=0.0):
-            logger.info("%s=1: %s (v_scale %r) is not in the measured Qwen4-35B-A3B table; "
-                        "every V scale stays as the sidecar sets it", SWITCH, name, v)
+            misses.append(f"{name} (v_scale {v!r})")
             return None
         factors[name] = entry[1]
     return factors

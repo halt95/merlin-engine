@@ -4,8 +4,12 @@
 
 Strict 0/1, default off. Scope: the Qwen4 suffix + DFlash2 hybrid in its
 default width (``vllm/merlin/qwen4_suffix_draft.py``: official Qwen 4 target,
-``--spec dflash2``, Model Runner V2, async scheduling, DP 1) on PP 1 rows (the
-2x3090 TP2 row; the TP2xPP2 quad row stays full width). Elsewhere inert;
+``--spec dflash2``, Model Runner V2, async scheduling, DP 1) on PP 1-2 rows
+(the 2x3090 TP2 row and the opt-in TP2xPP2 quad row; PP 3+ stays full width).
+On PP 2, ``MERLIN_QWEN4_STEP_MS`` ("rows:ms,rows:ms,...") supplies measured
+step costs and ``MERLIN_QWEN4_WIDTH_SWEEP`` cycles widths to measure them;
+without ``MERLIN_QWEN4_STEP_MS``, PP 2 uses a provisional, uncalibrated
+placeholder copied from the 2-card fit and logs a warning. Elsewhere inert;
 combined with ``MERLIN_QWEN4_SUFFIX_WIDE=1``, with the hybrid switched off on
 an eligible config, or with a per-batch-size K schedule of its own (the
 dynamic-K schedule) the boot is refused.
@@ -125,8 +129,18 @@ class Lane:
 
 
 QWEN4 = Lane(SWITCH, NARROW_WIDTHS, STEP_FIXED_MS, ROW_MS, 0.0, PRIOR_SURVIVAL)
+STEP_MS_ENV = "MERLIN_QWEN4_STEP_MS"
+WIDTH_SWEEP_ENV = "MERLIN_QWEN4_WIDTH_SWEEP"
+#: Provisional, UNCALIBRATED TP2xPP2 (21/19 split) step-cost placeholder per
+#: pipeline half-batch step (ms), copied from the 2-card TP2 fit until measured
+#: on 4 cards with MERLIN_QWEN4_WIDTH_SWEEP=1 and overridden via
+#: MERLIN_QWEN4_STEP_MS.
+STEP_FIXED_MS_PP2 = 17.6
+ROW_MS_PP2 = 0.13
+QWEN4_STEP_MS_PP2 = {2: (STEP_FIXED_MS_PP2, ROW_MS_PP2, 0.0)}
 
 MUSE_SWITCH = "MERLIN_MUSE_ADAPTIVE_W"
+MUSE_STEP_MS_ENV = "MERLIN_MUSE_STEP_MS"
 #: Muse Glimmer 1.5 (DFlash2 K = 15). One narrow width: each width adds a FULL
 #: graph per request count. The step costs are CALCULATED for RTX 3090 cards at
 #: 220 W, by tensor-parallel size (and TP2xPP2 28/24 two-stage split), not
@@ -138,6 +152,14 @@ MUSE_STEP_MS = {2: (16.2, 0.44, 0.73), 4: (13.1, 0.30, 0.52)}
 #: (slower stage paces the step: ~28/52 * 0.44 = 0.24 ms/row, ~12.6 ms fixed,
 #: ~0.73 ms/req for the drafter on stage 1).
 MUSE_STEP_MS_PP2 = {2: (12.6, 0.24, 0.73)}
+#: Three stages of one card or two and four of two (PP3 18,20,14 and TP2xPP4 15,15,15,7), from the
+#: same calculation: the longest stage paces the step, and one card does 1.38 times the
+#: fixed and 1.64 times the row work of two (from the TP2 and TP4 figures). No run has these
+#: layouts yet.
+MUSE_STEP_MS_PP3 = {1: (15.7, 0.28, 1.15), 2: (11.4, 0.17, 0.73)}
+MUSE_STEP_MS_PP4 = {2: (10.7, 0.13, 0.73)}
+#: Pipeline stages the width choice knows step costs for.
+MUSE_MAX_PP = 4
 #: Conditional acceptance 0.78 at every position: between the 0.71 and 0.86 that
 #: the tokens per step of public pull request 66 give for its two reasoning efforts.
 MUSE_PRIOR = tuple(0.78**i for i in range(1, 16))
@@ -159,11 +181,30 @@ def muse_switch_on() -> bool:
     return bool(envs.MERLIN_MUSE_ADAPTIVE_W)
 
 
+def qwen4_lane(tp: int = 2, pp: int = 1) -> Lane:
+    import vllm.envs as envs
+
+    if pp == 2:
+        fixed, row, req = QWEN4_STEP_MS_PP2.get(tp, QWEN4_STEP_MS_PP2[2])
+    else:
+        fixed, row, req = STEP_FIXED_MS, ROW_MS, 0.0
+    return Lane(
+        SWITCH,
+        NARROW_WIDTHS,
+        fixed,
+        row,
+        req,
+        PRIOR_SURVIVAL,
+        step_ms=parse_step_ms(envs.MERLIN_QWEN4_STEP_MS, STEP_MS_ENV),
+    )
+
+
 def muse_lane(tp: int, pp: int = 1) -> Lane:
     import vllm.envs as envs
 
-    table = MUSE_STEP_MS_PP2 if pp == 2 else MUSE_STEP_MS
-    fixed, row, req = table.get(tp, table[2])
+    deep = {2: MUSE_STEP_MS_PP2, 3: MUSE_STEP_MS_PP3, 4: MUSE_STEP_MS_PP4}
+    table = deep.get(pp, MUSE_STEP_MS)
+    fixed, row, req = table.get(tp) or next(iter(table.values()))
     return Lane(
         MUSE_SWITCH,
         MUSE_NARROW_WIDTHS,
@@ -172,21 +213,23 @@ def muse_lane(tp: int, pp: int = 1) -> Lane:
         req,
         MUSE_PRIOR,
         fill_rows=32 if envs.MERLIN_MUSE_ROWS_32 else 0,
-        step_ms=parse_step_ms(envs.MERLIN_MUSE_STEP_MS),
+        step_ms=parse_step_ms(envs.MERLIN_MUSE_STEP_MS, MUSE_STEP_MS_ENV),
     )
 
 
-def parse_step_ms(text: str) -> tuple[tuple[int, float], ...]:
+def parse_step_ms(
+    text: str, env_name: str = MUSE_STEP_MS_ENV
+) -> tuple[tuple[int, float], ...]:
     """"16:20.5,32:24" -> ((16, 20.5), (32, 24.0)); at least two rising row counts."""
     if not text:
         return ()
     try:
         points = tuple((int(r), float(ms)) for r, ms in (p.split(":") for p in text.split(",")))
     except ValueError as error:
-        raise ValueError(f"MERLIN_MUSE_STEP_MS={text!r}: expected rows:ms,rows:ms,...") from error
+        raise ValueError(f"{env_name}={text!r}: expected rows:ms,rows:ms,...") from error
     rows = [r for r, _ in points]
     if len(points) < 2 or rows != sorted(set(rows)) or rows[0] < 1 or min(ms for _, ms in points) <= 0:
-        raise ValueError(f"MERLIN_MUSE_STEP_MS={text!r}: at least two points, rows rising, times above 0")
+        raise ValueError(f"{env_name}={text!r}: at least two points, rows rising, times above 0")
     return points
 
 
@@ -233,7 +276,7 @@ def configure(vllm_config: VllmConfig, k: int, lane: Lane = QWEN4) -> None:
             "(num_speculative_tokens_per_batch_size, the dynamic-K schedule)"
         )
     pp = int(vllm_config.parallel_config.pipeline_parallel_size)
-    max_pp = 2 if lane.switch == MUSE_SWITCH else 1
+    max_pp = {MUSE_SWITCH: MUSE_MAX_PP, SWITCH: 2}.get(lane.switch, 1)
     if not 1 <= pp <= max_pp:
         logger.info_once(
             "%s=1 is inert here: pipeline parallel size %d keeps the full verify "
@@ -243,6 +286,9 @@ def configure(vllm_config: VllmConfig, k: int, lane: Lane = QWEN4) -> None:
             max_pp,
         )
         return
+    if lane is QWEN4:
+        tp = int(getattr(vllm_config.parallel_config, "tensor_parallel_size", 2))
+        lane = qwen4_lane(tp, pp)
     seats = int(vllm_config.scheduler_config.max_num_seqs)
     fill = {fill_width(b, lane, k) for b in range(1, seats + 1)} - {None}
     widths = widths_for(k, (*lane.narrow, *fill))
@@ -255,18 +301,34 @@ def configure(vllm_config: VllmConfig, k: int, lane: Lane = QWEN4) -> None:
         return
     object.__setattr__(spec, _ATTR, widths)
     object.__setattr__(spec, _LANE_ATTR, lane)
+    if lane.switch == SWITCH and pp > 1 and not lane.step_ms:
+        logger.warning(
+            "%s=1 on PP%d is using provisional, uncalibrated step-cost "
+            "placeholders (fixed=%.1f ms, row=%.2f ms/row, copied from the "
+            "2-card TP2 fit); run with %s=1 to measure 4-card step times "
+            "and pass them via %s",
+            lane.switch,
+            pp,
+            lane.fixed_ms,
+            lane.row_ms,
+            WIDTH_SWEEP_ENV,
+            STEP_MS_ENV,
+        )
     pp_note = f" (PP{pp})" if pp > 1 else ""
+    cost_note = (
+        f"measured step_ms {list(lane.step_ms)}"
+        if lane.step_ms
+        else f"step-cost model {lane.fixed_ms:.1f} + {lane.row_ms:.2f} ms/row"
+    )
     logger.info(
         "%s active%s: DFlash2 drafts K=%d; at > %d running requests each step "
-        "verifies one width from %s (lagged acceptance x step-cost model "
-        "%.1f + %.2f ms/row)",
+        "verifies one width from %s (lagged acceptance x %s)",
         lane.switch,
         pp_note,
         k,
         FULL_WIDTH_MAX_RUNNING,
         list(widths),
-        lane.fixed_ms,
-        lane.row_ms,
+        cost_note,
     )
 
 
@@ -430,9 +492,10 @@ def interpolate(points: tuple[tuple[int, float], ...], rows: int) -> float:
 
 
 class _Sweep:
-    """MERLIN_MUSE_WIDTH_SWEEP: each width for ``DWELL`` steps in turn (per PP half-batch on
-    PP2, so unequal halves do not reset each other). Two steps are in flight, so the first steps
-    after a change are not timed. Medians: a prefill between two steps is no step."""
+    """MERLIN_MUSE_WIDTH_SWEEP / MERLIN_QWEN4_WIDTH_SWEEP: each width for
+    ``DWELL`` steps in turn (per PP half-batch on PP2, so unequal halves do not
+    reset each other). Two steps are in flight, so the first steps after a
+    change are not timed. Medians: a prefill between two steps is no step."""
 
     DWELL, SKIP = 40, 6
 
@@ -481,6 +544,10 @@ def make_controller(vllm_config: Any, k: int) -> WidthController | None:
         import vllm.envs as envs
 
         sweep = bool(envs.MERLIN_MUSE_WIDTH_SWEEP)
+    elif lane.switch == SWITCH:
+        import vllm.envs as envs
+
+        sweep = bool(envs.MERLIN_QWEN4_WIDTH_SWEEP)
     return WidthController(
         k,
         w,

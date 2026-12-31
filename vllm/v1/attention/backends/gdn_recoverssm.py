@@ -249,6 +249,17 @@ class GDNRecoverSSMMetadataBuilder(GDNAttentionMetadataBuilder):
             bool(envs.VLLM_GDN_SHARED_ALIGN_INDEX)
             and vllm_config.cache_config.enable_prefix_caching
         )
+        if envs.MERLIN_27B_HOST_SYNC_ALL_ROWS:
+            logger.info_once(
+                "MERLIN_27B_HOST_SYNC_ALL_ROWS=1: host-sync flags "
+                "bounded_plan=%d decode_fastpath=%d shared_align_index=%d "
+                "target_seq_lens_async=%d",
+                int(bool(envs.VLLM_DRAFT_BOUNDED_PLAN)),
+                int(bool(envs.VLLM_GDN_DECODE_FASTPATH)),
+                int(self.shared_align_index),
+                int(bool(envs.VLLM_TARGET_SEQ_LENS_ASYNC)),
+                scope="process",
+            )
         self._align_offsets: torch.Tensor | None = None
         if self.shared_align_index:
             self._align_offsets = torch.arange(

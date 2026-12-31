@@ -8,6 +8,7 @@ full logits, both for Gumbel sampling now and for verification next step.
 import torch
 
 from vllm.logger import init_logger
+from vllm.merlin.draft_body_graph import DraftBodyGraph
 from vllm.merlin.four_card_draft_head import (
     LAST,
     STAGE0,
@@ -46,9 +47,8 @@ def restore_order(tokens, n, gather):
     return gather(tokens, dim=0).view(2, width).t().reshape(-1)[:n]
 
 
-class NemoDraftHead(FourCardDraftHead):
+class NemoDraftHead(DraftBodyGraph, FourCardDraftHead):
     announced = False
-    body_graph = True
     # E1 (default off): c1 splits the BF16 target and MTP heads over both PP
     # stages at a singleton batch. Set by MERLIN_NEMOCHONK_C1_HEAD=1 (strict 0/1).
     c1 = False
@@ -206,40 +206,8 @@ class NemoDraftHead(FourCardDraftHead):
     def capture_body(self, sample, feedback=None):
         if not _capturing():
             return False
-        n = sample.shape[0]
-        # The buffers hold max_num_reqs rows (the request-row cache's rows). A
-        # capture size above that would write past them inside a graph.
-        if n > self.sample_buf.shape[0] or n > self.feedback_buf.shape[0]:
-            raise RuntimeError(
-                f"NemoChonk body capture of {n} rows exceeds the "
-                f"{self.sample_buf.shape[0]}-row sample/feedback buffers"
-            )
-        self.sample_buf[:n].copy_(sample)
-        if feedback is not None:
-            self.feedback_buf[:n].copy_(feedback[:n])
+        self.stage_body(sample, feedback)
         return True
-
-    def finish_replay(self, n, steps=None):
-        # n is the real batch count, never the padded capture size.
-        spec = self.speculator
-        tokens = self.sample_draft(
-            self.sample_buf[:n], spec.sample_src_positions[:n], spec.idx_mapping[:n],
-            spec.temperature, spec.seeds, spec.current_draft_step, spec.draft_logits,
-        )
-        if steps is None:
-            spec.draft_tokens[:n, 0] = tokens
-            return
-
-        from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
-            update_draft_inputs,
-        )
-
-        update_draft_inputs(
-            tokens, spec.current_draft_step, self.feedback_buf[:n], spec.draft_tokens,
-            spec.hidden_states, spec.input_buffers, spec.sample_src_positions,
-            n, spec.max_model_len_gpu, steps,
-            advance_draft_positions=spec.advance_draft_positions,
-        )
 
     def load_stage0_slice(self, load_dummy):
         # Account for the persistent copy during model loading. Fill it from
@@ -297,11 +265,8 @@ class NemoDraftHead(FourCardDraftHead):
 
         # Install on this MTP instance only. Preserve the regular sampler
         # for profile, graph capture, singleton and above-cap steps.
-        # Distinct output norm and feedback states must survive graph replay.
-        self.sample_buf = self.hidden_buf.new_empty(
-            (cache.values.shape[0], self.hidden_size)
-        )
-        self.feedback_buf = torch.empty_like(self.sample_buf)
+        # The body buffers hold max_num_reqs rows (the request-row cache's rows).
+        self.alloc_body(cache.values.shape[0])
         self.original = speculator.sample_draft
         self.speculator = speculator
         speculator.four_card_head = self

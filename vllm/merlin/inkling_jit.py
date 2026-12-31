@@ -135,6 +135,61 @@ COMBINE_CLASS_PAIRS = (
 )
 
 
+def combine_split_configs(rules, max_num_seqs, plan, shape, verify_block):
+    """The ``warm_combine_classes`` configurations 1 to ``max_num_seqs`` decoding requests can launch.
+
+    A rule is ``(o_dtype, lse_dtype, gate_dtype, sink_dtype, out_dtype, stride_gate, stride_sink, heads, head_dim,
+    kv_heads, window, block)``: ``window`` 0 is a full layer, ``block`` the draft block's length, 0 in the target model.
+    A target step holds from one token per request to a whole padded prompt step; a draft step ``block`` per request.
+    """
+    configs = set()
+    for *launch, heads, head_dim, kv_heads, window, block in rules:
+        for reqs in range(1, max_num_seqs + 1):
+            for query in (block,) if block else range(1, verify_block // (heads // kv_heads) + 1):
+                splits = plan(window > 0, reqs, query, heads, kv_heads, window)
+                if splits < 2:
+                    continue  # one split has no combine launch
+                sizes = (reqs * block,) if block else (reqs, reqs + 512)
+                configs.update(
+                    (*launch, heads, head_dim, splits, block_d, not block, warps)
+                    for block_d, warps in (shape(tokens, heads, head_dim, splits) for tokens in sizes))
+    return configs
+
+
+def attention_variants(rules, reqs, query, plan, block_m):
+    """What Triton compiles ``_rel_attention_kernel`` for in a step of ``reqs`` requests with up to ``query`` tokens each,
+    one entry per kind of layer (``rules``: see ``combine_split_configs``): the tile by the longest query, the number of
+    splits as 1, a multiple of 16 or another, and whether the step has a single token."""
+    variants = set()
+    for rule in rules:
+        heads, _, kv_heads, window, block = rule[-5:]
+        length = block or query
+        splits = plan(window > 0, reqs, length, heads, kv_heads, window)
+        if splits:  # 0: the path for long prompts, whose tile is always the largest
+            kind = 1 if splits == 1 else 16 if splits % 16 == 0 else 0
+            variants.add((rule, block_m(length, heads // kv_heads), kind, reqs * length == 1))
+    return variants
+
+
+def short_attention_steps(rules, max_num_seqs, max_num_tokens, plan, block_m, verify_block):
+    """Steps, as (requests, tokens of each), that together reach every one of those variants a served step can have: few
+    and small. A step of short pieces only, or the decoding part of a mixed one, has up to ``verify_block`` rows per
+    request; anything longer takes the other path."""
+    longest = max((verify_block // (rule[-5] // rule[-3]) for rule in rules), default=0)
+    block = max((rule[-1] for rule in rules), default=0)
+    steps = {
+        (reqs, query): attention_variants(rules, reqs, query, plan, block_m)
+        for reqs in range(1, max_num_seqs + 1) for query in range(1, longest + 1)
+        if reqs * (query + block) <= max_num_tokens
+    }
+    missing, chosen = set().union(*steps.values()), []
+    while missing:
+        best = max(steps, key=lambda step: (len(steps[step] & missing), -step[0] * step[1], -step[0]))
+        chosen.append(best)
+        missing -= steps[best]
+    return sorted(chosen)
+
+
 def warm_combine_classes(kernel, seen, *, launch_pdl):
     """Compile ``_rel_decode_combine_kernel`` for each recorded boot launch
     configuration with every padding class pair; returns the compile requests.

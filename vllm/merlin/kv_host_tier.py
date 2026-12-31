@@ -95,11 +95,10 @@ def _qualified_archs() -> tuple[str, ...]:
 # qualified on for NemoChonk: the
 # nemochonk-pp2tp2-3090 row, PP2 x TP2 (+EP), DCP2 inside each TP2 pair at
 # interleave 1 for the target AND the MTP drafter (one packed attention row,
-# DCP-sharded alike), MTP K=3 with RecoverSSM, a pinned KV pool (the
-# extensible KV cache + connector path never ran on a tier lane), and no NVMe
-# level under the RAM tier.
+# DCP-sharded alike), MTP K=3 (or its adaptive K=3/2 schedule) with
+# RecoverSSM, a pinned KV pool (the extensible KV cache + connector path never
+# ran on a tier lane), and no NVMe level under the RAM tier.
 NEMOCHONK_TIER_TP, NEMOCHONK_TIER_PP, NEMOCHONK_TIER_DCP = 2, 2, 2
-NEMOCHONK_TIER_SPEC_K = 3
 # The two stage splits the tier is qualified on: the even split (G = 4 GDP
 # groups) and the ship split 21,19 (G = 5, the stage-group planner's per-stage
 # split: vllm/merlin/kv_stage_groups.py). Any other split stays refused.
@@ -171,15 +170,17 @@ def nemochonk_tier_refusal(vllm_config: "VllmConfig") -> str | None:
     if spec is None:
         why.append("needs the MTP drafter (SPEC=mtp; SPEC=none is not qualified)")
     else:
-        if getattr(spec, "method", None) != "mtp":
-            why.append(f"needs speculative method mtp (got {spec.method!r})")
-        if getattr(spec, "num_speculative_tokens_per_batch_size", None) is not None:
-            why.append("needs a fixed K (adaptive MTP depth is not tested with it)")
-        if getattr(spec, "num_speculative_tokens", None) != NEMOCHONK_TIER_SPEC_K:
-            why.append(
-                f"needs num_speculative_tokens {NEMOCHONK_TIER_SPEC_K} (got "
-                f"{spec.num_speculative_tokens})"
-            )
+        # Fixed K=3 or the one adaptive K=3/2 schedule (GitHub #72,
+        # brandon-nuttall). The scheduler reserves slots for K=3 either way,
+        # so the tier's block count for the next step stays an upper bound.
+        from vllm.merlin.nemochonk.adaptive_mtp import nemochonk_mtp_spec_refusal
+
+        scheduler = getattr(vllm_config, "scheduler_config", None)
+        spec_why = nemochonk_mtp_spec_refusal(
+            spec, max_num_seqs=getattr(scheduler, "max_num_seqs", None)
+        )
+        if spec_why is not None:
+            why.append(spec_why)
         draft_tp = getattr(spec, "draft_tensor_parallel_size", None)
         if draft_tp not in (None, tp):
             why.append(
@@ -412,6 +413,7 @@ def check_gate_envs(gib: int) -> None:
         wb.room_plan_cap()
         wb.room_plan_ahead()
         wb.evict_duplicates_first()
+        wb.evict_near_duplicates_last()
         wb.restore_start_any_step()
         wb.restore_credits_per_slot()
         wb.restore_seat_hold()

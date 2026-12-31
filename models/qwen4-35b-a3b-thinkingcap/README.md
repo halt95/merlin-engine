@@ -6,7 +6,7 @@ Weights: [`halt95/ThinkingCap-Qwen4-35B-A3B-W4A16-Merlin`](https://huggingface.c
 ./setup.sh --model qwen4-35b-a3b-thinkingcap
 ```
 
-- **Hardware:** as Qwen4-35B-A3B. Tested on 2× and 4× RTX 3090 with P2P (the bench card, 2026-12-21); every other row is untested ([hardware](../../docs/merlin/hardware-matrix.md)).
+- **Hardware:** as Qwen4-35B-A3B. Tested on 2× and 4× RTX 3090 with P2P ([bench card](../../benchmarks/2026-12-30/ThinkingCap-Qwen4-35B-A3B-BENCH-CARD.md)); every other row is untested ([hardware](../../docs/merlin/hardware-matrix.md)).
 - **Download:** FP8 PLE table about 42.3 GiB (about 19 GiB host RAM for the table); BF16 table (`--ple bf16`, `PLE_TABLE=bf16` on `merlin serve`) about 61.4 GiB (about 38 GiB).
 - **Licence:** Apache-2.0, like the base Qwen4-35B-A3B and this fine-tune (texts in [`licenses/`](licenses)); engine Apache-2.0 ([LICENSE](../../LICENSE)). BottleCap AI's older ThinkingCap-Qwen3.8-27B weights use PolyForm Small Business 1.0.0; this one does not.
 
@@ -16,14 +16,13 @@ With a verified pack of this model installed, `./setup.sh --model qwen4-35b-a3b-
 
 ## Figures
 
-Release build of 3.0.3.1; [bench card](../../benchmarks/2026-12-21/ThinkingCap-Qwen4-35B-A3B-BENCH-CARD.md).
+Merlin 3.0.3.4 on two and four cards; [bench card](../../benchmarks/2026-12-30/ThinkingCap-Qwen4-35B-A3B-BENCH-CARD.md).
 
-- **Quality** against ThinkingCap's own BF16 source: KL divergence 0.2101 and top-1 agreement 89.13 % at 32K, 0.1891 and 90.26 % at 131K; perplexity 14.53 against 14.57; GSM8K 294 of 300. No loops in 36 runs on prompts of 111K to 207K tokens at effort `medium`. A code word hidden in a 261,863-token prompt was found at all three positions in chat format.
-- **Speed** (2× RTX 3090, DFlash2, 4K prompts): about 11 % slower than the default Qwen4-35B-A3B pack for one request and about 17 % slower for eight at once, from this card and the [default pack's card](../../benchmarks/2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md); on long prompts the time per step is the same.
-- **Needles** (raw text): the FP8 PLE table finds 6 of 6 at 131K, 262K and 1M on 2×; the BF16 table 6 of 6 at all three on 4×.
+- **Quality:** GSM8K 293 of 300. Earlier, on 3.0.3.1: no loops in 36 runs on prompts of 111K to 207K tokens at effort `medium`, and a code word hidden in a 261,863-token prompt was found at all three positions in chat format.
+- **Needles** (raw text): the FP8 PLE table finds 6 of 6 at 131K, 262K and 1M on 2× and 4×; the BF16 table 6, 6 and 5 of 6 on 2× (at 1M one reply began a tool call instead), and 6 of 6 at all three on 4× (3.0.3.1).
 
 ## Known limits
 
-- **Very long prompts need room for the answer.** Above about 100,000 tokens, allow more than 16,384 output tokens: the model can reason for longer than that and the answer then comes back empty (12 of 36 runs in our test).
+- **Very long prompts need room for the answer.** Above about 100,000 tokens, allow more than 16,384 output tokens: the model can reason for longer than that and the answer then comes back empty (12 of 36 runs in our test on 3.0.3.1).
 - The 32-seat `--swarm` mode and `--kv-ram-cache` have not been tested with this pack. Setup, including the BF16 build and switching the PLE table, was install-tested on 2026-12-21.
 - The DFlash2 drafter is the Qwen4 one (`RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0), trained on the base model; `--spec mtp` opts out.

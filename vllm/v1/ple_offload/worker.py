@@ -1594,7 +1594,11 @@ class PleOffloadRunner:
                     raise RuntimeError(
                         f"PLE offload: inputs for dp_rank={request.dp_rank} "
                         f"ready_seq={target} not stamped within "
-                        f"{_PLE_WAIT_TIMEOUT_S:.0f} s (word={int(word[0])})"
+                        f"{_PLE_WAIT_TIMEOUT_S:.0f} s (word={int(word[0])}). The GPU "
+                        "writes this word after all work queued before it; with "
+                        "pipeline stages that includes the last stage's results of "
+                        "an earlier step. A rank that hangs or still compiles can be "
+                        "the reason: see the last log line of every rank"
                     )
                 if waited > 0.02:
                     time.sleep(0.0001)

@@ -126,13 +126,13 @@ def check_request_pictures(request):
             places.append(picture_place(feature))
             if set(feature.data) != {"pixel_values", "image_grid_thw"}:
                 raise ValueError(f"unknown parts {sorted(map(str, feature.data))}")
-            pixels = feature.data["pixel_values"].data
+            pixels = getattr(feature.data["pixel_values"], "data", None)
             shape = (places[-1][1][1] * places[-1][1][2], 768)
             if not isinstance(pixels, torch.Tensor) or tuple(pixels.shape) != shape:
                 raise ValueError(f"the pixels are not {shape}")
             if not pixels.is_floating_point():
                 raise ValueError(f"the pixels are {pixels.dtype}")
-        except ValueError as error:
+        except (ValueError, TypeError, AttributeError) as error:
             raise VLLMValidationError(
                 f"Picture {number} cannot be used: {error}", parameter="features",
             ) from error

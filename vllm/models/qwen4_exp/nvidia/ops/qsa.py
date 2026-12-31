@@ -850,7 +850,21 @@ def qsa_sparse_paged_attention(
     # Only overlap when a merge kernel follows; single-pass has no consumer to chain.
     use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
-    _qsa_sparse_paged_gqa_splitk_kernel[partial_grid](
+    # MERLIN_QWEN4_QSA_INT16_UNPACK / MERLIN_FN_QSA_INT16_UNPACK
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int16
+
+    partial_kernel = qsa_int16.paged(
+        _qsa_sparse_paged_gqa_splitk_kernel,
+        kv_dtype,
+        q.stride()[:2],
+        k_cache,
+        v_cache,
+        use_prefill_config=use_prefill_config,
+        num_rows=q.shape[0],
+        allow_flashnext=True,
+        use_pdl=use_pdl,
+    )
+    partial_kernel[partial_grid](
         q,
         k_cache,
         v_cache,
@@ -1047,13 +1061,94 @@ def warmup_qsa_sparse_paged_attention(
     head_stride = head_dim
     row_stride = num_query_heads * head_dim
     num_cache_blocks = kv_cache.shape[0]
+    # The partial kernel(s) serving will launch
+    from vllm.merlin.qwen4_sm86_kernels import (
+        FN_QSA_INT16_MAX_ROWS,
+        FN_QSA_INT16_MIN_ROWS,
+        QWEN4_QSA_INT16_MAX_ROWS,
+        QWEN4_QSA_INT16_MIN_ROWS,
+        fn_qsa_int16_unpack_on,
+    )
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int16
+
+    qsa_int16.begin_warmup()
+    official_kernel = qsa_int16.paged(
+        _qsa_sparse_paged_gqa_splitk_kernel,
+        warm_kv_dtype,
+        (row_stride, head_stride),
+        key_cache,
+        value_cache,
+    )
+    pair_launcher = None  # dual-warm pair window + stock
+    pair_min_rows = 0
+    pair_max_rows = 0
+    if official_kernel is not _qsa_sparse_paged_gqa_splitk_kernel:
+        if not current_platform.is_arch_support_pdl():
+            pair_launcher = official_kernel
+            pair_min_rows = QWEN4_QSA_INT16_MIN_ROWS
+            pair_max_rows = QWEN4_QSA_INT16_MAX_ROWS
+    elif (
+        warm_kv_dtype == 1
+        and not current_platform.is_arch_support_pdl()
+        and fn_qsa_int16_unpack_on(FN_QSA_INT16_MIN_ROWS, False)
+    ):
+        pair_launcher = qsa_int16.paged_pair(
+            warm_kv_dtype, (row_stride, head_stride), key_cache, value_cache
+        )
+        pair_min_rows = FN_QSA_INT16_MIN_ROWS
+        pair_max_rows = FN_QSA_INT16_MAX_ROWS
 
     warmed: list[tuple[int | str, ...]] = []
-    num_aligned = len(profiles)
-    rounds = sorted(profiles) + sorted(mixed_profiles)
-    for i, (block_n, warps, num_tiles, num_splits) in enumerate(rounds):
-        if i == num_aligned:
-            token_to_req_ptr = TritonWarmupTensor(torch.int32, aligned=False)
+    warmed_merges: set[int] = set()
+    if pair_launcher is not None:
+        decode_limit = (
+            max_num_rows if max_num_decode_rows is None else max_num_decode_rows
+        )
+        is_fp8_warm = key_cache.dtype != torch.bfloat16
+        dispatch_cap = qsa_dispatch_capability()
+        pair_decode_profiles: set[tuple[int, int, int, int]] = set()
+        stock_profiles: set[tuple[int, int, int, int]] = set()
+        for rows in range(1, decode_limit + 1):
+            cfg = _select_config(
+                rows, num_kv_heads, False, selection_width,
+                is_fp8=is_fp8_warm, capability=dispatch_cap,
+            )
+            if pair_min_rows <= rows <= pair_max_rows:
+                pair_decode_profiles.add(cfg)
+            else:
+                stock_profiles.add(cfg)
+        for rows in range(1, max_num_rows + 1):
+            stock_profiles.add(
+                _select_config(
+                    rows, num_kv_heads, True, selection_width,
+                    is_fp8=is_fp8_warm, capability=dispatch_cap,
+                )
+            )
+        round_specs = (
+            [(cfg, pair_launcher, True) for cfg in sorted(pair_decode_profiles)]
+            + [
+                (cfg, _qsa_sparse_paged_gqa_splitk_kernel, True)
+                for cfg in sorted(stock_profiles)
+            ]
+            + [
+                (cfg, _qsa_sparse_paged_gqa_splitk_kernel, False)
+                for cfg in sorted(mixed_profiles)
+            ]
+        )
+        if stock_profiles or mixed_profiles:
+            qsa_int16.note_stock_paged_warmed()
+    else:
+        qsa_int16.note_stock_paged_warmed()
+        num_aligned = len(profiles)
+        round_specs = [
+            (cfg, _qsa_sparse_paged_gqa_splitk_kernel, i < num_aligned)
+            for i, cfg in enumerate(sorted(profiles) + sorted(mixed_profiles))
+        ]
+
+    token_to_req_aligned = TritonWarmupTensor(torch.int32)
+    token_to_req_unaligned = TritonWarmupTensor(torch.int32, aligned=False)
+    for (block_n, warps, num_tiles, num_splits), partial_kernel, is_aligned in round_specs:
+        token_to_req_ptr = token_to_req_aligned if is_aligned else token_to_req_unaligned
         if num_splits == 1:
             partial_output_ptr = output_ptr
             partial_lse_ptr = output_ptr
@@ -1066,7 +1161,7 @@ def warmup_qsa_sparse_paged_attention(
                 torch.float32, shape=(num_splits, num_rows, num_query_heads)
             )
         use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
-        _qsa_sparse_paged_gqa_splitk_kernel.warmup(
+        partial_kernel.warmup(
             q_ptr,
             k_cache_ptr,
             v_cache_ptr,
@@ -1121,7 +1216,8 @@ def warmup_qsa_sparse_paged_attention(
             launch_pdl=use_pdl,
             grid=(num_rows, num_kv_heads, num_splits),
         )
-        if num_splits > 1:
+        if num_splits > 1 and num_splits not in warmed_merges:
+            warmed_merges.add(num_splits)
             _qsa_merge_splitk_kernel.warmup(
                 partial_output_ptr,
                 partial_lse_ptr,

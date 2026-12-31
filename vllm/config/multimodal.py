@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 import uuid
 from collections.abc import Mapping
+from dataclasses import field as dataclass_field
 from functools import cache
 from pathlib import Path
 from typing import Any, Literal, TypeAlias, TypeVar, final, overload
@@ -501,6 +503,13 @@ class MultiModalConfig:
     byte-counting semaphore of this size before allocating on the device.
 
     Set to `0` (default) to disable frontend GPU multimodal memory gating."""
+    # init=False keeps it out of replace() and the
+    # command line.
+    precomputed_mm_budget: dict[str, Any] | None = dataclass_field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """The numbers of `MultiModalBudget`, computed once at startup and carried to
+    the engine core and the workers. Set by the engine, not by the user."""
 
     @field_validator("limit_per_prompt", mode="before")
     @classmethod
@@ -723,6 +732,7 @@ class MultiModalConfig:
             "mm_tensor_ipc",
             "allow_missing_mm_embeddings",
             "mm_ipc_gpu_memory_gb",
+            "precomputed_mm_budget",
         }
         return get_compile_factors(self, ignored_factors)
 

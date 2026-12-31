@@ -940,6 +940,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             get_stream=aux_stream,
         )
         self.use_ba_aux_stream = self._ba_aux_stream is not None
+        # This logs whether Flash-Next uses it.
+        _qwen4_step.note_gdn_ba_overlap(config, self.use_ba_aux_stream)
         if self.use_ba_aux_stream:
             self._ba_aux_events = (torch.cuda.Event(), torch.cuda.Event())
         # Opt-in, for callers outside torch.compile (compiled callers would need a

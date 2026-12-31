@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Metric names and the census line of the NVMe KV tier (NVMe KV design 2.8 and 9; KVD-5).
+"""Metric names and the census line of the NVMe KV tier (NVMe KV design 2.8 and 9).
 
 One place for the names: the engine (``kv_disk_tier.register_prom``) takes its series from ``MetricName`` and ``INFO_LABELS``, so the scheduler and worker halves of the tier, the kit that reads the log, the docs and the tests
 agree. Pure Python; ``prometheus_client`` is imported only when ``DiskTierPrometheus`` is built (the engine ships it).

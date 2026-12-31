@@ -444,9 +444,11 @@ class Scheduler(SchedulerInterface):
         self.can_skip_drafts = self.num_lookahead_tokens > 0
         self.dynamic_sd_lookup: list[int] | None = None
         # Picks suffix vs DFlash2 steps.
-        from vllm.merlin import qwen4_suffix_draft
+        # Bounded-row adaptive verify width for Hy4.1 DFly.
+        from vllm.merlin import hy41_adaptive_k, qwen4_suffix_draft
 
         self.suffix_gate = qwen4_suffix_draft.make_gate(vllm_config)
+        self.hy41_adaptive_k = hy41_adaptive_k.make_controller(vllm_config)
         if speculative_config is not None:
             if speculative_config.num_speculative_tokens_per_batch_size:
                 self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
@@ -651,6 +653,10 @@ class Scheduler(SchedulerInterface):
             self.mamba_partial_cache_hit
             and self.kv_cache_manager.mamba_shared_prefix_checkpoint
         )
+        # Opt-in prompt-length ceiling
+        # (0 = off) below which _mamba_block_aligned_split skips the
+        # partial-tail stop.
+        self.mamba_skip_short_tail_tokens = envs.MERLIN_MAMBA_SKIP_SHORT_TAIL_TOKENS
         # VLLM_MERLIN_PREFILL_RUNS: a long prefill
         # advances in runs of full chunks between decode-only windows (None =
         # off, the default; refuses inconsistent settings here).
@@ -854,6 +860,12 @@ class Scheduler(SchedulerInterface):
             if self.mamba_partial_cache_hit and not use_internal_checkpoint
             else 0
         )
+        # A short prompt runs without the
+        # partial-tail stop when opted in; block boundaries and shared-prefix
+        # junctions stay active.
+        short_limit = getattr(self, "mamba_skip_short_tail_tokens", 0)
+        if request.num_prompt_tokens <= short_limit:
+            tail_boundary = 0
         junction = request.shared_prefix_boundary
         # Floored to the block grid: a sub-block junction's state is not
         # separately cacheable, and a chunk starting mid-block must still stop
@@ -1124,6 +1136,10 @@ class Scheduler(SchedulerInterface):
                     long_prefill_token_threshold,
                     min(input_budget, self.prefill_runs.cfg.chunk) // num_eligible_reqs,
                 )
+            # Prompts share a wide step
+            long_prefill_token_threshold = self.prefill_runs.wide_threshold(
+                runs_step, long_prefill_token_threshold, num_eligible_reqs
+            )
 
         # VLLM_MERLIN_PP_DECODE_BALANCE: at most ceil(decoding / pp_size)
         # decode rows per step, so the pp_size decode microbatches even out.
@@ -2835,6 +2851,18 @@ class Scheduler(SchedulerInterface):
                 scheduled_spec_decode_tokens,
                 self.requests,
             )
+        # Per-step verify width W in {4, K_max+1}
+        # with B * W <= 32 (no-op unless MERLIN_HY4_ADAPTIVE_K=1).
+        hy41_ak = getattr(self, "hy41_adaptive_k", None)
+        if hy41_ak is not None and num_spec_tokens_to_schedule > 0 and drafts_needed:
+            ak_drafting = [
+                r
+                for req_id, n in num_scheduled_tokens.items()
+                if (r := self.requests[req_id]).num_computed_tokens + n
+                >= r.num_tokens + r.num_output_placeholders
+            ]
+            if ak_drafting:
+                num_spec_tokens_to_schedule = hy41_ak.choose(ak_drafting) - 1
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -3646,6 +3674,9 @@ class Scheduler(SchedulerInterface):
                     suffix_gate.observe(
                         request, suffix_verify, num_accepted, num_draft_tokens
                     )
+                hy41_ak = getattr(self, "hy41_adaptive_k", None)
+                if hy41_ak is not None and not output_is_stale:
+                    hy41_ak.observe(request, num_draft_tokens, num_accepted)
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
                 # tokens). A stale rejection count predates the preemption

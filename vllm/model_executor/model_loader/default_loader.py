@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 from __future__ import annotations
 
 import dataclasses
@@ -16,6 +17,12 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
+from vllm.merlin.skipped_shards import (
+    check_loaded,
+    file_filter,
+    missing_weights_error,
+    verify_loaded,
+)
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
@@ -96,6 +103,8 @@ class DefaultModelLoader(BaseModelLoader):
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
         self._encoder_only_weights_mapper: WeightsMapper | None = None
+        # Files left out as unused
+        self._skipped_shards: set[str] = set()
 
         extra_config = load_config.model_loader_extra_config
         if not isinstance(extra_config, dict):
@@ -330,9 +339,12 @@ class DefaultModelLoader(BaseModelLoader):
                     f"{self._encoder_only_lm_prefixes}"
                 )
         if source.is_unused_weight is not None and use_safetensors:
+            all_weights_files = hf_weights_files
             hf_weights_files = filter_safetensors_files_by_weight_name(
                 hf_weights_files, source.is_unused_weight
             )
+
+            self._skipped_shards.update(set(all_weights_files) - set(hf_weights_files))
         if self.load_config.load_format == "npcache":
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
@@ -421,7 +433,7 @@ class DefaultModelLoader(BaseModelLoader):
             prefix="",
             fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
-            is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
+            is_unused_weight=file_filter(model),
         )
         yield from self._get_weights_iterator(primary_weights)
 
@@ -563,10 +575,12 @@ class DefaultModelLoader(BaseModelLoader):
             ):
                 self.load_config.safetensors_load_strategy = "torchao"
 
+        self._skipped_shards.clear()
         self._init_ep_weight_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+        verify_loaded(model)
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
@@ -586,6 +600,13 @@ class DefaultModelLoader(BaseModelLoader):
         if enable_weights_track:
             self.track_weights_loading(
                 model, loaded_weights, quantized=model_config.quantization is not None
+            )
+        elif self.enable_weights_track is None:
+            check_loaded(
+                self,
+                model,
+                loaded_weights,
+                quantized=model_config.quantization is not None,
             )
 
     def track_weights_loading(
@@ -636,7 +657,7 @@ class DefaultModelLoader(BaseModelLoader):
                         loaded_weights.add(full_name)
             weights_not_loaded = weights_to_load - loaded_weights
             if weights_not_loaded:
-                raise ValueError(
-                    "Following weights were not initialized from "
-                    f"checkpoint: {weights_not_loaded}"
+
+                raise missing_weights_error(
+                    model, weights_not_loaded, self._skipped_shards
                 )

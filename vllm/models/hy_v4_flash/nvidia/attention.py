@@ -255,6 +255,11 @@ class HYV4FlashAttention(HYV4MLAAttention):
         from vllm.merlin.hy4_bf16_gemm import install
 
         install(self)
+        # Env switch checked first.
+        if read_registered("MERLIN_HY4_SKINNY_GEMM"):
+            from vllm.merlin.hy4_skinny_gemm import install as install_hy4_skinny
+
+            install_hy4_skinny(self)
 
     def _init_flashmla(self, vllm_config, topk_indices_buffer, quant) -> None:
         """Upstream's Hopper/Blackwell indexer and FlashMLA binding."""

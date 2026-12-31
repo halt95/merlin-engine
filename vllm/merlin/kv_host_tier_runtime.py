@@ -435,6 +435,8 @@ class TierRuntime:
             # None with the switch off, so the
             # line carries these names only with duplicates first on.
             (getattr(units, "dup_first_counters", None), ""),
+            # None with the switch off.
+            (getattr(units, "near_dup_counters", None), ""),
             # None unless the switch or
             # the census is on.
             (getattr(units, "waiting_counters", None), ""),

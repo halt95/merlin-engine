@@ -32,7 +32,7 @@ import registry as R
 
 MODEL = "muse-glimmer"
 PACK = packcheck.MUSE_PACK_NAME
-TITLE = "Muse Glimmer 1.5 30B (Meta; 2+ cards of 20 GB+, or 1 of 32 GB+)"
+TITLE = "Muse Glimmer 1.5 30B (Meta; 1 x 32, 2 x 20, 3 x 16 or 4 x 12 GB+)"
 LIST_NAME = "checkpoint.sha256"
 DRAFTER_LIST_NAME = "dflash2.sha256"
 DRAFTER_DIRNAME = "muse-glimmer-1.5-30b-assistant"
@@ -176,7 +176,7 @@ def plan_items(sc: Any, dest: Path, repo: Path, table: dict[str, Any], env: dict
         "present and verified" if have else
         f"{'' if fetch else 'your copy, '}every file hashed against models/{MODEL}/{LIST_NAME} ({len(names)} files)"))
     if fetch:
-        plan.disk.append(sc.DiskNeed(dest, fetch, "the Muse Glimmer pack"))
+        plan.disk.append(sc.DiskNeed(dest, fetch, "the Muse Glimmer checkpoint"))
     elif missing:
         stop.append(no_download(sc, dest, missing))
     e, d = drafter_entry(table), drafter_dir(dest, env)
@@ -240,7 +240,7 @@ def _resolve(sc: Any, inv: pf.Inventory, dest: Path, repo: Path, env: dict[str, 
 
 
 def _profile(pid: str) -> dict[str, Any]:
-    return next(p for p in registry()["profiles"] if p["id"] == pid)
+    return R.get_profile(registry(), pid)
 
 
 def layout_name(prof: dict[str, Any]) -> str:
@@ -302,7 +302,9 @@ def ram_check(have: float | None, what: str, prof: dict[str, Any], cache: int = 
 # -- setup ----------------------------------------------------------------------------------------------------------
 
 def serve_argv(a: Any, repo: Path, flags: list[str]) -> list[str]:
-    return [str(repo / "venv" / "bin" / "python"), str(repo / "merlin_cli.py"), "serve", MODEL, str(a.base_dir()), *flags]
+    import setup_cli as sc
+
+    return [str(repo / "venv" / "bin" / "python"), str(repo / "merlin_cli.py"), "serve", MODEL, str(a.base_dir()), *sc.ui_argv(a), *flags]
 
 
 def serve_words(a: Any, repo: Path, flags: list[str]) -> list[str]:
@@ -311,8 +313,8 @@ def serve_words(a: Any, repo: Path, flags: list[str]) -> list[str]:
     return sc.with_key(a, repo, [f"HOST={shlex.quote(str(a.host))}", f"PORT={a.port}", *(shlex.quote(x) for x in serve_argv(a, repo, flags))])
 
 
-def _ask_port(sc: Any, a: Any, ui: Any, args: argparse.Namespace, ask: bool) -> None:
-    default = a.port or int(registry()["launch"]["port"])
+def _ask_port(sc: Any, a: Any, inv: pf.Inventory, ui: Any, args: argparse.Namespace, ask: bool) -> None:
+    default = a.port or sc.free_port(int(registry()["launch"]["port"]), a, inv, ui, args)
     if args.port is None and ask:
         p = ui.ask("Port", str(default))
         if not (p.isascii() and p.isdigit() and len(p) <= 5 and 1 <= int(p) <= 65535):
@@ -333,13 +335,15 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
     block = ((sc.read_json(merlin_dir / sc.SETUP_JSON) or {}).get("models") or {}).get(MODEL) or {}
     if args.kv_ram_cache_gib is None and not args.reconfigure and not args.swarm and block.get("muse_kv_ram_cache"):
         args.kv_ram_cache_gib = int(block["muse_kv_ram_cache"])  # a restart keeps the size given at setup; --swarm sizes its own
-    ask = not ui.yes and (args.reconfigure or not block)  # a saved set is reused, as for every model
+    first = not ui.yes and (args.reconfigure or not block)  # a saved set is reused, as for every model
+    ask = first and ui.every  # else only the download is asked: the rest takes the recommended answer
     if args.models_dir is None and ask:
         a.models_dir = ui.ask("Models folder (an existing verified download is reused)", a.models_dir or sc.default_dir(MODEL))
     a.models_dir = a.models_dir or sc.default_dir(MODEL)
     bad_host = sc.bad_saved_host(sc.read_json(merlin_dir / sc.SETUP_JSON), args)
-    a = sc._ask_access(a, ui, args, key_path, ask or bool(bad_host))
-    _ask_port(sc, a, ui, args, ask)
+    with ui.recommended():  # a first setup takes "local" without asking, also over a saved "localhost"
+        a = sc._ask_access(a, ui, args, key_path, first or bool(bad_host))
+    _ask_port(sc, a, inv, ui, args, ask)
     dest = a.base_dir()
     context = args.context if args.context is not None else block.get("context")
     a.context = None
@@ -356,12 +360,12 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
                 raise
             saved_row, plan_s = None, _resolve(sc, inv, dest, repo, env)
     except (sc.S.CliError, L.LaunchError) as e:
-        sc.report_problems([sc.Problem("FAIL", "row", str(e).strip() or "no row fits", "")], ui)
+        sc.report_problems([sc.Problem("FAIL", "row", str(e).strip() or "no row fits", sc.fits_instead(MODEL, inv))], ui)
         ui.gap()
         ui.say("setup: Muse Glimmer has no row for this hardware; nothing was downloaded.")
         return 3
     prof = _profile(plan_s.profile_id)
-    if tp is None and not saved_row and not ui.yes and (args.reconfigure or not block):
+    if tp is None and not saved_row and ask:
         rows = layout_rows(sc, inv, dest, repo, env, prof["id"])
         if len(rows) > 1:
             names = [layout_name(p) for p in rows]
@@ -412,6 +416,8 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
     ui.row("Row", f"{prof['id']} ({layout_name(prof)}) [{label}]")
     ui.row("Folder", str(dest))
     ui.row("Access", f"{a.host}:{a.port}" + (" (API key in .merlin/api-key)" if a.api_key else ""))
+    if ui.brief and first:
+        ui.say("  " + sc.BRIEF_HINT)
 
     have_ram, what = sc.ram_budget(inv)
     problems: list[Any] = []
@@ -463,7 +469,7 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
         ui.gap()
         ui.say("Dry run: nothing downloaded, nothing installed, nothing written, nothing started.")
         return 0
-    if ask and plan.pending() and ui.ask("Proceed with the downloads above? (y/n)", "y",
+    if first and plan.pending() and ui.ask(sc.proceed_question(plan), "y",
                                          ["y", "n", "yes", "no"]) in ("n", "no"):
         ui.say("setup: stopped; nothing downloaded and nothing saved.")
         return 1

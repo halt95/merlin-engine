@@ -13,7 +13,34 @@ import torch
 from vllm.merlin.inkling2_fp8kv_sw import decode_e4m3_ref, e4m3_to_f32_sw, encode_e4m3_ref
 from vllm.triton_utils import tl, triton
 
-__all__ = ["decode_e4m3_ref", "e4m3_to_f32_sw", "encode_e4m3", "encode_e4m3_ref", "f32_to_e4m3"]
+__all__ = [
+    "decode_e4m3_ref",
+    "e4m3_to_f16_scaled_sw",
+    "e4m3_to_f32_sw",
+    "encode_e4m3",
+    "encode_e4m3_ref",
+    "f32_to_e4m3",
+]
+
+
+@triton.jit
+def e4m3_to_f16_scaled_sw(b):
+    """Exact bit-shift decode of E4M3FN uint8 to FP16 scaled by 2^-8 (1/256).
+
+    Credit: brandon-nuttall (GitHub #67, Apache-2.0).
+
+    All 254 finite E4M3 codes (normal and subnormal, incl. -0.0) decode
+    bit-exact into FP16 scaled by 2^-8 with zero rounding error; the 14
+    smallest finite codes (E4M3 subnormals 0x01..0x07 and 0x81..0x87) land in
+    FP16 subnormals (smallest magnitude 2^-17, above FP16's minimum subnormal
+    2^-24). Fold 2^16 = 65536.0 into the FP32 head weight when multiplying two
+    decoded E4M3 tiles on FP16 tensor cores to recover the exact value. NaN
+    codes (0x7F/0xFF) map to FP16 NaN (0x7F80/0xFF80).
+    """
+    b = b.to(tl.int32) & 0xFF
+    h = ((b & 0x7F) << 7) | ((b & 0x80) << 8)
+    h = tl.where((b & 0x7F) == 0x7F, h | 0x7E00, h)
+    return h.to(tl.uint16).to(tl.float16, bitcast=True)
 
 
 @triton.jit

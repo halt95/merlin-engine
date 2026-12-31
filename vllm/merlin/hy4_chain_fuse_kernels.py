@@ -211,8 +211,10 @@ def align(ids, map0, map1, counts, block):
 
 def align_experts(ids, mapping, out, block, experts):
     """Stock moe_align_block_size routing for ``experts`` routed experts in one
-    launch (Qwen4: 256); ``out`` = (sorted_ids, expert_ids, total) sized as
-    stock. Same kernel as the Hy4 512-expert path."""
+    launch (Qwen4: 256; opt-in Flash-Next top-8 / NemoChonk top-10: 512);
+    ``out`` = (sorted_ids, expert_ids, total) sized as stock. Same kernel as
+    the Hy4 512-expert path. Single-CTA 4-warp launch: keep M <= 8 by default
+    (wider M such as 64 risks register spills vs stock multi-CTA align)."""
     n = ids.numel()
     cap = out[0].numel()
     _align[(1,)](

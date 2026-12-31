@@ -290,6 +290,8 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        cos_sin: torch.Tensor | None = None,
+        rope_step_pos: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
@@ -298,7 +300,17 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
         hidden_states, coefficients = self.attention_conv.prepare(hidden_states)
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        if cos_sin is not None:
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                cos_sin=cos_sin,
+                rope_step_pos=rope_step_pos,
+            )
+        else:
+            hidden_states = self.self_attn(
+                positions=positions, hidden_states=hidden_states
+            )
         hidden_states = self.attention_conv.finish(hidden_states, coefficients)
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)

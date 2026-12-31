@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.logger import init_logger
-from vllm.merlin import draft_head_gemm
+from vllm.merlin import draft_head_gemm, qwen4_draft_splitk
 from vllm.merlin.envs import read_registered
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -69,7 +69,9 @@ def _merlin_sm86_draft_linear(
     ):
         return F.linear(x, weight)
 
-    if should_route_sm86_draft_linear(m, n, k) == "det":
+    if qwen4_draft_splitk.switch_on() and qwen4_draft_splitk.config_for(m, n, k):
+        out = qwen4_draft_splitk.splitk_linear(x2d, weight)
+    elif should_route_sm86_draft_linear(m, n, k) == "det":
         out = draft_head_gemm.det_linear(x2d, weight)
     else:
         out = F.linear(x2d, weight)
@@ -113,9 +115,11 @@ class Sm86DraftLinearMethod(UnquantizedLinearMethod):
 def install_sm86_draft_linear(model: nn.Module) -> int:
     """Wrap eligible draft LinearBase layers on sm_86 without touching GatedResidual or LM heads."""
     if not sm86_draft_linear_enabled():
+        qwen4_draft_splitk.log_state([], linear_on=False)
         return 0
 
     wrapped = 0
+    shapes: list[tuple[int, int]] = []
 
     def _visit(mod: nn.Module) -> None:
         nonlocal wrapped
@@ -139,10 +143,12 @@ def install_sm86_draft_linear(model: nn.Module) -> int:
             ):
                 mod.quant_method = Sm86DraftLinearMethod()
                 wrapped += 1
+                shapes.append((w.shape[0], w.shape[1]))
         for child in mod.children():
             _visit(child)
 
     _visit(model)
+    qwen4_draft_splitk.log_state(shapes, linear_on=True)
     if wrapped > 0:
         logger.info_once(
             "MERLIN_DFLASH_SM86_LINEAR active: wrapped %d draft BF16 linears on sm_86",
@@ -150,6 +156,49 @@ def install_sm86_draft_linear(model: nn.Module) -> int:
             scope="process",
         )
     return wrapped
+
+
+def warm_draft_linear(runner: Any) -> int:
+    """Launch the draft kernel once with 16 rows before READY; returns the launches.
+
+    Triton builds it once more for a row count that 16 divides, and up to 16 rows
+    come here. The draft graphs launch it with 16 rows only if a number of requests
+    times the draft length gives 16: not with one to three seats on Flash-Next or
+    one on Qwen4. The last 16 tokens of a prompt then compiled it while serving.
+    A start whose draft graphs do is left as it is."""
+    speculator = getattr(runner, "speculator", None)
+    model = getattr(speculator, "model", None)
+    if not isinstance(model, nn.Module) or not sm86_draft_linear_enabled():
+        return 0
+    graphs = getattr(getattr(speculator, "query_cudagraph_manager", None), "_capture_descs", {})
+    if any(desc.num_tokens == 16 for descs in graphs.values() for desc in descs):
+        return 0
+    weights = []
+    for mod in model.modules():
+        if type(getattr(mod, "quant_method", None)) is Sm86DraftLinearMethod:
+            weights.append(mod.weight)
+        weights.append(getattr(mod, "_fused_kv_weight", None))
+    seen: set[tuple] = set()
+    for weight in weights:
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.dtype != torch.bfloat16
+            or not weight.is_cuda
+            or weight.stride(1) != 1
+            or should_route_sm86_draft_linear(16, *weight.shape) != "det"
+        ):
+            continue
+        # What Triton tells apart in the weight's sizes.
+        key = tuple(size % 16 == 0 for size in (*weight.shape, weight.stride(0)))
+        if key in seen:
+            continue
+        seen.add(key)
+        with torch.inference_mode():
+            x = torch.zeros((16, weight.shape[1]), dtype=weight.dtype, device=weight.device)
+            draft_head_gemm.det_linear(x, weight)
+    if seen:
+        torch.cuda.synchronize(runner.device)
+    return len(seen)
 
 
 class _Sm86DraftHeadQuantMethod:

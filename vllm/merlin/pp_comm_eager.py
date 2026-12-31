@@ -77,7 +77,9 @@ def warm_tp_pcie_ipc_communicator(device: torch.device) -> None:
     collective on the group, so the group's NCCL communicator is created
     lazily right there and can fail for lack of memory (20 GB cards). This
     function issues the same all_gather on the same group, only when that
-    backend is on, so other rows don't create a communicator they never use."""
+    backend is on, so other rows don't create a communicator they never use.
+    With `MERLIN_PCIE_IPC_CPU_SETUP=1` the setup runs on the CPU group
+    and this does nothing."""
     from vllm.distributed.parallel_state import get_tp_group
 
     tp = get_tp_group()
@@ -85,6 +87,9 @@ def warm_tp_pcie_ipc_communicator(device: torch.device) -> None:
         return
     fi_comm = getattr(tp.device_communicator, "fi_pcie_ipc_ar_comm", None)
     if fi_comm is None or getattr(fi_comm, "disabled", False):
+        return
+    # With the setup on the CPU group, nothing would use this communicator.
+    if getattr(fi_comm, "cpu_setup", False) is True:
         return
     free_before = torch.cuda.mem_get_info(device)[0]
     local = torch.zeros(1, dtype=torch.int64, device=device)

@@ -7,6 +7,8 @@ merlin: Ready: http://127.0.0.1:8100/v1 · model qwen38-27b · context 262144 ·
 merlin:   Anthropic-compatible endpoint: http://127.0.0.1:8100/v1/messages (same model and key)
 ```
 
+Only want to chat? The server has [its own page](how-to-serve.md#the-chat-page) for that.
+
 The entries below use those values as placeholders:
 
 | Placeholder | From the Ready line |
@@ -22,7 +24,7 @@ Two settings matter in every client:
   history early, or a larger one and send requests the server rejects.
 - **Reasoning effort:** leave it at **medium** (the served default) on models whose chat template has effort levels;
   Nemotron Super VL and Ornith 1.5 have none. The served default of Hy4 Flash and Hy4.1 Flash is **high** (their template takes only `high` and
-  `no_think`), Qwen4-35B-A3B's served default is **high** (levels xhigh, high, low and off; there is no medium; `"reasoning_effort": "off"` turns thinking off), and Inkling 2 Mini always reasons (medium; there is no thinking-off setting). A client that sends its own
+  `no_think`), Qwen4-35B-A3B's served default is **high** (levels xhigh, high, low and off; there is no medium; `"reasoning_effort": "off"` turns thinking off), and Inkling 2 Mini (medium) and NemoChonk (high; levels low, high and max) always reason: there is no thinking-off setting. NemoChonk refuses requests with `chat_template_kwargs`. A client that sends its own
   effort overrides it.
 
 Client configuration formats change between releases; if an entry below no longer matches your client, its own
@@ -110,6 +112,7 @@ models:
 ## When the Ready line does not come
 
 `/health` answers only once the server is ready: the weights are loaded, the kernels are warmed up and the CUDA graphs
-are captured. Until then connections are refused, and `merlin serve` prints a `starting...` line every minute. A first
-start compiles kernels and takes longer than later ones. If it never comes, `merlin doctor --report` writes one file
-(preflight, the serve plan, the server log's last lines, secrets redacted) to attach to a bug report.
+are captured. Until then connections are refused, and `merlin serve` prints a `starting...` line every minute and at
+every new step, with roughly how long it still takes. A first start compiles kernels and takes longer than later ones.
+If it never comes, `merlin doctor --report` writes one file (preflight, the serve plan, the server log's last lines,
+secrets redacted) to attach to a bug report.

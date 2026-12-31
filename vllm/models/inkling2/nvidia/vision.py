@@ -290,6 +290,14 @@ class Inkling2VisionEncoder(nn.Module):
         pooled = pooled.view(-1, self.merge_size**2 * hidden.shape[-1])
         return self.proj_out(F.gelu(self.proj_in(pooled)))
 
+
+    def warm_rotary_kernel(self) -> int:
+        """Compile the kernels of every picture size before serving. The name is the one
+        `triton_preload.warm_vision_rotary_kernel` calls at the end of the start."""
+        from vllm.merlin.inkling2_vision_warmup import warm
+
+        return warm(self)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load `model.visual.*` checkpoint tensors with that prefix stripped."""
         params = dict(self.named_parameters())

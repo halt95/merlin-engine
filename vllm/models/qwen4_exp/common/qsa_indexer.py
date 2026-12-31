@@ -20,8 +20,10 @@ from typing import ClassVar
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.cache import CacheDType
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -48,6 +50,8 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+
+logger = init_logger(__name__)
 
 QSA_RING_TAIL_WORDS = 4
 QSA_RING_TAG_WORD = 3
@@ -689,6 +693,10 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = HAS_TRITON
+    # Last (inputs, result) of build()'s
+    # decode/prefill split, shared by every indexer cache group (vllm#74290).
+    _split_memo: ClassVar[tuple | None] = None
+    _host_metadata_reuse: bool = False
 
     def __init__(
         self,
@@ -700,6 +708,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         assert self.reorder_batch_threshold is not None
+
+        self._host_metadata_reuse = envs.MERLIN_HOST_METADATA_REUSE
         # Off: the fused multi-step draft loop
         # does not refill the side metadata in-graph (upstream turns it on with
         # Triton); update_draft_decode_metadata stays for direct callers.
@@ -752,24 +762,69 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         num_tokens = common_attn_metadata.num_actual_tokens
         decode_threshold = self.reorder_batch_threshold
         assert decode_threshold is not None
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=decode_threshold,
-                require_uniform=True,
+        # The split and decode_query_len
+        # read only the values in the key (require_uniform=True never reads
+        # is_prefilling), so the indexer cache groups of a step share them.
+        qsl_cpu = common_attn_metadata.query_start_loc_cpu
+        memo_key = None
+        if (
+            self._host_metadata_reuse
+            and qsl_cpu.device.type == "cpu"
+            and qsl_cpu.dim() == 1
+        ):
+            memo_key = (
+                common_attn_metadata.num_reqs,
+                num_tokens,
+                common_attn_metadata.max_query_len,
+                decode_threshold,
+                qsl_cpu.dtype,
+                tuple(qsl_cpu.tolist()),
             )
-        )
+
+        memo = QSAIndexerMetadataBuilder._split_memo
+        if memo_key is not None and memo is not None and memo[0] == memo_key:
+            logger.info_once(
+                "Host metadata reuse: QSA indexer cache groups share one "
+                "decode/prefill split (MERLIN_HOST_METADATA_REUSE=1)"
+            )
+            (
+                num_decodes,
+                num_prefills,
+                num_decode_tokens,
+                num_prefill_tokens,
+                decode_query_len,
+            ) = memo[1]
+        else:
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(
+                    common_attn_metadata,
+                    decode_threshold=decode_threshold,
+                    require_uniform=True,
+                )
+            )
+            decode_query_len = 0
+            if num_decodes > 0:
+                query_lens_cpu = torch.diff(
+                    common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
+                )
+                nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
+                if nonzero_query_lens.numel() > 0:
+                    decode_query_len = int(nonzero_query_lens[0].item())
+                    assert torch.all(nonzero_query_lens == decode_query_len)
+            if memo_key is not None:
+                QSAIndexerMetadataBuilder._split_memo = (
+                    memo_key,
+                    (
+                        num_decodes,
+                        num_prefills,
+                        num_decode_tokens,
+                        num_prefill_tokens,
+                        decode_query_len,
+                    ),
+                )
         assert num_decodes + num_prefills == common_attn_metadata.num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
-        decode_query_len = 0
-        if num_decodes > 0:
-            query_lens_cpu = torch.diff(
-                common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
-            )
-            nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
-            if nonzero_query_lens.numel() > 0:
-                decode_query_len = int(nonzero_query_lens[0].item())
-                assert torch.all(nonzero_query_lens == decode_query_len)
+        # decode_query_len is set above
         build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
         k_work_metadata = self.k_work_metadata_buffer
         if build_k_work:

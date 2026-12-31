@@ -31,8 +31,12 @@ import os
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.merlin.nemochonk.e4m3 import e4m3_to_f32_sw, f32_to_e4m3
+from vllm.merlin.stand_down import stand_down
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
+
+logger = init_logger(__name__)
 
 FP8_ROW_BYTES = 528
 HEAD_DIM = 256
@@ -44,10 +48,120 @@ _MIN_TOPK_PER_EXTRA_SPLIT = 256
 # sm_86 defaults (see module docstring); keyword-overridable per call.
 DEFAULT_BLOCK_N = 32
 DEFAULT_NUM_STAGES = 1
+# Opt-in BLOCK_N=64 for FP8 h_q=64 (GitHub #68, brandon-nuttall, Apache-2.0).
+# Active only when MERLIN_NEMOCHONK_SPARSE_MQA_BN64=1 on sm_86.
+SPARSE_MQA_BN64_ENV = "MERLIN_NEMOCHONK_SPARSE_MQA_BN64"
+_BN64_BLOCK_N = 64
+_INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 # MMA operand type: BF16 on the GPU. Triton's CPU interpreter computes BF16
 # tl.dot wrongly (Triton 3.8 + numpy 2.4: garbage), so interpreted tests
 # multiply the same BF16-exact values in fp32.
-MMA_TY = tl.float32 if os.environ.get("TRITON_INTERPRET") == "1" else tl.bfloat16
+MMA_TY = tl.float32 if _INTERPRET else tl.bfloat16
+
+
+def _is_sm86(device: torch.device | None = None) -> bool:
+    if device is not None and device.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability(device)
+    except Exception:
+        return False
+    return major == 8 and minor == 6
+
+
+def sparse_mqa_bn64_enabled(device: torch.device | None = None) -> bool:
+    """True when MERLIN_NEMOCHONK_SPARSE_MQA_BN64=1 on sm_86 outside
+    TRITON_INTERPRET. Logs one ACTIVE proof line (scope='process') when active
+    and calls stand_down once when explicitly set on an unsupported device."""
+    import vllm.envs as envs
+
+    if not envs.MERLIN_NEMOCHONK_SPARSE_MQA_BN64:
+        return False
+    instead = f"BLOCK_N={DEFAULT_BLOCK_N}"
+    if _INTERPRET:
+        stand_down(
+            logger,
+            SPARSE_MQA_BN64_ENV,
+            "TRITON_INTERPRET=1 does not enable the sm_86 BLOCK_N=64 path",
+            instead,
+        )
+        return False
+    if device is not None and device.type != "cuda":
+        stand_down(
+            logger,
+            SPARSE_MQA_BN64_ENV,
+            "tensor is not on CUDA",
+            instead,
+            detail=f"device={device}",
+        )
+        return False
+    if not _is_sm86(device):
+        cap = "unavailable"
+        if torch.cuda.is_available():
+            try:
+                major, minor = torch.cuda.get_device_capability(device)
+                cap = f"sm_{major}{minor}"
+            except Exception:
+                cap = "unknown"
+        stand_down(
+            logger,
+            SPARSE_MQA_BN64_ENV,
+            "requires an sm_86 CUDA device",
+            instead,
+            detail=cap,
+        )
+        return False
+    logger.info_once(
+        "NemoChonk sm_86 sparse MQA BLOCK_N=64 ACTIVE "
+        "(%s=1; applied when is_fp8=True and block_h=64; else BLOCK_N=%d)",
+        SPARSE_MQA_BN64_ENV,
+        DEFAULT_BLOCK_N,
+        scope="process",
+    )
+    return True
+
+
+def resolve_block_n(
+    is_fp8: bool,
+    block_h: int,
+    device: torch.device | None = None,
+    block_n: int | None = None,
+) -> int:
+    """Resolve sparse_mqa BLOCK_N, preserving explicit caller overrides."""
+    if block_n is not None:
+        return block_n
+    if is_fp8 and block_h == 64 and sparse_mqa_bn64_enabled(device):
+        return _BN64_BLOCK_N
+    if is_fp8 and block_h != 64:
+        import vllm.envs as envs
+
+        if envs.MERLIN_NEMOCHONK_SPARSE_MQA_BN64:
+            stand_down(
+                logger,
+                SPARSE_MQA_BN64_ENV,
+                "needs more than 32 attention heads per card",
+                f"BLOCK_N={DEFAULT_BLOCK_N}",
+                detail=f"head tile {block_h}",
+            )
+    return DEFAULT_BLOCK_N
+
+
+def resolve_num_stages(block_h: int, device: torch.device | None = None) -> int:
+    """Pipeline stages of sparse_mqa when the caller names none.
+
+    Two stages (brandon-nuttall, GitHub #67, Apache-2.0) gain 1 to 5 % with 64
+    heads per card, but lose 1.6 % on long prompts with 32. NemoChonk 95B has
+    8 or 16 and keeps one stage."""
+    from vllm.merlin.nemochonk.indexer_sm86 import (
+        _F16_SPARSE_MQA_NUM_STAGES,
+        indexer_f16_enabled,
+    )
+
+    if block_h == 64 and indexer_f16_enabled(device):
+        return _F16_SPARSE_MQA_NUM_STAGES
+    return DEFAULT_NUM_STAGES
 
 
 # ------------------------------------------------------------------ writer
@@ -146,7 +260,8 @@ def _online_softmax_update(qk, mask_h, mask_kv, e_max, e_sum):
     return p, re_scale, n_e_max, e_sum
 
 
-@triton.jit(do_not_specialize=["seq_kv", "h_q", "index_topk", "sm_scale_log2"])
+# Credit: brandon-nuttall (GitHub #67, Apache-2.0).
+@triton.jit(do_not_specialize=["topk_length_ptr", "seq_kv", "h_q", "index_topk", "sm_scale_log2"])
 def _sparse_mqa_sm86_kernel(
     q_ptr,
     kv_ptr,
@@ -380,6 +495,8 @@ def warm_split_variants(q, kv, indices, sm_scale, topk_length, *, block_n, num_s
     """Run the batch's first token with every reachable split count, once per layout. Each count is a kernel
     of its own, picked from the batch's token count: without this the first small batch loads one while
     serving, when a long prompt may have left no memory for it."""
+    if block_n is None:
+        block_n = resolve_block_n(kv.dtype == torch.uint8, _block_h_for(q.shape[1]), q.device)
     key = (q.device, q.shape[1], q.stride(0), q.stride(1), kv.dtype, kv.stride(0), indices.shape[2], indices.stride(0),
            topk_length is not None, block_n, num_stages, sm_count)
     if key in _WARMED_SPLITS:
@@ -403,8 +520,8 @@ def sparse_mqa_fwd_sm86(
     out: torch.Tensor | None = None,
     num_splits: int | None = None,
     *,
-    block_n: int = DEFAULT_BLOCK_N,
-    num_stages: int = DEFAULT_NUM_STAGES,
+    block_n: int | None = None,
+    num_stages: int | None = None,
     sm_count: int = 82,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sparse MQA over the KV rows that `indices` selects.
@@ -418,6 +535,12 @@ def sparse_mqa_fwd_sm86(
         out: optional [tokens, heads, 256] output buffer.
         num_splits: KV splits (None picks upstream's heuristic for `sm_count`,
             82 = RTX 3090).
+        block_n: key tile width (None selects 64 when
+            `MERLIN_NEMOCHONK_SPARSE_MQA_BN64=1` on sm_86 with FP8 KV and
+            `block_h == 64`, else `DEFAULT_BLOCK_N=32`).
+        num_stages: pipeline stages (None selects 2 when
+            `MERLIN_NEMOCHONK_INDEXER_F16=1` on sm_86, else
+            `DEFAULT_NUM_STAGES=1`).
 
     Returns:
         (out, max_logits, lse), natural-log LSE with +inf on empty rows, as
@@ -442,6 +565,10 @@ def sparse_mqa_fwd_sm86(
     if s_q == 0:
         return out, max_logits, lse
     block_h = _block_h_for(h_q)
+    if num_stages is None:
+        num_stages = resolve_num_stages(block_h, q.device)
+    # Credit: brandon-nuttall (GitHub #68, Apache-2.0).
+    block_n = resolve_block_n(is_fp8, block_h, q.device, block_n)
     num_head_groups = triton.cdiv(h_q, block_h)
     index_topk = indices.shape[2]
     if num_splits is None or num_splits <= 0:

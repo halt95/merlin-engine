@@ -379,13 +379,36 @@ class NanoNemotronVLProcessingInfo(BaseProcessingInfo):
 
         if mm_counts.get("video", 0) > 0:
             assert self.supports_video
-            mm_max_tokens["video"] = seq_len
+            # The clips this server takes, not one as long as the context
+            mm_max_tokens["video"] = self._max_video_tokens(seq_len)
 
         if mm_counts.get("audio", 0) > 0:
             assert self.supports_audio
             mm_max_tokens["audio"] = seq_len
 
         return mm_max_tokens
+
+    def _max_video_tokens(self, seq_len: int) -> int:
+        """Tokens of the largest clip under the server's ``num_frames`` (--media-io-kwargs), at most ``seq_len``.
+
+        The encoder cache has room for one item of this size on every card with the tower. Without ``num_frames`` a
+        caller may hand over a clip of any length, and with video pruning the text between the frames counts too: both
+        keep the whole context, as upstream. A request that asks for more frames than the server is refused (400).
+        """
+        frames = self.ctx.get_mm_config().media_io_kwargs.get("video", {}).get("num_frames")
+        if type(frames) is not int or frames <= 0 or self.get_video_pruning_rate():
+            return seq_len
+        processor = self.get_hf_processor()
+        tokens = processor.num_video_token  # of a square frame
+        patches = processor.video_target_num_patches
+        if patches is not None and processor.video_maintain_aspect_ratio:
+            # Both sides of the patch grid are rounded, so some shapes get more than a square: 264 tokens instead of
+            # 256 at 1.85:1, a cinema clip. An upper limit for every shape up to 32:1.
+            merge = round(1 / processor.config.downsample_ratio)
+            short = max(math.sqrt(patches / 32) + 0.5, merge)
+            tokens = max(tokens, int(short * (math.sqrt(patches * 32) + 0.5)) // merge**2)
+        groups = -(-frames // processor.video_temporal_patch_size)  # an odd last frame is a group of its own
+        return min(groups * tokens, seq_len)
 
 
 class NanoNemotronVLMultiModalProcessor(

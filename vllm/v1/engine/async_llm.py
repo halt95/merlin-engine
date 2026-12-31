@@ -55,6 +55,7 @@ from vllm.tracing import init_tracer, log_tracing_disabled_warning
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.async_utils import cancel_task_threadsafe
+from vllm.utils.async_utils import run_in_loop
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine import (
     CheckpointState,
@@ -106,6 +107,26 @@ class InputStreamError(Exception):
     def __init__(self, cause: Exception):
         self.cause = cause
         super().__init__(str(cause))
+
+
+def _end_open_replies(
+    handler: asyncio.Task, output_processor: OutputProcessor
+) -> None:
+    """Fail the replies that are still open once the engine has stopped, else
+    they wait forever. The output handler does it when it sees the engine's end,
+    but `AsyncLLM.shutdown` cancels it at that moment. Whichever is first does it
+    alone: a handler that did is done, and it is cancelled here in the same step.
+    Runs on the handler's loop, which the readers of the replies wait on."""
+    if handler.done():
+        return
+    if open_replies := output_processor.get_num_unfinished_requests():
+        logger.info(
+            "[shutdown] AsyncLLM: the engine has stopped; %d open replies end "
+            "with an error",
+            open_replies,
+        )
+        output_processor.propagate_error(EngineDeadError())
+        handler.cancel()
 
 
 class AsyncLLM(EngineClient):
@@ -350,6 +371,9 @@ class AsyncLLM(EngineClient):
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:
+            run_in_loop(
+                handler.get_loop(), _end_open_replies, handler, self.output_processor
+            )
             cancel_task_threadsafe(handler)
 
     def get_num_unfinished_requests(self) -> int:

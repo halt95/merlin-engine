@@ -854,6 +854,10 @@ class MistralLarge5Model(nn.Module):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         self.config = config
+        # Latch model type before MoE build
+        from vllm.merlin.qwen4_moe_align import mark_nemochonk_built
+
+        mark_nemochonk_built(getattr(config, "model_type", ""))
         self.layer_specs = get_ml5_layer_specs(config)
         self.num_residual_streams = config.num_residual_streams
         self.residual_in_fp32 = bool(getattr(config, "residual_in_fp32", False))

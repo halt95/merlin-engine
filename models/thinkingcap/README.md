@@ -4,18 +4,19 @@ BottleCap AI's ThinkingCap fine-tune of Qwen3.8-27B (our W4A16 build), on the Me
 
 - **Hardware:** 2× or 4× RTX 3090 24 GB with P2P. Other cards: [hardware](../../docs/merlin/hardware-matrix.md).
 - **Checkpoint:** [halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin](https://huggingface.co/halt95/ThinkingCap-Qwen3.8-27B-W4A16-Merlin).
-- **Serve:** `merlin serve 27b <dir>` on this checkpoint, or the wrappers below. Served name `qwen38-27b`, port 8100.
+- **New machine:** `git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./setup.sh --model 27b-thinkingcap` installs Merlin, downloads and checks the pack and starts the server ([SETUP](../../docs/SETUP.md)).
+- **Serve:** `merlin serve 27b-thinkingcap <dir>`, or the wrappers below. Served name `qwen38-27b`, port 8100.
 
 ## Numbers
 
-Thinking on at medium, 4× RTX 3090 (220 W, PCIe Gen4). TP4 is the Merlin 3.0.2.2 card ([2026-11-21](../../benchmarks/2026-11-21/ThinkingCap-BENCH-CARD.md)); TP2 is the Merlin 3.0.2.1 card ([2026-11-12](../../benchmarks/2026-11-12/ThinkingCap-BENCH-CARD.md)).
+Thinking on at medium, RTX 3090 (220 W, PCIe Gen4) with P2P. TP2 and TP4 are the Merlin 3.0.3.4 card ([2026-12-30](../../benchmarks/2026-12-30/ThinkingCap-BENCH-CARD.md), measured 2026-12-31). Every table: [bench card](../../benchmarks/2026-12-30/ThinkingCap-BENCH-CARD.md).
 
-| Measurement | TP4 (3.0.2.2) | TP2 (3.0.2.1) |
+| Measurement | TP4 (3.0.3.4) | TP2 (3.0.3.4) |
 |---|---|---|
-| Decode, 4K / 131K / 262K prompt | 287 / 277 / 274 tok/s | 244 / 179 / 163 tok/s |
-| Cold prefill, 10K / 100K / 262K prompt | 3,900 / 3,025 / 2,118 tok/s | 2,332 / 1,679 / 1,116 tok/s |
-| 8 agents × 16K, thinking on / off | 997 / 875 tok/s | 731 / 663 tok/s |
-| KV pool | 2,012,105 tokens | 817,926 tokens |
+| Decode, 4K / 131K / 262K prompt | 310 / 255 / 216 tok/s | 245 / 169 / 144 tok/s |
+| Cold prefill, 10K / 100K / 262K prompt | 3,907 / 3,038 / 2,076 tok/s | 2,338 / 1,708 / 1,125 tok/s |
+| 8 agents × 16K, thinking on / off | 997 / 905 tok/s | 719 / 651 tok/s |
+| KV pool | 1,989,326 tokens | 817,926 tokens |
 
 ## Differences from Qwen3.8-27B
 

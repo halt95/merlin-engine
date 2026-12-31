@@ -9,15 +9,15 @@ Optional features of the Merlin engine, one short section each. Most are off by 
 - **Models:** Flash-Next and its Swift variants, Qwen3.8-27B, Ornith 1.5, Hy4 Flash, Hy4.1 Flash, Inkling 2 Mini, the Qwen4-35B-A3B lanes, NemoChonk (default four-card profile only) and Muse Glimmer (two and four RTX 3090). Not Nemotron Super VL.
 - **Size:** whole GiB per server, split over the GPU ranks (`64g` on four ranks is 16 GiB each); rounded down per rank. A size too small to hold one 262K restore per rank is refused (the smallest on four RTX 3090 is `8g` for most models and `4g` for NemoChonk). With `--instances N` each server gets SIZE. `--kv-ram-cache 0` turns it off.
 - **Memory:** the cache locks its RAM and refuses to start if it cannot. Use `LimitMEMLOCK=infinity` under systemd or `--ulimit memlock=-1` in Docker. Check first: `ulimit -l` must print `unlimited`, or the `CapEff` value in `/proc/self/status` must have bit 14 (`CAP_IPC_LOCK`) set. On rented containers the limit usually cannot be raised: on Vast.ai Docker instances it was 8 MiB, `ulimit -l unlimited` was refused and the `--ulimit`, `--cap-add` and `--privileged` template options were not applied. Rent a VM instance there, or use your own host. Add the size to the host-RAM need in [SETUP.md](SETUP.md).
-- **Status:** experimental on Flash-Next (a warning is logged); a session evicted while others prefill heavily may recompute instead of restoring, with identical output. Flash-Next runs it with the MTP drafter only.
-- The cache never changes output: a unit that cannot be restored is recomputed.
+- **Status:** experimental on Flash-Next (a warning is logged); a session evicted while others prefill heavily may be computed again instead of restored. With DFlash2, Flash-Next needs at least `48g`, on four RTX 3090 with P2P.
+- The cache returns the KV values it saved; a unit that cannot be restored is computed again. Beside other requests a reply can differ from run to run even at temperature 0.
 - **Counters:** the hit, miss and reuse counters (`SimpleCPU tier` log lines, `vllm:merlin_kv_host_tier_*`) count a request once, at its first admission, as `cached_tokens` does. A request that was preempted and comes back shows only in `readmit_*`, `loaded_tokens` and the `restore_*` counts.
-- **Sizing:** the smallest size only lets the cache start. It helps once it holds more tokens than the GPU pool, because until then most of what it keeps is still on the GPUs. Qwen4-35B-A3B with `--swarm` and DFlash2: 48g on two RTX 3090 holds about 1.73M tokens against a 1.48M pool (a little gain); 64g on four holds about 2.11M against a 4.39M pool (little or no gain). Matching the pool on four cards takes about 132g (a linear estimate, not measured). Measured on four RTX 3090 with a deliberately small pool: 131,072-token documents came back from RAM in 1.5-1.8 s (DFlash2) instead of 11 s computed fresh, with identical replies. A short prompt whose restore point lies past its end is not saved and is computed again; the reply is not affected. Muse Glimmer: `32g` on two RTX 3090, `96g` on four. How much `96g` holds depends on the length of the texts, because every text also keeps the pages of its sliding windows: about 860 texts of 2,500 tokens (measured), or about 300 conversations of 30,000 tokens (calculated).
+- **Sizing:** the smallest size only lets the cache start. It helps once it holds more tokens than the GPU pool, because until then most of what it keeps is still on the GPUs. Qwen4-35B-A3B with `--swarm` and DFlash2: 48g on two RTX 3090 holds about 1.73M tokens against a 1.48M pool (a little gain); 64g on four holds about 2.11M against a 4.39M pool (little or no gain). Matching the pool on four cards takes about 132g (a linear estimate, not measured). Measured on four RTX 3090 with a deliberately small pool: 131,072-token documents, one request at a time, came back from RAM in 1.5-1.8 s (DFlash2) instead of 11 s computed fresh, with identical replies. A short prompt whose restore point lies past its end is not saved and is computed again; the reply is not affected. Muse Glimmer: `32g` on two RTX 3090, `96g` on four. How much `96g` holds depends on the length of the texts, because every text also keeps the pages of its sliding windows: about 860 texts of 2,500 tokens (measured), or about 300 conversations of 30,000 tokens (calculated).
 - **What goes first when it is full (Muse Glimmer):** copies the GPUs still hold, then the oldest texts that were sent only once, then the conversations that came back. `MERLIN_KV_TIER_SCAN_NEWEST_FIRST=1` gives up the newest of the texts sent once instead, the default on the other models: better when more sessions than the cache holds all return in turn, worse when new conversations start among texts nobody sends again.
 
 ## NVMe KV cache (experimental)
 
-A third level under the RAM cache: prefixes the RAM cache evicts are kept on a local NVMe drive and restored from there. Off by default; **experimental and not gated on every model**. It needs `--kv-ram-cache`, and is refused on Nemotron Super VL (no RAM cache layer it can sit under) and on NemoChonk (its RAM cache has no disk level).
+A third level under the RAM cache: prefixes the RAM cache evicts are kept on a local NVMe drive and restored from there. Off by default; **experimental and not gated on every model**. It needs `--kv-ram-cache`, and is refused on Nemotron Super VL (no RAM cache layer it can sit under) on NemoChonk (its RAM cache has no disk level) and on Muse Glimmer (not proven with this model yet).
 
 ```bash
 merlin serve flash-next ~/models/flash-next \
@@ -56,7 +56,21 @@ Known limits:
 
 ## Swarm
 
-`--swarm` raises the number of concurrent sessions where the model page lists a swarm cap, with the KV RAM cache switched on at its tested size (48g; 32g on NemoChonk; 12g on Hy4.1 Flash and Hy4 Flash; unless you give a larger `--kv-ram-cache`; a smaller one is refused). Hy4.1 Flash goes from 8 to 16 sessions with a smaller KV pool (about 542,000 tokens instead of 609,398), Flash-Next on four cards from 8 to 24 and the Qwen3.8-27B quad rows from 24 to 32; Qwen4-35B-A3B goes from 24 to 32 on its two- and four-card rows with DFlash2. NemoChonk on four RTX 3090 goes from 8 to 24 sessions (32g RAM cache, a slightly smaller KV pool; see its [model page](../models/nemochonk/README.md#swarm)). Muse Glimmer goes from 8 to 32 on four RTX 3090, with its own cache size of `96g` and a smaller KV pool (6,491,646 tokens). Rows without a cap refuse `--swarm`. Experimental: on Flash-Next with DFlash2 it costs about 5 % at one stream, so use it for eight streams or more; on Inkling 2 Mini it was tested on four cards, and on two it runs to the end with pauses.
+`--swarm` raises the number of concurrent sessions where the model page lists a swarm cap, with the KV RAM cache switched on at its tested size, unless you give a larger `--kv-ram-cache`. That much host RAM is locked at the start, beside what the model itself keeps in RAM; the figures are for the whole server, not per card:
+
+| Model | Host RAM for `--swarm` |
+| --- | --- |
+| Flash-Next, Swift1.5, Swift1.5-Huihui (four cards) | 48 GiB |
+| Qwen4-35B-A3B and its abliterated and ThinkingCap packs | 48 GiB on two cards, 64 GiB on four |
+| Qwen3.8-27B (four cards) | 48 GiB |
+| Muse Glimmer (four cards) | 96 GiB |
+| Inkling 2 Mini | 24 GiB on two cards, 48 GiB on four |
+| NemoChonk (four cards) | 32 GiB |
+| Hy4.1 Flash, Hy4 Flash (four cards) | 12 GiB |
+
+The server refuses to start if the RAM isn't there. No setting lowers the amount: a smaller `--kv-ram-cache` is refused with `--swarm`. With less RAM, start without `--swarm`; then the cache is off unless you ask for it, and may be smaller.
+
+Hy4.1 Flash goes from 8 to 16 sessions with a smaller KV pool (about 542,000 tokens instead of 609,398), Flash-Next on four cards from 8 to 24 and the Qwen3.8-27B quad rows from 24 to 32; Qwen4-35B-A3B goes from 24 to 32 on its two- and four-card rows with DFlash2. NemoChonk on four RTX 3090 goes from 8 to 24 sessions (32g RAM cache, a slightly smaller KV pool; see its [model page](../models/nemochonk/README.md#swarm)). Muse Glimmer goes from 8 to 32 on four RTX 3090, with its own cache size of `96g` and a smaller KV pool (6,491,646 tokens). Rows without a cap refuse `--swarm`. Experimental: on Flash-Next with DFlash2 it costs about 5 % at one stream, so use it for eight streams or more; on Inkling 2 Mini it was tested on four cards, and on two with 24 agents, where no step took longer than half a second (2026-12-29).
 
 ## Lookup drafting
 
@@ -64,11 +78,11 @@ Known limits:
 
 ## Prefill split
 
-On two RTX 3090 with Qwen4-35B-A3B and DFlash2, long prompt steps are split over both cards, so long prompts start about 8 % sooner (8.1 % at 32K, 8.5 % at 131K uncached). Only steps of at least `MERLIN_QWEN4_HCSP_PREFILL_MIN_TOKENS` (default 2048) are split. It is not used on four cards, with MTP or with `--swarm`. `MERLIN_QWEN4_HCSP_PREFILL=0` turns it off.
+On two RTX 3090 with Qwen4-35B-A3B and DFlash2, long prompt steps are split over both cards, so long prompts start about 8 % sooner (8.1 % at 32K, 8.5 % at 131K uncached). Only steps of at least `MERLIN_QWEN4_HCSP_PREFILL_MIN_TOKENS` (default 2048) are split. Qwen4-35B-A3B does not use it on four cards, with MTP or with `--swarm`. Flash-Next on four RTX 3090 with P2P and MTP splits its long steps over each card pair; together with the wider steps the first token of a cold prompt comes 15 % sooner at 32K and 18 % at 102K than on 3.0.3.3. `MERLIN_QWEN4_HCSP_PREFILL=0` turns it off.
 
 ## Pictures on Hy4 Flash and Hy4.1 Flash
 
-Both take pictures on the 4 x RTX 3090 profile, off by default: `VISION=1` for a start, `./setup.sh --vision` to save it. Text is slower with pictures on (about 4 % with one request, about 10 % with eight at once). Not together with `--swarm` or the KV RAM cache. Limits and formats: [how to serve](how-to-serve.md#pictures-on-hy4-flash-and-hy41-flash).
+Both take pictures on the 4 x RTX 3090 profile, off by default: `VISION=1` for a start, `./setup.sh --vision` to save it. Text is slower with pictures on (about 4 % with one request, 3 to 12 % with eight at once, measured on Hy4.1 Flash). Not together with `--swarm` or the KV RAM cache. Limits and formats: [how to serve](how-to-serve.md#pictures-on-hy4-flash-and-hy41-flash).
 
 ## FlashInfer prebuild
 

@@ -40,6 +40,7 @@ from vllm.v1.attention.backends.recoverssm_metadata import (
     recoverssm_request_indices,
     recoverssm_spec_rows,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 logger = init_logger(__name__)
 
@@ -169,6 +170,11 @@ class Mamba2RecoverSSMMetadataBuilder(Mamba2AttentionMetadataBuilder):
             vllm_config.scheduler_config.max_num_seqs, self.decode_cudagraph_max_bs
         )
         self._ones = torch.ones(max_rows, dtype=torch.int32, device=device)
+        # Persistent query_start_loc buffer for FULL
+        # decode CUDA graph capture and replay (mirrors gdn_attn.py).
+        self._query_start_loc_d = torch.zeros(
+            max_rows + 1, dtype=torch.int32, device=device
+        )
         if (
             vllm_config.cache_config.enable_prefix_caching
             and kv_cache_spec.block_size < 1 + self.num_spec_tokens
@@ -285,7 +291,13 @@ class Mamba2RecoverSSMMetadataBuilder(Mamba2AttentionMetadataBuilder):
             )
         if m.num_reqs > self._ones.numel():
             raise ValueError("Mamba-2 RecoverSSM: batch exceeds the builder capacity")
-        meta = super().build(common_prefix_len, m, fast_build, **kwargs)
+        # Clear per-step aligned indices after build()
+        # so a later build outside prepare_attn cannot inherit stale rows.
+        try:
+            meta = super().build(common_prefix_len, m, fast_build, **kwargs)
+        finally:
+            if hasattr(self, "mamba_aligned_state_indices"):
+                self.mamba_aligned_state_indices = None
         n = 0
         if rows is not None:
             n = self._check_decode_rows(m, rows, meta.num_decodes)
@@ -300,18 +312,43 @@ class Mamba2RecoverSSMMetadataBuilder(Mamba2AttentionMetadataBuilder):
         # The checkpoint column only (the verify's S0 and the commit's source);
         # a view of the persistent graph buffer under FULL decode graphs.
         state_indices = meta.state_indices_tensor_d[:, :1]
+        # FULL-graph padding safety (matches gdn_attn.py):
+        # 1. Parent builder counts zero-length padding rows in meta.num_decodes,
+        #    leaving state_indices_tensor_d[meta.num_decodes:] empty; zero [n:]
+        #    explicitly to NULL_BLOCK_ID so padded rows never touch live blocks.
+        # 2. Stage query_start_loc_d into the builder's persistent buffer with
+        #    [n + 1 : padded_bs + 1] filled to qsl[n], keeping capture/replay
+        #    addresses identical and padding query_len strictly zero.
+        query_start_loc_d = meta.query_start_loc_d
+        padded_bs = state_indices.shape[0]
+        if not self._capturing and n < padded_bs:
+            state_indices[n:].fill_(NULL_BLOCK_ID)
+        if (
+            meta.num_prefills == 0
+            and meta.num_decodes <= self.decode_cudagraph_max_bs
+            and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+        ):
+            qsl_rows = n + 1
+            self._query_start_loc_d[:qsl_rows].copy_(
+                query_start_loc_d[:qsl_rows], non_blocking=True
+            )
+            if n < padded_bs:
+                qsl_end = int(m.query_start_loc_cpu[n].item())
+                self._query_start_loc_d[qsl_rows : padded_bs + 1].fill_(qsl_end)
+            query_start_loc_d = self._query_start_loc_d[: padded_bs + 1]
         extra: dict[str, Any] = {
             "num_spec_decodes": n,
             "state_indices_tensor_d": state_indices,
+            "query_start_loc_d": query_start_loc_d,
             # One accepted token per row: the checkpoint holds the accepted
             # state. Sized like the (possibly graph-padded) state indices.
-            "num_accepted_tokens": self._ones[: state_indices.shape[0]],
+            "num_accepted_tokens": self._ones[:padded_bs],
         }
         if n > 0:
             align = self.vllm_config.cache_config.enable_prefix_caching
             extra["recoverssm_commit"] = Mamba2RecoverSSMCommitMetadata(
                 state_indices=state_indices,
-                query_start_loc=meta.query_start_loc_d,
+                query_start_loc=query_start_loc_d,
                 request_indices=None,
                 block_table=m.block_table_tensor if align else None,
                 num_computed_tokens=(
@@ -331,9 +368,23 @@ class Mamba2RecoverSSMMetadataBuilder(Mamba2AttentionMetadataBuilder):
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ):
+        # Support any 1 <= max_query_len <= 1 + K
+        # decode/verify FULL capture and pass persistent self._ones directly.
+        m = common_attn_metadata
+        assert (
+            1 <= m.max_query_len <= 1 + self.num_spec_tokens
+            and m.num_reqs <= self.decode_cudagraph_max_bs
+        ), (
+            "Mamba-2 RecoverSSM only supports decode-only full CUDAGraph capture. "
+            "Make sure max_query_len <= 1 + num_spec_tokens and "
+            "all cudagraph capture sizes <= max_num_seqs."
+        )
         self._capturing = True
         try:
-            return super().build_for_cudagraph_capture(common_attn_metadata)
+            num_accepted = (
+                self._ones[: m.num_reqs] if self.num_spec_tokens > 0 else None
+            )
+            return self.build(0, m, num_accepted_tokens=num_accepted)
         finally:
             self._capturing = False
 

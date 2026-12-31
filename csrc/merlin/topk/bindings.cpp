@@ -21,6 +21,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.def(
       "merlin_persistent_topk(Tensor logits, Tensor lengths, Tensor! output, "
       "Tensor workspace, int k, int max_seq_len) -> ()");
+  // Opt-in NemoChonk sm_86 entry point (GH #67 top-k paths).
+  ops.def(
+      "merlin_nemochonk_persistent_topk(Tensor logits, Tensor lengths, "
+      "Tensor! output, Tensor workspace, int k, int max_seq_len) -> ()");
+  ops.def(
+      "merlin_nemochonk_topk_prefill_fallbacks(Tensor! out, int reset, "
+      "int sync) -> ()");
   // Read (and optionally reset) the medium-path exact-restart counters.
   ops.def(
       "merlin_persistent_topk_exact_counters(Tensor! out, int reset, int sync) "
@@ -41,6 +48,10 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   ops.impl("merlin_persistent_topk",
            TORCH_BOX(&merlin::topk::persistent_topk));
+  ops.impl("merlin_nemochonk_persistent_topk",
+           TORCH_BOX(&merlin::topk::nemochonk_persistent_topk));
+  ops.impl("merlin_nemochonk_topk_prefill_fallbacks",
+           TORCH_BOX(&nemochonk_topk_prefill_fallbacks));
   ops.impl("merlin_persistent_topk_exact_counters",
            TORCH_BOX(&persistent_topk_exact_counters));
   ops.impl("persistent_topk_exact_counters",

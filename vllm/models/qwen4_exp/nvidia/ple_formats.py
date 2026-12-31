@@ -3,10 +3,10 @@
 """Fork PLE table formats beyond upstream's FP8 / unquantized pair.
 
 Three more tables ride the pull transport beside the shipped FP8 table:
-INT6 g32 is the shipped opt-in (``--ple int6``); BF16 and INT8-row are
-reference tables:
+INT6 g32 (``--ple int6``) and BF16 (Qwen 4's and Flash-Next's BF16 PLE packs)
+are opt-ins; INT8-row is a reference table:
 
-* ``ple_embedding_dtype == "bfloat16"``: the BF16 reference table, stored
+* ``ple_embedding_dtype == "bfloat16"``: the BF16 table, the source of the others, stored
   unquantized whatever the checkpoint's quant_config says about the other
   layers. Rows cross the transport as BF16 (5,120 B/token).
 * ``"int6_g32"``: 6-bit codes + five FP16 group scales per row, one interleaved

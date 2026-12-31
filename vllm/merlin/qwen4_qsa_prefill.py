@@ -7,18 +7,26 @@ time-to-first-token (39 % of the 1M TTFT on 2x/4x RTX 3090): for every prefill
 row it scores every visible compressed key (L/4 of them) in each of the 10 QSA
 layers, writes the fp32 logits and runs a radix top-512 over them, and both TP
 ranks do the whole thing (the indexer weights and the compressed-K cache are
-replicated). Two independent switches, official Qwen 4 only (the TP split is
-default on, =0 opts out; the fused top-k is default off):
+replicated). Two independent switches. The TP split is default on for the
+official Qwen 4 (=0 opts out) and default off for Flash-Next
+(``qwen4_exp``), where only an explicit =1 turns it on. The fused top-k is for the
+official Qwen 4 only and default off:
 
 ``MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT`` (strict 0/1): when the step's longest
 context is at least ``MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT_MIN_LEN`` tokens
 (default 65536) and TP > 1, each TP rank selects only a 64-row-aligned share of
 the prefill rows and the int32 ``block_indices`` are all-gathered over the TP
 group. Every row's selection is still computed whole, on one rank, by the same
-kernels with the same launch config; with the default 512 MiB logits cap the
-per-rank shares are unions of the stock row sub-launches at 262K and 1M, so
-each sub-launch is byte-for-byte one the stock path makes. Never during CUDA
-graph capture (prefill runs eager inside the opaque QSA op).
+kernels with the same launch config. With the default 512 MiB logits cap and a
+4096-token chunk (Qwen 4) the per-rank shares are unions of the stock row
+sub-launches at 262K and 1M, so each sub-launch is byte-for-byte one the stock
+path makes. With Flash-Next's 1024-token chunk the stock path scores a chunk in
+one launch and each rank makes a shorter one instead: the same selections,
+because a row's scores and its top-512 read only that row's query, its request's
+pages and its own visible count, never the other rows of the launch. A chunk of
+at most 64 rows is not split (one rank would do all of it). The MTP drafter's
+layer follows its target. Never during CUDA graph capture (prefill runs eager
+inside the opaque QSA op).
 
 ``MERLIN_QWEN4_QSA_INDEXER_FUSED_TOPK`` (strict 0/1): the scorer keeps a
 per-(row, column segment) candidate list of packed 64-bit keys
@@ -38,6 +46,8 @@ not fit the GPU, when the stock order would not be canonical, or on sm_90+
 """
 
 from __future__ import annotations
+
+import os
 
 import torch
 
@@ -96,7 +106,9 @@ def _fused_refused(reason: str, detail: str = "") -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Switches (read once per QSAIndexer at model build; official Qwen 4 only)
+# Switches (read once per QSAIndexer at model build).
+# Official Qwen 4: TP split default on, fused top-k default off.
+# Flash-Next (qwen4_exp): TP split opt-in only (=1); fused top-k official only.
 # ---------------------------------------------------------------------------
 def _official_qwen4() -> bool:
     from vllm.merlin import qwen4_decode_step as step
@@ -107,8 +119,31 @@ def _official_qwen4() -> bool:
     return bool(step.qwen4_official_built())
 
 
+def _flash_next() -> bool:
+    """Flash-Next (``qwen4_exp``) or its MTP drafter is being built.
+
+    Ask after ``_official_qwen4``: the family table also holds the official
+    names. A drafter whose checkpoint nests its text config keeps the target's
+    type there; one with a flat config carries MTP_MODEL_TYPE."""
+    from vllm import flashnext_family
+    from vllm.config import get_current_vllm_config_or_none
+
+    cfg = get_current_vllm_config_or_none()
+    text = getattr(getattr(cfg, "model_config", None), "hf_text_config", None)
+    model_type = str(getattr(text, "model_type", "") or "")
+    return (
+        model_type in flashnext_family.model_types()
+        or model_type == flashnext_family.MTP_MODEL_TYPE
+    )
+
+
 def split_requested() -> bool:
-    return bool(getattr(envs, ENV_SPLIT)) and _official_qwen4()
+    on = bool(getattr(envs, ENV_SPLIT))  # first: a bad value is refused everywhere
+    if not on or _official_qwen4():
+        return on
+    # Flash-Next: the switch's default (on) is Qwen 4's, so only a value that
+    # somebody set counts.
+    return ENV_SPLIT in os.environ and _flash_next()
 
 
 def split_min_len() -> int:
@@ -215,7 +250,9 @@ def split_plan(
     Every input is identical on all ranks of the TP group (scheduler output,
     env), so every rank takes the same branch and the all-gather never hangs.
     """
-    if rows < 2 or max_seq_len < split_min_len():
+    # Up to SPLIT_ROW_ALIGN rows the first rank would select every row and the
+    # others wait for it: no rank has less to do, and the gather comes on top.
+    if rows <= SPLIT_ROW_ALIGN or max_seq_len < split_min_len():
         return None
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         return None

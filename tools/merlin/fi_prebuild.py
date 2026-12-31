@@ -58,13 +58,21 @@ def load_script(repo: Path | None = None) -> Any:
     return _script
 
 
+def plan_env(p: Any) -> dict[str, str]:
+    """The engine's environment in a serve plan (its launcher plan's) or in a launcher plan itself (Hy4 Flash)."""
+    return getattr(getattr(p, "vllm", None), "env", None) or getattr(p, "env", None) or {}
+
+
 def uses_ipc(plans: list[Any]) -> bool:
     """The launch uses FlashInfer's PCIe IPC all-reduce (P2P on, two or more cards): the plan's environment says so."""
-    for p in plans or []:
-        env = getattr(getattr(p, "vllm", None), "env", None) or getattr(p, "env", None) or {}
-        if str(env.get("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "")) == "1":
-            return True
-    return False
+    return any(str(plan_env(p).get("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "")) == "1" for p in plans or [])
+
+
+def server_env(plans: list[Any]) -> dict[str, str]:
+    """What the launcher sets for the engine beyond the caller's environment: the cache folder, the cards and vLLM's
+    and Merlin's switches. The model table must be filled with exactly these."""
+    env = next((e for p in plans or [] if (e := plan_env(p))), {})
+    return {k: v for k, v in env.items() if k.startswith(("VLLM_", "MERLIN_")) or k in ("CUDA_VISIBLE_DEVICES", "PYTHONPATH")}
 
 
 def card_archs(inv: Any, plans: list[Any]) -> list[str | None]:
@@ -117,7 +125,8 @@ def choose(repo: Path, base_env: dict[str, str], inv: Any, plans: list[Any]) -> 
         archs, why = [], None
     elif why:
         return [], [], why
-    return [m.name for m in s.modules_for(uses_ipc(plans))], archs, None
+    muse = any(getattr(getattr(p, "vllm", None), "model", None) == "muse-glimmer" for p in plans or [])
+    return [m.name for m in s.modules_for(uses_ipc(plans), muse)], archs, None
 
 
 def venv_dir(repo: Path, env: dict[str, str]) -> Path:
@@ -136,7 +145,7 @@ def plan_prebuild(repo: Path, base_env: dict[str, str], inv: Any, plans: list[An
     if not py.is_file():
         return None, None  # no installed engine to build with (nothing to say: setup says what it does about that)
     try:
-        env = prebuild_env(base_env, venv)
+        env = {**prebuild_env(base_env, venv), **server_env(plans)}
     except Exception as e:  # noqa: BLE001 - LaunchError: the same refusal the server would give
         return None, str(e).strip().splitlines()[0][:160] if str(e).strip() else "the CUDA toolkit is not usable"
     return Prebuild(names=names, archs=archs, env=env, python=py, script=script_path(repo),
@@ -177,7 +186,9 @@ def start(repo: Path, base_env: dict[str, str], inv: Any, plans: list[Any], say:
             return None
         pb.log.parent.mkdir(parents=True, exist_ok=True)
         pb.fh = open(pb.log, "w", encoding="utf-8")
-        cmd = [str(pb.python), "-I", str(pb.script), "--modules", ",".join(pb.names), "--parent-pid", str(os.getpid()),
+        # The model table first: it takes half a minute, and the server needs it in its first seconds.
+        first = [load_script(repo).MODEL_INFO] if pb.env.get("VLLM_CACHE_ROOT") else []
+        cmd = [str(pb.python), "-I", str(pb.script), "--modules", ",".join(first + pb.names), "--parent-pid", str(os.getpid()),
                "--nice", str(NICE)]
         for a in pb.archs:
             cmd += ["--arch", a]
@@ -197,7 +208,8 @@ def progress(pb: Prebuild) -> tuple[int, int]:
         text = pb.log.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return 0, len(pb.names)
-    return sum(1 for line in text.splitlines() if line.startswith(("OK ", "FAIL "))), len(pb.names)
+    ended = {line.split()[1] for line in text.splitlines() if line.startswith(("OK ", "FAIL "))}
+    return len(ended & set(pb.names)), len(pb.names)
 
 
 def finish(pb: Prebuild | None, say: Callable[[str], None], sleep: Callable[[float], None] = time.sleep) -> bool:
@@ -208,7 +220,8 @@ def finish(pb: Prebuild | None, say: Callable[[str], None], sleep: Callable[[flo
     try:
         if pb.proc.poll() is None:
             done, total = progress(pb)
-            say(f"setup: waiting for the GPU kernel build ({done} of {total} modules done)")
+            say(f"setup: waiting for the GPU kernel build ({done} of {total} modules done)" if done < total else
+                "setup: finishing the last preparation for the first start")
             while pb.proc.poll() is None:
                 sleep(0.5)
         rc = pb.proc.returncode

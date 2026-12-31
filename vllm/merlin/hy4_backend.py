@@ -10,6 +10,7 @@ provided by the DCP policy in ``vllm.merlin.hy4_kvshard``; PCP remains unsupport
 import torch
 
 from vllm.config import get_current_vllm_config
+from vllm.logger import init_logger
 from vllm.merlin.hy4_kernels import (
     DECODE_MAX_ROWS,
     _sm_count,
@@ -39,6 +40,9 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
 )
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
+
+
+logger = init_logger(__name__)
 
 
 def _require_sparse_mqa(config):
@@ -207,10 +211,11 @@ def sparse_decode_graphs_enabled() -> bool:
     """``MERLIN_HY4_SPARSE_DECODE_GRAPHS`` (strict 0/1, default 0; acts only with
     ``MERLIN_HY4_SPARSE_DECODE=1``): take the decode kernel on every batch of at
     most ``sparse_decode_max_rows`` query rows, not only ``is_decode`` ones.
+    For the SWA layers that limit is ``MERLIN_HY4_SWA_DECODE_MAX_ROWS``.
     Under DCP > 1 the backend sets reorder_batch_threshold = 1, so spec-verify
     batches and FULL graph captures arrive with is_decode False and missed the
     decode path. Also forwards the DCP valid counts as ``lengths``, sizes
-    decode splits to one SM wave, and gives dense SWA layers (at most 4 rows
+    decode splits to one SM wave, and gives dense SWA layers (above their rows
     on the decode kernel) one-wave ``swa_decode_splits`` on ``sparse_mla``."""
     from vllm.merlin.envs import read_registered
 
@@ -227,7 +232,28 @@ def sparse_prefill_enabled() -> bool:
     return bool(read_registered("MERLIN_HY4_SPARSE_PREFILL"))
 
 
+def swa_decode_max_rows() -> int:
+    """``MERLIN_HY4_SWA_DECODE_MAX_ROWS`` (4, 8, 16, 32 or 64; default 4): the
+    most query rows the SWA layers put on ``sparse_mla_decode`` under
+    ``MERLIN_HY4_SPARSE_DECODE_GRAPHS=1``; above it they stay on ``sparse_mla``."""
+    from vllm.merlin.envs import read_registered
+
+    return read_registered("MERLIN_HY4_SWA_DECODE_MAX_ROWS")
+
+
+def _log_swa_decode_rows(limit: int) -> None:
+    """One line per process: a raised limit is in use (never inside torch.compile)."""
+    if not torch.compiler.is_compiling():
+        logger.info_once(
+            "MERLIN_HY4_SWA_DECODE_MAX_ROWS=%d: the window layers run the decode "
+            "kernel with more than 4 query rows",
+            limit,
+            scope="process",  # whichever stage has the window layers
+        )
+
+
 _SPARSE_DECODE_GRAPHS = sparse_decode_graphs_enabled()
+_SWA_DECODE_MAX_ROWS = swa_decode_max_rows()
 _SPARSE_PREFILL = sparse_prefill_enabled()
 
 
@@ -357,6 +383,10 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
                 use_reserved_output=self._use_reserved_output,
                 one_wave=True,
             )
+
+            cap = self.sparse_decode_max_rows
+            if self.is_swa_attention and cap > 4 and q.shape[0] > 4:
+                _log_swa_decode_rows(cap)
             return output, lse if self.need_to_return_lse_for_decode else None
         # Opt-in decode path (same contract)
         if (
@@ -385,7 +415,7 @@ class Hy4TritonSparseImpl(SparseMLACommonImpl):
             "use_reserved_output": self._use_reserved_output,
         }
         # Dense SWA rows above the decode
-        # kernel's 4-row cap: one-SM-wave split count on stock sparse_mla.
+        # kernel's row cap: one-SM-wave split count on stock sparse_mla.
         if (
             _SPARSE_DECODE_GRAPHS
             and _SPARSE_DECODE
@@ -433,5 +463,25 @@ class Hy4TritonSWAImpl(Hy4ReplicatedKVImplMixin, Hy4TritonSparseImpl):
     # Inside CUDA graphs dense SWA
     # (k=512) beats sparse_mla_decode above 4 rows when paired with one-wave
     # swa_decode_splits on stock sparse_mla (contributor measurement, sm_86).
+    # MERLIN_HY4_SWA_DECODE_MAX_ROWS moves that limit.
     is_swa_attention = True
-    sparse_decode_max_rows = 4
+    sparse_decode_max_rows = _SWA_DECODE_MAX_ROWS
+
+    # Check env switch FIRST before super init.
+    def __init__(self, *args, **kwargs):
+        from vllm.merlin.hy4_swa_multirow import swa_multirow_enabled
+
+        self._swa_multirow = swa_multirow_enabled()
+        super().__init__(*args, **kwargs)
+
+
+    def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
+        if getattr(self, "_swa_multirow", False):
+            from vllm.merlin.hy4_swa_multirow import try_swa_multirow_forward_mqa
+
+            handled = try_swa_multirow_forward_mqa(
+                self, q, kv_c_and_k_pe_cache, attn_metadata
+            )
+            if handled is not None:
+                return handled
+        return super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)

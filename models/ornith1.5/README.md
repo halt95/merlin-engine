@@ -3,20 +3,28 @@
 ornith-ai's fine-tune of Qwen3.5-122B-A10B, W4A16 at 262K context on four RTX 3090: TP2×PP2 with expert parallelism, Gated DeltaNet RecoverSSM, MTP speculative decoding with the model's own draft head, prefix caching, behind one OpenAI-compatible endpoint. The model's own chat template and sampling are served as shipped (T 0.6, top_p 0.95, top_k 20).
 **Status: tested on the reference host** (`ornith-quad-3090`, with P2P) and on a 4 × RTX 3090 host without P2P (`ornith-quad-3090-nop2p`).
 
+On a new machine this installs Merlin, downloads and checks the pack and starts the server ([SETUP](../../docs/SETUP.md)):
+
+```bash
+git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./setup.sh --model ornith1.5
+```
+
+With Merlin installed and the pack in a folder:
+
 ```bash
 merlin serve ornith1.5 /path/to/Ornith-1.5-122B-A10B-W4A16-Merlin
 # or: MODEL=/path/to/Ornith-1.5-122B-A10B-W4A16-Merlin PORT=8000 bash models/ornith1.5/serve.sh
 ```
 
-Headline numbers, 4× RTX 3090 (Merlin 3.0.2.2 bench card, 2026-11-21; thinking on, effort medium):
+Headline numbers, 4× RTX 3090 (Merlin 3.0.3.4 [bench card](../../benchmarks/2026-12-30/Ornith-1.5-BENCH-CARD.md), 2026-12-31):
 
-- Decode at 4K / 131K / 262K: 152 / 106 / 106 tok/s
-- Cold prefill at 10K / 100K / 262K: 6,484 / 4,101 / 2,302 tok/s
-- 8 agents at once (16K conversations): 522 tok/s thinking on, 481 off
-- GSM8K-200: 195 thinking on, 192 off
-- KV pool: 894,618 tokens
+- Decode at 4K / 131K / 262K: 171 / 129 / 119 tok/s
+- Cold prefill at 10K / 100K / 262K: 6,519 / 4,169 / 2,320 tok/s
+- 8 agents at once (16K conversations): 553 tok/s thinking on, 516 off
+- GSM8K-200: 195 thinking on, 193 off
+- KV pool: 853,953 tokens (894,618 on 3.0.2.2: same memory, but since 3.0.3.0 each request is counted with one more saved state)
 
-Links: [Hugging Face](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) · [3.0.2.2 bench card](../../benchmarks/2026-11-21/Ornith-1.5-BENCH-CARD.md) · [3.0.0 bench card](../../benchmarks/2026-10-21/Ornith-1.5-BENCH-CARD.md) · [hardware](../../docs/merlin/hardware-matrix.md) · [changes by release](../../docs/CHANGELOG.md)
+Links: [Hugging Face](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-Merlin) · [3.0.3.4 bench card](../../benchmarks/2026-12-30/Ornith-1.5-BENCH-CARD.md) · [3.0.0 bench card](../../benchmarks/2026-10-21/Ornith-1.5-BENCH-CARD.md) · [hardware](../../docs/merlin/hardware-matrix.md) · [changes by release](../../docs/CHANGELOG.md)
 
 ## Rows
 
@@ -54,7 +62,7 @@ Extra arguments go to `vllm serve` after the launcher's flags; later flags win.
 |---|---|
 | Layout | TP2 × PP2 + expert parallel; `VLLM_PP_LAYER_PARTITION=25,23` (`PP_PARTITION`) |
 | State space | RecoverSSM: `--use-replayssm --mamba-backend triton`, Model Runner V2; SSM state fp32 |
-| Speculation | MTP, 3 draft tokens, INT4 routed experts |
+| Speculation | MTP, 3 draft tokens, INT4 routed experts; with P2P the draft head runs on all four cards (`VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=0` turns that off, `VLLM_MERLIN_DRAFT_HEAD_KERNEL=0` its kernel; it is also off with your own `--speculative-config`, `--compilation-config` or `--enforce-eager`). With fewer than 8 seats (`SEQS`) the draft head runs on the last two cards only, and the start takes a little longer |
 | Uniform verify | `MERLIN_MOE_UNIFORM_VERIFY=1` (`UV`) |
 | Prefix cache | `--enable-prefix-caching`, `--block-size 4608 --prefix-match-unit 64` |
 | Chunk | `--max-num-batched-tokens 1024` |
@@ -75,7 +83,7 @@ The launcher also sets `VLLM_MERLIN_EXTRA_CONTROL_TOKENS` to the six FIM tokens 
 
 ## Checkpoint
 
-`checkpoint.sha256` lists the 130 files of the Hugging Face repository; run `sha256sum -c checkpoint.sha256` inside the checkpoint directory. Build: source `ornith-ai/Ornith-1.5-122B` @ `dfa07bab90e90746ffbfc0b0cba3126eb9265de2`; routed experts INT4 g128; MTP experts INT4 g128 RTN, MTP attention, router, norms and shared expert BF16; GDN projections INT8; FP8 KV scales calibrated over the 12 attention layers and the MTP layer.
+`checkpoint.sha256` lists the 130 files of the Hugging Face repository; inside the checkpoint directory run `sha256sum -c <merlin-engine>/models/ornith1.5/checkpoint.sha256`. Build: source `ornith-ai/Ornith-1.5-122B` @ `dfa07bab90e90746ffbfc0b0cba3126eb9265de2`; routed experts INT4 g128; MTP experts INT4 g128 RTN, MTP attention, router, norms and shared expert BF16; GDN projections INT8; FP8 KV scales calibrated over the 12 attention layers and the MTP layer.
 
 ## License
 

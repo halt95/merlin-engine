@@ -289,6 +289,9 @@ for name, module in (
         sys.exit(f"{name}: imported module disagrees with installed distribution")
 print(f"ENGINE IMPORT OK: {vllm.__version__} from {origin}")
 PY
+# The import above loads no native library: load each in its own process, before any checkpoint download.
+"$PY" -I "$REPO/release/native_load.py" \
+  || die "a native library of the engine does not load (named above)"
 # Check dependency consistency without requiring uv in read-only modes.
 if [ "$MODE" = install ] || command -v uv >/dev/null; then
   uv pip check --python "$PY"

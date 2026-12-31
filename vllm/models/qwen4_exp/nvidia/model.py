@@ -102,6 +102,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.dense_ffn import dense_intermediate_size, is_moe_layer
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from ..common.unused_weights import is_unused_qwen4_target_weight
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
@@ -256,6 +257,32 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
 
 
 _QSA_KV_SCALES_ENV = "VLLM_QSA_KV_SCALES"
+
+
+def _verify_gpu_ple_fp8_scales(model: nn.Module) -> None:
+    """Fail loudly if a GPU worker missed an owned FP8 PLE global scale.
+
+    Only after the whole load: ``load_weights`` runs once per contiguous group of
+    names, and in the packs the picture weights lie between the text and the table."""
+    from vllm.merlin.skipped_shards import SWITCH, skip_unused_shards
+    from vllm.model_executor.layers.ple_offload_layer import is_offload_process
+
+    if is_offload_process() or not skip_unused_shards():
+        return
+    from .ngram_embedding import Qwen4ExpPLEFp8EmbeddingMethod
+    from .ple_pull import Qwen4ExpNGramEmbeddingPull
+
+    for mod_name, mod in model.named_modules():
+        if (
+            isinstance(mod, Qwen4ExpNGramEmbeddingPull)
+            and isinstance(mod._offload_quant_method, Qwen4ExpPLEFp8EmbeddingMethod)
+            and getattr(mod, "_offload_weight_scale", None) is None
+        ):
+            raise ValueError(
+                f"FP8 PLE checkpoint is missing its global scale for "
+                f"{mod_name}.ngram_embedding.weight_scale "
+                f"({SWITCH}=0 reads every checkpoint file)"
+            )
 
 
 def _maybe_load_qsa_static_kv_scales(model: nn.Module) -> None:
@@ -1159,6 +1186,15 @@ class Qwen4ExpForCausalLM(
         orig_to_new_prefix={"model.language_model.": "model."}
     )
     requires_raw_input_tokens = True
+    # Fail loudly if any required parameter
+    # is missing after shard filtering, including on quantized checkpoints.
+    _strict_weights_track = True
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return is_unused_qwen4_target_weight(self, name)
+
+    def verify_loaded_weights(self) -> None:
+        _verify_gpu_ple_fp8_scales(self)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -1469,6 +1505,15 @@ class Qwen4ExpForConditionalGeneration(
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
 
     requires_raw_input_tokens = True
+    # Fail loudly if any required parameter
+    # is missing after shard filtering, including on quantized checkpoints.
+    _strict_weights_track = True
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return is_unused_qwen4_target_weight(self, name)
+
+    def verify_loaded_weights(self) -> None:
+        _verify_gpu_ple_fp8_scales(self)
 
     packed_modules_mapping = Qwen3_5ForConditionalGeneration.packed_modules_mapping | {
         "qkv_proj": Qwen4ExpForCausalLM.packed_modules_mapping["qkv_proj"],

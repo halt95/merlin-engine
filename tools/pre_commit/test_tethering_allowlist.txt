@@ -72,6 +72,7 @@ tests/models/qwen4_exp/test_full_boot_cpu.py  # tracked by the fork's CPU gate (
 tests/models/qwen4_exp/test_gdn_prefill_warmup.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_hc_sp_pp_guard.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_hc_sp_refusal.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_hcsp_odd_m_parity.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_hook_audit.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_host_embed_capture_sentinel.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_host_uva_embedding.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
@@ -127,14 +128,17 @@ tests/models/hy_v4/test_hy4_vision_pp.py  # needs GPUs; run by hand on the cards
 tests/models/qwen4_exp/test_dense_ffn.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_hc_fused.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_processing_no_remote_code.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_qsa_cut_topk.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qsa_prefill_ladder_parity_gpu.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qsa_prefill_smem_ladder.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_qsa_sm86_table_flashnext.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qsa_sparse_prefill_grouped.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qwen4_decode_step.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qwen4_hcsp_prefill.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qwen4_moe_align.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qwen4_qsa_prefill_split_fused.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/models/qwen4_exp/test_qwen4_sm86_kernels.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
+tests/models/qwen4_exp/test_shard_filter_cpu.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 tests/v1/e2e/spec_decode/test_inkling2_draft.py  # tracked by the fork's CPU gate (run from its suite lists, or held on its explicit skip or failing lists); the fork has no Buildkite pipeline
 
 # tests/platforms/

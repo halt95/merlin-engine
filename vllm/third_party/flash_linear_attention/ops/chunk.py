@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Songlin Yang, Yu Zhang
+# Modified by the Merlin project; see NOTICE.
 #
 # This file contains code copied from the flash-linear-attention project.
 # The original source code was licensed under the MIT license and included
@@ -9,6 +10,8 @@
 # ruff: noqa: E501
 
 import torch
+
+from vllm.merlin import gdn_inline_wy as _inline_wy
 
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from .chunk_o import chunk_fwd_o
@@ -51,6 +54,35 @@ def chunk_gated_delta_rule_fwd(
     A = solve_tril(
         A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
     )
+    # MERLIN_GDN_PREFILL_INLINE_WY: the scan
+    # takes A, v and beta, so W and U are never written.
+    if _inline_wy.inline_wy_on(k.shape[-1], v.shape[-1]):
+        h, v_new, final_state = _inline_wy.gdn_inline_wy_scan(
+            k=k,
+            v=v,
+            beta=beta,
+            A=A,
+            g=g,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=checkpoint_offsets,
+        )
+        o = chunk_fwd_o(
+            q=q,
+            k=k,
+            v=v_new,
+            h=h,
+            g=g,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            core_attn_out=core_attn_out,
+        )
+        return g, o, A, final_state, None, None, None
     w, u = recompute_w_u_fwd(
         k=k,
         v=v,

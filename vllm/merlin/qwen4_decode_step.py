@@ -12,15 +12,18 @@ serially after qkvz on each of the 30 GDN layers. Same kernels, same ready
 input, disjoint fresh outputs, join before use: bit-identical by construction.
 ``VLLM_GDN_BA_AUX_STREAM`` keeps its meaning for every other model.
 
-Flash-Next (``qwen4_exp``) is left out of both switches: it behaves as in
-3.0.2.4. Building a Qwen4 or Flash-Next GDN layer sets ``qwen4_built()``;
+Flash-Next (``qwen4_exp``) stays serial by default (as in 3.0.2.4) and opts
+in to ``MERLIN_QWEN4_GDN_BA_OVERLAP`` only when the switch is set explicitly to
+``1``. Building a Qwen4 or Flash-Next GDN layer sets ``qwen4_built()``;
 ``qwen4_official_built()`` is true only for the official Qwen 4 types, and the
 other Qwen4-only switches use it to stay scoped.
 """
 
 from __future__ import annotations
 
-from vllm.flashnext_family import is_official_qwen4_model_type
+import os
+
+from vllm.flashnext_family import CANONICAL_MODEL_TYPES, is_official_qwen4_model_type
 
 # Set when a Qwen4 GDN layer is built in this process (the first decoder layer
 # is GDN).
@@ -39,12 +42,7 @@ def qwen4_built() -> bool:
     return _QWEN4_BUILT
 
 
-def official_qwen4_process() -> bool | None:
-    """True/False when the vLLM config being built is/is not an official Qwen 4
-    (``qwen4`` / ``qwen4_moe`` family; Flash-Next ``qwen4_exp`` is not), None
-    when no config is set (unit tests that build a layer directly). Lets a
-    switch decide at layer init without relying on a GDN layer having been
-    built first (a PP rank can start on a full-attention layer)."""
+def _current_model_type() -> str | None:
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
@@ -52,8 +50,32 @@ def official_qwen4_process() -> bool | None:
     text = getattr(model_config, "hf_text_config", None)
     if text is None:
         return None
-    model_type = str(getattr(text, "model_type", "") or "")
+    return str(getattr(text, "model_type", "") or "")
+
+
+def official_qwen4_process() -> bool | None:
+    """True/False when the vLLM config being built is/is not an official Qwen 4
+    (``qwen4`` / ``qwen4_moe`` family; Flash-Next ``qwen4_exp`` is not), None
+    when no config is set (unit tests that build a layer directly). Lets a
+    switch decide at layer init without relying on a GDN layer having been
+    built first (a PP rank can start on a full-attention layer)."""
+    model_type = _current_model_type()
+    if model_type is None:
+        return None
     return is_official_qwen4_model_type(model_type)
+
+
+def qwen4_exp_process() -> bool:
+    """True when the vLLM config being built is the Flash-Next ``qwen4_exp``
+    family."""
+    model_type = _current_model_type()
+    return bool(model_type) and model_type.startswith(CANONICAL_MODEL_TYPES[0])
+
+
+def flash_next_opted_in(name: str) -> bool:
+    """True when this is a Flash-Next process and the environment sets the
+    switch ``name`` to 1: its default (on for official Qwen 4) does not count."""
+    return qwen4_exp_process() and os.environ.get(name) == "1"
 
 
 def qwen4_official_built() -> bool:
@@ -63,16 +85,57 @@ def qwen4_official_built() -> bool:
 
 
 def gdn_ba_overlap_requested(config) -> bool:
-    """True when the GDN layer built from ``config`` is an official Qwen 4 layer
-    (not the Flash-Next ``qwen4_exp`` family, which keeps the 3.0.2.4 serial
-    order) and MERLIN_QWEN4_GDN_BA_OVERLAP is on (eligibility and the split-K
-    refusal stay in ``resolve_ba_aux_stream``)."""
+    """True when the GDN layer built from ``config`` requests the aux-stream
+    overlap: official Qwen 4 uses MERLIN_QWEN4_GDN_BA_OVERLAP (default on,
+    =0 opts out); Flash-Next (``qwen4_exp`` family) keeps the 3.0.2.4 serial
+    order unless MERLIN_QWEN4_GDN_BA_OVERLAP=1 is set explicitly. Eligibility
+    and the split-K refusal stay in ``resolve_ba_aux_stream``."""
     if not _is_qwen4(config):
         return False
     global _QWEN4_BUILT, _QWEN4_MODEL_TYPE
     _QWEN4_BUILT = True
     _QWEN4_MODEL_TYPE = str(getattr(config, "model_type", "") or "")
+    if os.environ.get("MERLIN_QWEN4_MOE_ALIGN_FUSED_512") == "1":
+        from vllm.merlin.qwen4_moe_align import report_align_512_status
+
+        report_align_512_status()
     import vllm.envs as envs
 
-    return (is_official_qwen4_model_type(_QWEN4_MODEL_TYPE)
-            and bool(envs.MERLIN_QWEN4_GDN_BA_OVERLAP))
+    enabled = bool(envs.MERLIN_QWEN4_GDN_BA_OVERLAP)
+    if is_official_qwen4_model_type(_QWEN4_MODEL_TYPE):
+        return enabled
+    return enabled and os.environ.get("MERLIN_QWEN4_GDN_BA_OVERLAP") == "1"
+
+
+_BA_OVERLAP_LOGGED = False
+
+
+def note_gdn_ba_overlap(config, active: bool) -> None:
+    """Say once whether the Flash-Next opt-in runs. ``active`` is the layer's
+    resolved decision (``resolve_ba_aux_stream``). Silent for official Qwen 4,
+    other models and an unset or off switch."""
+    global _BA_OVERLAP_LOGGED
+    model_type = str(getattr(config, "model_type", "") or "")
+    if not (
+        model_type.startswith(CANONICAL_MODEL_TYPES[0])
+        and os.environ.get("MERLIN_QWEN4_GDN_BA_OVERLAP") == "1"
+    ):
+        return
+    from vllm.logger import init_logger
+
+    logger = init_logger(__name__)
+    if not active:
+        from vllm.merlin.stand_down import stand_down
+
+        stand_down(
+            logger,
+            "MERLIN_QWEN4_GDN_BA_OVERLAP",
+            "it needs CUDA, an aux stream and no micro-batching",
+            "the serial GDN input projections",
+        )
+    elif not _BA_OVERLAP_LOGGED:
+        _BA_OVERLAP_LOGGED = True
+        logger.info(
+            "MERLIN_QWEN4_GDN_BA_OVERLAP=1: Flash-Next GDN in_proj_ba runs on "
+            "the aux stream."
+        )

@@ -15,6 +15,12 @@ its block), the candidate walk (left to right) and its random draws (keyed by st
 What changes: the drafter's attention is not causal, so in a full pass the first rows also see the
 mask rows behind them. Drafts can therefore differ, and how many the target accepts has to be
 measured (``MERLIN_MUSE_DRAFT_SHADOW``). The served tokens stay the target's own either way.
+
+The same for Qwen 4 (``MERLIN_QWEN4_SHORT_DRAFT``, strict 0/1, default off; needs
+``MERLIN_QWEN4_DFLASH_ADAPTIVE_W``): passes of 4 or 6 positions instead of 8 at 3 or more requests.
+That drafter's attention is causal, so a row never reads the rows left out and the first ``W - 1``
+drafts are the full pass's, up to the rounding of a GEMM with fewer rows. A drafter that is not
+causal is refused there.
 """
 
 from __future__ import annotations
@@ -32,6 +38,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 SWITCH = "MERLIN_MUSE_SHORT_DRAFT"
+QWEN4_SWITCH = "MERLIN_QWEN4_SHORT_DRAFT"
 SHADOW = "MERLIN_MUSE_DRAFT_SHADOW"
 #: Committed tokens logged per step: one more than a full verify can commit.
 _TAIL = 17
@@ -45,19 +52,27 @@ def conv_block_size(native: int) -> int:
     return _block[-1] if _block else native
 
 
+def _lane_switch(vllm_config: Any) -> str | None:
+    """The short-draft switch of the model being served; None without adaptive width."""
+    from vllm.merlin import qwen4_adaptive_w
+
+    lane = getattr(vllm_config.speculative_config, qwen4_adaptive_w._LANE_ATTR, None)
+    if lane is None:
+        return None  # another model, or pipeline stages, where the width stays full
+    return {qwen4_adaptive_w.MUSE_SWITCH: SWITCH, qwen4_adaptive_w.SWITCH: QWEN4_SWITCH}.get(lane.switch)
+
+
 def short_widths(vllm_config: Any) -> tuple[int, ...]:
     """The narrow verify widths that get their own drafter pass; () when off."""
     import vllm.envs as envs
     from vllm.merlin import qwen4_adaptive_w
 
-    if not envs.MERLIN_MUSE_SHORT_DRAFT:
-        if envs.MERLIN_MUSE_DRAFT_SHADOW:
-            raise ValueError(f"{SHADOW} needs {SWITCH}=1")
+    if envs.MERLIN_MUSE_DRAFT_SHADOW and not envs.MERLIN_MUSE_SHORT_DRAFT:
+        raise ValueError(f"{SHADOW} needs {SWITCH}=1")
+    on = {SWITCH: envs.MERLIN_MUSE_SHORT_DRAFT, QWEN4_SWITCH: envs.MERLIN_QWEN4_SHORT_DRAFT}
+    if not any(on.values()) or not on.get(_lane_switch(vllm_config)):
         return ()
     spec = vllm_config.speculative_config
-    lane = getattr(spec, qwen4_adaptive_w._LANE_ATTR, None)
-    if lane is None or lane.switch != qwen4_adaptive_w.MUSE_SWITCH:
-        return ()  # another model, or pipeline stages, where the width stays full
     return tuple(w for w in qwen4_adaptive_w.widths(vllm_config) if w <= spec.num_speculative_tokens)
 
 
@@ -69,6 +84,14 @@ def check_config(adaptive: bool) -> None:
         raise ValueError(f"{SWITCH}=1 needs MERLIN_MUSE_ADAPTIVE_W=1")
 
 
+def check_qwen4_config(adaptive: bool) -> None:
+    """The same for Qwen 4."""
+    import vllm.envs as envs
+
+    if envs.MERLIN_QWEN4_SHORT_DRAFT and not adaptive:
+        raise ValueError(f"{QWEN4_SWITCH}=1 needs MERLIN_QWEN4_DFLASH_ADAPTIVE_W=1")
+
+
 class ShortBlockMixin:
     """Mixed into the DFlash2 speculator. ``num_speculative_steps`` (the layout of every per-draft
     buffer) stays K; only ``num_query_per_req`` follows the pass."""
@@ -77,23 +100,38 @@ class ShortBlockMixin:
     _short_reqs: dict[int, int] = {}
     _full_block: int | None = None  # the drafter's own block; unset while its __init__ runs
     _shadow_file: Any = None
+    _switch: str = SWITCH  # the one that is on, for messages
 
     def _init_short_block(self, vllm_config: Any) -> None:
         self.short_block_widths = short_widths(vllm_config)
         self._full_block = self.num_query_per_req
-        if not self.short_block_widths:
-            return
         import vllm.envs as envs
+
+        if not self.short_block_widths:
+            if envs.MERLIN_QWEN4_SHORT_DRAFT:
+                logger.info("%s=1 does nothing here: this model or layout has one verify width", QWEN4_SWITCH)
+            return
         from vllm.merlin.qwen4_adaptive_w import max_reqs
+
+        self._switch = _lane_switch(vllm_config) or SWITCH
+        if envs.VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD:
+            raise ValueError(
+                f"{self._switch}=1 cannot be combined with "
+                "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=1 (the four-card draft head "
+                "plans full K rows per pass; set "
+                "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD=0 to run short drafter passes)"
+            )
+        if self._switch == QWEN4_SWITCH and self.requires_non_causal:
+            raise ValueError(f"{QWEN4_SWITCH}=1 needs a drafter with causal attention")
 
         self._short_reqs = {w: max_reqs(vllm_config, w) for w in self.short_block_widths}
         if self.sample_from_anchor or self._full_block != self.num_speculative_steps + 1:
-            raise ValueError(f"{SWITCH}=1 supports the DFlash2 block of K + 1 positions only")
+            raise ValueError(f"{self._switch}=1 supports the DFlash2 block of K + 1 positions only")
         logger.info(
             "%s active: the drafter runs %s positions per request where the verify is that narrow, else %d",
-            SWITCH, list(self.short_block_widths), self._full_block,
+            self._switch, list(self.short_block_widths), self._full_block,
         )
-        path = envs.MERLIN_MUSE_DRAFT_SHADOW
+        path = envs.MERLIN_MUSE_DRAFT_SHADOW if self._switch == SWITCH else ""
         if path:
             from vllm.distributed import get_tensor_model_parallel_rank
 
@@ -142,10 +180,13 @@ class ShortBlockMixin:
             or self.query_cudagraph_manager.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
         ):
             if cudagraph_mode.decode_mode() != CUDAGraphMode.FULL:
-                raise ValueError(
-                    f"{SWITCH}=1 needs FULL verify CUDA graphs (set MERLIN_MUSE_UNIFORM_VERIFY=1)"
-                )
+                hint = " (set MERLIN_MUSE_UNIFORM_VERIFY=1)" if self._switch == SWITCH else ""
+                raise ValueError(f"{self._switch}=1 needs FULL verify CUDA graphs{hint}")
             backend = getattr(getattr(self, "attn_cg_support", None), "min_cg_attn_backend", None)
+            if self._switch == QWEN4_SWITCH:
+                raise ValueError(
+                    f"{QWEN4_SWITCH}=1 needs a draft attention backend with FULL CUDA graphs (got {backend})"
+                )
             raise ValueError(
                 f"{SWITCH}=1 needs a draft attention backend with FULL CUDA graphs "
                 f"(got {backend}; with FP8 drafter KV leave MERLIN_MUSE_DRAFT_WINDOW unset or 1)"

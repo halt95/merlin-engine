@@ -4,6 +4,7 @@
 
 import io
 from collections.abc import Iterable
+from contextlib import nullcontext
 
 import regex as re
 import torch
@@ -18,10 +19,19 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
+from vllm.merlin import muse_rope_once
 from vllm.merlin.dflash_sm86_linear import (
     install_sm86_draft_linear,
     sm86_draft_linear,
     sm86_draft_linear_enabled,
+)
+from vllm.merlin.hy4_rope import (
+    OnTheFlyRotaryEmbedding,
+    get_muse_rope,
+    is_muse_dflash_target,
+    muse_rope_on_the_fly_enabled,
+    rope_forward_scope,
+    share_hy4_rope_inv_freq,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -259,12 +269,20 @@ class DFlashQwen3Attention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
 
-        self.rotary_emb = get_rope(
-            self.head_dim,
-            max_position=max_position,
-            is_neox_style=is_neox_style,
-            rope_parameters=rope_parameters,
-        )
+        if muse_rope_on_the_fly_enabled() and is_muse_dflash_target():
+            self.rotary_emb = get_muse_rope(
+                self.head_dim,
+                max_position=max_position,
+                is_neox_style=is_neox_style,
+                rope_parameters=rope_parameters,
+            )
+        else:
+            self.rotary_emb = get_rope(
+                self.head_dim,
+                max_position=max_position,
+                is_neox_style=is_neox_style,
+                rope_parameters=rope_parameters,
+            )
 
         self.attention_sink_bias = (
             make_attention_sink(self.num_heads) if add_swa_attention_sink_bias else None
@@ -316,6 +334,8 @@ class DFlashQwen3Attention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        cos_sin: torch.Tensor | None = None,
+        rope_step_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """DFlash attention assumes that the KV cache is already populated
         with the context K/V from the target model's hidden states. This forward op
@@ -333,7 +353,15 @@ class DFlashQwen3Attention(nn.Module):
             k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
         ).view(k_shape)
 
-        q, k = self.rotary_emb(positions, q, k)
+        if cos_sin is not None and isinstance(
+            self.rotary_emb, OnTheFlyRotaryEmbedding
+        ):
+            q, k = self.rotary_emb.apply_cos_sin(cos_sin, q, k, rope_step_pos)
+        elif isinstance(self.rotary_emb, OnTheFlyRotaryEmbedding):
+            step_cs = self.rotary_emb.compute_cos_sin(positions, q.dtype)
+            q, k = self.rotary_emb.apply_cos_sin(step_cs, q, k, rope_step_pos)
+        else:
+            q, k = self.rotary_emb(positions, q, k)
 
         if self.v_scale is not None:
             v = v * self.v_scale
@@ -413,6 +441,8 @@ class DFlashQwen3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        cos_sin: torch.Tensor | None = None,
+        rope_step_pos: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is not None:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
@@ -420,10 +450,18 @@ class DFlashQwen3DecoderLayer(nn.Module):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
 
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-        )
+        if cos_sin is not None:
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                cos_sin=cos_sin,
+                rope_step_pos=rope_step_pos,
+            )
+        else:
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+            )
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
@@ -556,6 +594,12 @@ class DFlashQwen3Model(nn.Module):
             eps=self.config.rms_norm_eps,
         )
         layers_attn = [getattr(layer, "self_attn", None) for layer in self.layers]
+        self._has_otf_rope = any(
+            isinstance(getattr(a, "rotary_emb", None), OnTheFlyRotaryEmbedding)
+            for a in layers_attn
+        )
+        if self._has_otf_rope:
+            share_hy4_rope_inv_freq(self)
         self._context_kv_proj: ReplicatedLinear | None = None
         if all(_is_mxfp8_linear(getattr(a, "qkv_proj", None)) for a in layers_attn):
             self._context_kv_proj = self._make_mxfp8_context_kv_proj(layers_attn)
@@ -658,7 +702,12 @@ class DFlashQwen3Model(nn.Module):
 
         # RoPE parameters
         self._rope_head_size = attn0.rotary_emb.head_size
-        self._rope_cos_sin_cache = attn0.rotary_emb.cos_sin_cache
+        if isinstance(attn0.rotary_emb, OnTheFlyRotaryEmbedding):
+            self._rope_otf: OnTheFlyRotaryEmbedding | None = attn0.rotary_emb
+            self._rope_cos_sin_cache = None
+        else:
+            self._rope_otf = None
+            self._rope_cos_sin_cache = attn0.rotary_emb.cos_sin_cache
         self._rope_is_neox = attn0.rotary_emb.is_neox_style
         # Validation that RoPE params are the same across all layers
         for attn in layers_attn[1:]:
@@ -666,6 +715,16 @@ class DFlashQwen3Model(nn.Module):
                 attn.rotary_emb.head_size == self._rope_head_size
                 and attn.rotary_emb.is_neox_style == self._rope_is_neox
             ), "All layers must have the same RoPE parameters for DFlash precomputation"
+            if self._rope_otf is not None:
+                assert isinstance(
+                    attn.rotary_emb, OnTheFlyRotaryEmbedding
+                ) and torch.equal(
+                    attn.rotary_emb.inv_freq.detach().contiguous().view(torch.uint8),
+                    self._rope_otf.inv_freq.detach().contiguous().view(torch.uint8),
+                ), (
+                    "All layers must share identical on-the-fly RoPE inv_freq "
+                    "for DFlash precomputation"
+                )
 
         # Layer metadata
         self._num_attn_layers = len(layers_attn)
@@ -779,11 +838,21 @@ class DFlashQwen3Model(nn.Module):
         # View as [L * num_ctx, kv] so RoPE sees one big batch (no copy).
         # In-place RoPE: pass K as the "query" arg with key=None.
         all_k_flat = all_k.view(num_layers * num_ctx, -1)
-        cos_sin_cache = self._rope_cos_sin_cache
-        if cos_sin_cache.dtype != all_k_flat.dtype:
-            cos_sin_cache = cos_sin_cache.to(dtype=all_k_flat.dtype)
+        rope_otf = getattr(self, "_rope_otf", None)
+        if rope_otf is not None:
+            cos_sin_cache = rope_otf.compute_cos_sin(
+                context_positions, all_k_flat.dtype
+            )
+            positions = torch.arange(
+                num_ctx, device=context_positions.device, dtype=torch.int64
+            ).repeat(num_layers)
+        else:
+            cos_sin_cache = self._rope_cos_sin_cache
+            if cos_sin_cache.dtype != all_k_flat.dtype:
+                cos_sin_cache = cos_sin_cache.to(dtype=all_k_flat.dtype)
+            positions = context_positions.repeat(num_layers)
         ops.rotary_embedding(
-            context_positions.repeat(num_layers),
+            positions,
             all_k_flat,
             None,
             self._rope_head_size,
@@ -868,13 +937,33 @@ class DFlashQwen3Model(nn.Module):
 
         hidden_states = input_embeds
 
-        residual = None
-        for layer in self.layers:
-            hidden_states, residual = layer(
-                positions=positions,
-                hidden_states=hidden_states,
-                residual=residual,
-            )
+        has_otf = getattr(self, "_has_otf_rope", False) and len(self.layers) > 0
+        rope_scope = rope_forward_scope(positions) if has_otf else nullcontext()
+        with rope_scope:
+            cos_sin = None
+            rope_step_pos = None
+            if has_otf:
+                rope0 = self.layers[0].self_attn.rotary_emb
+                cos_sin = muse_rope_once.lookup(rope0, positions, hidden_states)
+                rope_step_pos = torch.arange(
+                    cos_sin.shape[0], device=cos_sin.device, dtype=torch.int64
+                )
+            residual = None
+            for layer in self.layers:
+                if cos_sin is not None:
+                    hidden_states, residual = layer(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        residual=residual,
+                        cos_sin=cos_sin,
+                        rope_step_pos=rope_step_pos,
+                    )
+                else:
+                    hidden_states, residual = layer(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        residual=residual,
+                    )
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
 

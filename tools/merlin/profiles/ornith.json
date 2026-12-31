@@ -75,10 +75,10 @@
    },
    "capacity": {
     "estimate": false,
-    "pool_tokens": 894618,
+    "pool_tokens": 853953,
     "fit_262k": 3,
     "fit_131k": 6,
-    "basis": "Reference-host runs 2026-10-21 (4 x RTX 3090, full P2P): engine-fit pool 894,618 tokens at the 3,556,769,792-byte pin (3.41 x 262K; 3 x 262K by engine fit, 3 x ~262K needle prompts (259,261-261,565 tokens) sent at once and all answered in the full card). 131K residency is the pool ratio, not a measured 6-stream load."
+    "basis": "Pool 853,953 tokens at the 3,556,769,792-byte pin, read at six starts on 2026-12-26 (4 x RTX 3090, full P2P; 3.26 x 262K). Before, on 2026-10-21: 894,618 tokens at the same pin (3.41 x 262K; 3 x 262K by engine fit, 3 x ~262K needle prompts (259,261-261,565 tokens) sent at once and all answered in the full card). 131K residency is the pool ratio, not a measured 6-stream load."
    },
    "p2p": "Required for this row: the launcher sets VLLM_SKIP_P2P_CHECK=1 NCCL_P2P_LEVEL=SYS NCCL_PROTO=Simple VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 and keeps custom all-reduce off. Hosts without P2P take ornith-quad-3090-nop2p.",
    "evidence": [

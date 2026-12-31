@@ -409,6 +409,10 @@ def record_fault(error: object, where: str) -> bool:
         _stop_inductor_cache_writes()
         if not first:
             return True
+        # Name the switch if this process runs it.
+        ipc = sys.modules.get("vllm.merlin.hy4_argmax_ipc")
+        if ipc is not None:
+            ipc.explain_fault()
         text = next(_exception_texts(error), "")[:_ERROR_CHARS]
         for path, meta in dirs.items():
             if not os.path.isdir(path):

@@ -50,6 +50,8 @@ class PendingRecv:
     # broadcasts, before the draft broadcast (`event` covers all three). None:
     # one event (no drafts received, or VLLM_RECOVERSSM_PP_SPLIT_RECV off).
     counts_event: "torch.cuda.Event | None" = None
+    # num_rejected on its way to the host.
+    lens_counts: tuple | None = None
 
 
 def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
@@ -81,6 +83,9 @@ class PPHandler:
 
     # Set by the runner under a dynamic K.
     width_check: StageWidthCheck | None = None
+    # StageSeqLens on a non-last stage
+    # under VLLM_TARGET_SEQ_LENS_ASYNC_PP, set by the runner.
+    seq_lens = None
 
     def __init__(
         self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
@@ -276,6 +281,12 @@ class PPHandler:
             idx_mapping_np = np.where(exclude_mask, -1, slot.idx_mapping_np)
             idx_mapping = async_tensor_h2d(idx_mapping_np, device=self.device)
 
+        # The rows post_update corrects
+        if self.seq_lens is not None and slot.lens_counts is not None:
+            self.seq_lens.reject(
+                slot.lens_counts, np.where(exclude_mask, -1, slot.idx_mapping_np)
+            )
+
         # Wait on the first (counts) event when
         # receives are split
         self.main_stream.wait_event(first_event)
@@ -379,6 +390,12 @@ class PPHandler:
             # which never arrive if the last stage failed.
             if self.width_check is not None:
                 self.width_check.expect(combined[2], input_batch, self.broadcast_stream)
+            # Ahead of the head and the drafts
+            lens_counts = None
+            if self.seq_lens is not None:
+                lens_counts = self.seq_lens.copy_counts(
+                    combined[1], self.broadcast_stream
+                )
             draft_tokens = None
             # Counts-only receive event (None unless
             # split receives are on)
@@ -415,6 +432,7 @@ class PPHandler:
             gen_at_receive_np,
             draft_tokens,
             counts_event=counts_event,
+            lens_counts=lens_counts,
         )
         return bool(need_sampled_mask.all())
 

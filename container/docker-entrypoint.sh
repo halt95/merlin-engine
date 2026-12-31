@@ -30,7 +30,8 @@ export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-$CACHE_ROOT}"
 if [ "$family" = flash ]; then
   # MODEL_NAME only when supplied: the launcher's default names (flash-next-v2 flash-next flash-mtp flash-next-mtp,
   # or the checkpoint's own) stay the same inside and outside the container
-  if ! "$VENV/bin/python" -c 'import json,sys; c=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if c.get("text_config",{}).get("ple_embedding_dtype")=="float8_e4m3fn" else 1)' "$CKPT/config.json"; then
+  # A config.json that names its PLE table stays as it is: the launcher takes or refuses the type and says why.
+  if ! "$VENV/bin/python" -c 'import json,sys; c=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if "ple_embedding_dtype" in c.get("text_config",c) else 1)' "$CKPT/config.json"; then
     if [ -w "$CKPT" ] && [ -w "$CKPT/config.json" ]; then
       "$VENV/bin/python" "$REPO/models/flash-next/make-e1-config.py" "$CKPT"
     else

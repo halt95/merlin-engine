@@ -16,7 +16,7 @@
 # --no-kernel-module; peer-to-peer support remains a host-driver property.
 set -euo pipefail
 REPO_URL="${REPO_URL:-https://github.com/halt95/merlin-engine.git}"
-REPO_REF="${REPO_REF:-merlin-v3.0.3.3}"
+REPO_REF="${REPO_REF:-merlin-v3.0.3.4}"
 APP="${APP:-/opt/flash-next}"
 VENV="${VENV:-/opt/venv}"
 [ "$(id -u)" = 0 ] || { echo "run provision.sh as root" >&2; exit 1; }
@@ -119,6 +119,6 @@ PY
 systemctl daemon-reload
 systemctl enable --now flash-next.service
 echo "provisioned; follow startup with: journalctl -fu flash-next"
-echo "the reference 4x RTX 3090 profile has a 924,993-token KV pool"
+echo "the reference 4x RTX 3090 profile has a 980,346-token KV pool"
 echo "readiness requires a completed generation; /v1/models alone is insufficient:"
 echo "  curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"flash-next\",\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}],\"max_tokens\":1,\"chat_template_kwargs\":{\"enable_thinking\":false}}'"

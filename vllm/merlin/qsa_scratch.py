@@ -30,6 +30,17 @@ logits at the runner-aligned block-table width, the top-k workspace, and
   unchanged and the workspace never grows after the profile run because of
   QSA. The top-k workspace and ``block_indices`` (live across the decode and
   prefill selections) stay transient allocations and transient reservations.
+- ``graph``: ``workspace``, and the decode logits of captured CUDA
+  graphs come from that buffer too. Otherwise every capture allocates them in
+  the graph memory pool, which keeps them for the life of the process: one
+  fp32 row of max_model_len / ratio columns per decode row, 1 MiB per row at
+  1M context, so 192 MiB for 24 seats x (7 + 1). The logits are written and
+  read inside one layer's selection, and every other user of the buffer (MoE
+  caches, GDN checkpoints) is done with it before the next layer starts on the
+  same stream. The captured graph then holds the workspace address, as it
+  already does for the MoE caches; the buffer is sized by the profile run, is
+  never grown here, and is locked after capture. A capture that does not fit
+  allocates in the graph pool as before.
 
 Every mode runs the same kernels on tensors of the same shape, stride and
 dtype; only the allocation source differs, so outputs are bit-identical.
@@ -46,11 +57,21 @@ TOPK_WORKSPACE_BYTES = 1024 * 1024
 
 
 def scratch_mode() -> str:
-    """``VLLM_MERLIN_QSA_SCRATCH``: off (default), reserve or workspace; the
-    registry getter validates it."""
+    """``VLLM_MERLIN_QSA_SCRATCH``: off (default), reserve, workspace or graph;
+    the registry getter validates it."""
     import vllm.envs as envs
 
     return envs.VLLM_MERLIN_QSA_SCRATCH
+
+
+def shares_workspace(mode: str) -> bool:
+    """The selection logits come from the shared workspace (eager steps)."""
+    return mode in ("workspace", "graph")
+
+
+def shares_in_graphs(mode: str) -> bool:
+    """Captured decode graphs take theirs from it as well."""
+    return mode == "graph"
 
 
 def _cdiv(a: int, b: int) -> int:

@@ -86,6 +86,13 @@ class HYV4FlashFeedForward(HYV4FeedForward):
             if config.sandwich_norm
             else None
         )
+        # Env switch checked first.
+        from vllm.merlin.envs import read_registered
+
+        if read_registered("MERLIN_HY4_SKINNY_GEMM"):
+            from vllm.merlin.hy4_skinny_gemm import install as install_hy4_skinny
+
+            install_hy4_skinny(self)
 
     def forward(self, x: torch.Tensor, skip_norm: bool = False) -> torch.Tensor:
         result = super().forward(x)
@@ -154,6 +161,13 @@ class HYV4FlashMoE(HYV4MoEFused):
         from vllm.merlin.hy4_bf16_gemm import install
 
         install(self)
+        # Env switch checked first.
+        from vllm.merlin.envs import read_registered
+
+        if read_registered("MERLIN_HY4_SKINNY_GEMM"):
+            from vllm.merlin.hy4_skinny_gemm import install as install_hy4_skinny
+
+            install_hy4_skinny(self)
         # Same gate and latent GEMMs.
         self._router_down_overlap = None
         if envs.MERLIN_HY4_ROUTER_DOWN_OVERLAP:

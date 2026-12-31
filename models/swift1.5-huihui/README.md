@@ -1,25 +1,26 @@
-# Swift1.5-Huihui · Merlin 3.0.3.3
+# Swift1.5-Huihui · Merlin 3.0.3.4
 
 The abliterated Swift 1.5 W4A16 checkpoint on the Merlin engine (vLLM 0.35.0), intended to reduce refusals.
 
 - **Hardware:** 4× RTX 3090 24 GB with P2P.
 - **Checkpoint:** [halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin](https://huggingface.co/halt95/Swift1.5-Huihui-Qwen3.8-Flash-Next-W4A16-Merlin).
-- **Serve:** `merlin serve swift1.5-huihui <dir>` (install per [SETUP](../../docs/SETUP.md); manual route below).
+- **New machine:** `git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./setup.sh --model swift1.5-huihui` installs Merlin, downloads and checks the pack and starts the server ([SETUP](../../docs/SETUP.md)).
+- **Serve:** `merlin serve swift1.5-huihui <dir>` with Merlin installed; manual route below.
 
 ## Numbers
 
-Merlin 3.0.2.1 ([bench card, 2026-11-12](../../benchmarks/2026-11-12/Swift1.5-Huihui-BENCH-CARD.md)), not re-measured since, 4× RTX 3090, thinking on at medium:
+Merlin 3.0.3.4, 4× RTX 3090 (220 W, PCIe Gen4), thinking on at reasoning effort medium ([bench card, 2026-12-31](../../benchmarks/2026-12-30/Swift1.5-Huihui-BENCH-CARD.md)):
 
 | Measurement | Result |
 |---|---|
-| Decode, 4K / 131K / 262K prompt | 178 / 190 / 203 tok/s |
-| Cold prefill, 10K / 100K / 262K prompt | 6,720 / 7,076 / 6,893 tok/s |
-| 8 agents × 16K conversations, thinking on / off | 719 / 668 tok/s |
-| KV pool | 886,980 tokens |
+| Decode, 4K / 131K / 262K prompt | 194 / 205 / 191 tok/s |
+| Cold prefill, 10K / 100K / 262K prompt | 7,190 / 8,732 / 8,725 tok/s |
+| 8 agents × 16K conversations, thinking on | 768 tok/s |
+| KV pool | 980,346 tokens printed at boot |
 
 ## Qualification status
 
-Tested on the reference 4× RTX 3090 host (profile `fn-swift1.5-huihui-quad-3090`). Other heavy results are inherited from Swift ([Swift's qualification status](../swift1.5/README.md#qualification-status)); other rows (a no-P2P 3090 row, 48 GB Ada rows) are untested ([hardware](../../docs/merlin/hardware-matrix.md)). Refusal behaviour has not been re-evaluated on the current engine.
+Tested on the reference 4× RTX 3090 host (profile `fn-swift1.5-huihui-quad-3090`). Pictures, sessions, needles and full GSM8K are on its own card; free memory with a picture beside a cold 262K prompt was read with Swift ([Swift's qualification status](../swift1.5/README.md#qualification-status)); other rows (a no-P2P 3090 row, 48 GB Ada rows) are untested ([hardware](../../docs/merlin/hardware-matrix.md)). Refusal behaviour has not been re-evaluated on the current engine.
 
 ## Checkpoint
 
@@ -45,7 +46,7 @@ Set `VENV` to the environment this checkout was installed in. The launcher requi
 
 ## Launcher defaults
 
-Same as [Swift](../swift1.5/README.md#launcher-defaults): TP2 × PP2 + EP (25,23), 262,144-token context, 8 sequences, FP8 KV at 4,095,737,856 bytes per card, 42 images at 8 MP, MTP K=3 with a full-vocabulary BF16 head, thinking `medium` (`xhigh` per request). A reduced draft vocabulary is refused: `REDUCED_DRAFT_VOCAB` or `DRAFT_VOCAB` in the environment stops the launch.
+Same as [Swift](../swift1.5/README.md#launcher-defaults): TP2 × PP2 + EP (25,23), 262,144-token context, 8 sequences, FP8 KV at 4,525,129,728 bytes per card, 42 images at 8 MP, MTP K=3 with a full-vocabulary BF16 head, thinking `medium` (`xhigh` per request). A reduced draft vocabulary is refused: `REDUCED_DRAFT_VOCAB` or `DRAFT_VOCAB` in the environment stops the launch. Unlike on Swift1.5, `--ple int6` is refused.
 
 | Difference from Swift | Value |
 |---|---|

@@ -52,7 +52,7 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     # Content writer identity and ack feedback.
     scheduled_step: int = 0
     acked_step: int = 0
-    # (KVD-2) - NVMe tier I/O; all empty with the
+    # NVMe tier I/O; all empty with the
     # tier off. ``disk_init``: the store's open arguments, sent once.
     # ``disk_spill`` / ``disk_fill``: txn -> [(host row id, (group id, block
     # hash bytes))]. ``disk_delete``: [(rank or -1 for every rank, row key)].
@@ -66,7 +66,7 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     disk_delete: list[tuple[int, tuple[int, bytes]]] = field(default_factory=list)
     # Transactions to give up: [("read" or "write", txn)].
     disk_cancel: list[tuple[str, int]] = field(default_factory=list)
-    # (KVD-6) - a fill run as a fused restore:
+    # A fill run as a fused restore:
     # txn -> (load event, unit id, [(host row, row key, gpu block or -1)],
     # [(host row, gpu block)] rows already resident). The load event named
     # here is completed by the workers' fused op, not by a DMA.
@@ -124,7 +124,7 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
     load_reports: dict[tuple[int, int, int], dict[int, tuple[bool, bool]]] = (
         field(default_factory=dict)
     )
-    # (KVD-2) - per-rank NVMe tier reports
+    # Per-rank NVMe tier reports
     # (``kv_disk_tier.DiskTierWorker.report``), keyed by rank; empty off.
     disk_reports: dict[int, dict] = field(default_factory=dict)
     # Each rank's RankTxnLedger

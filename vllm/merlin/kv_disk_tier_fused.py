@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""NVMe KV tier card KVD-6: fused disk -> RAM -> GPU restore (worker side).
+"""NVMe KV tier: fused disk -> RAM -> GPU restore (worker side).
 
-Serial path (KVD-2 to KVD-4): the scheduler issues a FILL (disk -> host rows) for a
+Serial path: the scheduler issues a FILL (disk -> host rows) for a
 request that returns after a long absence; when every rank has acked, it
 publishes the rows as a host unit and the unchanged ``PrefixHitPlan`` restores
 them host -> GPU. For a request that waits behind nothing, the read time and the
@@ -448,7 +448,7 @@ class BackendH2D:
 
 
 class FusedWorkerHooks:
-    """The three call sites the worker needs (wired once KVD-2's worker lands).
+    """The three call sites the worker needs.
 
     ``bind(disk_fused)``: from the step metadata, ``{txn: (event_idx, unit_id, [(host_row, key, gpu_block)])}``.
     ``step()``: once per worker step (``build_connector_worker_meta`` / ``get_finished``); returns the

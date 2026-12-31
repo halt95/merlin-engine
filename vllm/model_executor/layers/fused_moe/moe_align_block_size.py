@@ -132,10 +132,13 @@ def moe_align_block_size(
     if (_chain_fuse.MOE and num_experts == 512 and ignore_invalid_experts
             and not pad_sorted_ids and not return_scatter_idx):
         return _chain_fuse.align(topk_ids, expert_map, block_size)
-    # MERLIN_QWEN4_MOE_ALIGN_FUSED, 256 experts
+    # MERLIN_QWEN4_MOE_ALIGN_FUSED (256)
+    # and opt-in MERLIN_QWEN4_MOE_ALIGN_FUSED_512 (512, Flash-Next/NemoChonk)
     if _qwen4_align.align_applies(topk_ids, num_experts, block_size, expert_map,
                                   ignore_invalid_experts, pad_sorted_ids,
                                   return_scatter_idx):
+        if num_experts == _qwen4_align.ALIGN_512_EXPERTS:
+            return _qwen4_align.align_512(topk_ids, block_size, expert_map)
         return _qwen4_align.align(topk_ids, block_size, expert_map)
     if return_scatter_idx and expert_map is not None and not ignore_invalid_experts:
         raise ValueError("scatter_idx with expert_map requires ignore_invalid_experts")

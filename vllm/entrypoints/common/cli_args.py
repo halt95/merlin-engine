@@ -396,6 +396,9 @@ class FrontendArgs(BaseFrontendArgs):
     Enable offline FastAPI documentation for air-gapped environments.
     Uses vendored static assets bundled with vLLM.
     """
+    ui: bool = False
+    """Serve the built-in chat page at `/chat`: a small web page that talks to
+    this server's own API. It asks for the API key when the server has one."""
     enable_flash_late_interaction: bool = True
     """If set, run pooling score MaxSim on GPU in the API server process.
     Can significantly improve late-interaction scoring performance.

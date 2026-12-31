@@ -122,6 +122,10 @@ def _match_torch_cuda() -> None:
 
     install()
 
+    from vllm.merlin.humming_ptx_names import install as install_names
+
+    install_names()
+
 
 def __getattr__(name: str) -> Any:
     spec = _EXPORTS.get(name)

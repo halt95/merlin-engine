@@ -23,7 +23,7 @@ from .hc_prefill import (
     hc_prefill_stages_for,
 )
 
-from .hc_sm8x import hc_sm8x_down, hc_sm8x_up_gate_mix
+from .hc_sm8x import hc_sm8x_down, hc_sm8x_up_gate_mix, hc_sm86_up_block_j
 
 # SiLU -> up projection -> gate mix in one kernel.
 # The unfused chain is hc_silu (bf16 out) -> F.linear (cuBLAS, fp32 accumulate,
@@ -35,6 +35,11 @@ from .hc_sm8x import hc_sm8x_down, hc_sm8x_up_gate_mix
 # kernel is only used at token counts where a one-time on-device probe proved
 # it bit-identical to the unfused chain (_hc_fused_verified_counts).
 HC_FUSED_MAX_M = 64
+# Flash-Next, RTX 3090, 96 calls of its shape: the fused kernel saves 0.05 to 0.17 ms per step up to 16 rows
+# and costs 0.04 to 0.09 ms at 32 and 64. Above the limit its layers run the unfused chain (same bits).
+HC_FUSED_MAX_M_FLASH_NEXT = 16
+# This process's limit; hc_fused_eligible sets it when a layer takes the fused chain (one model per process).
+_max_m = HC_FUSED_MAX_M
 
 
 @triton.jit
@@ -124,14 +129,29 @@ def hc_fused_shape_ok(
     return lowrank_dim % 64 == 0 and lowrank_dim <= 1024 and hc_dim % 16 == 0
 
 
+def _hc_up_block_j(M: int, R: int, D: int, hc_count: int) -> int:
+    """Outputs per program: 8, or the sm_86 tile measured together with the
+    split-K down projection when MERLIN_QWEN4_HC_SM8X_DOWN is on."""
+    import vllm.envs as envs
+
+    if not envs.MERLIN_QWEN4_HC_SM8X_DOWN:
+        return 8
+    return hc_sm86_up_block_j(M, R, hc_count, D)
+
+
 def hc_silu_up_gate_mix(
-    lowrank: torch.Tensor, w_up: torch.Tensor, xn: torch.Tensor, hc_count: int
+    lowrank: torch.Tensor,
+    w_up: torch.Tensor,
+    xn: torch.Tensor,
+    hc_count: int,
+    block_j: int | None = None,
 ) -> torch.Tensor:
     """Fused ``hc_gate_mix(xn, F.linear(hc_silu(lowrank), w_up))``.
 
     ``lowrank`` is the pre-SiLU down projection [M, R] (unit inner stride; a
     column slice is fine), ``w_up`` the up weight [HC*H, R], ``xn`` the
     normalized multi-stream state [M, HC*H]. Returns the block input [M, H].
+    ``block_j`` (tests, benchmarks) overrides the outputs per program.
     """
     M, R = lowrank.shape
     D, R_w = w_up.shape
@@ -148,7 +168,8 @@ def hc_silu_up_gate_mix(
         block_m, num_warps = max(16, triton.next_power_of_2(M)), 2
     else:
         block_m, num_warps = 64, 4
-    block_j = 8
+    if block_j is None:
+        block_j = _hc_up_block_j(M, R, D, hc_count)
     _hc_silu_up_gate_mix_kernel[(hc_dim // block_j, triton.cdiv(M, block_m))](
         lowrank,
         w_up,
@@ -179,12 +200,13 @@ def hc_silu_up_gate_mix_reference(
     return hc_gate_mix(xn, gate, hc_count)
 
 
-# Token counts proven bit-identical, per (device, weight shape, dtype, HC).
+# Token counts proven bit-identical, per (device, weight shape, dtype, HC,
+# MERLIN_QWEN4_HC_SM8X_DOWN).
 _HC_FUSED_VERIFIED: dict[tuple, frozenset[int]] = {}
 
 
 def _hc_fused_probe(w_up: torch.Tensor, hc_count: int) -> frozenset[int]:
-    """Fused vs unfused on this device at every M in 1..HC_FUSED_MAX_M.
+    """Fused vs unfused on this device at every M in 1..the row limit.
 
     A different accumulation order changes the rounded bf16 gate only near a
     rounding boundary, so each M runs enough trials to cover at least 512K
@@ -194,7 +216,7 @@ def _hc_fused_probe(w_up: torch.Tensor, hc_count: int) -> frozenset[int]:
     gen = torch.Generator(device=w_up.device)
     gen.manual_seed(0x4C4)
     ok = []
-    for m in range(1, HC_FUSED_MAX_M + 1):
+    for m in range(1, _max_m + 1):
         trials = max(4, -(-256 // m))
         diff = torch.zeros((), dtype=torch.int64, device=w_up.device)
         for _ in range(trials):
@@ -214,7 +236,11 @@ def _hc_fused_probe(w_up: torch.Tensor, hc_count: int) -> frozenset[int]:
 
 
 def _hc_fused_verified_counts(w_up: torch.Tensor, hc_count: int) -> frozenset[int]:
-    key = (w_up.device, tuple(w_up.shape), w_up.dtype, hc_count)
+    import vllm.envs as envs
+
+    # The switch changes the up tile at some M, so it needs its own proof.
+    wide = envs.MERLIN_QWEN4_HC_SM8X_DOWN
+    key = (w_up.device, tuple(w_up.shape), w_up.dtype, hc_count, wide, _max_m)
     counts = _HC_FUSED_VERIFIED.get(key)
     if counts is None:
         if torch.cuda.is_current_stream_capturing():
@@ -224,13 +250,13 @@ def _hc_fused_verified_counts(w_up: torch.Tensor, hc_count: int) -> frozenset[in
         _HC_FUSED_VERIFIED[key] = counts
         from vllm.logger import init_logger
 
-        missing = sorted(set(range(1, HC_FUSED_MAX_M + 1)) - counts)
+        missing = sorted(set(range(1, _max_m + 1)) - counts)
         init_logger(__name__).info(
             "Qwen4 HC fused SiLU/up/gate-mix: bit-identical at %d of %d token "
             "counts (1..%d); unfused at %s",
             len(counts),
-            HC_FUSED_MAX_M,
-            HC_FUSED_MAX_M,
+            _max_m,
+            _max_m,
             missing if missing else "none",
         )
     return counts
@@ -240,7 +266,7 @@ def _hc_up_gate_mix(
     lowrank: torch.Tensor, w_up: torch.Tensor, xn: torch.Tensor, hc_count: int
 ) -> torch.Tensor:
     M = xn.shape[0]
-    if 1 <= M <= HC_FUSED_MAX_M and M in _hc_fused_verified_counts(w_up, hc_count):
+    if 1 <= M <= _max_m and M in _hc_fused_verified_counts(w_up, hc_count):
         return hc_silu_up_gate_mix(lowrank, w_up, xn, hc_count)
     # MERLIN_QWEN4_HC_PREFILL_FUSED (ops/hc_prefill.py): sm8x prefill widths.
     if hc_prefill_serves_fused_pre(w_up):
@@ -272,21 +298,47 @@ def hc_up_gate_mix(
     return torch.ops.vllm.qwen4_exp_nv_hc_up_gate_mix(lowrank, w_up, xn, hc_count)
 
 
+_FLASH_NEXT_LOGGED = False
+
+
+def _log_flash_next_hc_fused() -> None:
+    """Once per process: the Flash-Next opt-in was taken (the decision is made
+    per layer at init; the probe's line follows at the first decode call)."""
+    global _FLASH_NEXT_LOGGED
+    if _FLASH_NEXT_LOGGED:
+        return
+    _FLASH_NEXT_LOGGED = True
+    from vllm.logger import init_logger
+
+    init_logger(__name__).info(
+        "MERLIN_QWEN4_HC_FUSED=1: Flash-Next hyper-connection layers take the "
+        "fused SiLU/up/gate-mix chain up to %d rows.",
+        HC_FUSED_MAX_M_FLASH_NEXT,
+    )
+
+
 def hc_fused_eligible(module: torch.nn.Module) -> bool:
     """Whether a GatedResidual takes the fused pre chain (decided at init)."""
+    global _max_m
     import vllm.envs as envs
 
-    from vllm.merlin.qwen4_decode_step import official_qwen4_process
+    from vllm.merlin.qwen4_decode_step import (
+        flash_next_opted_in,
+        official_qwen4_process,
+    )
     from vllm.merlin.stock_gemm import is_stock_unquantized_gemm
 
     if not envs.MERLIN_QWEN4_HC_FUSED:
         return False
     up = module.input_mix_weight_up
     reason = None
-    # Official Qwen 4 only: Flash-Next (qwen4_exp) keeps the 3.0.2.4 chain.
-    # (None = no vLLM config set, i.e. a unit test building the layer.)
-    if official_qwen4_process() is False:
-        reason = "it is for the official Qwen 4 models"
+    # Official Qwen 4 (None = no vLLM config set, i.e. a unit test building the
+    # layer); Flash-Next (qwen4_exp) keeps the 3.0.2.4 chain unless the switch
+    # is set to 1 explicitly.
+    if official_qwen4_process() is False and not flash_next_opted_in(
+        "MERLIN_QWEN4_HC_FUSED"
+    ):
+        reason = "it is for the official Qwen 4 models (Flash-Next needs it set to 1)"
     elif not current_platform.is_cuda():
         reason = "it needs a CUDA card"
     elif envs.VLLM_BATCH_INVARIANT:
@@ -305,6 +357,10 @@ def hc_fused_eligible(module: torch.nn.Module) -> bool:
     ):
         reason = "the layer's shape or dtype is not covered"
     if reason is None:
+        _max_m = HC_FUSED_MAX_M
+        if flash_next_opted_in("MERLIN_QWEN4_HC_FUSED"):
+            _max_m = HC_FUSED_MAX_M_FLASH_NEXT
+            _log_flash_next_hc_fused()
         return True
     from vllm.logger import init_logger
     from vllm.merlin.stand_down import asked, stand_down
@@ -356,6 +412,7 @@ def hc_fused_pre(
 
 __all__ = [
     "HC_FUSED_MAX_M",
+    "HC_FUSED_MAX_M_FLASH_NEXT",
     "hc_fused_eligible",
     "hc_fused_pre",
     "hc_fused_shape_ok",

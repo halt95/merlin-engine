@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Logging configuration for vLLM."""
 
 import datetime
@@ -282,6 +283,12 @@ def _configure_vllm_root_logger(config: "LoggingConfig | None" = None) -> None:
     if log_level == "INFO":
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpx2").setLevel(logging.WARNING)
+
+    # Only while `merlin serve` watches this start
+    if "_MERLIN_START_PROGRESS" in os.environ:
+        from vllm.merlin.start_progress import install
+
+        install()
 
 
 def configure_logging(config: "LoggingConfig") -> None:

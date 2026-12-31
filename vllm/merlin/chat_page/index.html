@@ -1,0 +1,65 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications) -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Merlin chat</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="chat/style.css">
+<script src="chat/app.js" defer></script>
+</head>
+<body>
+<nav id="side" aria-label="Chats">
+  <div id="brand"><img src="chat/hat.png" alt=""><b>Merlin</b><span id="engine"></span></div>
+  <button id="new" type="button">New chat</button>
+  <ul id="chats"></ul>
+  <p>Chats are saved only in this browser. Your messages go to the server that runs the model.</p>
+</nav>
+<main>
+  <header>
+    <button id="menu" type="button" aria-controls="side" aria-expanded="false">Chats</button>
+    <span id="model"></span>
+    <button id="look" type="button" role="switch" aria-checked="false" aria-label="Night colours" title="Day or night">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>
+    </button>
+  </header>
+  <div id="talk" tabindex="0" role="region" aria-label="Chat">
+    <p id="hello">Ask something to start.</p>
+    <noscript><p>This page needs JavaScript. Allow it for this address and load the page again.</p></noscript>
+  </div>
+  <p id="notice" role="status" hidden></p>
+  <form id="composer">
+    <div id="pictures"></div>
+    <textarea id="text" dir="auto" rows="1" autofocus placeholder="Message" aria-label="Message"></textarea>
+    <div id="tools">
+      <button id="add" type="button" hidden>Add picture</button>
+      <input id="file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+      <label id="thinking-box" hidden>Thinking <select id="thinking"></select></label>
+      <label title="The longest answer, with its thinking. A token is about three quarters of a word.">Length
+        <select id="length">
+          <option value="">No limit</option>
+          <option value="2000">2,000 tokens</option>
+          <option value="8000">8,000 tokens</option>
+          <option value="32000">32,000 tokens</option>
+        </select>
+      </label>
+      <button id="send">Send</button>
+    </div>
+  </form>
+</main>
+<dialog id="key-box" aria-labelledby="key-title">
+  <form id="key-form">
+    <h1 id="key-title">API key</h1>
+    <p>This server asks for its API key. On the server it is in the file <code>.merlin/api-key</code>, unless you set your own.</p>
+    <input id="key" type="password" autocomplete="off" aria-label="API key" required>
+    <p id="key-wrong" role="alert" hidden>The server did not accept this key.</p>
+    <p>This tab forgets the key when you close it.</p>
+    <button>Continue</button>
+  </form>
+</dialog>
+</body>
+</html>

@@ -121,13 +121,13 @@ def preload_qsa_sparse_kernels(warmed: Any = None) -> int:
     """End of ``warmup_qsa_sparse_paged_attention``: the split-K partial
     kernel and its merge. ``warmed`` is the warm-up's (block_n, splits, warps)
     list: one partial per entry plus one merge per distinct split count > 1."""
-    from vllm.models.qwen4_exp.nvidia.ops import qsa
+    from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_int16
 
     expected = None
     if warmed is not None:
         expected = len(warmed) + len({s for _, s, _ in warmed if s > 1})
     return preload_triton_kernels(
-        qsa._qsa_sparse_paged_gqa_splitk_kernel,
+        *qsa_int16.warmed_paged_kernels(qsa._qsa_sparse_paged_gqa_splitk_kernel),
         qsa._qsa_merge_splitk_kernel,
         label="Qwen4Exp QSA sparse attention",
         expected=expected,
@@ -241,11 +241,27 @@ def warm_num_accepted_kernels(runner: Any) -> bool:
     warm_qsa_prefill_logits_kernel(runner)
     # Flash-Next PP0 compiled _post_update_kernel after READY in serving.
     warm_post_update_kernel(runner)
-    warm_inkling2_combine_kernel()
+    warm_inkling2_combine_kernel(runner)
     warm_hy4_prefill_attn_kernels(runner)
+    warm_hy4_swa_multirow_kernels(runner)
     warm_cold_experts_count_kernel()
+    warm_muse_qk_rope(runner)
+    warm_muse_prefill_overlap(runner)
     warm_vision_rotary_kernel(runner)
+    warm_slot_mapping_kernels(runner)
     warm_short_draft_lane_kernels(runner)
+    warm_bounded_draft_plan_kernel(runner)
+    warm_logprob_kernels(runner)
+    warm_own_token_id_kernels(runner)
+    warm_sharded_logprob_kernels(runner)
+    warm_thinking_budget_kernels(runner)
+    warm_rotation_kernel(runner)
+    warm_random_draw_kernel(runner)
+    warm_qsa_prepare_kernels(runner)
+    warm_nemochonk_1812_kernels(runner)
+    from vllm.merlin.dflash_sm86_linear import warm_draft_linear
+
+    warm_draft_linear(runner)
     state = getattr(runner, "model_state", None)
     accepted = getattr(state, "num_accepted_tokens_gpu", None)
     if accepted is None:
@@ -263,6 +279,273 @@ def warm_num_accepted_kernels(runner: Any) -> bool:
         "Warmed Mamba-hybrid fill/scatter num_accepted kernels at boot."
     )
     return True
+
+
+def warm_qsa_prepare_kernels(runner: Any) -> int:
+    """The sparse attention's prepare kernel of Qwen 4 and Flash-Next, for steps up to and over
+    ``ONE_TILE_TOKENS`` tokens. The start's own steps stay below it, so the first longer step compiled the
+    second variant while serving (4,288 tokens, 2026-12-28). ``qsa_prepare`` itself is called, with the
+    layer's own caches, norms and position buffer, and only compiles: the key is serving's by construction,
+    guard counters included. Fail-soft; ``preload_boot_kernels`` loads what this compiled."""
+    import sys
+
+    attention = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa")
+    if attention is None:
+        return 0
+    import torch
+
+    count, seen = 0, set()
+    try:
+        rope = getattr(getattr(runner, "model_state", None), "rope_state", None)
+        drafter = getattr(runner, "speculator", None)
+        # A drafter reads its own positions, one per token. Its later steps reuse the selection (no query
+        # written), and those have a token or two per request.
+        for owner, buffers, reuses in (
+            (getattr(runner, "model", None), rope or runner.input_buffers, False),
+            (getattr(drafter, "model", None), getattr(drafter, "input_buffers", None), True),
+        ):
+            if not callable(getattr(owner, "modules", None)) or buffers is None:
+                continue
+            with torch.inference_mode():
+                for layer in owner.modules():
+                    if isinstance(layer, attention.Qwen4ExpQSAAttention):
+                        count += _warm_qsa_prepare(runner, layer, buffers.positions, reuses, seen)
+    except Exception as exc:
+        logger.warning(
+            "QSA prepare kernel warm-up failed (%s: %s); the rest compile on first use.",
+            type(exc).__name__, exc,
+        )
+    if count:
+        logger.info("Compiled %d variant(s) of the QSA prepare kernel at boot.", count)
+    return count
+
+
+def _warm_qsa_prepare(runner: Any, layer: Any, positions: Any, reuses: bool, seen: set) -> int:
+    import torch
+
+    from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_prepare
+
+    indexer = layer.indexer
+    raw, compressed, main = indexer.raw_key_cache, indexer.compressed_key_cache.kv_cache, layer.kv_cache
+    if (
+        not indexer.use_fused_pre_indexer
+        or getattr(layer, "index_group", None) is not None  # its main cache lives elsewhere
+        or 0 in (raw.kv_cache.numel(), compressed.numel(), main.numel())
+    ):
+        return 0
+    table, fused = _block_table_for(runner, raw.prefix), bool(layer.use_fused_qsa_prepare)
+    main = main.transpose(1, 2)
+    if layer.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+        main = main.view(torch.float8_e4m3fn if qsa.qsa_e4m3_uses_native_cast() else torch.uint8)
+    signature = (
+        fused, reuses, positions.ndim, positions.stride(), table.stride(0), indexer.index_n_heads,
+        *((c.dtype, c.shape[1:], c.stride()) for c in (raw.kv_cache, compressed, main)),
+    )
+    if signature in seen:
+        return 0
+    seen.add(signature)
+    device, count, limit = main.device, 0, qsa_prepare.ONE_TILE_TOKENS
+    heads, width = indexer.index_n_heads, indexer.index_head_dim
+    ints = lambda n, dtype: torch.zeros(n, dtype=dtype, device=device)  # noqa: E731
+    for tokens, write_q in ((1, True), (1, False), (limit + 1, True)):
+        if (not write_q and not reuses) or tokens > runner.max_num_tokens:
+            continue
+        qk = torch.empty((tokens, (heads + indexer.index_kv_heads) * width), dtype=torch.bfloat16, device=device)
+        q, k = qk.split((heads * width, indexer.index_kv_heads * width), dim=-1)
+        slots, kwargs = ints(tokens, torch.int64), {}
+        if fused:
+            main_width = 2 * (layer.num_heads + main.shape[2]) * (main.shape[-1] // 2)
+            kwargs = dict(
+                main_qkv=torch.empty((tokens, main_width), dtype=torch.bfloat16, device=device),
+                main_q_norm_weight=layer.q_norm.weight,
+                main_k_norm_weight=layer.k_norm.weight,
+                main_eps=layer.q_norm.variance_epsilon,
+                main_kv_cache=main,
+                main_slot_mapping=slots,
+                main_k_scale=layer._k_scale_float,
+                main_v_scale=layer._v_scale_float,
+            )
+        rotary, fp32 = indexer.rotary_emb, getattr(indexer, "rope_fp32", False)
+        qsa_prepare.qsa_prepare(
+            q,
+            k,
+            positions[..., :tokens],
+            rotary.cos_sin_cache_fp32 if fp32 else rotary.cos_sin_cache,
+            indexer.q_layernorm.weight,
+            indexer.k_layernorm.weight,
+            indexer.q_layernorm.variance_epsilon,
+            torch.empty((tokens, heads, width), dtype=indexer.indexer_dtype, device=device),
+            raw.kv_cache,
+            slots,
+            table[:1],
+            ints(2, torch.int32),
+            slots,
+            compressed,
+            slots,
+            ints((1, 2), torch.int32),
+            compress_ratio=indexer.compress_ratio,
+            mrope_section=getattr(rotary, "mrope_section", None),
+            rope_pos_offset=raw.rope_position_offset if raw.rope_position_cache is not None else None,
+            write_q=write_q,
+            compile_only=True,
+            **kwargs,
+        )
+        count += 1
+    return count
+
+
+def warm_nemochonk_1812_kernels(runner: Any) -> int:
+    """Warm NemoChonk's opt-in Triton kernels at boot (fail-soft).
+
+    No-op when neither MERLIN_NEMOCHONK_INDEXER_F16 nor
+    MERLIN_NEMOCHONK_SPARSE_MQA_BN64 is enabled, or when NemoChonk modules
+    are not imported (zero work and zero cross-model imports).
+    """
+    import sys
+
+    import vllm.envs as envs
+
+    f16_on = bool(envs.MERLIN_NEMOCHONK_INDEXER_F16)
+    bn64_on = bool(envs.MERLIN_NEMOCHONK_SPARSE_MQA_BN64)
+    if not f16_on and not bn64_on:
+        return 0
+    idx_py = sys.modules.get("vllm.models.mistral.mistral_large5.nvidia.indexer")
+    mqa_py = sys.modules.get("vllm.models.mistral.mistral_large5.nvidia.sparse_mqa")
+    if idx_py is None and mqa_py is None:
+        return 0
+
+    import torch
+
+    from vllm.merlin.nemochonk import indexer_sm86 as idx_sm86
+    from vllm.merlin.nemochonk import sparse_mqa_sm86 as mqa_sm86
+
+    vllm_config = getattr(runner, "vllm_config", None)
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    draft_width = max(1, int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0) + 1)
+    default_block_size = int(
+        getattr(getattr(vllm_config, "cache_config", None), "block_size", 64) or 64
+    )
+    runner_device = getattr(runner, "device", None)
+
+    get_model = getattr(runner, "get_model", None)
+    roots = [get_model() if callable(get_model) else getattr(runner, "model", None)]
+    speculator = getattr(runner, "speculator", None)
+    if speculator is not None:
+        roots.append(getattr(speculator, "model", None))
+    seen_objs: set[int] = set()
+    modules = []
+    for root in roots:
+        if root is None or not hasattr(root, "modules"):
+            continue
+        for mod in root.modules():
+            if id(mod) not in seen_objs:
+                seen_objs.add(id(mod))
+                modules.append(mod)
+
+    idx_cls = getattr(idx_py, "MistralLarge5Indexer", None) if idx_py is not None else None
+    mqa_cls = getattr(mqa_py, "MistralSparseMQAAttention", None) if mqa_py is not None else None
+    seen_idx: set[tuple[Any, int, int, int]] = set()
+    seen_mqa: set[tuple[Any, int, int, int, int, int]] = set()
+    warmed_idx = 0
+    warmed_mqa = 0
+    sync_devices: set[Any] = set()
+
+    try:
+        with torch.inference_mode():
+            for mod in modules:
+                if f16_on and idx_cls is not None and isinstance(mod, idx_cls):
+                    if not getattr(mod, "use_sm8x", False):
+                        continue
+                    kv_cache = getattr(getattr(mod, "k_cache", None), "kv_cache", None)
+                    device = (
+                        kv_cache.device
+                        if isinstance(kv_cache, torch.Tensor) and kv_cache.device.type == "cuda"
+                        else runner_device
+                    )
+                    if device is None or getattr(device, "type", None) != "cuda":
+                        continue
+                    if not idx_sm86.indexer_f16_enabled(device):
+                        continue
+                    h = int(getattr(mod, "n_heads", 4) or 4)
+                    block_size = (
+                        int(kv_cache.shape[1])
+                        if isinstance(kv_cache, torch.Tensor)
+                        and kv_cache.ndim >= 2
+                        and kv_cache.shape[1] > 0
+                        else default_block_size
+                    )
+                    key = (device, h, draft_width, block_size)
+                    if key in seen_idx:
+                        continue
+                    seen_idx.add(key)
+                    idx_sm86.warm_indexer_f16_kernels(
+                        device, h=h, next_n=draft_width, block_size=block_size
+                    )
+                    warmed_idx += 1
+                    sync_devices.add(device)
+                elif mqa_cls is not None and isinstance(mod, mqa_cls):
+                    impl = getattr(mod, "attn", None)
+                    if not (getattr(impl, "sm8x", False) and getattr(impl, "is_fp8", False)):
+                        continue
+                    device = runner_device
+                    if device is None or getattr(device, "type", None) != "cuda":
+                        continue
+                    h_q = int(getattr(mod, "num_heads", 0) or getattr(impl, "num_heads", 0))
+                    if h_q <= 0:
+                        continue
+                    topk = int(
+                        getattr(getattr(mod, "indexer", None), "topk_tokens", 2048) or 2048
+                    )
+                    block_h = mqa_sm86._block_h_for(h_q)
+                    block_n = mqa_sm86.resolve_block_n(True, block_h, device)
+                    num_stages = mqa_sm86.resolve_num_stages(block_h, device)
+                    try:
+                        sm_count = int(
+                            torch.cuda.get_device_properties(device).multi_processor_count
+                        )
+                    except Exception:
+                        sm_count = 82
+                    mqa_key = (device, h_q, topk, block_n, num_stages, sm_count)
+                    if mqa_key in seen_mqa:
+                        continue
+                    seen_mqa.add(mqa_key)
+                    q = torch.zeros(
+                        (1, h_q, mqa_sm86.HEAD_DIM), dtype=torch.bfloat16, device=device
+                    )
+                    kv = torch.zeros(
+                        (1, 1, mqa_sm86.FP8_ROW_BYTES), dtype=torch.uint8, device=device
+                    )
+                    indices = torch.zeros((1, 1, topk), dtype=torch.int32, device=device)
+                    topk_length = torch.ones((1,), dtype=torch.int32, device=device)
+                    sm_scale = float(getattr(impl, "scale", mqa_sm86.HEAD_DIM**-0.5))
+                    mqa_sm86.warm_split_variants(
+                        q,
+                        kv,
+                        indices,
+                        sm_scale,
+                        topk_length,
+                        block_n=block_n,
+                        num_stages=num_stages,
+                        sm_count=sm_count,
+                    )
+                    warmed_mqa += 1
+                    sync_devices.add(device)
+        for device in sync_devices:
+            torch.cuda.synchronize(device)
+    except Exception as exc:
+        logger.warning(
+            "NemoChonk Triton warm-up failed (%s: %s); kernels compile on first use.",
+            type(exc).__name__,
+            exc,
+        )
+    if warmed_idx or warmed_mqa:
+        logger.info_once(
+            "Warmed NemoChonk kernels at boot: %d indexer_f16, %d sparse_mqa layouts.",
+            warmed_idx,
+            warmed_mqa,
+            scope="process",
+        )
+    return warmed_idx + warmed_mqa
 
 
 def _post_update_warmup_cases(runner):
@@ -347,8 +630,16 @@ def warm_post_update_kernel(runner: Any) -> int:
     return count
 
 
-def warm_inkling2_combine_kernel() -> int:
-    """Inkling 2 split-decode combine: every boot launch configuration with
+def _is_sm86() -> bool:
+    """RTX 30 cards. ``inkling2_sm86.is_sm86_path`` is true on sm_80 and sm_89 as well."""
+    from vllm.platforms import current_platform
+
+    return current_platform.is_cuda() and tuple(current_platform.get_device_capability() or ()) == (8, 6)
+
+
+def warm_inkling2_combine_kernel(runner: Any = None) -> int:
+    """Inkling 2 split-decode combine: every boot launch configuration, and with
+    `runner` on RTX 30 cards every split count its number of requests can give, with
     every padding class pair. Fail-soft; no-op unless the
     Inkling 2 attention ops were imported (only that lane launches them)."""
     import sys
@@ -357,6 +648,11 @@ def warm_inkling2_combine_kernel() -> int:
     if ops is None or not hasattr(ops, "warm_combine_padding_classes"):
         return 0
     try:
+        limit = getattr(getattr(runner, "scheduler_config", None), "max_num_seqs", 0)
+        # Other cards split into more parts: 231 to 385 variants on an RTX 4090 (calculated), some
+        # minutes of the first start. There the rest compiles on first use, as before.
+        if limit and _is_sm86() and hasattr(ops, "add_combine_splits"):
+            ops.add_combine_splits(limit)
         count = ops.warm_combine_padding_classes()
     except Exception as exc:
         logger.warning(
@@ -392,39 +688,248 @@ def warm_vision_rotary_kernel(runner: Any) -> int:
     return count
 
 
-def _warm_one_token_slot_mapping(tables: Any, device: Any) -> int:
-    """The slot mapping of a step with one token after another such step: Triton keys on the 1."""
+def warm_muse_qk_rope(runner: Any) -> int:
+    """Muse Glimmer's fused QK-norm and rotation, short and long steps. Fail-soft; no-op for every other model."""
+    import sys
+
+    fuse = sys.modules.get("vllm.merlin.muse_qk_rope_fuse")
+    model = getattr(runner, "model", None)
+    if fuse is None or not callable(getattr(model, "modules", None)) or not fuse.switched_on():
+        return 0
+    import torch
+
+    try:
+        with torch.inference_mode():
+            return fuse.warm(model, runner.vllm_config.model_config.dtype)
+    except Exception as exc:
+        logger.warning(
+            "Muse QK-norm and rotation warm-up failed (%s: %s); the kernel compiles on first use.",
+            type(exc).__name__, exc,
+        )
+        return 0
+
+
+def warm_muse_prefill_overlap(runner: Any) -> int:
+    """Compile and warm Muse Glimmer's TP2 prefill-overlap row-half graphs and
+    Triton alignment variants before READY. Fail-soft: if warm-up fails,
+    overlap stays disarmed and chunks take the normal compiled path."""
+    model = getattr(runner, "model", None)
+    overlap = getattr(model, "_prefill_overlap", None)
+    backbone = getattr(model, "model", None)
+    if overlap is None or backbone is None or not hasattr(overlap, "warmup"):
+        return 0
+    import torch
+
+    try:
+        with torch.inference_mode():
+            count = overlap.warmup(backbone)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    except Exception as exc:
+        logger.warning(
+            "Muse prefill-overlap warm-up failed (%s: %s); overlap stays "
+            "disarmed and prefills take the normal path.",
+            type(exc).__name__,
+            exc,
+        )
+        return 0
+    return count
+
+
+def _inkling_step_sizes(captured: int, limit: int) -> list[int]:
+    """Two step sizes, a multiple of 16 and another, for each span of tokens in which Inkling's kernels are the same,
+    from the largest captured graph to the largest step. Smaller steps run as captured graphs."""
+    sizes = []
+    for low, high in ((0, 8), (8, 16), (16, 128), (128, 256), (256, 2047), (2047, 4095), (4095, limit)):
+        low, high = max(low, captured), min(high, limit)
+        even = high // 16 * 16
+        sizes += [n for n in (even, even - 7 if even - 7 > low else high) if low < n <= high]
+    return sorted(set(sizes), reverse=True)
+
+
+def _warm_inkling_short_steps(worker: Any) -> int:
+    """Steps of short prompts only. The attention kernel has another variant for them than for the long steps above, by
+    the longest piece, the number of splits and a single token; the captured steps have one token per request, or a full
+    draft check. A piece of 11 to 21 tokens, or many requests at once with ``--swarm``, compiled while serving."""
+    import sys
+
+    ops = sys.modules.get("vllm.models.inkling2.nvidia.ops.attention")
+    # one entry per kind of layer, recorded by the launches of the start so far
+    rules = getattr(ops, "_COMBINE_RULES", None)
+    if not rules:
+        return 0
+    stages = getattr(getattr(worker.vllm_config, "parallel_config", None), "pipeline_parallel_size", 1)
+    if stages > 1:  # Inkling itself refuses this today
+        logger.warning(
+            "Inkling: no steps of short prompts before READY with %d pipeline stages: each stage would choose them by its "
+            "own layers, and stages with different steps wait for each other forever.", stages,
+        )
+        return 0
+    from vllm.merlin.inkling_jit import short_attention_steps
+    from vllm.merlin.nemochonk.short_tail_warmup import _run_tails
+    from vllm.models.inkling2.nvidia.ops.attention_sm90 import _block_m
+
+    runner = worker.model_runner
+    steps = short_attention_steps(
+        rules, runner.max_num_reqs, runner.max_num_tokens, ops.plan_decode_attention, _block_m, ops._VERIFY_BLOCK_M
+    )
+    began = time.perf_counter()
+    ran = sum(
+        _run_tails(runner, worker.execute_model, worker.sample_tokens, (query,) * reqs, cached=False)
+        for reqs, query in steps
+    )
+    log = logger.info if ran == len(steps) else logger.warning
+    log(
+        "Inkling: %d of %d steps of short prompts run before READY (%s tokens), %.1f s.",
+        ran, len(steps), ", ".join(f"{reqs} x {query}" for reqs, query in steps), time.perf_counter() - began,
+    )
+    return ran
+
+
+def warm_inkling_steps(worker: Any) -> int:
+    """Inkling's first prompt compiled ten kernels while serving, in every logged run (2026-12-11 to 12-22): the
+    warm-up's steps have at most 216 tokens, and the profile run has no attention. So the start runs one prompt step
+    of each kind, as serving does; the kernels' arguments come from the model itself. And the variants of the kernel
+    for the requests' bounds are compiled. Not fail-soft: after an error the cards of a stage no longer match."""
+    import sys
+
+    layers = sys.modules.get("vllm.models.inkling2.nvidia.moe")
+    if layers is None:
+        return 0
+    from vllm.merlin.inkling2_marlin_experts import Inkling2MarlinExperts
+
+    runner, config = worker.model_runner, worker.vllm_config
+    if not any(
+        isinstance(m, layers.Inkling2MoE) and isinstance(m.experts, Inkling2MarlinExperts) for m in runner.model.modules()
+    ):  # newer cards take other kernels
+        return 0
+    from vllm.merlin.inkling_jit import _warm_seq_metadata, seq_metadata_cases
+    from vllm.v1.worker.gpu.warmup import run_mixed_prefill_decode_warmup
+
+    captured = config.compilation_config.max_cudagraph_capture_size or 0
+    sizes = _inkling_step_sizes(captured, runner.max_num_tokens)
+    ran = sum(
+        run_mixed_prefill_decode_warmup(
+            runner, worker.execute_model, worker.sample_tokens, size,
+            req_id_prefix="_inkling_warmup", prefill_only_fallback=True,
+        )
+        for size in sizes
+    )
+    cases = seq_metadata_cases(config.scheduler_config.max_num_seqs, runner.max_num_tokens)
+    for case in cases:
+        _warm_seq_metadata(case)
+    logger.info(
+        "Inkling: %d of %d prompt steps run before READY (%s tokens), %d variants of the bounds kernel compiled.",
+        ran, len(sizes), ", ".join(map(str, sizes)), len(cases),
+    )
+    return ran + _warm_inkling_short_steps(worker)
+
+
+def warm_muse_overlap_chunks(worker: Any) -> int:
+    """Real overlapped chunks through the worker before READY. Between the row halves the
+    attention runs outside the compiled model, so its KV write is another kernel than the
+    one fused into the compiled graph, and no warm-up before this one launches it. Then a
+    size not seen before has to run without a new graph, else both ranks disarm.
+    Not fail-soft: after an error amid an exchange the two ranks no longer match."""
+    overlap = getattr(getattr(worker.model_runner, "model", None), "_prefill_overlap", None)
+    if overlap is None or not overlap._compiled_ready:
+        return 0
+    from vllm.merlin.muse_prefill_overlap import SWITCH, compiled_graphs
+    from vllm.v1.worker.gpu.warmup import run_mixed_prefill_decode_warmup
+
+    self_test = getattr(overlap.transport, "self_test", None)
+    if self_test is not None:
+        self_test()
+    top, low = 2 * overlap.max_half_rows, overlap.min_tokens
+
+    def run(sizes: tuple[int, ...]) -> int:
+        before = compiled_graphs()
+        for size in sizes:
+            run_mixed_prefill_decode_warmup(
+                worker.model_runner,
+                worker.execute_model,
+                worker.sample_tokens,
+                size,
+                req_id_prefix="_muse_overlap_warmup",
+                prefill_only_fallback=True,
+            )
+        return compiled_graphs() - before
+
+    chunks = overlap.chunks
+    first = run((top, top - 1, low + 1))
+    new = run(((top + low) // 2 + 1, (top + low) // 2 + 2))
+    if new:
+        overlap._compiled_ready = False
+    armed = overlap.agree_or_disarm(new == 0) and overlap._compiled_ready
+    ran = overlap.chunks - chunks
+    log = logger.info if armed and ran else logger.warning
+    log(
+        "%s: %d overlapped chunks run before READY, %d graphs compiled in the first, "
+        "%d at new sizes; overlap %s",
+        SWITCH, ran, first, new, "on" if armed else "OFF, chunks take the normal path",
+    )
+    return ran
+
+
+def warm_slot_mapping_kernels(runner: Any) -> int:
+    """The slot mapping of every step, for any model with KV groups. Triton keys the width to pad to on
+    whether it is 1, a multiple of 16 or neither, and the start's own steps don't reach all three: Muse
+    Glimmer with ``--swarm`` compiled one while serving (2026-12-28). A step pads to any width up to its
+    own table's (``slot_pad_end``). With a table of the caller's (some drafters, prefill over several
+    cards) it pads to that table's width, and the table's stride is part of the key too.
+    Compiled only, nothing is launched; ``preload_boot_kernels`` loads them. Fail-soft."""
+    tables = getattr(runner, "block_tables", None)
+    if tables is None or not getattr(tables, "num_kv_cache_groups", 0):
+        return 0
     import torch
 
     from vllm.v1.attention.backends.utils import PAD_SLOT_ID
     from vllm.v1.worker import guard_telemetry
     from vllm.v1.worker.gpu import block_table
 
-    if tables.num_kv_cache_groups == 0:
-        return 0
-    block_table._compute_slot_mappings_kernel.warmup(
-        1,
-        torch.zeros(1, dtype=torch.int64, device=device),
-        torch.zeros(2, dtype=torch.int32, device=device),
-        torch.zeros(1, dtype=torch.int64, device=device),
-        tables.block_table_ptrs,
-        tables.block_table_strides,
-        tables.num_blocks.gpu.stride(0),
-        guard_telemetry.counter(guard_telemetry.SITE_SLOT_MAPPING, device),
-        tables.block_sizes_tensor,
-        tables.slot_mapping_enabled,
-        tables.dcp_sharded,
-        tables.ring,
-        tables.slot_mappings,
-        tables.slot_mappings.stride(0),
-        tables.cp_rank,
-        grid=(tables.num_kv_cache_groups, 2),
-        CP_SIZE=tables.cp_size,
-        CP_INTERLEAVE=tables.cp_interleave,
-        PAD_ID=PAD_SLOT_ID,
-        TRITON_BLOCK_SIZE=1024,
-    )
-    return 1
+    count, device = 0, runner.device
+    try:
+        most = tables.slot_mappings.shape[1]
+        cases = [(tables.slot_mappings, width) for width in (1, 2, 16) if width <= most]
+        for owner, name in (
+            ("speculator", "_slot_mappings"),  # DFly
+            ("speculator", "expanded_slot_mappings"),  # an autoregressive drafter of its own
+            ("pcp_manager", "_global_batch_slot_mappings"),
+        ):
+            own = getattr(getattr(runner, owner, None), name, None)
+            if own is not None:
+                cases.append((own, own.shape[1]))
+        for out, width in cases:
+            block_table._compute_slot_mappings_kernel.warmup(
+                width,
+                torch.zeros(1, dtype=torch.int64, device=device),
+                torch.zeros(2, dtype=torch.int32, device=device),
+                torch.zeros(1, dtype=torch.int64, device=device),
+                tables.block_table_ptrs,
+                tables.block_table_strides,
+                tables.num_blocks.gpu.stride(0),
+                guard_telemetry.counter(guard_telemetry.SITE_SLOT_MAPPING, device),
+                tables.block_sizes_tensor,
+                tables.slot_mapping_enabled,
+                tables.dcp_sharded,
+                tables.ring,
+                out,
+                out.stride(0),
+                tables.cp_rank,
+                grid=(tables.num_kv_cache_groups, 2),
+                CP_SIZE=tables.cp_size,
+                CP_INTERLEAVE=tables.cp_interleave,
+                PAD_ID=PAD_SLOT_ID,
+                TRITON_BLOCK_SIZE=1024,
+            )
+            count += 1
+    except Exception as exc:
+        logger.warning(
+            "Slot-mapping kernel warm-up failed (%s: %s); the rest compile on first use.",
+            type(exc).__name__, exc,
+        )
+    return count
 
 
 def _topk_beside_token_ids(limit: int) -> int:
@@ -437,10 +942,13 @@ def _topk_beside_token_ids(limit: int) -> int:
     return limit if 0 <= limit <= MAX_LOGPROB_TOKEN_IDS else 20
 
 
-def _warm_token_logprobs(model_config: Any, device: Any) -> int:
+def _warm_token_logprobs(
+    model_config: Any, device: Any, own_token_ids: bool = True, logits_dtype: Any = None
+) -> int:
     """The log-softmax of ``logprobs`` requests for every number of tokens the server allows, top ones or
     the request's own ``logprob_token_ids``, on logits in the model's dtype (greedy batches) and in
-    FP32. The warm-up steps ask for 0 and 5."""
+    FP32. The warm-up steps ask for 0 and 5. ``own_token_ids=False``: the top tokens only.
+    ``logits_dtype``: what the head emits, where that isn't the model's dtype."""
     import torch
 
     from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
@@ -448,7 +956,11 @@ def _warm_token_logprobs(model_config: Any, device: Any) -> int:
     from vllm.v1.worker.gpu.sample import logprob
 
     vocab, limit = model_config.get_vocab_size(), model_config.max_logprobs
-    widest = max(MAX_LOGPROB_TOKEN_IDS, vocab if limit < 0 else limit)
+    widest = vocab if limit < 0 else limit
+    if own_token_ids:
+        widest = max(MAX_LOGPROB_TOKEN_IDS, widest)
+    # The rows of padded logits are further apart than the vocabulary is wide.
+    strides = {n % 16 == 0: n for n in (-(-vocab // 64) * 64, vocab)}
     # What Triton keys on: 1, a multiple of 16, or neither, and the block that holds the columns. One
     # more column than tokens (the sampled one); past two blocks of the largest size nothing new comes.
     columns = {}
@@ -456,22 +968,23 @@ def _warm_token_logprobs(model_config: Any, device: Any) -> int:
         block = min(triton.next_power_of_2(n), logprob._MAX_TOPK_BLOCK)
         columns.setdefault((n == 1, n % 16 == 0, block), n)
     count = 0
-    for dtype in dict.fromkeys((model_config.dtype, torch.float32)):
+    for dtype in dict.fromkeys((logits_dtype or model_config.dtype, torch.float32)):
         logits = torch.empty(1, dtype=dtype, device=device)
         for (_, _, block), n in columns.items():
-            logprob._topk_log_softmax_kernel.warmup(
-                torch.empty(n, dtype=torch.float32, device=device),
-                logits,
-                vocab,
-                torch.empty(n, dtype=torch.int64, device=device),
-                n,
-                n,
-                vocab,
-                grid=(1,),
-                BLOCK_SIZE=1024,
-                TOPK_BLOCK_SIZE=block,
-            )
-            count += 1
+            for stride in strides.values():
+                logprob._topk_log_softmax_kernel.warmup(
+                    torch.empty(n, dtype=torch.float32, device=device),
+                    logits,
+                    stride,
+                    torch.empty(n, dtype=torch.int64, device=device),
+                    n,
+                    n,
+                    vocab,
+                    grid=(1,),
+                    BLOCK_SIZE=1024,
+                    TOPK_BLOCK_SIZE=block,
+                )
+                count += 1
     return count
 
 
@@ -512,8 +1025,26 @@ def _warm_own_token_ids(sampler: Any, device: Any) -> int:
     return len(variants)
 
 
+def warm_random_draw_kernel(runner: Any) -> bool:
+    """The kernel that draws a token at a temperature above 0. The warm-up requests are greedy, so the first request
+    with a temperature compiled it on the last stage in the middle of a step (Flash-Next, 2026-12-25). Fail-soft."""
+    if not getattr(runner, "is_last_pp_rank", False) or getattr(runner, "is_pooling_model", True):
+        return False
+    import torch
+
+    from vllm.merlin.serving_jit_profiles import warm_target_sampling
+
+    try:
+        with torch.inference_mode():
+            warm_target_sampling(runner)
+    except Exception as exc:
+        logger.warning("Warm-up of the random draw failed (%s: %s); it compiles on first use.", type(exc).__name__, exc)
+        return False
+    return True
+
+
 def warm_short_draft_lane_kernels(runner: Any) -> int:
-    """Muse Glimmer with short drafter passes: the variants of three shared kernels that the warm-up
+    """Muse Glimmer with short drafter passes: the variants of two shared kernels that the warm-up
     steps do not reach. Compiled only, nothing is launched; ``preload_boot_kernels`` loads them.
     Fail-soft; no-op for every other lane."""
     from vllm.merlin import dflash_short_block
@@ -526,7 +1057,6 @@ def warm_short_draft_lane_kernels(runner: Any) -> int:
         runner.sampler.min_topk_beside_token_ids = _topk_beside_token_ids(config.model_config.max_logprobs)
     count = 0
     try:
-        count += _warm_one_token_slot_mapping(runner.block_tables, runner.device)
         if runner.is_last_pp_rank:
             count += _warm_token_logprobs(config.model_config, runner.device)
             count += _warm_own_token_ids(runner.sampler, runner.device)
@@ -536,6 +1066,212 @@ def warm_short_draft_lane_kernels(runner: Any) -> int:
             type(exc).__name__, exc,
         )
     return count
+
+
+def warm_bounded_draft_plan_kernel(runner: Any) -> int:
+    """With VLLM_DRAFT_BOUNDED_PLAN the page table of a draft step is built on the card, by a kernel whose
+    program holds a power of two of requests. The start plans one draft step per graph the usual way, so the
+    first replies compiled it while serving (Qwen3.8-27B on two cards, 2026-12-26). So every width up to
+    ``max_num_seqs`` is compiled at the start, for the block tables the drafter reads. Compiled only, nothing
+    is launched; ``preload_boot_kernels`` loads them. Fail-soft; no-op without the switch."""
+    import vllm.envs as envs
+
+    config = getattr(runner, "vllm_config", None)
+    if not envs.VLLM_DRAFT_BOUNDED_PLAN or getattr(config, "speculative_config", None) is None:
+        return 0
+    count = 0
+    try:
+        import torch
+
+        from vllm.v1.attention.backends import flashinfer
+
+        def ints(n):
+            return torch.zeros(n, dtype=torch.int32, device=runner.device)
+
+        rows = config.scheduler_config.max_num_seqs
+        widths = [1 << i for i in range((rows - 1).bit_length() + 1)]
+        tables = runner.block_tables
+        seen = set()
+        for table, page_size in zip(tables.input_block_tables, tables.block_sizes):
+            if (key := (table.stride(0), page_size)) in seen:
+                continue
+            seen.add(key)
+            for width in widths:
+                flashinfer._draft_bounded_kv_fixup_kernel.warmup(
+                    ints(rows), table, table.stride(0), ints(rows + 1), ints(table.shape[1]), ints(rows),
+                    page_size, grid=(width,), BLOCK_R=width, BLOCK_SIZE=1024,
+                )
+                count += 1
+    except Exception as exc:
+        logger.warning(
+            "Bounded draft plan warm-up failed (%s: %s); its kernel compiles on first use.",
+            type(exc).__name__, exc,
+        )
+    return count
+
+
+def warm_logprob_kernels(runner: Any) -> int:
+    """The first ``logprobs`` request compiled its log-softmax while serving (Hy4 Flash; Super VL,
+    2026-12-25), and a compile in the middle of a step can hang a pipeline. So the variant of every
+    number of top tokens a request may ask for is compiled at the start, on the pipeline stage that
+    samples. Compiled only, nothing is launched; ``preload_boot_kernels`` loads them. Not for
+    ``logprob_token_ids``. Fail-soft."""
+    model_config = getattr(getattr(runner, "vllm_config", None), "model_config", None)
+    if (
+        model_config is None
+        or getattr(runner, "is_pooling_model", False)
+        or not getattr(runner, "is_last_pp_rank", False)
+        or getattr(runner, "sampler", None) is None
+    ):
+        return 0
+    try:
+        # The head may emit another dtype than the model's: Hy4's gives FP32 (enable_lm_head_fp32).
+        count = _warm_token_logprobs(
+            model_config, runner.device, own_token_ids=False, logits_dtype=model_config.head_dtype
+        )
+    except Exception as exc:
+        logger.warning(
+            "Log-probability kernel warm-up failed (%s: %s); they compile on first use.",
+            type(exc).__name__, exc,
+        )
+        return 0
+    logger.info("Warmed %d log-probability kernel variant(s) at boot.", count)
+    return count
+
+
+def warm_own_token_id_kernels(runner: Any) -> int:
+    """A request that names the tokens it wants log-probabilities for (``logprob_token_ids``, up to 256) uses a kernel
+    of its own. Only Muse's start compiled it, so elsewhere the first such request did, while serving. Compiled only.
+    Still left outside Muse: such a request in one batch with one for top tokens. Fail-soft."""
+    model_config = getattr(getattr(runner, "vllm_config", None), "model_config", None)
+    sampler = getattr(runner, "sampler", None)
+    if (
+        model_config is None
+        or getattr(runner, "is_pooling_model", False)
+        or not getattr(runner, "is_last_pp_rank", False)
+        or getattr(sampler, "logprob_token_ids_state", None) is None
+    ):
+        return 0
+    try:
+        count = _warm_token_logprobs(model_config, runner.device, logits_dtype=model_config.head_dtype)
+        count += _warm_own_token_ids(sampler, runner.device)
+    except Exception as exc:
+        logger.warning(
+            "Warm-up for requests with their own token ids failed (%s: %s); it compiles on first use.",
+            type(exc).__name__, exc,
+        )
+        return 0
+    logger.info("Compiled %d kernel variants for requests with their own token ids at boot.", count)
+    return count
+
+
+def warm_sharded_logprob_kernels(runner: Any) -> int:
+    """With --enable-batch-sharded-sampling (NemoChonk) the cards of a stage share out the requests and exchange their
+    log-probabilities, by two kernels whose program holds a power of two of columns. The warm-up requests ask for 0 and
+    5 tokens, so a request for 20 compiled both while serving (2026-12-22). Every width is compiled at the start, on
+    every card of the last stage; nothing is launched. Fail-soft; no-op without the flag."""
+    if getattr(runner, "batch_sharder", None) is None or not getattr(runner, "is_last_pp_rank", False):
+        return 0
+    count = 0
+    try:
+        import torch
+
+        from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
+        from vllm.v1.worker.gpu.sample import batch_shard
+
+        limit = runner.vllm_config.model_config.max_logprobs
+        columns = 1 + max(limit, MAX_LOGPROB_TOKEN_IDS)  # the sampled token's, and the top or the request's own ones
+        ids, ints, probs = (
+            torch.empty(1, dtype=dtype, device=runner.device) for dtype in (torch.int64, torch.int32, torch.float32)
+        )
+        for block in (1 << i for i in range((columns - 1).bit_length() + 1)):
+            batch_shard._pack_logprobs_kernel.warmup(
+                ids, block + 1, probs, block, ids, block, probs, block, ids, ints, 2, block, block,
+                grid=(1, 1), BLOCK_SIZE=block,
+            )
+            batch_shard._unpack_logprobs_kernel.warmup(
+                ids, block + 1, probs, block, ids, ints, ids, probs, ids, 2, block, grid=(1, 1), BLOCK_SIZE=block,
+            )
+            count += 2
+    except Exception as exc:
+        logger.warning(
+            "Warm-up of the shared log-probabilities failed (%s: %s); their kernels compile on first use.",
+            type(exc).__name__, exc,
+        )
+        return count
+    logger.info("Compiled %d variants of the kernels that exchange log-probabilities at boot.", count)
+    return count
+
+
+def warm_thinking_budget_kernels(runner: Any) -> int:
+    """The two kernels behind a request's limit on thinking tokens (``thinking_token_budget``, or ``budget_tokens`` on
+    /v1/messages). No warm-up request has a limit, so the first one that did compiled both while serving. Compiled only,
+    by the function that launches them. Fail-soft; no-op where the server knows no reasoning tokens."""
+    state = getattr(getattr(runner, "sampler", None), "thinking_budget_state", None)
+    if not getattr(state, "enabled", False) or not getattr(runner, "is_last_pp_rank", False):
+        return 0
+    try:
+        import torch
+
+        from vllm.merlin.serving_jit_profiles import compile_only
+        from vllm.v1.worker.gpu.sample import thinking_budget
+
+        one = lambda dtype: torch.zeros(1, dtype=dtype, device=runner.device)  # noqa: E731
+        vocab = runner.sampler.sampling_states.vocab_size
+        kernels = ("_update_committed_marker_cache_kernel", "_thinking_budget_kernel")
+        with compile_only(thinking_budget, *kernels):
+            thinking_budget.apply_thinking_budget(
+                torch.empty((1, vocab), dtype=torch.float32, device=runner.device),
+                one(torch.int64), one(torch.int64), state.thinking_token_budget.gpu, state.req_states.all_token_ids.gpu,
+                state.req_states.total_len.gpu, one(torch.int32), one(torch.int32), state.cached_last_start,
+                state.cached_last_end, state.cached_scan_pos, state.reasoning_start_token_ids,
+                state.natural_reasoning_end_token_ids, state.reasoning_end_token_ids,
+            )
+    except Exception as exc:
+        logger.warning(
+            "Warm-up of the thinking limit failed (%s: %s); its kernels compile on first use.", type(exc).__name__, exc,
+        )
+        return 0
+    logger.info("Compiled the 2 kernels of the thinking limit at boot.")
+    return 2
+
+
+def warm_rotation_kernel(runner: Any) -> int:
+    """A rotated pack turns the experts' input by a kernel Triton builds once for row counts that are a multiple of 16
+    and once for all others. With 32 requests every warm-up step has a multiple of 16, so the first other step past the
+    captured sizes compiled it while serving (Qwen 4 with --swarm, 2026-12-20). Every size a step may have is compiled
+    at the start; nothing is launched. Fail-soft; no-op without a rotated pack."""
+    model_config = getattr(getattr(runner, "vllm_config", None), "model_config", None)
+    try:
+        from vllm.merlin import moe_rotation
+
+        record = moe_rotation.record_of_hf_config(getattr(model_config, "hf_config", None))
+        block = moe_rotation.MoERotation.from_config(record).pre_block if record is not None else 0
+        if not block:
+            return 0
+        import torch
+
+        from vllm.merlin import moe_rotation_fp32
+        from vllm.merlin.serving_jit_profiles import compile_only
+
+        per_token = model_config.hf_text_config.hidden_size // block
+        x = torch.empty((1, block), dtype=model_config.dtype, device=runner.device)
+        if moe_rotation._pick_backend(x) != "fp32":
+            return 0
+        sizes = {}
+        for rows in range(per_token, min(runner.max_num_tokens, 128) * per_token + 1, per_token):
+            key = (rows == 1, rows % 16 == 0, moe_rotation_fp32._fwht_launch_config(block, rows))
+            sizes.setdefault(key, rows)
+        with compile_only(moe_rotation_fp32, "_fwht_fp32_kernel"):
+            for rows in sizes.values():
+                moe_rotation_fp32.fwht_fp32(x.new_empty((rows, block)), block)
+    except Exception as exc:
+        logger.warning(
+            "Warm-up of the pack's rotation failed (%s: %s); its kernel compiles on first use.", type(exc).__name__, exc,
+        )
+        return 0
+    logger.info("Compiled %d variant(s) of the pack's rotation at boot.", len(sizes))
+    return len(sizes)
 
 
 def warm_cold_experts_count_kernel() -> int:
@@ -775,11 +1511,15 @@ def warm_serving_conv_kernels(runner: Any) -> int:
         return 0
     import torch
 
+    import vllm.envs as envs
     from vllm.merlin.serving_jit import iter_layers
     from vllm.merlin.serving_jit_profiles import (
         _is_ple_conv_layer,
+        warm_gdn_post_conv,
         warm_gdn_recoverssm_verify,
         warm_gdn_spec_conv,
+        warm_gdp_spec_decode,
+        warm_mamba2_spec_decode,
         warm_ple_short_conv,
     )
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -792,23 +1532,34 @@ def warm_serving_conv_kernels(runner: Any) -> int:
     dtype = model_config.dtype
     seen: set[tuple] = set()
     ple_shapes: set[tuple] = set()
-    warmed = {"conv": 0, "verify": 0, "ple": 0}
+    warmed = {"post": 0, "conv": 0, "verify": 0, "ple": 0, "mamba2": 0, "gdp": 0}
+    # Only complete CUDA graphs leave Super VL's checks outside them to a variant of their own.
+    mamba2_checks = bool(envs.MERLIN_NEMOTRON_UNIFORM_VERIFY)
     device = None
     start = time.perf_counter()
     with torch.inference_mode():
         for layer in iter_layers(runner):
             jobs = []
             if isinstance(layer, QwenGatedDeltaNetAttention):
-                if int(getattr(layer, "num_spec", 0) or 0) <= 0:
-                    continue
                 caches = _bound_cache(layer, 1)
-                if caches is not None:
+                if caches is not None and hasattr(layer, "split_ba"):
+                    jobs.append(("post", caches, lambda: warm_gdn_post_conv(layer, dtype)))
+                spec = int(getattr(layer, "num_spec", 0) or 0) > 0
+                if caches is not None and spec:
                     jobs.append(("conv", caches, lambda: warm_gdn_spec_conv(layer, dtype)))
                 caches = _bound_cache(layer, 3)
-                if caches is not None and getattr(layer, "use_gdn_recoverssm", False):
+                if caches is not None and spec and getattr(layer, "use_gdn_recoverssm", False):
                     jobs.append(
                         ("verify", caches, lambda: warm_gdn_recoverssm_verify(layer, dtype))
                     )
+            elif getattr(layer, "use_gdp_recoverssm", False) and hasattr(layer, "num_householder"):
+                caches = _bound_cache(layer, 3)
+                if caches is not None and int(getattr(layer, "num_spec", 0) or 0) > 0:
+                    jobs.append(("gdp", caches, lambda: warm_gdp_spec_decode(layer, dtype)))
+            elif mamba2_checks and getattr(layer, "use_recoverssm", False) and hasattr(layer, "conv_ssm_forward"):
+                caches = _bound_cache(layer, 3)
+                if caches is not None and int(getattr(layer, "num_spec", 0) or 0) > 0:
+                    jobs.append(("mamba2", caches, lambda: warm_mamba2_spec_decode(layer, dtype, vllm_config)))
             elif _is_ple_conv_layer(layer):
                 caches = _bound_cache(layer, 1)
                 if caches is not None:
@@ -841,9 +1592,9 @@ def warm_serving_conv_kernels(runner: Any) -> int:
     if seen:
         logger.info(
             "Warmed spec-decode conv kernels at boot: %d GDN conv-update, %d "
-            "GDN RecoverSSM verify and %d PLE short-conv layer signature(s) in "
-            "%.1fs.",
-            warmed["conv"], warmed["verify"], warmed["ple"],
+            "GDN RecoverSSM verify, %d PLE short-conv, %d Mamba-2 and %d NemoChonk "
+            "draft-check layer signature(s) in %.1fs.",
+            warmed["conv"], warmed["verify"], warmed["ple"], warmed["mamba2"], warmed["gdp"],
             time.perf_counter() - start,
         )
     return len(seen)
@@ -1314,6 +2065,197 @@ def warm_hy4_prefill_attn_kernels(runner: Any) -> int:
     return len(seen)
 
 
+def _hy4_swa_decode_raised(module: Any) -> bool:
+    """MERLIN_HY4_SWA_DECODE_MAX_ROWS above 4 on the path it acts on."""
+    swa = getattr(module, "Hy4TritonSWAImpl", None)
+    return bool(
+        getattr(module, "_SPARSE_DECODE", False)
+        and getattr(module, "_SPARSE_DECODE_GRAPHS", False)
+        and getattr(swa, "sparse_decode_max_rows", 4) > 4
+    )
+
+
+# compile/load SWA multi-row decode kernels at boot.
+def warm_hy4_swa_multirow_kernels(runner: Any) -> int:
+    """Compile every Hy4 SWA multi-row decode Triton variant at boot (fail-soft).
+
+    No-op unless ``vllm.merlin.hy4_backend`` is loaded and
+    ``MERLIN_HY4_SWA_MULTIROW=1``. Walks the main model (and draft model if
+    distinct) for eligible ``Hy4TritonSWAImpl`` layers and warms every serving
+    specialization once per distinct
+    ``(device, num_heads, page_size, window_size, has_sink, write_lse)``
+    signature on tiny scratch CUDA tensors so serving compiles nothing after
+    READY.
+    """
+    import sys
+
+    hy4_backend = sys.modules.get("vllm.merlin.hy4_backend")
+    if hy4_backend is None:
+        return 0
+    from vllm.merlin.hy4_swa_multirow import (
+        PACKED_ROW_BYTES,
+        swa_multirow_enabled,
+        warm_swa_multirow_signature,
+    )
+
+    if not swa_multirow_enabled():
+        return 0
+
+    import torch
+
+    if torch.version.hip is not None:
+        return 0
+
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
+    model_entries: list[Any] = []
+    get_model = getattr(runner, "get_model", None)
+    main_model = None
+    with contextlib.suppress(Exception):
+        main_model = (
+            get_model() if callable(get_model) else getattr(runner, "model", None)
+        )
+    if main_model is not None and hasattr(main_model, "modules"):
+        model_entries.append(main_model)
+    speculator = getattr(runner, "speculator", None)
+    draft_model = getattr(speculator, "model", None)
+    if (
+        draft_model is not None
+        and draft_model is not main_model
+        and hasattr(draft_model, "modules")
+    ):
+        model_entries.append(draft_model)
+    if not model_entries:
+        return 0
+
+    vllm_config = getattr(runner, "vllm_config", None)
+    cache_config = getattr(runner, "cache_config", None) or getattr(
+        vllm_config, "cache_config", None
+    )
+    default_page_size = int(getattr(cache_config, "block_size", None) or 64)
+    swa_impl_cls = hy4_backend.Hy4TritonSWAImpl
+    runner_device = getattr(runner, "device", None)
+
+    seen: set[tuple] = set()
+    devices: set[Any] = set()
+    total_variants = 0
+    failed = False
+    for model in model_entries:
+        for module in model.modules():
+            impl = (
+                module
+                if isinstance(module, swa_impl_cls)
+                else getattr(module, "impl", None)
+            )
+            if not isinstance(impl, swa_impl_cls):
+                continue
+            if not getattr(impl, "_swa_multirow", False):
+                continue
+            if int(getattr(impl, "dcp_world_size", 1)) != 1:
+                continue
+            if isinstance(getattr(impl, "index_group", None), HiSparseMLAIndexGroup):
+                continue
+            window_size = getattr(impl, "sliding_window", None)
+            if not isinstance(window_size, int) or window_size < 1:
+                continue
+            kv_cache_dtype = getattr(impl, "kv_cache_dtype", None)
+            if kv_cache_dtype is not None and kv_cache_dtype != "fp8_ds_mla":
+                continue
+            kv_cache = getattr(module, "kv_cache", None)
+            if isinstance(kv_cache, (list, tuple)):
+                kv_cache = kv_cache[0] if kv_cache else None
+            if (
+                kv_cache is not None
+                and getattr(kv_cache, "ndim", 0) == 3
+                and getattr(kv_cache, "numel", lambda: 0)() > 0
+            ):
+                if (
+                    kv_cache.dtype != torch.uint8
+                    or int(kv_cache.shape[2]) != PACKED_ROW_BYTES
+                ):
+                    continue
+                page_size = int(kv_cache.shape[1])
+            else:
+                page_size = int(
+                    getattr(impl, "block_size", None) or default_page_size
+                )
+            if page_size < 1:
+                continue
+
+            sinks = getattr(impl, "sinks", None)
+            topk_buf = getattr(impl, "topk_indices_buffer", None)
+            device = (
+                sinks.device
+                if sinks is not None and hasattr(sinks, "device")
+                else topk_buf.device
+                if topk_buf is not None and hasattr(topk_buf, "device")
+                else kv_cache.device
+                if kv_cache is not None
+                and hasattr(kv_cache, "device")
+                and getattr(kv_cache, "numel", lambda: 0)() > 0
+                else runner_device
+            )
+            if device is None or getattr(device, "type", None) != "cuda":
+                continue
+
+            num_heads = getattr(impl, "num_heads", None)
+            if num_heads is None and sinks is not None and hasattr(sinks, "shape"):
+                num_heads = int(sinks.shape[0])
+            if not num_heads or int(num_heads) < 1:
+                continue
+            num_heads = int(num_heads)
+
+            has_sink = sinks is not None
+            write_lse = bool(getattr(impl, "need_to_return_lse_for_decode", False))
+            scale = float(getattr(impl, "scale", 1.0))
+            key = (
+                device,
+                num_heads,
+                page_size,
+                window_size,
+                has_sink,
+                write_lse,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            devices.add(device)
+            try:
+                with torch.inference_mode():
+                    total_variants += int(
+                        warm_swa_multirow_signature(
+                            device,
+                            num_heads=num_heads,
+                            page_size=page_size,
+                            window_size=window_size,
+                            has_sink=has_sink,
+                            write_lse=write_lse,
+                            scale=scale,
+                        )
+                        or 0
+                    )
+            except Exception as exc:
+                if not failed:
+                    failed = True
+                    logger.warning(
+                        "Hy4 SWA multi-row warm-up failed (%s: %s); "
+                        "its kernels compile on first use.",
+                        type(exc).__name__,
+                        exc,
+                    )
+    for dev in devices:
+        with contextlib.suppress(Exception):
+            torch.cuda.synchronize(dev)
+    if total_variants:
+        logger.info(
+            "Warmed Hy4 SWA multi-row kernels at boot: %d variant(s) across %d signature(s).",
+            total_variants,
+            len(seen),
+        )
+    return total_variants
+
+
+
 # (GitHub PR #21 by brandon-nuttall)
 def warm_hy4_prefill_kernels(runner: Any) -> int:
     """With MERLIN_HY4_SPARSE_PREFILL=1 only: warm the Hy4 prefill kernels (stock
@@ -1327,9 +2269,11 @@ def warm_hy4_prefill_kernels(runner: Any) -> int:
     # The decode split warm-up below also runs
     # on a sparse-decode-only lane, but only with MERLIN_HY4_OCC_KERNELS=1.
     occ = _hy4_occ_kernels()
+    raised = _hy4_swa_decode_raised(module)
     if module is None or not (
         getattr(module, "_SPARSE_PREFILL", False)
         or (occ and getattr(module, "_SPARSE_DECODE", False))
+        or raised
     ):
         return 0
     get_model = getattr(runner, "get_model", None)
@@ -1473,6 +2417,22 @@ def warm_hy4_prefill_kernels(runner: Any) -> int:
                                     num_splits=sp, head_block=hb,
                                     use_reserved_output=use_res,
                                 )
+                except Exception as exc:
+                    failed[f"decode_{tag}"] = exc
+
+            # A raised limit sends SWA batches
+            # and small prefill rests of every row count up to it to the decode
+            # kernel; its split count, so its variant, follows the row count.
+            # (With OCC kernels on, the block above has done these calls.)
+            if raised and is_swa and not occ and f"decode_{tag}" not in failed:
+                try:
+                    for tw in range(1, min(impl.sparse_decode_max_rows, t_warm) + 1):
+                        hk.sparse_mla_decode(
+                            q[:tw], kv, idx[:tw], scale, sinks=sinks_arg,
+                            lengths=None,
+                            head_block=getattr(module, "_SPARSE_DECODE_HEAD_BLOCK", None),
+                            use_reserved_output=use_res, one_wave=True,
+                        )
                 except Exception as exc:
                     failed[f"decode_{tag}"] = exc
 
@@ -1744,6 +2704,11 @@ def install_kernel_load_monitor(knobs: Any = None, *, warn: bool = True) -> bool
     logger.info("Triton kernel-load monitor armed: any later binary "
                 "load logs 'Triton kernel load after warm-up'.")
     return True
+
+
+def serving_started() -> bool:
+    """Whether warm-up and capture are over: a compile from here on lands in a request."""
+    return _serving_started
 
 
 def _chain_load_start_hook(runtime: Any, fn: Any) -> None:

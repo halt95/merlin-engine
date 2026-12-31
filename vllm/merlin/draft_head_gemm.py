@@ -30,6 +30,13 @@ logger = init_logger(__name__)
 
 KNOB = "VLLM_MERLIN_DRAFT_HEAD_KERNEL"
 
+# MTP drafters accepted by the deterministic draft-head kernel and the
+# four-card draft-head attach gate.
+ALLOWED_MTP_ARCHES: tuple[str, ...] = (
+    flashnext_family.CANONICAL_ARCH["mtp"],
+    "Qwen3_5MoeMTP",
+)
+
 # Tensor-core configuration. Changes here can change the M>=2 logits' bits:
 # they are part of the kernel's definition, not tuning knobs.
 BLOCK_N = 64  # vocabulary rows per program
@@ -218,9 +225,24 @@ class DraftHeadGemm:
         return local[..., : self.vocab_size]
 
 
+def warm_kernels(weight: torch.Tensor, max_rows: int = 16) -> None:
+    """Compile the deterministic draft-head Triton kernels before serving."""
+    if not weight.is_cuda:
+        return
+    if unsupported_reason(weight) is not None:
+        return
+    rows = (1, 2) if max_rows <= BLOCK_M else (1, 2, BLOCK_M + 1)
+    k = weight.shape[1]
+    with torch.inference_mode():
+        for m in rows:
+            dummy = torch.zeros((m, k), dtype=torch.bfloat16, device=weight.device)
+            det_linear(dummy, weight)
+    torch.accelerator.synchronize(weight.device)
+
+
 @cache
 def _log_once(device: str) -> None:
-    logger.info(
+    logger.info_once(
         "%s: draft passes project through the deterministic head kernel on %s "
         "(BLOCK_N=%d BLOCK_M=%d BLOCK_K=%d warps=%d stages=%d)",
         KNOB,
@@ -230,6 +252,7 @@ def _log_once(device: str) -> None:
         BLOCK_K,
         NUM_WARPS,
         NUM_STAGES,
+        scope="process",
     )
 
 
@@ -243,8 +266,11 @@ def build(draft_model, local_argmax: bool = False) -> DraftHeadGemm | None:
             f"{KNOB}=1 is not compatible with use_local_argmax_reduction "
             "(that path never computes the draft logits)."
         )
-    if type(draft_model).__name__ != flashnext_family.CANONICAL_ARCH["mtp"]:
-        raise ValueError(f"{KNOB}=1 supports the Flash-Next MTP drafter only.")
+    if type(draft_model).__name__ not in ALLOWED_MTP_ARCHES:
+        raise ValueError(
+            f"{KNOB}=1 supports Flash-Next and Qwen3.5-MoE MTP drafters only, "
+            f"got {type(draft_model).__name__}."
+        )
     if getattr(draft_model, "draft_vocab_ids", None) is not None:
         raise ValueError(f"{KNOB}=1 requires the full draft vocabulary.")
     head = getattr(draft_model, "lm_head", None)
@@ -300,6 +326,7 @@ def build_for_speculator(speculator) -> DraftHeadGemm:
 
 
 __all__ = [
+    "ALLOWED_MTP_ARCHES",
     "BLOCK_K",
     "DraftHeadGemm",
     "build",
@@ -307,4 +334,5 @@ __all__ = [
     "det_linear",
     "is_enabled",
     "unsupported_reason",
+    "warm_kernels",
 ]

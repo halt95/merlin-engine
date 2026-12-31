@@ -24,6 +24,10 @@ Links are relative symlinks (the overlay, the base and the pack resolve together
 mounted); on a filesystem without symlinks, hard links when the overlay shares the files' filesystem; else a refusal
 (never a silent 40 GiB copy). The overlay is staged in a temporary sibling and renamed into place, so an interrupted
 build never leaves a partial overlay that looks current. FP8 files and folders are never written. Standard library only.
+
+The BF16 table (95.37 GiB, the FP8 table's source) is a second pack of the same kind: ``PACKS`` lists what differs. Its
+tensors keep the FP8 names (``<prefix>.shard_K.weight``) and there is no ``weight_scale``; every function takes the
+``kind`` ("int6" by default).
 """
 
 from __future__ import annotations
@@ -56,11 +60,43 @@ FP8_DTYPE = "float8_e4m3fn"
 INT6_DTYPE = "int6_g32"  # launch.PLE_OPT_IN_TABLES / vllm/models/qwen4_exp/nvidia/ple_formats.py INT6_G32_DTYPE_NAME
 INT6_ROW = (120, 5)  # codes U8 [rows,120] + five F16 scales: the 130-byte row ple_formats interleaves
 NGRAM_SHARDS = 128
+
+
+NGRAM_WIDTH = 160  # values per table row (FP8: 160 bytes, BF16: 320)
+
+
+@dataclass(frozen=True)
+class PackSpec:
+    """One table-only PLE pack of the Flash-Next family: what differs between the INT6 and the BF16 one."""
+    key: str  # --ple value, the overlay marker's "ple", release/download-sizes.json ple_packs.<key>
+    dtype: str  # text_config.ple_embedding_dtype
+    title: str
+    dirname: str  # the pack folder, beside the base checkpoint
+    dir_env: str  # another place for it
+    list_path: str  # the pack's checksum list in the repo
+    manifest: str
+    marker_model: str  # the pack folder's verified-marker name
+    suffix: str  # the overlay folder: <base><suffix>
+    shard_prefix: str
+    parts: tuple[str, ...]  # tensors per n-gram shard: <prefix>.shard_K.<part>
+    gib: float  # the table in host RAM
+
+    @property
+    def an(self) -> str:
+        return f"{'an' if self.title[0] in 'AEIOU' else 'a'} {self.title}"
+
+
+PACKS = {
+    "int6": PackSpec("int6", INT6_DTYPE, "INT6", PACK_DIRNAME, PACK_DIR_ENV, PACK_LIST, PACK_MANIFEST, PACK_MARKER_MODEL,
+                     OVERLAY_SUFFIX, INT6_SHARD_PREFIX, ("codes", "scales"), 38.74),
+    "bf16": PackSpec("bf16", "bfloat16", "BF16", "flash-next-ple-bf16", "MERLIN_PLE_BF16_PACK_DIR", "models/flash-next/ple-bf16-pack.sha256",
+                     "ple-bf16-pack.json", "flash-next-ple-bf16-pack", "-bf16", "model-plebf16-", ("weight",), 95.37),
+}
 NGRAM_PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
 
 
 class PackError(Exception):
-    """The pack, the base checkpoint or the overlay folder cannot give a consistent INT6 overlay."""
+    """The pack, the base checkpoint or the overlay folder cannot give a consistent overlay."""
 
 
 def sha256_file(path: Path) -> str:
@@ -76,14 +112,15 @@ def _abs(p: Path | str) -> Path:
     return Path(os.path.abspath(os.path.expanduser(str(p))))
 
 
-def pack_dir(base: Path, environ: dict[str, str] | None = None) -> Path:
+def pack_dir(base: Path, environ: dict[str, str] | None = None, kind: str = "int6") -> Path:
     env = os.environ if environ is None else environ
-    return _abs(env[PACK_DIR_ENV]) if env.get(PACK_DIR_ENV) else _abs(base).parent / PACK_DIRNAME
+    p = PACKS[kind]
+    return _abs(env[p.dir_env]) if env.get(p.dir_env) else _abs(base).parent / p.dirname
 
 
-def overlay_dir(base: Path) -> Path:
+def overlay_dir(base: Path, kind: str = "int6") -> Path:
     b = _abs(base)
-    return b.with_name(b.name + OVERLAY_SUFFIX)
+    return b.with_name(b.name + PACKS[kind].suffix)
 
 
 def _read_json(path: Path) -> Any:
@@ -96,24 +133,27 @@ def _read_json(path: Path) -> Any:
 # --------------------------------------------------------------------------------------------
 # The pack manifest and the config / index delta
 # --------------------------------------------------------------------------------------------
-def read_manifest(pack: Path) -> dict[str, Any]:
-    m = _read_json(pack / PACK_MANIFEST)
-    if not isinstance(m, dict) or m.get("format") != PACK_FORMAT or m.get("ple_embedding_dtype") != INT6_DTYPE:
-        raise PackError(f"{pack / PACK_MANIFEST} is not an INT6 g32 PLE pack manifest (format {PACK_FORMAT})")
+def read_manifest(pack: Path, kind: str = "int6") -> dict[str, Any]:
+    p = PACKS[kind]
+    at = pack / p.manifest
+    m = _read_json(at)
+    if not isinstance(m, dict) or m.get("format") != PACK_FORMAT or m.get("ple_embedding_dtype") != p.dtype:
+        raise PackError(f"{at} is not {p.an}{' g32' if kind == PACK_KEY else ''} PLE pack manifest (format {PACK_FORMAT})")
     wm, prefix, n = m.get("weight_map"), m.get("prefix"), m.get("shards")
     if not isinstance(wm, dict) or not isinstance(prefix, str) or not isinstance(n, int) or n < 1:
-        raise PackError(f"{pack / PACK_MANIFEST}: weight_map, prefix and shards are required")
-    want = {f"{prefix}.shard_{k}.{part}" for k in range(n) for part in ("codes", "scales")}
+        raise PackError(f"{at}: weight_map, prefix and shards are required")
+    want = {f"{prefix}.shard_{k}.{part}" for k in range(n) for part in p.parts}
     if set(wm) != want:
-        raise PackError(f"{pack / PACK_MANIFEST}: weight_map must hold exactly the {2 * n} codes/scales keys of {n} shards")
-    if not all(isinstance(f, str) and f.startswith(INT6_SHARD_PREFIX) and "/" not in f for f in wm.values()):
-        raise PackError(f"{pack / PACK_MANIFEST}: weight_map names a file outside the pack's {INT6_SHARD_PREFIX}* shards")
+        raise PackError(f"{at}: weight_map must hold exactly the {len(p.parts) * n} {'/'.join(p.parts)} keys of {n} shards")
+    if not all(isinstance(f, str) and f.startswith(p.shard_prefix) and "/" not in f for f in wm.values()):
+        raise PackError(f"{at}: weight_map names a file outside the pack's {p.shard_prefix}* shards")
     return m
 
 
-def overlay_config(base_cfg: dict[str, Any]) -> dict[str, Any]:
-    """The base config with the one key the engine reads changed: text_config.ple_embedding_dtype -> int6_g32. A
-    base without the key carries the FP8 table (the published files predate the key); any other table is refused."""
+def overlay_config(base_cfg: dict[str, Any], kind: str = "int6") -> dict[str, Any]:
+    """The base config with the one key the engine reads changed: text_config.ple_embedding_dtype -> the pack's
+    (int6_g32, bfloat16). A base without the key carries the FP8 table (the published files predate the key); any other
+    table is refused."""
     text = base_cfg.get("text_config")
     if not isinstance(text, dict):
         raise PackError("the base config.json has no text_config object; it is not a Flash-Next checkpoint")
@@ -121,7 +161,7 @@ def overlay_config(base_cfg: dict[str, Any]) -> dict[str, Any]:
     if have != FP8_DTYPE:
         raise PackError(f"the base config.json says ple_embedding_dtype={have!r}; the pack overlays the FP8 ({FP8_DTYPE}) table only")
     cfg = copy.deepcopy(base_cfg)
-    cfg["text_config"]["ple_embedding_dtype"] = INT6_DTYPE
+    cfg["text_config"]["ple_embedding_dtype"] = PACKS[kind].dtype
     return cfg
 
 
@@ -150,8 +190,8 @@ def overlay_index(base_index: dict[str, Any], manifest: dict[str, Any]) -> tuple
     return {"metadata": base_index.get("metadata", {}), "weight_map": dict(sorted(new.items()))}, dropped
 
 
-def tensor_bytes(path: Path) -> dict[str, int]:
-    """{tensor name: data bytes} from a safetensors header (the header alone is read)."""
+def tensor_headers(path: Path) -> dict[str, dict[str, Any]]:
+    """{tensor name: its safetensors header entry} (the header alone is read)."""
     with open(path, "rb") as f:
         n = int.from_bytes(f.read(8), "little")
         if n <= 0 or n > 100 << 20:
@@ -160,7 +200,39 @@ def tensor_bytes(path: Path) -> dict[str, int]:
             h = json.loads(f.read(n))
         except ValueError:
             raise PackError(f"{path} has an unreadable safetensors header") from None
-    return {k: int(v["data_offsets"][1]) - int(v["data_offsets"][0]) for k, v in h.items() if k != "__metadata__"}
+    return {k: v for k, v in h.items() if k != "__metadata__"}
+
+
+def tensor_bytes(path: Path) -> dict[str, int]:
+    """{tensor name: data bytes} from a safetensors header (the header alone is read)."""
+    return {k: int(v["data_offsets"][1]) - int(v["data_offsets"][0]) for k, v in tensor_headers(path).items()}
+
+
+def _check_bf16_shards(base: Path, pack: Path, wm_base: dict[str, str], wm_pack: dict[str, str]) -> None:
+    """Every BF16 pack shard is BF16 [rows, 160] with the rows of the FP8 shard it replaces, inside a file of exactly
+    the size its header says. The two tables use the same tensor names, so a wrong one would not show in the index."""
+    fp8: dict[str, dict[str, Any]] = {}
+    for f in sorted({wm_base[k] for k in wm_pack}):
+        fp8.update(tensor_headers(base / f))
+    for f in sorted(set(wm_pack.values())):
+        path, end = pack / f, 0
+        heads = tensor_headers(path)
+        for k in sorted(k for k, v in wm_pack.items() if v == f):
+            h, old = heads.get(k), fp8.get(k)
+            if h is None or old is None:
+                raise PackError(f"{path if h is None else base / wm_base[k]} has no {k}, which its index names")
+            rows = old["shape"][0]
+            if h["dtype"] != "BF16" or h["shape"] != [rows, NGRAM_WIDTH]:
+                raise PackError(f"{path}: {k} is {h['dtype']}{h['shape']}, expected BF16[{rows}, {NGRAM_WIDTH}] (the rows of the "
+                                "FP8 shard it replaces)")
+            a, b = h["data_offsets"]
+            if b - a != rows * NGRAM_WIDTH * 2:
+                raise PackError(f"{path}: {k} spans {b - a} bytes, BF16[{rows}, {NGRAM_WIDTH}] needs {rows * NGRAM_WIDTH * 2}")
+            end = max(end, b)
+        with open(path, "rb") as fh:
+            want = 8 + int.from_bytes(fh.read(8), "little") + end
+        if path.stat().st_size != want:
+            raise PackError(f"{path} is {path.stat().st_size} bytes, its header says {want}: truncated or changed")
 
 
 def _total_size(index: dict[str, Any], base: Path, pack: Path, dropped: list[str], wm_base: dict[str, str],
@@ -192,7 +264,7 @@ def _dump(obj: Any) -> str:
 # --------------------------------------------------------------------------------------------
 # Links
 # --------------------------------------------------------------------------------------------
-def link_mode(folder: Path, targets: list[Path]) -> str:
+def link_mode(folder: Path, targets: list[Path], kind: str = PACK_KEY) -> str:
     """'symlink' when ``folder``'s filesystem takes symlinks, else 'hardlink' when every target shares its filesystem,
     else a PackError that says why (no copy fallback: the table alone is ~40 GiB)."""
     folder.mkdir(parents=True, exist_ok=True)
@@ -213,9 +285,9 @@ def link_mode(folder: Path, targets: list[Path]) -> str:
     if not off:
         return "hardlink"
     raise PackError(f"the filesystem of {folder} has no symlinks, and hard links cannot reach {off[0].parent} (another "
-                    "filesystem): the INT6 overlay is links only and is never a copy. Put the models folder (--models-dir) "
+                    f"filesystem): the {PACKS[kind].title} overlay is links only and is never a copy. Put the models folder (--models-dir) "
                     f"on a filesystem with symlinks (ext4, xfs, btrfs, zfs), or keep the base checkpoint, the pack "
-                    f"({PACK_DIR_ENV}) and the overlay on one filesystem")
+                    f"({PACKS[kind].dir_env}) and the overlay on one filesystem")
 
 
 def _device(p: Path) -> int:
@@ -258,19 +330,22 @@ class Sources:
     base_list_sha256: str
     pack_list_sha256: str
     pack_files: list[str] = field(default_factory=list)  # the pack checksum list's file names
+    kind: str = PACK_KEY  # a PACKS key
 
 
 def _expected(src: Sources) -> tuple[dict[str, Path], dict[str, str], dict[str, Any]]:
     """(links name -> absolute target, generated name -> text, the source digests the marker records)."""
-    base, pack = _abs(src.base), _abs(src.pack)
-    manifest = read_manifest(pack)
+    base, pack, spec = _abs(src.base), _abs(src.pack), PACKS[src.kind]
+    manifest = read_manifest(pack, src.kind)
     cfg = _read_json(base / CONFIG)
     idx = _read_json(base / INDEX)
     if not isinstance(cfg, dict) or not isinstance(idx, dict):
         raise PackError(f"{base} has no readable {CONFIG} and {INDEX}")
     index, dropped = overlay_index(idx, manifest)
     _total_size(index, base, pack, dropped, idx["weight_map"], manifest["weight_map"])
-    gen = {CONFIG: _dump(overlay_config(cfg)), INDEX: _dump(index)}
+    if src.kind == "bf16":
+        _check_bf16_shards(base, pack, idx["weight_map"], manifest["weight_map"])
+    gen = {CONFIG: _dump(overlay_config(cfg, src.kind)), INDEX: _dump(index)}
     links: dict[str, Path] = {}
     for name in sorted(src.base_files):
         if name.startswith(FP8_SHARD_PREFIX) or name in gen or "/" in name:
@@ -280,16 +355,16 @@ def _expected(src: Sources) -> tuple[dict[str, Path], dict[str, str], dict[str, 
         if p.is_file() and p.name not in links and p.name.upper().startswith(("LICENSE", "NOTICE")):
             links[p.name] = p
     shards = set(manifest["weight_map"].values())
-    if set(src.pack_files) != shards | {PACK_MANIFEST}:
-        raise PackError(f"the pack checksum list ({PACK_LIST}) must cover exactly the manifest's {len(shards)} shards and "
-                        f"{PACK_MANIFEST}: a shard it does not list would be served unverified")
+    if set(src.pack_files) != shards | {spec.manifest}:
+        raise PackError(f"the pack checksum list ({spec.list_path}) must cover exactly the manifest's {len(shards)} shards and "
+                        f"{spec.manifest}: a shard it does not list would be served unverified")
     for name in sorted(shards):
         links[name] = pack / name
     missing = [str(t) for t in links.values() if not t.is_file()]
     if missing:
         raise PackError(f"the overlay would link {len(missing)} missing file(s) (first: {missing[0]})")
     digests = {"base_config_sha256": sha256_file(base / CONFIG), "base_index_sha256": sha256_file(base / INDEX),
-               "manifest_sha256": sha256_file(pack / PACK_MANIFEST)}
+               "manifest_sha256": sha256_file(pack / spec.manifest)}
     return links, gen, digests
 
 
@@ -324,17 +399,22 @@ def overlay_problems(out: Path, src: Sources) -> list[str]:
     return probs
 
 
-def overlay_conflict(out: Path) -> str | None:
-    """Why ``out`` must not be (re)built: it exists and is not an INT6 overlay (no marker but other entries), or it is
-    not a folder. None when it is missing, empty or an overlay."""
+def overlay_conflict(out: Path, kind: str = "int6") -> str | None:
+    """Why ``out`` must not be (re)built: it exists and is not a ``kind`` overlay (another table's, or no marker but
+    other entries), or it is not a folder. None when it is missing, empty or that overlay."""
     out = _abs(out)
     if not out.exists() and not out.is_symlink():
         return None
     if not out.is_dir() or out.is_symlink() or not real_dir(out):
         return f"{out} exists and is not a real folder (a file, a symlink or a junction); nothing is written there"
-    if (out / OVERLAY_MARKER).is_file() or not any(out.iterdir()):
+    marked = (out / OVERLAY_MARKER).is_file()
+    m = _read_json(out / OVERLAY_MARKER) if marked else None
+    have = m.get("ple", PACK_KEY) if isinstance(m, dict) else kind  # an unreadable marker: rebuilt, as before
+    if (marked and have == kind) or not any(out.iterdir()):
         return None
-    return f"{out} holds files and is not an INT6 overlay (no {OVERLAY_MARKER}); nothing is written there"
+    if marked:
+        return f"{out} holds the {str(have).upper()} overlay, not {PACKS[kind].an} one; nothing is written there"
+    return f"{out} holds files and is not {PACKS[kind].an} overlay (no {OVERLAY_MARKER}); nothing is written there"
 
 
 @contextlib.contextmanager
@@ -370,7 +450,7 @@ def build_overlay(out: Path, src: Sources) -> str:
 
 def _build_overlay(out: Path, src: Sources) -> str:
     base, pack = _abs(src.base), _abs(src.pack)
-    why = overlay_conflict(out)
+    why = overlay_conflict(out, src.kind)
     if why:
         raise PackError(why)
     existed = (out / OVERLAY_MARKER).is_file()
@@ -380,11 +460,11 @@ def _build_overlay(out: Path, src: Sources) -> str:
     out.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.", suffix=".building", dir=out.parent))
     try:
-        mode = link_mode(stage, list(links.values()))
+        mode = link_mode(stage, list(links.values()), src.kind)
         rec = {name: _link(mode, target, stage / name) for name, target in links.items()}
         for name, text in gen.items():
             (stage / name).write_bytes(text.encode("utf-8"))  # byte-exact (no newline translation): the marker hashes it
-        marker = {"model": src.model, "ple": PACK_KEY, "base": str(base), "pack": str(pack), "mode": mode,
+        marker = {"model": src.model, "ple": src.kind, "base": str(base), "pack": str(pack), "mode": mode,
                   "base_list_sha256": src.base_list_sha256, "pack_list_sha256": src.pack_list_sha256, **digests,
                   "links": rec, "generated": {n: hashlib.sha256(t.encode()).hexdigest() for n, t in gen.items()}}
         (stage / OVERLAY_MARKER).write_text(json.dumps(marker, indent=1, sort_keys=True) + "\n", encoding="utf-8")

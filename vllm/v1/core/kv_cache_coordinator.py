@@ -5,8 +5,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from vllm.merlin.kv_prompt_tail import (
-    prompt_tail_boundary,
-    prompt_tail_tokens,
+    prompt_tail_boundaries,
+    scheduler_prompt_tail,
 )
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -193,8 +193,10 @@ class KVCacheCoordinator(ABC):
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
-        # Default-off second kept end point.
-        self._prompt_tail_tokens = prompt_tail_tokens(kv_cache_config.kv_cache_groups)
+        # Default-off kept end points.
+        self._prompt_tail = scheduler_prompt_tail(
+            kv_cache_config.kv_cache_groups, self.scheduler_block_size
+        )
         # Default-off Inkling allocation fast paths.
         from vllm.merlin.kv_alloc_fast import AllocFastState
 
@@ -442,6 +444,11 @@ class KVCacheCoordinator(ABC):
         """Return the prefix eligible for hashing."""
         return num_computed_tokens
 
+    # The pages of an Inkling convolution
+    # group must be backed before the step that fills them (allocate_slots).
+    def prompt_tail_boundaries(self, num_prompt_tokens: int) -> tuple[int, ...]:
+        return prompt_tail_boundaries(num_prompt_tokens, *self._prompt_tail)
+
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """Cache the blocks for the request.
 
@@ -470,13 +477,7 @@ class KVCacheCoordinator(ABC):
             )
         # The tier's records below keep
         # the boundaries without it.
-        kept = boundaries
-        if self._prompt_tail_tokens:
-            kept += (
-                prompt_tail_boundary(
-                    request.num_prompt_tokens, self._prompt_tail_tokens
-                ),
-            )
+        kept = boundaries + self.prompt_tail_boundaries(request.num_prompt_tokens)
         for manager in self.single_type_managers:
             if not manager.enable_caching:
                 continue

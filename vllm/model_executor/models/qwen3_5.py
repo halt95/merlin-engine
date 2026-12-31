@@ -528,6 +528,12 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
 
         # set MoE hyperparameters
         self.set_moe_parameters()
+        # Latch Qwen3.5-MoE for opt-in
+        # MERLIN_QWEN35_MOE_ALIGN_FUSED; off by default.
+        from vllm.merlin.qwen4_moe_align import mark_qwen35_moe_built
+
+        text_cfg = getattr(vllm_config.model_config, "hf_text_config", None)
+        mark_qwen35_moe_built(getattr(text_cfg, "model_type", ""))
 
 
 ########################################################

@@ -385,10 +385,18 @@ class CudaGraphManager:
             # cap, record their shapes in the recorded max too.
             # A width that runs at fewer
             # requests stops at its own largest batch.
+            # Cap full-width W graphs to <=32 rows (target only).
+            from vllm.merlin import hy41_adaptive_k
+
             decode_shapes = decode_cudagraph_capture_shapes(
                 decode_sizes,
                 {
-                    q: decode_graph_max_reqs(self.vllm_config, q, max_reqs)
+                    q: hy41_adaptive_k.decode_graph_max_reqs(
+                        self.vllm_config,
+                        q,
+                        decode_graph_max_reqs(self.vllm_config, q, max_reqs),
+                        is_target=isinstance(self, ModelCudaGraphManager),
+                    )
                     for q, max_reqs in self.decode_max_reqs.items()
                 },
                 decode_cudagraph_capture_max_tokens(compilation_config),
@@ -865,11 +873,13 @@ class ModelCudaGraphManager(CudaGraphManager):
 
     # FULL graphs for the narrow verify widths
     # (target model only; no-op unless MERLIN_QWEN4_DFLASH_ADAPTIVE_W is active).
+    # Narrow W=4 FULL graphs (default off).
     def _init_candidates(self) -> None:
         super()._init_candidates()
-        from vllm.merlin import qwen4_adaptive_w
+        from vllm.merlin import hy41_adaptive_k, qwen4_adaptive_w
 
         qwen4_adaptive_w.extend_decode_graphs(self)
+        hy41_adaptive_k.extend_decode_graphs(self)
 
     def _prepare_ple_capture(
         self, model: nn.Module, *, initialize_breakable: bool

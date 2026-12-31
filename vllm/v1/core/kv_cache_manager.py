@@ -730,6 +730,9 @@ class KVCacheManager:
                                 ),
                             ),
                             request.shared_prefix_boundary,
+                            *self.coordinator.prompt_tail_boundaries(
+                                request.num_prompt_tokens
+                            ),
                         ),
                     )
 

@@ -835,6 +835,10 @@ class HYV4DFlyForCausalLM(nn.Module):
     def pick_local_tokens(self, local_logits: torch.Tensor) -> torch.Tensor:
         from vllm.merlin.vocab_parallel_argmax import vocab_parallel_argmax
 
+
+        ipc = getattr(self, "argmax_ipc", None)
+        if ipc is not None and local_logits.shape[0] <= ipc.max_rows:
+            return ipc.pick_tokens(local_logits, self.config.vocab_size)
         return vocab_parallel_argmax(local_logits, self.config.vocab_size)
 
 

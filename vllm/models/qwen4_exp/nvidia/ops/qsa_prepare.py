@@ -3,12 +3,15 @@
 # Modified by the Merlin project; see NOTICE.
 """Fused QSA prepare kernel for Qwen4Exp."""
 
+from functools import partial
+
 import torch
 
 from vllm.models.qwen4_exp.common.qsa_indexer import (
     QSA_RING_TAG_WORD,
     QSA_RING_TAIL_ELEMENTS,
 )
+from vllm.merlin.nemochonk.e4m3 import f32_to_e4m3
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker import guard_telemetry
 
@@ -61,9 +64,12 @@ def _norm_rope(
     guard_bad = bad_t | bad_h | bad_w
     guard_n = tl.sum(guard_bad.to(tl.int32), axis=0)
     if guard_n > 0:
-        worst_t = tl.max(tl.where(bad_t, pos_t, _FILL), axis=0).to(tl.int64)
-        worst_h = tl.max(tl.where(bad_h, pos_h, _FILL), axis=0).to(tl.int64)
-        worst_w = tl.max(tl.where(bad_w, pos_w, _FILL), axis=0).to(tl.int64)
+        pos_t_i64 = pos_t.to(tl.int64)
+        pos_h_i64 = pos_h.to(tl.int64)
+        pos_w_i64 = pos_w.to(tl.int64)
+        worst_t = tl.max(tl.where(bad_t, pos_t_i64, _FILL), axis=0).to(tl.int64)
+        worst_h = tl.max(tl.where(bad_h, pos_h_i64, _FILL), axis=0).to(tl.int64)
+        worst_w = tl.max(tl.where(bad_w, pos_w_i64, _FILL), axis=0).to(tl.int64)
         worst = tl.maximum(worst_t, tl.maximum(worst_h, worst_w))
         # slot 2 names the axis: 0 = t, 1 = h, 2 = w. Derived from the MASKS
         # (deliberately), not by comparing the winner's VALUE against each
@@ -168,9 +174,12 @@ def _rope_pos_guard(
     guard_bad = bad_t | bad_h | bad_w
     guard_n = tl.sum(guard_bad.to(tl.int32), axis=0)
     if guard_n > 0:
-        worst_t = tl.max(tl.where(bad_t, pos_t, _FILL), axis=0).to(tl.int64)
-        worst_h = tl.max(tl.where(bad_h, pos_h, _FILL), axis=0).to(tl.int64)
-        worst_w = tl.max(tl.where(bad_w, pos_w, _FILL), axis=0).to(tl.int64)
+        pos_t_i64 = pos_t.to(tl.int64)
+        pos_h_i64 = pos_h.to(tl.int64)
+        pos_w_i64 = pos_w.to(tl.int64)
+        worst_t = tl.max(tl.where(bad_t, pos_t_i64, _FILL), axis=0).to(tl.int64)
+        worst_h = tl.max(tl.where(bad_h, pos_h_i64, _FILL), axis=0).to(tl.int64)
+        worst_w = tl.max(tl.where(bad_w, pos_w_i64, _FILL), axis=0).to(tl.int64)
         worst = tl.maximum(worst_t, tl.maximum(worst_h, worst_w))
         any_t = tl.max(bad_t.to(tl.int32), axis=0) > 0
         any_h = tl.max(bad_h.to(tl.int32), axis=0) > 0
@@ -187,6 +196,11 @@ def _to_dst_dtype(x, dst, scale):
     x = x.to(tl.bfloat16)
     if out_ty == tl.float8e4nv:
         x = x.to(tl.float32) / scale
+    # An E4M3 cache as bytes (no fp8e4nv below sm_89).
+    # div_rn, not `/`: Triton lowers `/` to div.full (up to 2 ulp off), the CUDA
+    # cache writer divides exactly rounded.
+    if out_ty == tl.uint8:
+        return f32_to_e4m3(tl.math.div_rn(x.to(tl.float32), scale))
     return x.to(out_ty)
 
 
@@ -760,6 +774,9 @@ def _qsa_prepare_kernel(
                 )
 
 
+ONE_TILE_TOKENS = 4096  # a longer step runs another variant of the kernel
+
+
 def _qsa_prepare_work_counts(
     num_tokens: int,
     num_q_heads: int,
@@ -810,6 +827,7 @@ def qsa_prepare(
     main_slot_mapping: torch.Tensor | None = None,
     main_k_scale: float | None = None,
     main_v_scale: float | None = None,
+    compile_only: bool = False,  # the start's warm-up
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Normalize Q, compress K, then update the circular raw state.
 
@@ -935,7 +953,7 @@ def qsa_prepare(
     section = mrope_section if mrope_section is not None else (0, 0, 0)
     assert len(section) == 3
 
-    if num_tokens <= 4096:
+    if num_tokens <= ONE_TILE_TOKENS:
         TILE_T_Q, TILE_H_Q = 2, 2
     else:
         TILE_T_Q, TILE_H_Q = 2, 4
@@ -948,7 +966,10 @@ def qsa_prepare(
         TILE_H_Q,
         write_q=write_q,
     )
-    _qsa_prepare_kernel[(num_k_work + num_q_work + num_main_work,)](
+    # The same arguments, compiled but not launched
+    grid = (num_k_work + num_q_work + num_main_work,)
+    launch = partial(_qsa_prepare_kernel.warmup, grid=grid) if compile_only else _qsa_prepare_kernel[grid]
+    launch(
         q,
         q.stride(0),
         k,

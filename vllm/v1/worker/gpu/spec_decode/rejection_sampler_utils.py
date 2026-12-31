@@ -5,7 +5,10 @@ import torch
 
 from vllm.merlin.spec_residual_diag import ResidualDiag
 
-from vllm.merlin.spec_verify_fast_paths import guard_spec_verify_fast_paths
+from vllm.merlin.spec_verify_fast_paths import (
+    guard_spec_verify_fast_paths,
+    resample_launcher,
+)
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     gumbel_block_argmax,
@@ -1621,7 +1624,9 @@ def rejection_sample(
         resample_num_blocks,
         dtype=torch.float64 if use_fp64 else torch.float32,
     )
-    _resample_kernel[(num_reqs, resample_num_blocks)](
+    # The start also compiles the variant for the
+    # other kind of batch (every token allowed, or some masked).
+    resample_launcher(_resample_kernel, (num_reqs, resample_num_blocks))(
         resampled_local_argmax,
         resampled_local_argmax.stride(0),
         resampled_local_max,

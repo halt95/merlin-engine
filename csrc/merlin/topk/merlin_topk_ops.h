@@ -19,7 +19,23 @@ void persistent_topk(const torch::stable::Tensor& logits,
                      torch::stable::Tensor& output,
                      torch::stable::Tensor& workspace, int64_t k,
                      int64_t max_seq_len);
+
+// Opt-in NemoChonk sm_86 entry point (bound to
+// _C::merlin_nemochonk_persistent_topk): enables full shared-memory escalation
+// before exact_rows_topk_kernel fallback and the two-pass
+// prefill_hist_topk_kernel for num_rows >= 64 on sm_86 only. Other devices and
+// _C::merlin_persistent_topk always take the original path.
+void nemochonk_persistent_topk(const torch::stable::Tensor& logits,
+                               const torch::stable::Tensor& lengths,
+                               torch::stable::Tensor& output,
+                               torch::stable::Tensor& workspace, int64_t k,
+                               int64_t max_seq_len);
 }  // namespace merlin::topk
+
+// Read (and optionally reset) the NemoChonk sm_86 prefill_hist_topk
+// crowded-bin exact-fallback counter (1-element contiguous int64 CUDA tensor).
+void nemochonk_topk_prefill_fallbacks(torch::stable::Tensor& out, int64_t reset,
+                                      int64_t sync);
 
 // Medium-path exact-restart counters; see topk.cu for the slot layout.
 void persistent_topk_exact_counters(torch::stable::Tensor& out, int64_t reset,

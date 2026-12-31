@@ -1,4 +1,4 @@
-# Hy4.1 Flash · Merlin 3.0.3.3
+# Hy4.1 Flash · Merlin 3.0.3.4
 
 Tencent Hy4.1 Flash (220B MoE, text, and images as an option), W4A16 on 4× RTX 3090. **Status: testing.**
 
@@ -8,11 +8,11 @@ Tencent Hy4.1 Flash (220B MoE, text, and images as an option), W4A16 on 4× RTX 
 
 Headline numbers, 4× RTX 3090 (`hy4.1flash-quad-3090`):
 
-- 133.2 tok/s one stream, 404.2 tok/s 8 at once (eight 16K conversations), 262K context ([bench card](../../benchmarks/2026-12-24/Hy4.1-Flash-BENCH-CARD.md); thinking on)
-- One stream at about 130K / 262K: 114.1 / 113.5 tok/s
-- Thinking off on the same card: 93.9 / 84.1 / 73.6 tok/s at about 4K / 130K / 262K; source code as the prompt 119.7 / 108.2 / 103.3 tok/s at 32K / 131K / 258K
+- 135.9 tok/s one stream, 439.4 tok/s 8 at once (eight 16K conversations), 262K context ([bench card](../../benchmarks/2026-12-30/Hy4.1-Flash-BENCH-CARD.md); thinking on)
+- One stream at about 130K / 262K: 115.4 / 117.1 tok/s
+- Thinking off on the same card: 93.5 / 83.4 / 76.1 tok/s at about 4K / 130K / 262K; source code as the prompt 117.0 / 106.4 / 105.6 tok/s at 32K / 131K / 258K
 - KV pool: 609,398 tokens (2 × 262K or 4 × 131K)
-- GSM8K-200: 198, thinking off
+- GSM8K-200: 197, thinking off
 
 Links: [Hugging Face](https://huggingface.co/halt95/Hy4.1-flash-W4A16-Merlin) (from [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash))
 
@@ -66,7 +66,7 @@ Calibration: 296 text rows (1,011,210 tokens). 253 come from the pool built from
 - Sampling: Merlin sets `min_p` 0.1 beside Tencent's temperature 0.9 and top_p 1, because without a cut-off single Chinese words turn up in English text; with it they are rare. `"min_p": 0` in a request, or `GENERATION_OVERRIDE=none` at the start, goes back to Tencent's.
 - Thinking: default effort `high`; send `"chat_template_kwargs": {"reasoning_effort": "no_think"}` to turn it off per request.
 - Drafts: DFly2.1, Tencent's five-layer drafter, on by default.
-- Images: off by default. `VISION=1` (or `./setup.sh --model hy4.1flash --vision`) switches them on for the four-card RTX 3090 profile: up to 8 megapixels, PNG, JPEG or WebP. Text is then slower (about 4 % with one request, about 10 % with eight at once). Not with `--swarm` or the KV RAM cache. Large solid block digits can be misread. A request can ask for somewhat more than 8 megapixels per picture through `mm_processor_kwargs`; memory was measured with 8. [More](../../docs/how-to-serve.md#pictures-on-hy4-flash-and-hy41-flash).
+- Images: off by default. `VISION=1` (or `./setup.sh --model hy4.1flash --vision`) switches them on for the four-card RTX 3090 profile: up to 8 megapixels, PNG, JPEG or WebP. Text is then slower (about 4 % with one request, 3 to 12 % with eight at once). Not with `--swarm` or the KV RAM cache. Large solid block digits can be misread. A request can't raise this limit: a `max_pixels` above it gets an error. [More](../../docs/how-to-serve.md#pictures-on-hy4-flash-and-hy41-flash).
 - Hy4 Flash and Hy4.1 Flash are separate models with separate packs; each has its own `--model` name.
 - Known limits and changes by release: [CHANGELOG](../../docs/CHANGELOG.md). Other cards and the 48 GB Ada rows: [hardware](../../docs/merlin/hardware-matrix.md).
 

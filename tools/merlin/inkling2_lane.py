@@ -14,9 +14,9 @@ RESIDENT_TP1_ROWS = (TP1_SPEC,)
 # The two multi-card 3090 rows with release bench cards (2026-11-27); the one-card row above is the third.
 TP_TESTING_ROWS = ("inkling2-mini-tp2-3090", "inkling2-mini-tp4-3090")
 TESTING_ROWS = (TP1_SPEC,) + TP_TESTING_ROWS
-# The only rows whose swarm cap may be untested (open to --swarm so INKSWARM24 can run); every other row stays provisional.
+# The only rows whose swarm cap may be anything but provisional (open to --swarm); every other row refuses it.
 SWARM_UNTESTED_ROWS = TP_TESTING_ROWS
-SWARM_TESTED_ROWS = ("inkling2-mini-tp4-3090",)  # INKSWARM24 passed at 24 seats on four cards; the two-card row stalled
+SWARM_TESTED_ROWS = ("inkling2-mini-tp4-3090", "inkling2-mini-tp2-3090")  # 24 agents ran to the end on both (two cards: 2026-12-29)
 LONG_TP1_ROW = "inkling2-mini-tp1-262k-3090"
 # The no-P2P siblings of the two multi-card 3090 rows: the same layout and pin with the interconnect off (NCCL), untested.
 NOP2P_ROWS = tuple(f"{r}-nop2p" for r in TP_TESTING_ROWS)
@@ -26,6 +26,11 @@ SEATS16 = 16
 # The rows ./setup.sh and merlin serve pick without --profile (one per card count and class; a P2P-off host gets the -nop2p row).
 AUTO_ROWS = TESTING_ROWS + (ADA_TP1_SPEC, "inkling2-mini-tp2-48g-sm89", "inkling2-mini-tp4-48g-sm89")
 PCIE_IPC_AR_ENV = "MERLIN_INKLING2_PCIE_IPC_AR"
+# PyTorch joins freed blocks that lie side by side. Without it each larger picture takes a new set of blocks, none of them fits the
+# next size, and the free memory falls until PyTorch gives everything back. No P2P path of this lane shares PyTorch's own memory
+# (--disable-custom-all-reduce below).
+ALLOC_ENV, ALLOC_VALUE = "PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"
+PINNED_UVA_EXACT_ENV = "MERLIN_PINNED_UVA_EXACT"
 # Calibrated FP8 KV scales: the launcher word and the engine knob it sets. Unset = unit scale, nothing changes.
 KV_SCALES_WORD = "KV_SCALES"
 KV_SCALES_ENV = "MERLIN_INKLING2_KV_SCALES"
@@ -144,6 +149,14 @@ ADA_SIBLINGS = {"inkling2-mini-tp2-48g-sm89": "inkling2-mini-tp2-3090", "inkling
 SIBLING_WORDS = ("long_prefill_token_threshold", "max_num_batched_tokens", "max_model_len", "max_num_seqs", "max_images_per_prompt")
 
 
+# Row words a sibling may lack: measured on the 3090 row only, so its Ada and 16-seat siblings start without them.
+OWN_ROW_WORDS = ("MERLIN_KV_PROMPT_TAIL_TOKENS",)
+
+
+def _shared_env(p):
+    return {k: v for k, v in (p.get("env") or {}).items() if k not in OWN_ROW_WORDS}
+
+
 def ada_sibling_errors(reg):
     by_id = {p["id"]: p for p in reg["profiles"]}
     errors = []
@@ -151,7 +164,7 @@ def ada_sibling_errors(reg):
         if ada not in by_id or sib not in by_id:
             continue
         a, b = by_id[ada], by_id[sib]
-        if a.get("env") != b.get("env"):
+        if _shared_env(a) != _shared_env(b):
             errors.append(f"{ada}: env must equal its 3090 sibling {sib}'s ({b.get('env')})")
         for key in SIBLING_WORDS:
             if a["serve"].get(key) != b["serve"].get(key):
@@ -175,9 +188,9 @@ def row_flip_errors(reg):
             want_p2p = "off" if flip == "nop2p" else "on"
             if a["match"].get("p2p") != want_p2p:
                 errors.append(f"{pid}: match.p2p must be {want_p2p}")
-            if flip == "nop2p" and a.get("env"):
-                errors.append(f"{pid}: a no-P2P row carries no env (MERLIN_INKLING2_PCIE_IPC_AR needs peer access)")
-            if flip == "seats16" and a.get("env") != b.get("env"):
+            if flip == "nop2p" and PCIE_IPC_AR_ENV in (a.get("env") or {}):
+                errors.append(f"{pid}: a no-P2P row may not set {PCIE_IPC_AR_ENV} (needs peer access)")
+            if flip == "seats16" and _shared_env(a) != _shared_env(b):
                 errors.append(f"{pid}: env must equal its sibling {sib_id}'s ({b.get('env')})")
             for key in SIBLING_WORDS + ("kv_cache_memory", "kv_cache_dtype", "spec_k", "block_size"):
                 if key == "max_num_seqs" and flip == "seats16":
@@ -446,6 +459,32 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     comm = L._comm_note(inherited, env, mode)
     if comm:
         notes.append(comm)
+    # Row env host-RAM exact-size pinned UVA allocator; a non-blank caller value wins (0 opts out).
+    row_exact = L.R.row_env(p).get(PINNED_UVA_EXACT_ENV, "")
+    raw_exact = (original.get(PINNED_UVA_EXACT_ENV) or "").strip() or row_exact
+    if row_exact and raw_exact != row_exact:
+        notes.append(f"note: {PINNED_UVA_EXACT_ENV}={raw_exact!r} from your environment overrides the {p['id']} row's {PINNED_UVA_EXACT_ENV}={row_exact}")
+    if raw_exact not in ("", "0", "1"):
+        raise L.ConfigRefusal(f"{PINNED_UVA_EXACT_ENV} must be 0 or 1")
+    if raw_exact:
+        env[PINNED_UVA_EXACT_ENV] = raw_exact
+    else:
+        env.pop(PINNED_UVA_EXACT_ENV, None)
+    if not (original.get(ALLOC_ENV) or "").strip():  # a caller's own setting stays as it is
+        if L._names_connector(extra):  # the engine refuses the two together (vllm/config/vllm.py)
+            env.pop(ALLOC_ENV, None)
+            notes.append(f"note: {ALLOC_ENV} is left unset because --kv-transfer-config names a KV connector; "
+                         "large pictures of different sizes in a row can then leave less GPU memory free")
+        else:
+            env[ALLOC_ENV] = ALLOC_VALUE
+    # Row env prompt tail: pages kept for a second question on the same text; a caller's value wins, 0 turns it off.
+    tail_env = L.R.ROW_INK_TAIL
+    row_tail = L.R.row_env(p).get(tail_env, "")
+    if row_tail:
+        mine = (original.get(tail_env) or "").strip()
+        if mine and mine != row_tail:
+            notes.append(f"note: {tail_env}={mine!r} from your environment overrides the {p['id']} row's {tail_env}={row_tail}")
+        env[tail_env] = mine or row_tail
     # KV_SCALES=<sidecar> (or the engine knob itself) turns on the calibrated FP8 KV scales; host_phase checks the
     # sidecar's provenance against the checkpoint (check_kv_scales). Unset keeps the plan byte-identical.
     raw_scales = (original.get(KV_SCALES_WORD) or original.get(KV_SCALES_ENV) or "").strip()
@@ -512,7 +551,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
             "draft_sample_method": "probabilistic", "kv_cache_dtype": "bfloat16",
         })]
     args += ["--compilation-config", json.dumps({
-        "cudagraph_capture_sizes": L.R.capture_sizes_for(int(seqs), 7 if draft else 0),
+        "cudagraph_capture_sizes": L.R.start_sizes(int(seqs), int(s["max_num_seqs"]), 7 if draft else 0),
     })]
     notes.append(f"Concurrency {L._flag_values(extra).get('--max-num-seqs', seqs)}; default {s['max_num_seqs']}; cap {row_cap}; swarm cap 24 is {'tested' if gate.get('status') == 'tested' else 'untested'}")
     plan = L.Plan(

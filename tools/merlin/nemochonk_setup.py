@@ -212,7 +212,9 @@ def tier_check(prof: dict[str, Any], tier_total: int, n_ranks: int) -> tuple[str
 
 
 def serve_argv(a: Any, repo: Path, tier_total: int) -> list[str]:
-    argv = [str(repo / "venv" / "bin" / "python"), str(repo / "merlin_cli.py"), "serve", MODEL, str(a.base_dir())]
+    import setup_cli as sc
+
+    argv = [str(repo / "venv" / "bin" / "python"), str(repo / "merlin_cli.py"), "serve", MODEL, str(a.base_dir()), *sc.ui_argv(a)]
     if tier_total:
         argv += ["--kv-ram-cache", f"{tier_total}g"]
     if getattr(a, "swarm", False):
@@ -286,8 +288,8 @@ def verify(sc: Any, dest: Path, repo: Path, say: Callable[[str], None] = print) 
     return ok, bad, len(sc.parse_checksums(lst)[0])
 
 
-def _ask_port(sc: Any, a: Any, ui: Any, args: argparse.Namespace) -> None:
-    default = a.port or int(registry()["launch"]["port"])
+def _ask_port(sc: Any, a: Any, inv: pf.Inventory, ui: Any, args: argparse.Namespace) -> None:
+    default = a.port or sc.free_port(int(registry()["launch"]["port"]), a, inv, ui, args)
     if args.port is None and not ui.yes:
         p = ui.ask("Port", str(default))
         if not (p.isascii() and p.isdigit() and len(p) <= 5 and 1 <= int(p) <= 65535):
@@ -305,10 +307,11 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
         raise sc.SetupError(bad, 2)
     merlin_dir = repo / ".merlin"
     a.model = MODEL
-    if args.models_dir is None and not ui.yes:
-        a.models_dir = ui.ask("Models folder (an existing verified download is reused)", a.models_dir or sc.default_dir(MODEL))
-    a = sc._ask_access(a, ui, args, key_path)
-    _ask_port(sc, a, ui, args)
+    with ui.recommended():
+        if args.models_dir is None and not ui.yes:
+            a.models_dir = ui.ask("Models folder (an existing verified download is reused)", a.models_dir or sc.default_dir(MODEL))
+        a = sc._ask_access(a, ui, args, key_path)
+        _ask_port(sc, a, inv, ui, args)
     dest = a.base_dir()
     hf_repo, rev = source(sc, table, repo)
 
@@ -316,7 +319,7 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
     ui.row("Model", f"{MODEL} - {TITLE}")
     plan_s, prof, why = select_row(sc, inv, dest, repo, env)
     if prof is None:
-        sc.report_problems([sc.Problem("FAIL", "row", why, "")], ui)
+        sc.report_problems([sc.Problem("FAIL", "row", why, sc.fits_instead(MODEL, inv))], ui)
         ui.gap()
         ui.say("setup: NemoChonk has no row for this hardware; nothing was downloaded.")
         return 3
@@ -324,6 +327,8 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
     ui.row("Row", why)
     ui.row("Folder", str(dest))
     ui.row("Access", f"{a.host}:{a.port}" + (" (API key in .merlin/api-key)" if a.api_key else ""))
+    if ui.brief and not ((sc.read_json(merlin_dir / sc.SETUP_JSON) or {}).get("models") or {}).get(MODEL):
+        ui.say("  " + sc.BRIEF_HINT)
 
     a.swarm = bool(a.swarm) and args.kv_ram_cache_gib != 0  # the flag or the saved answer; --kv-ram-cache 0 turns it off
     gate = L.swarm_gate(prof) if a.swarm else None
@@ -386,7 +391,7 @@ def setup_main(sc: Any, args: argparse.Namespace, a: Any, inv: pf.Inventory, ui:
         ui.gap()
         ui.say("Dry run: nothing downloaded, nothing installed, nothing written, nothing started.")
         return 0
-    if not ui.yes and plan.pending() and ui.ask("Proceed with the downloads above? (y/n)", "y",
+    if not ui.yes and plan.pending() and ui.ask(sc.proceed_question(plan), "y",
                                                  ["y", "n", "yes", "no"]) in ("n", "no"):
         ui.say("setup: stopped; nothing downloaded and nothing saved.")
         return 1

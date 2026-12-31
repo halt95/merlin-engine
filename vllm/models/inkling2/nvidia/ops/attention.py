@@ -1242,6 +1242,14 @@ def block_decode_attention(
     )
 
 
+def _combine_shape(num_tokens, num_heads, head_dim, num_splits) -> tuple[int, int]:
+    """`(block_d, num_warps)`: small batches spread the merge over more programs;
+    larger ones merge a whole head per (narrow) program."""
+    if num_tokens * num_heads >= 512:
+        return head_dim, 2 if num_splits > 32 else 1
+    return 32, 4
+
+
 def _decode_attention(
     q: torch.Tensor,
     key_cache: torch.Tensor,
@@ -1277,6 +1285,12 @@ def _decode_attention(
     assert out.is_contiguous()
     # A single split writes the (gated) output itself.
     fuse_gate = num_splits == 1
+    if _COMBINE_RULES is not None:  # boot launches only
+        _COMBINE_RULES.add((
+            torch.float32, torch.float32, gate.dtype, sinks.dtype, out.dtype,
+            gate.stride(0), sinks.stride(0), num_heads, head_dim, num_kv_heads,
+            window, max_query_len if draft else 0,
+        ))
     o_part = q.new_empty(
         (0 if fuse_gate else num_splits, *q.shape), dtype=torch.float32
     )
@@ -1328,12 +1342,7 @@ def _decode_attention(
     if fuse_gate:
         out[num_actual_tokens:].zero_()
         return
-    # Small batches spread the merge over more programs; larger ones merge a
-    # whole head per (narrow) program.
-    if num_tokens * num_heads >= 512:
-        block_d, num_warps = head_dim, 2 if num_splits > 32 else 1
-    else:
-        block_d, num_warps = 32, 4
+    block_d, num_warps = _combine_shape(num_tokens, num_heads, head_dim, num_splits)
     _rel_decode_combine_kernel[(num_tokens, num_heads, head_dim // block_d)](
         o_part,
         lse_part,
@@ -1370,13 +1379,31 @@ def _decode_attention(
 # launch configuration is recorded until warm_combine_padding_classes runs, which
 # compiles each with every reachable class pair (num_actual_tokens <= num_tokens).
 _COMBINE_SEEN: set | None = set()
+# The split count follows the number of decoding requests, and warm-up runs only
+# a few of those numbers (6 and 9 splits compiled while serving, runs of
+# 2026-12-22 with 24 requests). One entry per kind of layer, with what
+# plan_decode_attention reads.
+_COMBINE_RULES: set | None = set()
+
+
+def add_combine_splits(max_num_seqs: int) -> None:
+    """Add the combine launches of every split count that 1 to `max_num_seqs`
+    decoding requests can give to those warm_combine_padding_classes compiles."""
+    global _COMBINE_RULES
+    rules, _COMBINE_RULES = _COMBINE_RULES or set(), None
+    from vllm.merlin.inkling_jit import combine_split_configs
+
+    if _COMBINE_SEEN is not None:
+        _COMBINE_SEEN.update(combine_split_configs(
+            rules, max_num_seqs, plan_decode_attention, _combine_shape, _VERIFY_BLOCK_M
+        ))
 
 
 def warm_combine_padding_classes() -> int:
     """Compile the recorded combine launches for every padding class pair and
     stop recording (vllm/merlin/inkling_jit.warm_combine_classes)."""
-    global _COMBINE_SEEN
-    seen, _COMBINE_SEEN = _COMBINE_SEEN or set(), None
+    global _COMBINE_SEEN, _COMBINE_RULES
+    seen, _COMBINE_SEEN, _COMBINE_RULES = _COMBINE_SEEN or set(), None, None
     from vllm.merlin.inkling_jit import warm_combine_classes
 
     return warm_combine_classes(_rel_decode_combine_kernel, seen, launch_pdl=_PDL)

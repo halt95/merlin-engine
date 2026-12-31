@@ -652,6 +652,11 @@ def warmup_kernels(
     )
     if acceptance_estimator is not None:
         acceptance_estimator.warmup()
+    # Warm MAP0_ON=True fused align
+    # shapes at boot when MERLIN_QWEN35_MOE_ALIGN_FUSED=1.
+    from vllm.merlin import qwen4_moe_align as _q4a
+
+    _q4a.warmup_qwen35_moe_align(model_runner.device)
 
 
 def _warmup_kernels(

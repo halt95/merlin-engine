@@ -4,7 +4,7 @@
 """Backend for GatedDeltaNet attention."""
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Literal
 
 import torch
@@ -12,6 +12,7 @@ import torch
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import (
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
@@ -46,6 +47,8 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 # FlashInfer's GDN prefill emits states every N tokens, N a multiple of its
 # 64-token chunk, so checkpoint offsets must be multiples of 64.
 FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
+
+logger = init_logger(__name__)
 
 
 def plan_flashinfer_checkpoints(
@@ -206,8 +209,28 @@ class GDNAttentionMetadata:
     spec_mask_prefix_len: int | None = None
 
 
+# The field copy of vllm#74079's
+# update_block_table trim. GDNAttentionMetadata is a non-slots dataclass with
+# only init fields and no __post_init__, so this equals replace().
+_GDN_METADATA_FIELDS = tuple(f.name for f in fields(GDNAttentionMetadata))
+
+
+def _copy_gdn_metadata(m: GDNAttentionMetadata, **changes) -> GDNAttentionMetadata:
+    """`dataclasses.replace(m, **changes)` without running `__init__`."""
+    if type(m) is not GDNAttentionMetadata:
+        return replace(m, **changes)
+    src = m.__dict__
+    new = object.__new__(GDNAttentionMetadata)
+    values = new.__dict__
+    for name in _GDN_METADATA_FIELDS:
+        values[name] = src[name]
+    values.update(changes)
+    return new
+
+
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec
+    _host_metadata_reuse: bool = False
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
     @classmethod
@@ -231,6 +254,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+
+        self._host_metadata_reuse = envs.MERLIN_HOST_METADATA_REUSE
         self.num_speculative_blocks = get_mamba_num_speculative_blocks(vllm_config)
         self.checkpoint_alignment = get_kv_cache_checkpoint_alignment(vllm_config)
         self.compilation_config = vllm_config.compilation_config
@@ -1062,7 +1087,15 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
             non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
 
-        return replace(
+
+        copy_metadata = replace
+        if self._host_metadata_reuse:
+            logger.info_once(
+                "Host metadata reuse: GDN update_block_table copies fields "
+                "directly (MERLIN_HOST_METADATA_REUSE=1)"
+            )
+            copy_metadata = _copy_gdn_metadata
+        return copy_metadata(
             m,
             spec_state_indices_tensor=spec_indices,
             non_spec_state_indices_tensor=non_spec_indices,

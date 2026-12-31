@@ -44,6 +44,23 @@ With the switch on, the scheduler time-slices instead:
 * While the prefill runs, the long-prefill token threshold does not apply
   (the runs replace it); it applies as before whenever runs are inactive.
 
+``IDLE_CHUNK_TOKENS`` (W, default 0 = off) widens the step while no
+session decodes: nobody waits for a decode step then, and one step of 2,048
+prompt tokens takes less time than two of 1,024. As soon as a request decodes,
+the steps scheduled from then on are back at Q (up to a pipeline's worth of
+wide steps may still be in flight). W is a whole multiple of Q, and the budget
+must hold W plus the decode headroom. The long-prefill threshold of a wide step
+grows to an equal share of W in whole thresholds, else two prompts would leave
+half of it empty. A request's chunk ends stay on the Mamba block grid.
+A lone request takes wide steps only if it can fill them and at least two follow
+each other; else it takes steps of Q as without W. Two steps of Q overlap on the
+pipeline stages, while a single wide step, or one the scheduler cuts (the prompt
+ends, or a stop at a block boundary, a shared prefix or the prompt's last
+reusable position lies inside), leaves a stage waiting; below W it isn't split
+over the TP pair either (qwen4_hcsp_prefill). On Flash-Next (four RTX 3090,
+2026-12-30) prompts of 2,100 to 4,096 tokens, with one wide step each, had their
+first token up to 7 % later than with steps of Q; from two on it came no later.
+
 ``DECODE_SHARE=0`` keeps only the first point (the per-step prefill cap with
 decode headroom): no runs, no windows.
 
@@ -75,7 +92,7 @@ scheduler hook is guarded): the scheduling decisions are those of the tree
 without this module, which is still imported.
 
 A lone request computes the same chunks it computes with the switch off on
-an engine whose budget is Q; with decoders the steps it shares with them
+an engine whose budget is Q (W when it is set); with decoders the steps it shares with them
 change, so outputs at concurrency above 1 are not proven identical. Hence
 default off in the engine; the Flash-Next launcher rows turn it on
 (tools/merlin/launch.py, PREFILL_RUNS=0 turns it off there).
@@ -98,6 +115,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 KNOB = "VLLM_MERLIN_PREFILL_RUNS"
+IDLE_KNOB = "VLLM_MERLIN_PREFILL_RUNS_IDLE_CHUNK_TOKENS"
 # Smallest per-request prefill cap the runs accept: the chunk Q, and a nonzero
 # --long-prefill-token-threshold (which caps a request while the runs are
 # inactive; its adaptive floor min(input budget, Q) // requests only raises
@@ -123,11 +141,17 @@ class RunsConfig:
     decode_round_ms: float
     fill_ticks: float
     age: int = 0  # N: run lengths a long prefill waits behind short ones (0: no bound)
+    idle_chunk: int = 0  # W: prefill tokens per step while nobody decodes (0: Q)
 
     @property
     def long_tokens(self) -> int:
         """A prefill with more tokens left than one run is long."""
         return self.run_chunks * self.chunk
+
+    @property
+    def widest(self) -> int:
+        """The most prefill tokens a step takes: what the budget must hold."""
+        return max(self.chunk, self.idle_chunk)
 
 
 def window_rounds(cfg: RunsConfig, num_long: int) -> int:
@@ -164,6 +188,7 @@ def config_from_env() -> RunsConfig:
         decode_round_ms=decode_round,
         fill_ticks=fill,
         age=envs.VLLM_MERLIN_PREFILL_RUNS_AGE,
+        idle_chunk=envs.VLLM_MERLIN_PREFILL_RUNS_IDLE_CHUNK_TOKENS,
     )
 
 
@@ -188,7 +213,7 @@ def refusals(sched: Scheduler, cfg: RunsConfig) -> list[str]:
     draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
     rows = sched.max_num_running_reqs
     per_row = 1 + sched.num_spec_tokens
-    need = cfg.chunk + rows * per_row
+    need = cfg.widest + rows * per_row
     if sched.max_num_scheduled_tokens < need:
         set_by = (
             "--max-num-scheduled-tokens"
@@ -197,11 +222,28 @@ def refusals(sched: Scheduler, cfg: RunsConfig) -> list[str]:
         )
         out.append(
             f"token budget {sched.max_num_scheduled_tokens} < {need} "
-            f"(chunk {cfg.chunk} + {rows} sequences x {per_row} tokens), set "
+            f"(chunk {cfg.widest} + {rows} sequences x {per_row} tokens), set "
             f"by {set_by}: raise --max-num-scheduled-tokens and "
             f"--max-num-batched-tokens to {need} or more, lower --max-num-seqs, "
-            "or lower VLLM_MERLIN_PREFILL_RUNS_CHUNK_TOKENS"
+            + (
+                f"or lower {IDLE_KNOB}"
+                if cfg.idle_chunk
+                else "or lower VLLM_MERLIN_PREFILL_RUNS_CHUNK_TOKENS"
+            )
         )
+    if cfg.idle_chunk:
+        if cfg.idle_chunk <= cfg.chunk or cfg.idle_chunk % cfg.chunk:
+            out.append(
+                f"{IDLE_KNOB} {cfg.idle_chunk} is not a larger whole multiple of "
+                f"the chunk {cfg.chunk}: set a multiple, or 0 to turn it off"
+            )
+        if prefill_balance.enabled_from_env() and prefill_balance.eligible(sched, cfg):
+            # The balance hands out Q on the same steps (nobody decodes).
+            out.append(
+                f"{IDLE_KNOB} {cfg.idle_chunk} and the prefill balance both size "
+                "the steps without a decoder: set one of them "
+                f"({IDLE_KNOB}=0 or {prefill_balance.KNOB}=0)"
+            )
     need_input = need + (rows + 1) * draft_slots
     if sched.scheduler_config.max_num_batched_tokens < need_input:
         out.append(
@@ -210,11 +252,12 @@ def refusals(sched: Scheduler, cfg: RunsConfig) -> list[str]:
         )
     if sched.need_mamba_block_aligned_split:
         block = sched.mamba_block_size
-        if block % cfg.chunk and cfg.chunk % block:
-            out.append(
-                f"chunk {cfg.chunk} does not tile the Mamba block {block}: "
-                "chunk ends would fall off the block grid"
-            )
+        for chunk in {cfg.chunk, cfg.widest}:
+            if block % chunk and chunk % block:
+                out.append(
+                    f"chunk {chunk} does not tile the Mamba block {block}: "
+                    "chunk ends would fall off the block grid"
+                )
     if (
         not sched.scheduler_config.enable_chunked_prefill
         and sched.max_model_len > cfg.chunk
@@ -309,6 +352,13 @@ def state(sched: Scheduler) -> PrefillRuns | None:
         cfg.decode_round_ms,
         cfg.fill_ticks,
     )
+    if cfg.idle_chunk:
+        logger.info(
+            "Prefill runs: idle chunk on; a step takes up to %d prompt tokens "
+            "while no session decodes, %d otherwise",
+            cfg.idle_chunk,
+            cfg.chunk,
+        )
     balancer = prefill_balance.state(sched, cfg)
     return PrefillRuns(cfg, balancer=balancer)
 
@@ -325,6 +375,8 @@ class RunsStats:
     aged_runs: int = 0  # runs an aged long prefill took ahead of short ones
     _logged: tuple[int, ...] = ()
     _next_log_step: int = 0
+    wide_steps: int = 0  # steps that took more than Q (IDLE_CHUNK_TOKENS)
+    _next_wide_log_step: int = 0
 
 
 class RunsStep:
@@ -361,6 +413,10 @@ class RunsStep:
         # prefill waited this step only because of short ones.
         self.aged = False
         self.long_behind_short = False
+        # Nobody decodes and IDLE_CHUNK_TOKENS is set: the step's budget is W.
+        self.wide = False
+        # A wide step with one request in the engine, still waiting: its scheduler.
+        self.lone_waiting: Scheduler | None = None
 
     @property
     def prefill_budget(self) -> int:
@@ -518,6 +574,15 @@ class PrefillRuns:
             self.behind_short = self.aged_left = 0
             if not num_decoders and self.balancer is not None:
                 self.balancer.apply(sched, cfg, step)
+            elif not num_decoders and cfg.idle_chunk:
+                lone = sum(sched.get_request_counts()) == 1
+                if lone and sched.running:
+                    request = sched.running[0]
+                    if self._keeps_q(sched, request, self._left(request)):
+                        return step
+                step.wide = True
+                step.prefill_budget = cfg.idle_chunk
+                step.lone_waiting = sched if lone and not sched.running else None
             return step
 
         if self.in_window and self.window_rows >= self.window_target * num_decoders:
@@ -575,6 +640,59 @@ class PrefillRuns:
                 step.short_waiting = frozenset(key[0] for key in waiting)
         return step
 
+    def _keeps_q(self, sched: Scheduler, request: Request, left: int) -> bool:
+        """Whether a lone request with ``left`` prefill tokens takes a step of Q
+        where a wide one is allowed: the scheduler would cut the wide step to
+        less than W (but more than Q), or it would stand alone, with no full wide
+        step before or after it. The scheduler's own cut is asked, which changes
+        nothing. The request carries the position its last wide step ends at; it
+        counts only if the request stands exactly there, so it can't go stale."""
+        cfg = self.cfg
+        start = request.num_tokens - left
+
+        def piece(ahead: int) -> int:
+            size = min(left - ahead, cfg.idle_chunk)
+            if size > cfg.chunk and sched.need_mamba_block_aligned_split:
+                # A waiting request's prefix-cache hit is not in its own count yet.
+                cached = start + ahead - request.num_computed_tokens
+                size = sched._mamba_block_aligned_split(request, size, cached)
+            return size
+
+        first = piece(0)
+        if first <= cfg.chunk:
+            return False
+        if first < cfg.idle_chunk or (
+            getattr(request, "wide_prefill_end", -1) != start
+            and piece(cfg.idle_chunk) < cfg.idle_chunk
+        ):
+            return True
+        request.wide_prefill_end = start + cfg.idle_chunk  # type: ignore[attr-defined]
+        return False
+
+    def wide_threshold(self, step: RunsStep, threshold: int, num_requests: int) -> int:
+        """The long-prefill threshold of a step: an equal share of a wide step in
+        whole thresholds (2 prompts at 512 and W = 2,048: 1,024 each, so the
+        step is full), never below ``threshold``; other steps keep it."""
+        if not step.wide or threshold <= 0:
+            return threshold
+        share = self.cfg.idle_chunk // max(1, num_requests)
+        return max(threshold, share // threshold * threshold)
+
+    def _count_wide(self, sched: Scheduler, step: RunsStep) -> None:
+        tokens = self.cfg.idle_chunk - step._remaining_budget
+        if tokens <= self.cfg.chunk:
+            return
+        s = self.stats
+        s.wide_steps += 1
+        if sched.current_step >= s._next_wide_log_step:
+            logger.info(
+                "Prefill runs: %d wide steps (the last took %d prompt tokens, "
+                "no session was decoding)",
+                s.wide_steps,
+                tokens,
+            )
+            s._next_wide_log_step = sched.current_step + 1000
+
     def defers(self, step: RunsStep, request: Request, token_avail: int) -> bool:
         """Whether the RUNNING prefill chunk of ``request`` waits this step."""
         if step.balance_caps is not None:
@@ -625,6 +743,12 @@ class PrefillRuns:
                 return True
             step._req_cap = step.balance_admit_cap
             return False
+        if step.lone_waiting is not None and self._keeps_q(
+            step.lone_waiting, request, left
+        ):
+            step.wide = False
+            step.lone_waiting = None
+            step.prefill_budget = min(step.prefill_budget, self.cfg.chunk)
         if not step.active or left <= 1:
             # A single token left is a decode row, admitted on the decode
             # headroom (see RunsStep.note_admitted).
@@ -685,6 +809,8 @@ class PrefillRuns:
         # aborted) ends that miss.
         self._check_miss(sched)
         step._req_cap = None
+        if step.wide:
+            self._count_wide(sched, step)
         if step.balance_caps is not None:
             if self.balancer is not None:
                 self.balancer.end_step(sched, step)

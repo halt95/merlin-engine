@@ -1381,6 +1381,10 @@ class CompilationConfig:
                         self.pass_config.fuse_qk_norm_rope_kvcache = False
                     self.splitting_ops.append("vllm::unified_kv_cache_update")
                     self.splitting_ops.append("vllm::unified_mla_kv_cache_update")
+                    # An op that writes a
+                    # layer's KV itself, for the same reason.
+                    if envs.MERLIN_MUSE_QK_ROPE_STORE:
+                        self.splitting_ops.append("vllm::muse_qk_rope_store")
 
             elif len(self.splitting_ops) == 0:
                 if (

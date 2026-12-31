@@ -938,6 +938,26 @@ _QWEN4_OFFICIAL_TEXT_TYPES = frozenset(
 )
 
 
+def _qsa_grouped_prefill_model(model_type: str) -> bool:
+    """Whether the grouped-row QSA prefill path is enabled for ``model_type``.
+
+    Official Qwen 4 checkpoints keep the existing default-on behavior.
+    Flash-Next (``qwen4_exp`` family) enters the path only when
+    ``MERLIN_QWEN4_QSA_SPARSE_PREFILL=1`` is explicitly set, so unset stays
+    on the stock kernel until a box A/B flips its default."""
+    if model_type in _QWEN4_OFFICIAL_TEXT_TYPES:
+        return True
+    from vllm.flashnext_family import model_types
+
+    if model_type in model_types():
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_grouped import (
+            grouped_prefill_explicit_on,
+        )
+
+        return grouped_prefill_explicit_on()
+    return False
+
+
 def _qsa_grouped_split(
     layer: torch.nn.Module,
     use_prefill_config: bool,
@@ -1124,10 +1144,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
-        # Official Qwen 4 checkpoints
-        # only; Flash-Next (qwen4_exp*) keeps the stock kernel.
-        self.qsa_grouped_prefill_model = (
-            str(getattr(config, "model_type", "") or "") in _QWEN4_OFFICIAL_TEXT_TYPES
+        # Official Qwen 4 keeps the
+        # default-on grouped kernel; Flash-Next (qwen4_exp*) opts in only with
+        # MERLIN_QWEN4_QSA_SPARSE_PREFILL=1 until a box A/B flips its default.
+        self.qsa_grouped_prefill_model = _qsa_grouped_prefill_model(
+            str(getattr(config, "model_type", "") or "")
         )
 
         self.indexer = QSAIndexer(
@@ -1147,6 +1168,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels.
 
+        from vllm.merlin.qwen4_sm86_kernels import qsa_fused_prepare_sm86_on
+
         fp8_layer = _is_qsa_fp8_cache_dtype(self.kv_cache_dtype)
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
@@ -1154,8 +1177,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # The fused writer takes an FP8 cache
             # only with a native E4M3 cast (Triton cannot lower an fp8 pointer
             # below sm_89) and no clip interval.
-            and (not fp8_layer or qsa_e4m3_uses_native_cast())
             and not (fp8_layer and _qsa_clip_interval > 0.0)
+            and (
+                not fp8_layer
+                or qsa_e4m3_uses_native_cast()
+                # Or, opt-in, by rounding in software
+                or qsa_fused_prepare_sm86_on(
+                    str(getattr(config, "model_type", "") or "") in _QWEN4_OFFICIAL_TEXT_TYPES
+                )
+            )
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps
         # attention in BF16) the fused layer is unquantized. Otherwise the
@@ -1374,6 +1404,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             query, output_gate = main_outputs
         if self.index_group is not None:
             self.index_group.cache(0).finish_kv_update()
+        # K, V and the index keys are
+        # written and nobody reads this step's output.
+        if self.indexer.cache_only:
+            output.zero_()
+            return
         assert query is not None and output_gate is not None
         self.impl.forward(
             self,

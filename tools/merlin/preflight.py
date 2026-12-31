@@ -34,6 +34,7 @@ Exit codes: 0 a profile was picked and no check failed; 1 a check failed (or war
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import csv
 import io
@@ -54,6 +55,7 @@ import nemochonk_gpus as NG  # noqa: E402
 import ple_store as PS  # noqa: E402
 import hy41_lane as H41
 import registry as R  # noqa: E402
+import gpu_plan as GP  # noqa: E402
 
 GIB = 2**30
 CTX_262K = 262_144
@@ -214,6 +216,9 @@ class Report:
     adjusted: dict[str, Any] | None = None  # capacity re-scaled to the reported VRAM (an estimate)
     gpu_unlock: dict[str, Any] | None = None  # live probes only: gpu_unlock.probe (informational, never gates)
     exit_code: int = 0
+    fits: list[str] | None = None  # models that fit, for doctor's advice (None: not looked; not in --json)
+    cards_named: bool = False  # doctor's advice: the caller chose the cards (GPUS / --gpus); not in --json
+    fits_unnamed: bool = False  # ... and Merlin's own choice of cards would run this model; not in --json
 
     def add(self, level: str, code: str, text: str) -> None:
         self.findings.append(Finding(level, code, text))
@@ -809,7 +814,7 @@ QWEN4_PLE_TABLE_GIB = 19.07
 
 
 def saved_ple_table_gib(model: str | None, saved: dict | None, name: str | None = None) -> float:
-    """doctor's PLE table: setup's saved answer for the current model (.merlin/setup.json ple_table int6 -> INT6 g32),
+    """doctor's PLE table: setup's saved answer for the current model (.merlin/setup.json ple_table int6 -> INT6 g32, bf16 -> BF16),
     else the FP8 table; merlin serve reads the served checkpoint's config instead (ple_table_gib_of). A Qwen4 pack
     (``name``) has its own, smaller table: 19.07 GiB FP8, 38.15 BF16, none in RAM under --ple-store disk."""
     saved = saved if isinstance(saved, dict) else {}
@@ -827,6 +832,8 @@ def saved_ple_table_gib(model: str | None, saved: dict | None, name: str | None 
         return 0.0
     if model == "flash-next" and isinstance(block, dict) and block.get("ple_table") == "int6":
         return FN_PLE_OPT_IN_GIB["int6_g32"]
+    if model == "flash-next" and isinstance(block, dict) and block.get("ple_table") == "bf16" and saved.get("model") in L.PLE_BF16_MODELS:
+        return FN_PLE_TEST_GIB["bfloat16"]
     return FN_PLE_TABLE_GIB
 
 
@@ -837,6 +844,13 @@ def _saved_setup(repo: Path) -> dict | None:
         return None
 
 
+def _default_k(row: str | None, srv: dict[str, Any]) -> int | str:
+    """The draft length a row starts with: a switch group's (launch.SWITCH_GROUPS), else its profile's."""
+    import launch as L
+
+    return L.switch_group_defaults(row or "", {}, []).get("SPEC_K") or srv["spec_k"]
+
+
 def _hy4_dfly_k() -> int:
     """The DFly2 draft length Hy4 Flash starts with (SPEC_K overrides it)."""
     import launch as L
@@ -844,22 +858,31 @@ def _hy4_dfly_k() -> int:
     return L.HY4_DFLY_K
 
 
-def _hy4_dfly_text(k: int | None, name: str | None = None) -> str:
+def _hy4_dfly_text(k: int | None, name: str | None = None, row: str | None = None) -> str:
     """Doctor's drafter line for hy4flash: the K the launch will use (SPEC_K), or off (DFLY=0)."""
+    import launch as L
+
     if k == 0:
         return f"{H41.drafter(name)} off (DFLY=0)"
+    if k is not None and name == H41.CHECKPOINT and k > H41.DFLY_K_RANGE[1]:  # the launcher refuses it: the default
+        k = None
+    if k is None and row in L.HY4_ADAPTIVE_DRAFTS:
+        return f"{H41.drafter(name)} K={L.HY4_ADAPTIVE_DRAFTS[row]} at most (SPEC_K)"
     return f"{H41.drafter(name)} K={_hy4_dfly_k() if k is None else k} (SPEC_K)"
 
 
-def hy4_dfly_env(env: dict[str, str] | None = None) -> int:
+def hy4_dfly_env(env: dict[str, str] | None = None) -> int | None:
     """The DFly2 draft length the environment asks of hy4flash: 0 for DFLY=0 (off), else SPEC_K when it is a whole number
-    in the engine's range, else the default. A value the launcher would refuse reads as the default here: launch.py names
-    the refusal itself."""
+    in the engine's range, else the default; None = the row's own default, which may
+    adapt the length. A value the launcher would refuse reads as the default here: launch.py names the refusal itself."""
     import launch as L
 
     e = os.environ if env is None else env
     if (e.get("DFLY") or "").strip() == "0":
         return 0
+    with contextlib.suppress(L.LaunchError):  # a SWARM the launcher refuses
+        if any(L.hy4_adaptive_drafts(row, 8, e, [], (e.get(L.HY4_VISION_ENV) or "").strip() == "1") for row in L.HY4_ADAPTIVE_DRAFTS):
+            return None
     raw = (e.get("SPEC_K") or "").strip()
     k = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 6 else None
     lo, hi = L.HY4_DFLY_K_RANGE
@@ -1402,8 +1425,7 @@ def _explain_no_profile(
     title = MODEL_TITLES.get(name or model, MODEL_TITLES.get(model, "Flash-Next"))  # the model asked for, in every refusal
     if model == "muse-glimmer":  # the sizes its rows start at (tools/merlin/muse_rows.py)
         return (f"{title} has no row for {n} x {vclass or '?'} GB {arch or 'unknown-arch'} card(s): it needs one card of 32 GB or "
-                "more, or two or more cards of 20 GB or more (RTX 3090 class or newer, or A100). "
-                "merlin list muse-glimmer shows every row.")
+                "more, two of 20 GB, three of 16 GB or four of 12 GB (RTX 30 or 40 series, or A100).")
     if model in ("nemochonk", "inkling2-mini"):  # no lane text of its own: never Flash-Next's
         return (f"{title} has no row for {n} x {vclass or '?'} GB {arch or 'unknown-arch'} card(s)."
                 f"{_row_shapes_text(reg)} merlin list {CHECKPOINT_NAMES[model]} shows every row and what it needs.")
@@ -1555,8 +1577,8 @@ def kv_unrounded_pin_for_vram(
     """The row's pin less the VRAM the card lacks against what the pin was sized for, before the rounding to whole blocks:
     the row's class, or ``serve.pin_vram_gib`` where the row keeps a smaller class's pin (the sm_89 32 / 48 GB 27B and Super
     VL rows keep the 24 GB pin and treat the rest as headroom, so an L40S at 45 GiB loses nothing). None where nothing is lost."""
-    if profile["capacity"].get("engine_truth_pending"):
-        return None  # no measured pool to scale; proposed bytes remain unqualified
+    if profile["capacity"].get("engine_truth_pending") and not profile["id"].startswith("muse-glimmer-"):
+        return None  # no measured pool to scale; proposed bytes remain unqualified (Muse's are calculated for the card)
     nominal = min(nominal, int(profile["serve"].get("pin_vram_gib") or nominal))
     delta = nominal - actual_gib
     if delta < 0.05:
@@ -1784,7 +1806,8 @@ def evaluate(
 
     # homogeneity (refuse mixed-VRAM sets; a 3090 Ti next to 3090s is fine)
     archs = {g.arch for g in inv.gpus}
-    classes = {R.vram_class(_gib(g.vram_mib)) for g in inv.gpus}
+    size = R.card_gib if model == "muse-glimmer" else R.vram_class  # its settings are calculated for any memory size
+    classes = {size(_gib(g.vram_mib)) for g in inv.gpus}
     if len(archs) > 1 or len(classes) > 1:
         rep.no_profile_reason = (
             "mixed GPUs: arch "
@@ -1813,6 +1836,7 @@ def evaluate(
             + (f"{vclass} GB" if vclass else "unknown (no Merlin class matches this card's memory)"))
 
     rep.effective_p2p = effective_p2p(inv, p2p, rep, control)
+    reg = GP.with_cards(reg, [(arch, vclass)] * n)
 
     if want_profile:
         try:
@@ -2190,17 +2214,18 @@ def _hy4_ranks(prof: dict[str, Any] | None, n: int) -> int:
     return int(lay.get("tp") or 0) * int(lay.get("pp") or 1) or max(n, 1)
 
 
-def hy4_host_problems(inv: Inventory, prof: dict[str, Any] | None, ram_gib: float | None, what: str = "host RAM") -> list[tuple[str, str, str, str]]:
+def hy4_host_problems(inv: Inventory, prof: dict[str, Any] | None, ram_gib: float | None, what: str = "host RAM",
+                       name: str | None = None) -> list[tuple[str, str, str, str]]:
     """The Hy4 Flash host checks setup runs (hy4_setup.ram_check / memlock_check), as (level, code, text, fix) tuples for
     the Engram pack and table store this inventory names: host RAM against the measured need of the 4-card boots (the
     pack's tables pinned in RAM plus the engine processes, plus the KV RAM cache), and the memlock limit the server
-    inherits. ``ram_gib`` is what to compare (None = unknown)."""
+    inherits. ``ram_gib`` is what to compare (None = unknown), ``name`` the checkpoint when no row names it."""
     import hy4_setup as H  # lazy: hy4_setup imports this module
 
     ranks = _hy4_ranks(prof, len(inv.gpus))
     tier_total = max(0, inv.kv_tier_gib) * ranks
     out: list[tuple[str, str, str, str]] = []
-    for c in (H.ram_check(ram_gib, what, tier_total, len(inv.gpus), inv.hy4_engram, inv.hy4_store),
+    for c in (H.ram_check(ram_gib, what, tier_total, len(inv.gpus), inv.hy4_engram, inv.hy4_store, H41.title(name or H41.of_row(prof or {}))),
               H.memlock_check(*H.memlock_limit(inv), max(0, inv.kv_tier_gib), inv.hy4_engram, inv.hy4_store)):
         if c:
             out.append(c)
@@ -2213,7 +2238,7 @@ def _hy4_host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -
 
     h = inv.host
     ram = _gib(h.ram_mib) if h.ram_mib is not None else None
-    problems = hy4_host_problems(inv, prof, ram)
+    problems = hy4_host_problems(inv, prof, ram, name=rep.name)
     for level, code, text, fix in problems:
         rep.add(level, code, text + (f"; fix: {fix}" if fix else ""))
     if not any(code == "ram" for _, code, _, _ in problems) and ram is not None:
@@ -2372,7 +2397,7 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
             rep.add(
                 "WARN",
                 "shm",
-                f"/dev/shm is {h.shm_mib} MiB; the PLE transport needs >= 1 GiB (docker --shm-size=8g)",
+                f"/dev/shm (shared memory) is {h.shm_mib} MiB and Merlin needs at least 1 GiB (docker --shm-size=8g)",
             )
         else:
             rep.add("PASS", "shm", f"/dev/shm {h.shm_mib} MiB")
@@ -2402,8 +2427,8 @@ def _host_checks(rep: Report, inv: Inventory, prof: dict[str, Any] | None) -> No
         rep.add(
             "WARN",
             "busy",
-            f"GPU(s) {busy} already hold more than 1 GiB: the KV pool is pinned in bytes and leaves ~1 GiB per "
-            "card, so another process (a display server, a running server) can stop the boot",
+            f"GPU(s) {busy} already hold more than 1 GiB: another program is using them (a desktop, another model "
+            "server). Merlin needs nearly all of each card's memory, so close it first (`nvidia-smi` lists it)",
         )
     off_pm = [g.index for g in inv.gpus if g.persistence is False]
     if off_pm and inv.host.virt != "wsl":  # WSL: nvidia-smi cannot change persistence; the WSL WARN covers it
@@ -2456,10 +2481,120 @@ def _fmt_tokens(n: int) -> str:
     return f"{n:,}"
 
 
+# Plain words for the problems a newcomer meets: (what the technical text contains, what is wrong, what to do). The first
+# match wins. Text only: the technical text stays below as the details, and nothing is decided here.
+_ADVICE: tuple[tuple[str, str, str], ...] = (
+    (r"no NVIDIA GPU", "Merlin found no NVIDIA graphics card (or no working driver).",
+     f"run `nvidia-smi`. If that fails, install the NVIDIA driver (series {DRIVER_MIN_MAJOR} or newer) and reboot."),
+    (r"CUDA 13\.0 needs", "The NVIDIA driver is too old.",
+     f"install driver series {DRIVER_MIN_MAJOR} or newer, reboot, then check the version with `nvidia-smi`."),
+    (r"Linux x86-64", "Merlin runs on Linux only.", "use a Linux PC (Windows with WSL2 is untested)."),
+    (r"GPU index (is given twice|not present)|a GPU index is given twice|only comma-separated GPU",
+     "The graphics card numbers you gave are wrong.",
+     "list the cards with `nvidia-smi -L`, then give each number once, for example `GPUS=0,1`."),
+    (r"already hold more than", "Some graphics cards are busy with another program.",
+     "run `nvidia-smi` to see which program it is, stop it, then start again."),
+    (r"mixed GPUs", "The graphics cards differ, and no matching set of them fits this model.",
+     "see which models fit: `venv/bin/merlin doctor --model {id}` names them."),
+    (r"GPU arch ", "This graphics card is not supported: Merlin needs NVIDIA Ampere or Ada (for example RTX 30 or 40 series).",
+     "use a supported card; the tested ones are listed in docs/merlin/hardware-matrix.md."),
+    (r"restore unit", "The RAM cache you asked for is too small.",
+     "give a larger `--kv-ram-cache`, or leave it off (`unset MERLIN_KV_HOST_TIER_GIB`)."),
+    (r"GiB cannot hold (\d+ .*instance|Muse Glimmer's|the \d+ GiB KV RAM cache)",
+     "This PC has too little memory (RAM) for what was asked.",
+     "start fewer servers or use a smaller `--kv-ram-cache`; `free -h` shows what is free."),
+    (r"host memory available now", "Not enough memory (RAM) is free right now.",
+     "close other programs (another model server?), check with `free -h`, then start again."),
+    (r"host RAM .*(is below|is too small).*KV (host tier|RAM cache)",
+     "This PC has too little memory (RAM) for the model and the RAM cache together.",
+     "use a smaller `--kv-ram-cache`, or leave it off (`unset MERLIN_KV_HOST_TIER_GIB`); if that is not enough, add RAM."),
+    (r"host RAM .*(is below|is too small)", "This PC has too little memory (RAM) for this model.",
+     "add RAM, or see which models fit: `venv/bin/merlin doctor --model {id}` names them."),
+    (r"unknown checkpoint (?P<x>'[^']*')|(?P<y>'[^']*') is neither a checkpoint name",
+     "There is no model or folder called {x}.",
+     "take a name from `venv/bin/merlin list`, for example `./setup.sh --model flash-next`."),
+    (r"checkpoint directory (?P<x>'[^']*') is not a directory", "The model folder {x} does not exist.",
+     "check the path, or run `./setup.sh`, which downloads the model and remembers where it is."),
+    (r"give the checkpoint directory", "Merlin does not know where the model files are.",
+     "run `./setup.sh`, or name the folder: `venv/bin/merlin serve flash-next /path/to/model`."),
+    (r"^--profile |^no profile '|does not belong to",
+     "The `--profile` you asked for cannot be used here.",
+     "leave `--profile` out and Merlin picks one itself; `venv/bin/merlin list` shows them all."),
+    (r"qualified with peer-to-peer",
+     "These graphics cards cannot exchange data directly (no peer-to-peer), and this setup needs that.",
+     "see which models fit: `venv/bin/merlin doctor --model {id}` names them."),
+    (r"no usable \S+ profile|no profile fits|no profile was chosen",
+     "{model} does not fit the graphics cards in this PC.",
+     "see which models fit: `venv/bin/merlin doctor --model {id}` names them."),
+)
+
+
+# the public names of the models MODEL_TITLES lacks (that table also words other refusals)
+_TITLES = {"27b": "Qwen3.8-27B", "27b-thinkingcap": "ThinkingCap Qwen3.8-27B", "qwen4-35b-a3b": "Qwen4-35B-A3B",
+           "qwen4-35b-a3b-abliterated": "Qwen4-35B-A3B-abliterated",
+           "qwen4-35b-a3b-thinkingcap": "ThinkingCap-Qwen4-35B-A3B", "ornith": "Ornith 1.5", "ornith1.5": "Ornith 1.5",
+           "nemotron-super-vl": "Nemotron 3.5 Super VL"}
+
+
+def title(name: str | None) -> str:
+    """The model's name as the README writes it."""
+    if name and H41.is_hy4(name):
+        return H41.title(name)
+    return _TITLES.get(name or "") or MODEL_TITLES.get(name or "") or name or "This model"
+
+
+def advice(text: str, model: str | None = None) -> tuple[str, str] | None:
+    """(what is wrong, what to do) for a refusal's technical text, or None for one with no plain wording."""
+    for pattern, wrong, todo in _ADVICE:
+        m = re.search(pattern, text)
+        if m:
+            found = {k: v for k, v in m.groupdict().items() if v}
+            x = found.get("x") or found.get("y") or ""
+            usable = re.search(r"no usable (\S+) profile", text)
+            name = model or (usable.group(1) if usable else None)
+            return wrong.format(x=x, model=title(name)), todo.replace("{id}", name or "NAME")
+    return None
+
+
+def explain(text: str, model: str | None = None) -> str:
+    """``text`` with what is wrong and what to do above it; unchanged when there is no plain wording for it."""
+    got = advice(text, model)
+    return text if got is None else f"{got[0]}\n  What to do: {got[1]}\n  Details: {text}"
+
+
+def _advice_lines(rep: Report) -> list[str]:
+    """The top of doctor's report when something is in the way: at most three problems, each with what to do."""
+    found: dict[str, str] = {}
+    for f in rep.findings:
+        # busy cards are a warning (the exit code stays 0), and serve still cannot start on them
+        shown = f.code == "busy" or (rep.exit_code and f.level == "FAIL")
+        got = advice(f.text, rep.name or rep.model) if shown else None
+        if got:
+            found.setdefault(*got)
+    if not found:
+        return []
+    fits = None if rep.fits is None else [n for n in rep.fits if n != (rep.name or rep.model)]
+    out = ["What is wrong, and what to do"]
+    problems: dict[str, list[str]] = {}  # one "what to do" for the problems that share it
+    for wrong, todo in list(found.items())[:3]:
+        if rep.fits_unnamed and wrong.startswith("The graphics cards differ"):
+            todo = "leave `GPUS` (or `--gpus`) out and Merlin picks matching cards itself."
+        elif fits is not None and todo.startswith(("see which models fit", "add RAM, or see")):  # doctor has already looked
+            more = f" and {len(fits) - 3} more" if len(fits) > 3 else ""
+            todo = (f"pick a model that fits this PC ({', '.join(fits[:3])}{more}), for example `./setup.sh --model {fits[0]}`." if fits
+                    else "leave `GPUS` (or `--gpus`) out and run doctor again, so that it looks at all the cards." if rep.cards_named
+                    else "no model fits this PC; docs/merlin/hardware-matrix.md lists what each one needs.")
+        problems.setdefault(todo, []).append(wrong)
+    for todo, wrongs in problems.items():
+        out += [*(f"  {w}" for w in wrongs), f"    What to do: {todo}"]
+    return [*out, "  The details follow.", ""]
+
+
 def render_text(rep: Report, reg: dict[str, Any]) -> str:
     inv, out = rep.inventory, []
     out.append(f"Merlin preflight ({rep.name or rep.model})    [source: {inv.source}]")
     out.append("")
+    out.extend(_advice_lines(rep))
     out.append("Hardware")
     if inv.gpus:
         g = inv.gpus[0]
@@ -2500,6 +2635,8 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
             )
             if lay.get("partition"):
                 layout += f", layer partition {','.join(map(str, lay['partition']))}"
+                own = (srv.get("qwen4_dflash2") or {}).get("partition")
+                layout += f" ({','.join(map(str, own))} with DFlash2)" if own else ""
             out.append(
                 f"  layout    {layout}, max-num-seqs {srv['max_num_seqs']}, KV {srv['kv_cache_dtype']} "
                 f"{srv['kv_cache_memory'] / GIB:.2f} GiB per card"
@@ -2517,8 +2654,8 @@ def render_text(rep: Report, reg: dict[str, Any]) -> str:
             out.append(
                 f"  layout    {layout}, max-num-seqs {srv['max_num_seqs']}, KV {srv['kv_cache_dtype']} "
                 f"{srv['kv_cache_memory'] / GIB:.2f} GiB per card, "
-                + (_hy4_dfly_text(rep.inventory.hy4_dfly_k, rep.name) if rep.model == "hy4flash"
-                   else f"{ {'inkling2-mini': 'DSpark', 'muse-glimmer': 'DFlash2'}.get(rep.model, 'MTP') } K={srv['spec_k']}")
+                + (_hy4_dfly_text(rep.inventory.hy4_dfly_k, rep.name, rep.profile_id) if rep.model == "hy4flash"
+                   else f"{ {'inkling2-mini': 'DSpark', 'muse-glimmer': 'DFlash2'}.get(rep.model, 'MTP') } K={_default_k(rep.profile_id, srv)}")
             )
         basis = (
             "ESTIMATE, not measured on this hardware"
@@ -2660,11 +2797,8 @@ def render_matrix(reg: dict[str, Any]) -> str:
             pool += f" (MTP; {d2['pool_tokens']:,} with the default DFlash2 pin, {how})"
         fits = f"{est}{cap['fit_262k']} / {cap['fit_131k']}"
         if srv.get("default_spec") == "dflash2" and d2.get("pool_tokens") and d2.get("fit_262k") is not None:
-            # the row serves DFlash2 by default: its fit leads (the registry's DFlash2 262K fit; the 131K fit scaled from
-            # the MTP pool's pool-per-session ratio, so marked ~), the MTP fit follows for --spec mtp
-            f131 = d2["pool_tokens"] * cap["fit_131k"] // cap["pool_tokens"]
-            f131 = max(f131, 1) if d2["pool_tokens"] >= CTX_131K else f131
-            fits = f"{d2['fit_262k']} / ~{f131} (DFlash2; MTP {fits})"
+            # the row serves DFlash2 by default: its fits lead (the engine replay's), the MTP fits follow for --spec mtp
+            fits = f"{d2['fit_262k']} / {d2['fit_131k']} (DFlash2; MTP {fits})"
         seqs = str(srv["max_num_seqs"])
         if srv.get("default_spec") == "dflash2" and d2.get("max_num_seqs") not in (None, srv["max_num_seqs"]):
             seqs = f"{d2['max_num_seqs']} (DFlash2 default; {srv['max_num_seqs']} with `--spec mtp`)"  # the DFlash2 seat default
@@ -2736,6 +2870,64 @@ def saved_model(saved: dict | None) -> str | None:
     """The model setup saved for this install (.merlin/setup.json), when it is one doctor knows."""
     name = saved.get("model") if isinstance(saved, dict) else None
     return name if isinstance(name, str) and name in setup_models() else None
+
+
+# The release wheel's native libraries need at most GLIBC_2.34 (release/wheel.py's ELF audit); the dependency lock alone
+# (--from-source builds against this host's glibc) needs 2.31 (llguidance's manylinux_2_31). setup_cli and doctor share these.
+MIN_GLIBC = (2, 34)
+MIN_GLIBC_SOURCE = (2, 31)
+
+
+def glibc_version(read: Callable[[], str | None] | None = None) -> tuple[int, int] | None:
+    """(major, minor) of this host's glibc (``os.confstr("CS_GNU_LIBC_VERSION")``: "glibc 2.35"); None when unknown."""
+    if read is None:
+        def read() -> str | None:
+            try:
+                return os.confstr("CS_GNU_LIBC_VERSION")
+            except (AttributeError, ValueError, OSError):
+                return None
+    m = re.fullmatch(r"\s*glibc\s+(\d+)\.(\d+)(?:\.\d+)*\s*", read() or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def installed_route(repo: Path) -> str | None:
+    """"wheel" or "source": what install-env.sh recorded in the checkout, else what setup saved; None when neither."""
+    try:
+        record = (repo / ".build-products").read_text(encoding="utf-8").split()
+    except (OSError, ValueError):
+        record = []
+    if record and record[0] in ("wheel", "source"):
+        return record[0]
+    saved = _saved_setup(repo)
+    if isinstance(saved, dict):
+        return "source" if saved.get("from_source") else "wheel"
+    return None
+
+
+def doctor_glibc(rep: Report, inv: Inventory, repo: Path | None = None) -> None:
+    """doctor's glibc row, with setup's floors. Only for a probed Linux host: a simulated or replayed inventory
+    says nothing about this host's C library. Doctor only, not check_host: setup runs check_host before it has saved
+    --from-source, and has its own check."""
+    if inv.source != "probe" or inv.host.system != "linux":
+        return
+    route = installed_route(repo or Path(__file__).resolve().parents[2])
+    wheel, source = (".".join(map(str, v)) for v in (MIN_GLIBC, MIN_GLIBC_SOURCE))
+    v = glibc_version()
+    if v is None:
+        rep.add("WARN", "glibc", f"could not read the glibc version (the release wheel needs {wheel}, a --from-source build {source})")
+        return
+    have = f"glibc {v[0]}.{v[1]}"
+    floor = MIN_GLIBC_SOURCE if route == "source" else MIN_GLIBC
+    if v >= floor:
+        rep.add("PASS", "glibc", have)
+        return
+    if route is None and v >= MIN_GLIBC_SOURCE:  # nothing installed or saved yet: only the source build can work
+        rep.add("WARN", "glibc", f"{have}: the release wheel needs {wheel} or newer; only ./setup.sh --from-source works here")
+        return
+    need = ".".join(map(str, floor))
+    what = "the dependency lock" if route == "source" else "the release wheel's native libraries"
+    rep.add("FAIL", "glibc", f"{have} is older than {need}, which {what} need{'s' if route == 'source' else ''}")
+    rep.exit_code = rep.exit_code or 1
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -3044,15 +3236,9 @@ def evaluate_args(
     return rep
 
 
-def check_host(
-    args: argparse.Namespace, reg: dict[str, Any], inv: Inventory, gpus: list[int] | None,
-    read: Callable[[str], str | None] = _read,
-) -> tuple[argparse.Namespace, dict[str, Any], Inventory, Report]:
-    """The report doctor prints: (arguments, registry, inventory, report) of the model checked. With no model named and
-    none saved by setup (``args.scan``), every model setup offers is checked on these cards: the report is the first one
-    that fits and the models that fit are named; it fails only when none fits."""
-    if not args.scan:
-        return args, reg, inv, evaluate_args(args, reg, inv, gpus, read)
+def _check_models(args: argparse.Namespace, inv: Inventory, gpus: list[int] | None,
+                  read: Callable[[str], str | None]) -> list[tuple[Any, ...]]:
+    """(name, arguments, registry, inventory, report) of every model setup offers, checked on these cards."""
     results = []
     for name in setup_models():
         a = copy.copy(args)
@@ -3064,6 +3250,42 @@ def check_host(
             continue  # a registry this KV_DTYPE does not apply to: not a candidate
         inv_a = finish_inventory(copy.copy(inv), a)
         results.append((name, a, reg_a, inv_a, evaluate_args(a, reg_a, inv_a, gpus, read)))
+    return results
+
+
+def checked_with_advice(
+    args: argparse.Namespace, reg: dict[str, Any], inv: Inventory, gpus: list[int] | None,
+    read: Callable[[str], str | None] = _read,
+) -> tuple[argparse.Namespace, dict[str, Any], Inventory, Report]:
+    """check_host, plus what the advice at the top of the text report needs when something is in the way."""
+    asked, host = copy.copy(args), copy.copy(inv)
+    asked.profile = None  # the models that fit, whatever --profile was asked for
+    args, reg, inv, rep = check_host(args, reg, inv, gpus, read)
+    if rep.exit_code and not args.json:  # the advice names the models that do fit (a scan that failed found none)
+        rep.fits = [] if asked.scan else [r[0] for r in _check_models(asked, host, gpus, read)
+                                          if r[4].profile_id and r[4].exit_code == 0]
+        rep.cards_named = gpus is not None
+        if rep.cards_named and any("mixed GPUs" in f.text for f in rep.findings):
+            import serve_cli as S
+
+            try:
+                S.choose(reg, asked.served or CHECKPOINT_NAMES.get(rep.model, "flash-next"), host, None, None)
+                rep.fits_unnamed = True
+            except (S.CliError, R.ProfileError):
+                pass
+    return args, reg, inv, rep
+
+
+def check_host(
+    args: argparse.Namespace, reg: dict[str, Any], inv: Inventory, gpus: list[int] | None,
+    read: Callable[[str], str | None] = _read,
+) -> tuple[argparse.Namespace, dict[str, Any], Inventory, Report]:
+    """The report doctor prints: (arguments, registry, inventory, report) of the model checked. With no model named and
+    none saved by setup (``args.scan``), every model setup offers is checked on these cards: the report is the first one
+    that fits and the models that fit are named; it fails only when none fits."""
+    if not args.scan:
+        return args, reg, inv, evaluate_args(args, reg, inv, gpus, read)
+    results = _check_models(args, inv, gpus, read)
     if not results:
         return args, reg, inv, evaluate_args(args, reg, inv, gpus, read)
     fits = [r for r in results if r[4].profile_id and r[4].exit_code == 0]
@@ -3164,7 +3386,8 @@ def main(
             + "\n"
         )
         return 0
-    args, reg, inv, rep = check_host(args, reg, inv, gpus, read)
+    args, reg, inv, rep = checked_with_advice(args, reg, inv, gpus, read)
+    doctor_glibc(rep, inv)
     out.write(
         json.dumps(report_dict(rep), indent=1) + "\n"
         if args.json

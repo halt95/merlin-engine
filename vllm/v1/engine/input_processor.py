@@ -85,7 +85,15 @@ class InputProcessor:
         self.mm_encoder_cache_size = 0
         self.skip_prompt_length_check = False
         if self.supports_mm_inputs:
-            mm_budget = MultiModalBudget(vllm_config, mm_registry)
+            # The renderer has already built one
+            renderer_mm_processor = (
+                getattr(self.renderer, "mm_processor", None)
+                if mm_registry is MULTIMODAL_REGISTRY
+                else None
+            )
+            mm_budget = MultiModalBudget(
+                vllm_config, mm_registry, processor=renderer_mm_processor
+            )
             self.mm_encoder_cache_size = mm_budget.encoder_cache_size
             self.skip_prompt_length_check = (
                 mm_budget.processor.info.skip_prompt_length_check

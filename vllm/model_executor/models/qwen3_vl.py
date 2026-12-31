@@ -1062,6 +1062,18 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
 
         return preprocessed_size, num_vision_tokens
 
+
+    def _supports_closed_form_max_video_frames(
+        self,
+        image_processor: object,
+    ) -> bool:
+        return (
+            type(self)._get_vision_info is Qwen3VLProcessingInfo._get_vision_info
+            and type(self).get_num_video_tokens
+            is Qwen2VLProcessingInfo.get_num_video_tokens
+            and not isinstance(image_processor, Qwen3VLVideoProcessor)
+        )
+
     def _get_max_video_frames(self, max_tokens: int, start_num_frames: int = 2) -> int:
         return super()._get_max_video_frames(
             max_tokens, start_num_frames=start_num_frames

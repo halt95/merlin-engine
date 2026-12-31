@@ -325,6 +325,10 @@ def _set_aot_inductor_cache_dir(hash_dir: str) -> str:
     inductor_cache = _aot_inductor_cache_dir(hash_dir)
     os.makedirs(inductor_cache, exist_ok=True)
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
+    # No-op unless MERLIN_KERNEL_PINS=1.
+    from vllm.merlin import kernel_pins
+
+    kernel_pins.seed(inductor_cache)
     return inductor_cache
 
 

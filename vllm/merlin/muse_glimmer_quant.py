@@ -34,6 +34,7 @@ import torch
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.merlin.humming_ptx_names import report as report_names
 from vllm.merlin.muse_glimmer_kernels import (
     DENSE_ROTATION_KIND,
     DENSE_ROTATION_TRANSFORM,
@@ -440,6 +441,7 @@ def report(groups: dict[str, dict[str, Any]], blocks: dict[str, int]) -> list[st
             lines.append(f"Muse Glimmer {group}: {kind}, {len(names)} matmuls per step")
     for line in lines:
         logger.info(line)
+    report_names()
     return lines
 
 

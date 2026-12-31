@@ -1713,7 +1713,43 @@ class Qwen3Parser(ParserEngine):
         prefix, self._content_ids_prefix = self._content_ids_prefix, []
         if prefix:
             return prefix + list(input_ids)
-        return super().extract_content_ids(input_ids)
+        content = super().extract_content_ids(input_ids)
+        if len(content) == len(input_ids):
+            return content
+        # That cut is after the
+        # LAST ``</think>``; one piece can also hold a call that quotes it.
+        start = self._content_start_before_quoted_end(input_ids)
+        return content if start is None else input_ids[start:]
+
+    def _content_start_before_quoted_end(
+        self, input_ids: list[int]
+    ) -> int | None:
+        """Where the content starts, if a ``</think>`` in ``input_ids`` sits
+        inside a call written after the reasoning ended; None otherwise."""
+        think_end = self._reasoning_end_token_id
+        call_start = self.vocab.get(self.TOOL_START)
+        call_end = self.vocab.get(self.TOOL_END)
+        # whether a ``<tool_call>`` also ends reasoning here (a quoted one does
+        # not where this parser holds quoted blocks back)
+        opener_ends = (
+            call_start in self._reasoning_end_token_ids
+            and not self._engine.quote_reasoning_calls
+        )
+        start: int | None = None
+        in_call = False
+        for i, token_id in enumerate(input_ids):
+            if token_id == think_end:
+                if start is None:
+                    start, in_call = i + 1, False
+                elif in_call:
+                    return start
+            elif token_id == call_start:
+                in_call = True
+                if start is None and opener_ends:
+                    start = i
+            elif token_id == call_end:
+                in_call = False
+        return None
 
     def extract_reasoning(
         self,

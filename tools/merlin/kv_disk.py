@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""``merlin serve --kv-disk-cache``: the launcher side of the NVMe KV tier (KVD-5).
+"""``merlin serve --kv-disk-cache``: the launcher side of the NVMe KV tier.
 
 The disk tier is the third level under ``--kv-ram-cache`` (RAM tier -> NVMe): an opt-in, experimental cache of evicted
 prefix KV blocks on a local NVMe drive. This module holds everything the launcher, ``merlin serve`` and ``merlin setup``
@@ -60,14 +60,14 @@ INT_KNOBS = {  # name -> (minimum, what)
     "MERLIN_KV_DISK_TIER__FILL_TIMEOUT_S": (1, "a whole number of seconds"),
     "MERLIN_KV_DISK_TIER__KEY_TIMEOUT_S": (0, "a whole number of seconds"),  # 0: as long as it takes
     "MERLIN_KV_DISK_TIER__RESERVE_GIB": (0, "a whole number of GiB"),
-    # KVD-6 fused restore tuning (env only; no flag).
+    # Fused restore tuning (env only; no flag).
     "MERLIN_KV_DISK_TIER__FUSED_CHUNK_ROWS": (1, "a whole number of rows"),
     "MERLIN_KV_DISK_TIER__FUSED_WINDOW": (1, "a whole number of chunks"),
     "MERLIN_KV_DISK_TIER__FUSED_MIN_ROWS": (1, "a whole number of rows"),
 }
 SWITCH_KNOBS = (PERSIST_ENV, PRUNE_ENV, BOOT_PROBE_ENV, ASSUME_NVME_ENV, "MERLIN_KV_DISK_TIER__VERIFY",
                 "MERLIN_KV_DISK_TIER__ALLOW_BUFFERED",
-                # KVD-6 / KVD-7 sub-switches (env only; no launcher flag until box-proven).
+                # Fused restore and compaction sub-switches (env only; no launcher flag until box-proven).
                 "MERLIN_KV_DISK_TIER__FUSED", "MERLIN_KV_DISK_TIER__COMPACT",
                 "MERLIN_KV_DISK_TIER__COMPACT_STRICT", "MERLIN_KV_DISK_TIER__COMPACT_AUDIT")
 FREE_TEXT_KNOBS = ("MERLIN_KV_DISK_TIER__NS_SALT",)
@@ -76,7 +76,7 @@ DEFAULT_WRITE_GIB_PER_DAY = 200  # the engine's default; shown in notes and docs
 DEFAULT_RESERVE_GIB = 10  # free space kept beyond the cache when the engine knob is not set
 MODES = ("rw", "ro")
 
-# 3.0.3.0 shipped the NVMe core (the flags and knobs above); fused restore (KVD-6) and GDN compaction (KVD-7) stay
+# 3.0.3.0 shipped the NVMe core (the flags and knobs above); fused restore and GDN compaction stay
 # parked. They have no launcher flag, only these engine knobs. One constant per parked part; shipping it empties it (the engine keeps
 # the same two in vllm/merlin/envs.py). Any non-blank value is refused, so nothing is dropped silently; only a 0/1 sub-switch given as
 # "0" (off, what 3.0.3.1 does anyway) passes.

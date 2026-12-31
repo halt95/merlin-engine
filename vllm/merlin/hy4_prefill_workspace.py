@@ -18,7 +18,7 @@ from vllm.merlin import hy4_kernels as kernels
 logger = logging.getLogger(__name__)
 
 # Vectorized uint16 E4M3FN prefill decode, on with MERLIN_HY4_PREFILL_U16=1.
-# Kept here until registered in vllm/merlin/envs.py.
+# Read here because it is needed at import; vllm/merlin/envs.py registers it with the same rule.
 PREFILL_U16_ENV = "MERLIN_HY4_PREFILL_U16"
 _PREFILL_U16_LOGGED = False
 

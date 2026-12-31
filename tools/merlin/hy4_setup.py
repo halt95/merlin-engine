@@ -157,6 +157,16 @@ def supported_text(reg: dict[str, Any] | None = None) -> str:
     return "; ".join(parts)
 
 
+def hardware_text(reg: dict[str, Any]) -> str:
+    """supported_text for a user: the cards only, no profile names."""
+    parts = []
+    for p in installer_profiles(reg) + list(no_p2p_rows(reg).values()):
+        m = p["match"]
+        peer = {"on": "with", "off": "without"}.get(m["p2p"], "with or without")
+        parts.append(f"{m['cards']} x {m['vram_gib']} GB {'/'.join(m['arch'])} {peer} P2P")
+    return "; ".join(dict.fromkeys(parts))
+
+
 @dataclass(frozen=True)
 class RowChoice:
     profile: dict[str, Any] | None
@@ -171,7 +181,7 @@ def select_row(inv: pf.Inventory, reg: dict[str, Any] | None = None) -> RowChoic
     """Match every visible card to one installer layout, including its transport requirement."""
     reg = reg or registry()
     profiles = installer_profiles(reg)
-    ok = f"{H41.title(_model_of(reg))} runs on {supported_text(reg)}"
+    ok = f"{H41.title(_model_of(reg))} runs on {hardware_text(reg)}"
     gpus = inv.gpus
     if not gpus:
         return RowChoice(None, f"no NVIDIA GPU found. {ok}")
@@ -196,7 +206,7 @@ def select_row(inv: pf.Inventory, reg: dict[str, Any] | None = None) -> RowChoic
     if n not in table:
         return RowChoice(
             None,
-            f"{n} x {gpus[0].name}: the rows take exactly "
+            f"{n} x {gpus[0].name}: it takes exactly "
             f"{' or '.join(map(str, sorted(table)))} cards. {ok}",
         )
     p = table[n]
@@ -206,7 +216,7 @@ def select_row(inv: pf.Inventory, reg: dict[str, Any] | None = None) -> RowChoic
     if p["match"]["p2p"] == "on" and p2p != "on":
         return RowChoice(
             None,
-            f"P2P is {p2p} among the {n} cards; {p['id']} is P2P-on only. {ok}",
+            f"P2P is {p2p} among the {n} cards; on {n} cards it is P2P-on only. {ok}",
         )
     mode = "off" if p["match"]["p2p"] == "any" else p2p
     untested = p["status"] == "untested"
@@ -242,10 +252,12 @@ def ram_check(
     cards: int,
     engram: str = ENGRAM_DEFAULT,
     store: str = "ram",
+    name: str = "Hy4 Flash",
 ) -> Check | None:
     if store == "disk":
-        return _disk_ram_check(have, what, tier_total_gib, engram)
+        return _disk_ram_check(have, what, tier_total_gib, engram, name)
     need = ram_need_gib(tier_total_gib, engram)
+    without_tier = ram_need_gib(0, engram)
     parts = (
         f"Engram {engram.upper()} tables ~{engram_gib(engram):.0f} GiB pinned + engine "
         f"processes ~{ENGINE_PROCS_GIB:.0f} GiB; "
@@ -256,23 +268,23 @@ def ram_check(
             f" with the FP8 tables, + {engram_gib(engram) - ENGRAM_FP8_GIB:.0f} GiB for "
             f"the {engram.upper()} ones"
         )
-    if tier_total_gib:
+    if need > without_tier:  # a cache smaller than what loading needs anyway adds nothing
         parts += f"; + the KV RAM cache {tier_total_gib} GiB"
     if have is None:
         return (
             "WARN",
             "ram",
-            f"host RAM unknown; Hy4 Flash needs ~{need:.0f} GiB available ({parts})",
+            f"host RAM unknown; {name} needs ~{need:.0f} GiB available ({parts})",
             "",
         )
     if have < need:
         fix = "add RAM (or raise the container's memory limit)"
-        if tier_total_gib:
+        if have >= without_tier:  # else the server doesn't fit without the cache either
             fix = "--kv-ram-cache 0 (the KV RAM cache off), or " + fix
         return (
             "FAIL",
             "ram",
-            f"{what} {have:.0f} GiB is below the ~{need:.0f} GiB Hy4 Flash needs "
+            f"{what} {have:.0f} GiB is below the ~{need:.0f} GiB {name} needs "
             f"({parts}): the load "
             "would be OOM-killed",
             fix,
@@ -294,7 +306,7 @@ def ram_check(
 # cache holds what it can of the tables. No disk boot has been measured, so a host under
 # the pinned (RAM) need is a warning, never a refusal.
 def _disk_ram_check(
-    have: float | None, what: str, tier_total_gib: int, engram: str
+    have: float | None, what: str, tier_total_gib: int, engram: str, name: str
 ) -> Check | None:
     floor = ENGINE_PROCS_GIB + tier_total_gib
     pinned = ram_need_gib(tier_total_gib, engram)
@@ -305,15 +317,15 @@ def _disk_ram_check(
     if tier_total_gib:
         parts += f" + the KV RAM cache {tier_total_gib} GiB"
     if have is None:
-        return ("WARN", "ram", f"host RAM unknown; Hy4 Flash needs at least ~{floor:.0f} GiB ({parts})", "")
+        return ("WARN", "ram", f"host RAM unknown; {name} needs at least ~{floor:.0f} GiB ({parts})", "")
     if have < floor:
         fix = "add RAM (or raise the container's memory limit)"
-        if tier_total_gib:
+        if have >= ENGINE_PROCS_GIB:
             fix = "--kv-ram-cache 0 (the KV RAM cache off), or " + fix
         return (
             "FAIL",
             "ram",
-            f"{what} {have:.0f} GiB is below the ~{floor:.0f} GiB Hy4 Flash needs even with "
+            f"{what} {have:.0f} GiB is below the ~{floor:.0f} GiB {name} needs even with "
             f"the Engram tables on disk ({parts}): the load would be OOM-killed",
             fix,
         )

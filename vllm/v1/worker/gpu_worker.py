@@ -1536,6 +1536,10 @@ class Worker(WorkerBase):
         from vllm.v1.worker import e2_toggles
 
         e2_toggles.arm()
+        # Count draft passes from here on.
+        from vllm.merlin import draft_body_graph
+
+        draft_body_graph.arm(self.model_runner)
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
@@ -1663,10 +1667,19 @@ class Worker(WorkerBase):
         # Load the Mamba-hybrid
         # fill/scatter num_accepted kernels first.
         from vllm.merlin import triton_preload
+        triton_preload.warm_inkling_steps(self)
+        # Steps of 1 to K tokens per request, which no capture builds
+        from vllm.merlin.nemochonk.short_tail_warmup import warm_short_tails
+        warm_short_tails(self)
         triton_preload.warm_num_accepted_kernels(self.model_runner)
+        triton_preload.warm_muse_overlap_chunks(self)
         # compile/load before either monitor.
         triton_preload.warm_hy4_indexer_kernels(self.model_runner)
         triton_preload.preload_boot_kernels()
+        # After the last empty_cache of the start.
+        from vllm.merlin import verify_buffers
+
+        verify_buffers.reserve(self.model_runner)
 
         if hasattr(self.model_runner, "spec_peak_activation_bytes"):
             from vllm.merlin.dspark_memory import check_headroom
@@ -1719,6 +1732,10 @@ class Worker(WorkerBase):
         from vllm.merlin.nemochonk import memory_cap
 
         memory_cap.arm(self)
+        # No-op unless MERLIN_KERNEL_PINS=1.
+        from vllm.merlin import kernel_pins
+
+        kernel_pins.report()
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,

@@ -1098,7 +1098,10 @@ class Platform:
                 # target's (e.g. an EAGLE head with more KV heads) sets the common
                 # page; size the block for it too (lcm, as for the skip layers
                 # above), or every Mamba page is later padded up to the drafter's.
-                spec_config = vllm_config.speculative_config
+                # A drafter fitted to the target's page
+                from vllm.merlin.draft_page import page_widening_drafter
+
+                spec_config = page_widening_drafter(vllm_config)
                 if (
                     spec_config is not None
                     and (draft_config := spec_config.draft_model_config) is not None

@@ -59,7 +59,10 @@ def get_code_factors(contents: Mapping[Path, str | None]) -> list[dict[str, str]
         if content is not None and not str(path).startswith("<"):
             entry["hash"] = hash_factors({"content": content})
         code_factors.append(entry)
-    return code_factors
+    # Off returns the list as it is.
+    from vllm.merlin.portable_compile_key import name_by_content
+
+    return name_by_content(code_factors)
 
 
 class StandaloneCompiledArtifacts:

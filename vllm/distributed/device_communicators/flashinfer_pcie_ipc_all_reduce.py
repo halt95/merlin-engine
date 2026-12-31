@@ -22,7 +22,11 @@ from torch.distributed import ProcessGroup
 from vllm.distributed.device_communicators.custom_all_reduce import _all_ranks_true
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
+from vllm.merlin import kernel_pins
 from vllm.merlin import pcie_ipc_tune_cache
+from vllm.merlin.pcie_ipc_cpu_setup import (
+    use_cpu_group,
+)
 from vllm.merlin.envs import read_registered
 from vllm.merlin.inkling2_pcie_ipc import (
     bar1_sufficient,
@@ -75,6 +79,8 @@ def _reaches_every_peer(group: ProcessGroup, device: torch.device) -> bool:
 
 class FlashInferPcieIpcAllReduce:
     """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-reduce."""
+
+    cpu_setup = False
 
     def __init__(
         self,
@@ -135,6 +141,13 @@ class FlashInferPcieIpcAllReduce:
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.
         self.disabled = False
+        # Off by default
+        self.cpu_setup = use_cpu_group(group, tune_group)
+
+    @property
+    def workspace_group(self) -> ProcessGroup:
+        """The group FlashInfer's workspace runs its collectives on."""
+        return self.tune_group if self.cpu_setup else self.group
 
     @property
     def initialized(self) -> bool:
@@ -218,6 +231,7 @@ class FlashInferPcieIpcAllReduce:
                 fields=tune_fields,
                 mode=read_registered(pcie_ipc_tune_cache.PINNED_ENV),
                 topology=self._topology_profile,
+                pack=kernel_pins.active(),
             ),
         )
         # Fallback only on the Inkling opt-in.
@@ -225,7 +239,7 @@ class FlashInferPcieIpcAllReduce:
         init_error: Exception | None = None
         try:
             workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
-                group=self.group,
+                group=self.workspace_group,
                 max_numel=max_numel,
                 dtype=dtype,
                 tune_batches=batches,
@@ -305,7 +319,8 @@ class FlashInferPcieIpcAllReduce:
     def _topology_profile(self) -> str:
         from flashinfer.comm.pcie_ipc_topology import resolve_pcie_ipc_profile
 
-        return resolve_pcie_ipc_profile(self.group).profile
+        # The workspace's own group
+        return resolve_pcie_ipc_profile(self.workspace_group).profile
 
     def should_use(self, inp: torch.Tensor) -> bool:
         workspace = self.workspace
@@ -356,6 +371,13 @@ def eager_decode_tokens(vllm_config: Any) -> int:
     spec = getattr(vllm_config, "speculative_config", None)
     k = int(getattr(spec, "num_speculative_tokens", 0) or 0) if spec else 0
     return int(vllm_config.scheduler_config.max_num_seqs) * (k + 1)
+
+
+def pcie_ipc_max_tokens(vllm_config: Any) -> int:
+    """Workspace token floor: max of eager_decode_tokens and opt-in
+    MERLIN_PCIE_IPC_MAX_TOKENS (0 = off, leaves eager_decode_tokens unchanged)."""
+    override = int(read_registered("MERLIN_PCIE_IPC_MAX_TOKENS"))
+    return max(eager_decode_tokens(vllm_config), override)
 
 
 def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
@@ -415,5 +437,5 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
 
             tune_fields=pcie_ipc_tune_cache.tune_key_fields(**key_fields),
 
-            max_tokens=eager_decode_tokens(worker.vllm_config),
+            max_tokens=pcie_ipc_max_tokens(worker.vllm_config),
         )

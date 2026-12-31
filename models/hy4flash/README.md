@@ -1,4 +1,4 @@
-# Hy4 Flash · Merlin 3.0.3.3
+# Hy4 Flash · Merlin 3.0.3.4
 
 Tencent Hy4 Flash (220B MoE), W4A16 on 4× RTX 3090. **Status: testing.**
 
@@ -6,7 +6,7 @@ Tencent Hy4 Flash (220B MoE), W4A16 on 4× RTX 3090. **Status: testing.**
 ./setup.sh --model hy4flash        # checks the host, downloads and verifies the pack, picks the row, serves on :8000
 ```
 
-Headline numbers, 4× RTX 3090 (`hy4flash-quad-3090`):
+Headline numbers, 4× RTX 3090 (`hy4flash-quad-3090`), from Merlin 3.0.2.3. They haven't been measured again since; 3.0.3.4 runs this lane with other kernel settings:
 
 - 112 tok/s one stream, 254 tok/s 8 at once, 262K context ([bench card](../../benchmarks/2026-11-27/Hy4-Flash-BENCH-CARD.md), 3.0.2.3; thinking on)
 - Thinking off on the same card: 77.7 / 78.5 / 79.3 tok/s at about 4K / 130K / 262K; real-text decode 86.5 / 83.4 / 80.4 tok/s at 32K / 131K / 258K
@@ -47,7 +47,7 @@ venv/bin/merlin serve hy4flash ~/models/hy4flash                # same rows as s
 | `--swarm` | Experimental: 16 concurrent requests instead of 8 (quad 3090 row only) |
 | `--spec off` | Serve without the drafter |
 | `--ple-store disk` | Map Engram tables from the pack instead of pinning them |
-| `MERLIN_HY4_OCC_KERNELS=1` | Opt-in, off by default: high-occupancy sparse decode kernels and balanced split counts (GitHub #40) |
+| `MERLIN_HY4_OCC_KERNELS=0` | Turns off the high-occupancy sparse decode kernels and balanced split counts (GitHub #40). On by default on four RTX 3090 with P2P, off with `--swarm` |
 
 Layout flags (`--tp`, `--ple`, `--context`) are fixed by the row; `--spec` takes only `off`.
 
@@ -64,7 +64,7 @@ Layout flags (`--tp`, `--ple`, `--context`) are fixed by the row; `--spec` takes
 
 - Sampling: Merlin sets `min_p` 0.1 beside Tencent's temperature 0.9 and top_p 1, because without a cut-off single Chinese words turn up in English text; with it they are rare. `"min_p": 0` in a request, or `GENERATION_OVERRIDE=none` at the start, goes back to Tencent's.
 - Thinking: default effort `high`; send `"chat_template_kwargs": {"reasoning_effort": "no_think"}` to turn it off per request.
-- Pictures: off by default. `VISION=1` (or `./setup.sh --model hy4flash --vision`) switches them on for the `hy4flash-quad-3090` profile: up to 8 megapixels, PNG, JPEG or WebP. Text is then slower (about 4 % with one request, about 10 % with eight at once, measured on Hy4.1 Flash). Not with `--swarm` or the KV RAM cache. Large solid block digits can be misread. A request can ask for somewhat more than 8 megapixels per picture through `mm_processor_kwargs`; memory was measured with 8. [More](../../docs/how-to-serve.md#pictures-on-hy4-flash-and-hy41-flash).
+- Pictures: off by default. `VISION=1` (or `./setup.sh --model hy4flash --vision`) switches them on for the `hy4flash-quad-3090` profile: up to 8 megapixels, PNG, JPEG or WebP. Text is then slower (about 4 % with one request, 3 to 12 % with eight at once, measured on Hy4.1 Flash). Not with `--swarm` or the KV RAM cache. Large solid block digits can be misread. A request can't raise this limit: a `max_pixels` above it gets an error. [More](../../docs/how-to-serve.md#pictures-on-hy4-flash-and-hy41-flash).
 - Known limits and changes by release: [CHANGELOG](../../docs/CHANGELOG.md). Other cards and the 48 GB Ada rows: [hardware](../../docs/merlin/hardware-matrix.md).
 
 ## Licence

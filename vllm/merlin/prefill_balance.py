@@ -61,8 +61,10 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 KNOB = "VLLM_MERLIN_PREFILL_BALANCE"
-# The balance acts only when the step's prefill chunk holds at least this many
-# long-prefill-threshold slices (4096 / 512 = 8 on the Qwen4 DFlash2 rows).
+MIN_SLICES_KNOB = "MERLIN_PREFILL_BALANCE_MIN_SLICES"
+# Default minimum long-prefill-threshold slices per chunk (4096 / 512 = 8 on
+# the Qwen4 DFlash2 rows). Override via MERLIN_PREFILL_BALANCE_MIN_SLICES (>= 2)
+# to opt in on narrower chunks such as 2048 / 512 = 4.
 MIN_SLICES = 8
 
 
@@ -74,14 +76,29 @@ def enabled_from_env() -> bool:
     return bool(envs.VLLM_MERLIN_PREFILL_BALANCE)
 
 
-def eligible(sched: Scheduler, cfg: RunsConfig) -> bool:
+def min_slices_from_env() -> int:
+    """``MERLIN_PREFILL_BALANCE_MIN_SLICES`` (integer >= 2, default 8;
+    registered in vllm/merlin/envs.py)."""
+    import vllm.envs as envs
+
+    return int(envs.MERLIN_PREFILL_BALANCE_MIN_SLICES)
+
+
+def eligible(
+    sched: Scheduler, cfg: RunsConfig, min_slices: int | None = None
+) -> bool:
     """Whether the scheduler's geometry lets the balance act at all."""
     lpt = getattr(sched.scheduler_config, "long_prefill_token_threshold", 0) or 0
+    slices = min_slices_from_env() if min_slices is None else min_slices
+    if slices < 2:
+        raise ValueError(
+            f"{MIN_SLICES_KNOB} must be an integer >= 2, got {slices!r}"
+        )
     return bool(
         sched.scheduler_config.enable_chunked_prefill
         and not getattr(sched, "adaptive_long_prefill_threshold", False)
         and lpt > 0
-        and cfg.chunk >= MIN_SLICES * lpt
+        and cfg.chunk >= slices * lpt
     )
 
 
@@ -332,12 +349,14 @@ def state(sched: Scheduler, cfg: RunsConfig) -> PrefillBalance | None:
     Raises ValueError on an invalid env value."""
     if not enabled_from_env():
         return None
-    if not eligible(sched, cfg):
+    min_slices = min_slices_from_env()
+    if not eligible(sched, cfg, min_slices=min_slices):
         return None
     logger.info(
-        "Prefill balance: switch on; chunk %d, quantum %d (cohort peer "
-        "equalization active when no session is decoding)",
+        "Prefill balance: switch on; chunk %d, quantum %d, min_slices %d "
+        "(cohort peer equalization active when no session is decoding)",
         cfg.chunk,
         sched.scheduler_config.long_prefill_token_threshold,
+        min_slices,
     )
     return PrefillBalance()

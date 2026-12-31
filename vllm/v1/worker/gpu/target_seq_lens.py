@@ -3,7 +3,8 @@
 """Exact target (verify) seq_lens on the CPU without a blocking copy
 (VLLM_TARGET_SEQ_LENS_ASYNC).
 
-Pure numpy/torch, no vllm imports, so the CPU unit tests can load this file alone.
+Pure numpy/torch at import time (build_target_seq_lens imports vllm when called), so the CPU
+unit tests can load this file alone.
 
 Problem. The FlashInfer verify build needs the per-row target lengths on the CPU (page counts,
 last-page lengths and the plan are derived from them). The GPU computes them in
@@ -33,9 +34,20 @@ writes of ``RequestState.apply_staged_writes`` (new requests). Each bumps ``Requ
 nct_epoch``; a snapshot carries the epoch it was taken at, and a handle is only issued when the
 epoch is unchanged. A handle additionally pins its slot's capture serial, so a later capture
 into the same pinned slot invalidates it instead of being read.
+
+Pipeline stages (VLLM_TARGET_SEQ_LENS_ASYNC_PP). The last stage samples, runs ``post_update`` and
+drafts, so its snapshot is the one above. An earlier stage gets the outcome of step T from the
+last stage and applies it to its own ``num_computed_tokens`` pp_size steps later, on the main
+stream, behind the arrival of the drafts: a snapshot taken there would wait for the drafts again.
+But the last stage sends the rejected-draft counts before it drafts, and they are the only thing
+an earlier stage's CPU does not know. ``StageSeqLens`` copies them to the host as they arrive and
+does the three writers' arithmetic on the CPU.
 """
 
 from __future__ import annotations
+
+import logging
+from collections import deque
 
 import numpy as np
 import torch
@@ -170,3 +182,150 @@ class TargetSeqLensSnapshot:
 
     def host_view(self, slot: int) -> np.ndarray:
         return self.bufs[slot].numpy()
+
+
+class StageSeqLens:
+    """An earlier pipeline stage's ``num_computed_tokens``, kept on the CPU.
+
+    Told of every GPU write, in the order the GPU does them:
+
+    ``admit``    the staged write of new requests: sets the slot
+    ``advance``  ``post_update_num_computed_tokens``: + the scheduled tokens, drafts included
+    ``reject``   ``post_update`` of the step pp_size ago: - the rejected drafts of the rows it
+                 corrects. The counts may still be on their way: they are subtracted when a
+                 build asks (``wait``) or once they are there.
+
+    Each of them counts one epoch, as the write it stands for does in ``RequestState.nct_epoch``.
+    If the two differ, something wrote that this class was not told about: no slot is trusted
+    until it is admitted again, and the builds read the lengths from the GPU as without the
+    switch. ``serials`` / ``wait`` / ``host_view`` are what ExactSeqLensHandle needs.
+    """
+
+    def __init__(self, max_num_reqs: int):
+        self.nct = np.zeros(max_num_reqs, dtype=np.int64)
+        self.known = np.zeros(max_num_reqs, dtype=bool)
+        self.serials = [0]  # the epoch
+        # (num_rejected on the host, event behind its copy, slot per row or -1)
+        self._pending: deque[tuple[torch.Tensor, object, np.ndarray]] = deque()
+        self._said = False
+        # counters
+        self.issued = 0
+        self.stale_epoch = 0
+
+    @staticmethod
+    def copy_counts(num_rejected: torch.Tensor, stream) -> tuple:
+        """Enqueue the host copy on ``stream``, the current one, right behind the receive."""
+        return num_rejected.to("cpu", non_blocking=True), stream.record_event()
+
+    def admit(self, req_states, new_reqs) -> None:
+        slots = [req_states.req_id_to_index[r.req_id] for r in new_reqs]
+        for _, _, idx in self._pending:
+            idx[np.isin(idx, slots)] = -1  # of the slot's previous request
+        self.nct[slots] = [r.num_computed_tokens for r in new_reqs]
+        self.known[slots] = True
+        self.serials[0] += 1
+
+    def advance(self, input_batch) -> None:
+        n = input_batch.num_reqs
+        # what the kernel reads: the query_start_loc the GPU copy was made from
+        self.nct[input_batch.idx_mapping_np[:n]] += np.diff(
+            input_batch.query_start_loc_np[: n + 1]
+        )
+        self.serials[0] += 1
+
+    def reject(self, counts: tuple, idx_mapping_np: np.ndarray) -> None:
+        """``idx_mapping_np``: this call's own array, -1 for the rows post_update skips."""
+        self._settle(wait=False)
+        self._pending.append((*counts, idx_mapping_np))
+        self.serials[0] += 1
+
+    def _settle(self, wait: bool) -> None:
+        while self._pending:
+            num_rejected, event, idx = self._pending[0]
+            if wait:
+                event.synchronize()
+            elif not event.query():
+                return
+            rows = idx >= 0
+            self.nct[idx[rows]] -= num_rejected.numpy()[rows]
+            self._pending.popleft()
+
+    def handle(self, epoch_now: int, idx_mapping_np: np.ndarray,
+               query_start_loc_np: np.ndarray, num_reqs: int) -> ExactSeqLensHandle | None:
+        if epoch_now != self.serials[0]:
+            self.serials[0] = epoch_now
+            self.known[:] = False
+            self._pending.clear()
+            self.stale_epoch += 1
+            return None
+        if num_reqs <= 0 or not self.known[idx_mapping_np[:num_reqs]].all():
+            return None
+        self.issued += 1
+        return ExactSeqLensHandle(
+            self, 0, epoch_now, idx_mapping_np, query_start_loc_np, num_reqs
+        )
+
+    def wait(self, slot: int) -> None:
+        self._settle(wait=True)
+        if not self._said:
+            self._said = True
+            logging.getLogger(__name__).info(
+                "VLLM_TARGET_SEQ_LENS_ASYNC_PP ACTIVE: this pipeline stage plans a verify "
+                "from the last stage's rejected-draft counts, without waiting for its drafts"
+            )
+
+    def host_view(self, slot: int) -> np.ndarray:
+        return self.nct
+
+
+def build_target_seq_lens(runner) -> TargetSeqLensSnapshot | StageSeqLens | None:
+    """Where ``runner``'s verify builds get their exact lengths under
+    VLLM_TARGET_SEQ_LENS_ASYNC. None when it is off, or on without an effect: then the log
+    says once why."""
+    import vllm.envs as envs
+    from vllm.logger import init_logger
+    from vllm.merlin.stand_down import stand_down
+    from vllm.v1.qwen35_series import target_seq_lens_active
+
+    logger = init_logger(__name__)
+    stages = bool(envs.VLLM_TARGET_SEQ_LENS_ASYNC_PP)
+    if not envs.VLLM_TARGET_SEQ_LENS_ASYNC:
+        if stages:
+            stand_down(
+                logger, "VLLM_TARGET_SEQ_LENS_ASYNC_PP",
+                "it needs VLLM_TARGET_SEQ_LENS_ASYNC=1", "the lengths as without it",
+            )
+        return None
+    reason = None
+    if not target_seq_lens_active(runner.vllm_config, device=runner.device):
+        reason = (
+            "it is for the dense Qwen3.5 / Qwen3.8 models, Muse Glimmer with "
+            "MERLIN_MUSE_UNIFORM_VERIFY=1, and Qwen3.5 MoE with "
+            "MERLIN_MOE_UNIFORM_VERIFY=1 and MERLIN_MOE_TARGET_SEQ_LENS_ASYNC=1, "
+            "on sm_86 (RTX 3090); Muse Glimmer also on sm_89 and sm_80"
+        )
+    elif not runner.num_speculative_steps:
+        reason = "nothing is drafted, so no plan waits for drafts"
+    elif runner.use_dcp or runner.pcp_manager is not None:
+        reason = "a prompt is split over several cards (PCP or DCP)"
+    elif runner.use_pp and not stages:
+        reason = "with pipeline stages it needs VLLM_TARGET_SEQ_LENS_ASYNC_PP=1"
+    if reason is not None:
+        stand_down(
+            logger, "VLLM_TARGET_SEQ_LENS_ASYNC", reason, "the lengths as without it"
+        )
+        return None
+    if runner.is_last_pp_rank:
+        logger.info(
+            "VLLM_TARGET_SEQ_LENS_ASYNC: verify builds take exact seq_lens from a pinned "
+            "post_update snapshot (no seq_lens.cpu() behind the draft steps)"
+        )
+        return TargetSeqLensSnapshot(
+            runner.max_num_reqs, pin_memory=torch.cuda.is_available()
+        )
+    logger.info(
+        "VLLM_TARGET_SEQ_LENS_ASYNC_PP: verify builds of this pipeline stage take exact "
+        "seq_lens from the CPU and the last stage's rejected-draft counts (no "
+        "seq_lens.cpu() behind the drafts)"
+    )
+    return StageSeqLens(runner.max_num_reqs)

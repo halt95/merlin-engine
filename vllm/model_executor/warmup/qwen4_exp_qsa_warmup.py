@@ -65,6 +65,10 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             max_num_batched_tokens=runner.max_num_tokens,
         )
     logger.info("Warmed up Qwen4Exp QSA decode kernels: %s.", profiles)
+    if indexer._prefill_cut_topk:
+        from vllm.merlin import qsa_cut_topk
+
+        qsa_cut_topk.warmup()
 
     # Pre-compile gvr_2 so neither CUDA-graph capture nor serving compiles it.
     block_topk = indexer.token_topk // indexer.compress_ratio

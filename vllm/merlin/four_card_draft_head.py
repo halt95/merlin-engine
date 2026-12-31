@@ -16,7 +16,6 @@ import os
 
 import torch
 
-from vllm import flashnext_family
 from vllm.logger import init_logger
 from vllm.merlin.four_card_draft_head_plan import (
     KNOB,
@@ -34,6 +33,9 @@ from vllm.merlin.four_card_draft_head_plan import (
 )
 
 logger = init_logger(__name__)
+
+# 1 = the MTP head uses the PP group's communicator; default 0.
+PP_COMM_KNOB = "MERLIN_FOUR_CARD_HEAD_PP_COMM"
 
 # Rank of each stage inside the pair communicator.
 STAGE0 = 0
@@ -266,6 +268,8 @@ class FourCardDraftHead:
     """Per-rank state; built on every rank of the TP2xPP2 engine when on."""
 
     serving_num_reqs: int | None = None
+    # True: FULL draft graphs end before the head (vllm.merlin.draft_body_graph).
+    body_graph: bool = False
     # Class defaults keep every construction
     # path (including object.__new__ in tests) on the MTP split head; only
     # __init__ with a DFlash2 selector_top_k config turns top-k mode on.
@@ -358,7 +362,40 @@ class FourCardDraftHead:
         self._topk_pass_idx: int = 0
 
     def _pair_comm(self, pp, device: torch.device):
-        """The NCCL communicator of this rank's PP pair (ranks STAGE0, LAST)."""
+        """The NCCL communicator of this rank's PP pair (ranks STAGE0, LAST).
+
+        With ``MERLIN_FOUR_CARD_HEAD_PP_COMM=1`` the MTP head runs on the PyNccl
+        communicator the PP group already holds over the same two ranks in the
+        same order, instead of building a second one. Hidden states and the
+        token relay go through torch's own groups, so the head is its only user
+        and the order of sends on both stages is the head's own. The DFlash2
+        top-k head keeps its second one.
+        """
+        import vllm.envs as envs
+
+        if envs.MERLIN_FOUR_CARD_HEAD_PP_COMM:
+            own = getattr(pp.device_communicator, "pynccl_comm", None)
+            if own is None or own.disabled or self.topk_mode:
+                logger.warning(
+                    "%s=1 has no effect: %s. The draft head builds its own "
+                    "communicator.",
+                    PP_COMM_KNOB,
+                    "the DFlash2 top-k head is not covered"
+                    if self.topk_mode
+                    else "the PP group has no usable NCCL communicator",
+                )
+            elif own.world_size != 2 or own.rank != (LAST if self.is_last else STAGE0):
+                raise RuntimeError(
+                    f"{PP_COMM_KNOB}=1: the split head needs the two-rank PP pair."
+                )
+            else:
+                logger.info(
+                    "%s=1: the draft head runs on the PP group's communicator; "
+                    "no second one is created.",
+                    PP_COMM_KNOB,
+                )
+                return own
+
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
         # Collective over the world, as make_sibling_device_group: every rank
@@ -780,13 +817,20 @@ def _read_head_rows(model_dir: str, start: int, end: int) -> torch.Tensor:
 
 def build(vllm_config, device: torch.device) -> FourCardDraftHead | None:
     """Every rank, at runner init: the head state when the switch is on."""
+    from vllm.merlin import draft_body_graph
+
     if not is_enabled():
+        draft_body_graph.note_ignored(f"{KNOB} is off", "draft graphs with the head")
         return None
     if _is_ml5(vllm_config):
         from vllm.merlin.nemochonk.split_head import NemoDraftHead
 
+        draft_body_graph.note_ignored(
+            "NemoChonk's draft graphs always end before the head",
+            "the same as without it",
+        )
         return NemoDraftHead(vllm_config, device)
-    return FourCardDraftHead(vllm_config, device)
+    return draft_body_graph.head_class(vllm_config)(vllm_config, device)
 
 
 def load_rows(head: FourCardDraftHead, load_format: str) -> None:
@@ -831,15 +875,52 @@ def attach(head: FourCardDraftHead, speculator, load_format: str) -> None:
         if head.weight is None:
             head.load_stage0_slice(load_dummy)
         head.verify_pair(None, None, load_dummy)
+        if head.device.type == "cuda" and head.weight is not None:
+            from vllm.merlin import draft_head_gemm
+
+            draft_head_gemm.warm_kernels(head.weight, max_rows=SPLIT_CAP)
+        logger.info_once(
+            "%s active on stage 0 (vocab_quarter=%d hidden=%d)",
+            KNOB,
+            head.split.quarter,
+            head.hidden_size,
+            scope="process",
+        )
         return
+    from vllm.merlin import draft_head_gemm
+
     model = getattr(speculator, "model", None)
-    if type(model).__name__ != flashnext_family.CANONICAL_ARCH["mtp"]:
+    if type(model).__name__ not in draft_head_gemm.ALLOWED_MTP_ARCHES:
         raise ValueError(
-            f"{KNOB}=1 supports the Flash-Next MTP drafter only, got "
-            f"{type(model).__name__}."
+            f"{KNOB}=1 supports Flash-Next and Qwen3.5-MoE MTP drafters only, "
+            f"got {type(model).__name__}."
         )
     head.verify_pair(model.lm_head, model.logits_processor, load_dummy)
+    if head.device.type == "cuda":
+        draft_head_gemm.warm_kernels(
+            model.lm_head.weight[: head.split.quarter], max_rows=SPLIT_CAP
+        )
+        max_seqs = int(
+            getattr(
+                getattr(head.vllm_config, "scheduler_config", None),
+                "max_num_seqs",
+                SPLIT_CAP,
+            )
+            or SPLIT_CAP
+        )
+        if max_seqs > SPLIT_CAP:
+            draft_head_gemm.warm_kernels(model.lm_head.weight, max_rows=max_seqs)
     speculator.four_card_head = head
+    logger.info_once(
+        "%s active on last stage (model=%s vocab_quarter=%d hidden=%d)",
+        KNOB,
+        type(model).__name__,
+        head.split.quarter,
+        head.hidden_size,
+        scope="process",
+    )
+    if head.body_graph:
+        head.bind_body(speculator)
 
 
 __all__ = [

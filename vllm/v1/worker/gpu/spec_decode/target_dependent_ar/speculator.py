@@ -7,7 +7,11 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from vllm.v1.qwen35_series import report_no_sync_draft, series_active
+from vllm.v1.qwen35_series import (
+    moe_draft_seq_lens_nosync_active,
+    report_no_sync_draft,
+    series_active,
+)
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -16,6 +20,9 @@ from vllm.logger import init_logger
 from vllm.merlin.flashinfer_smallq import (
     note_event,
     plan_identity,
+)
+from vllm.merlin.nemochonk import (
+    mtp_prefill_kv,
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.draft_bounded_plan import draft_seq_len_bounds
@@ -70,9 +77,15 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # has no exact derivation, so FlashInfer can plan without a sync (draft step 1 too).
         self._draft_bounded = False
         self._bp_exact_target = None
+        # Allow VLLM_DRAFT_SEQ_LENS_NOSYNC for opted-in
+        # Qwen3.5-MoE on sm_86; VLLM_DRAFT_BOUNDED_PLAN stays dense-only (PP1 / <=2).
+        _dense_series = series_active(vllm_config, device=device)
+        _moe_draft_nosync = moe_draft_seq_lens_nosync_active(
+            vllm_config, device=device
+        )
         if (
-            envs.VLLM_DRAFT_SEQ_LENS_NOSYNC or envs.VLLM_DRAFT_BOUNDED_PLAN
-        ) and series_active(vllm_config, device=device):
+            envs.VLLM_DRAFT_SEQ_LENS_NOSYNC and (_dense_series or _moe_draft_nosync)
+        ) or (envs.VLLM_DRAFT_BOUNDED_PLAN and _dense_series):
             try:
                 from vllm.v1.attention.backends.flashinfer import _DRAFT_SEQ_LENS
             except ImportError:
@@ -83,7 +96,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             # max_concurrent_batches <= 2 gate below is a conservative scope limit
             # (only the measured configuration).
             self._draft_bounded = (
-                _DRAFT_SEQ_LENS is not None
+                _dense_series
+                and _DRAFT_SEQ_LENS is not None
                 and bool(envs.VLLM_DRAFT_BOUNDED_PLAN)
                 and vllm_config.max_concurrent_batches <= 2
             )
@@ -528,14 +542,16 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         sample_src_positions = positions + 1
         idx_mapping = self.idx_mapping[:num_reqs]
 
-        last_hidden_states, hidden_states = self._run_model(
-            num_tokens,
-            attn_metadata,
-            slot_mappings,
-            num_tokens_across_dp=num_tokens_across_dp,
-            cudagraph_runtime_mode=cudagraph_runtime_mode,
-            mm_inputs=mm_inputs,
-        )
+        # No drafts: only the cache write
+        with mtp_prefill_kv.draft_prefill(self.model, skip_sample):
+            last_hidden_states, hidden_states = self._run_model(
+                num_tokens,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                mm_inputs=mm_inputs,
+            )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
                 last_hidden_states, hidden_states

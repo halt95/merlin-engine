@@ -4,7 +4,7 @@
 
 ## 1. Single-stream decode
 
-Thinking on. 4K: up to 256 tokens out, median of 16 prompts. 32K to 262K: a cold prompt on every send, median of 3 sends; 1M: one send. Step ms is the median decode step.
+Thinking on. 4K: up to 256 tokens out, median of 16 prompts. 32K to 262K: a cold prompt on every send, median of 3 sends; 1M: one send. Step ms: at 4K the tokens per step divided by the median tok/s, so it moves a little with the text; from 32K on the decode time divided by the counted steps, median of the sends.
 
 | layout | prompt | decode tok/s | step ms | tokens per step |
 |---|---|---|---|---|
@@ -72,7 +72,7 @@ Tokens of FP8 KV cache at 1M context, read at start-up, at the shipped pin.
 
 ## 7. 8 MP images and the memory floor
 
-Real 8 MP images; lowest free room per card (total minus used) over the image window. Image checks: 5 of 5. Two 262K prompts at once followed by an image: both needles found, image served.
+Real 8 MP images; lowest free room per card (total minus used) over the image window. Image checks: 4 of 5; one reply was empty, with the right answer only in the thinking (corrected on 2026-12-30; the card said 5 of 5). Two 262K prompts at once followed by an image: both needles found, image served.
 
 | layout | 8 MP image TTFT s | lowest free room, MiB | floor (≥ 524) |
 |---|---|---|---|

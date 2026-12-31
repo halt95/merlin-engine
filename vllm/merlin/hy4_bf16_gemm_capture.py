@@ -13,9 +13,11 @@ from vllm.merlin.hy4_bf16_gemm import (
 )
 
 
-def _verify_batch(input_batch):
+def _verify_batch(input_batch, include_skinny=False):
     # DCP can classify speculative verification as attention prefill.
-    return input_batch.num_draft_tokens > 0 and not input_batch.has_prefill
+    if input_batch.has_prefill:
+        return False
+    return include_skinny or input_batch.num_draft_tokens > 0
 
 
 def _capture_forward(state):
@@ -30,10 +32,23 @@ def _capture_forward(state):
 
 
 class CaptureWorker:
-    def hy4_capture_start(self, directory, checkpoint_id):
+    def hy4_capture_start(self, directory, checkpoint_id, include_skinny=False):
         from vllm.merlin.envs import read_registered
         assert not read_registered("MERLIN_HY4_BF16_GEMM")
         assert not hasattr(self, "_hy4_capture"), "Capture already active"
+        skinny_max_m = 0
+        skinny_shapes = ()
+        skinny_suffixes = ()
+        if include_skinny:
+            from vllm.merlin.hy4_skinny_gemm import (
+                HY4_SKINNY_MAX_M,
+                HY4_SKINNY_SHAPES,
+                HY4_SKINNY_SUFFIXES,
+            )
+
+            skinny_max_m = HY4_SKINNY_MAX_M
+            skinny_shapes = HY4_SKINNY_SHAPES
+            skinny_suffixes = HY4_SKINNY_SUFFIXES
         runner = self.model_runner
         model_state, speculator = runner.model_state, runner.speculator
         self._hy4_capture = {
@@ -42,17 +57,27 @@ class CaptureWorker:
             "prepare_attn": model_state.prepare_attn, "verify_metadata": None,
             "propose": speculator.propose if speculator is not None else None,
             "in_draft_verify": False,
+            "include_skinny": bool(include_skinny),
+            "skinny_max_m": skinny_max_m,
+            "skinny_shapes": skinny_shapes,
+            "skinny_suffixes": skinny_suffixes,
         }
         state = self._hy4_capture
 
         def capture_prepare_attn(input_batch, *args, **kwargs):
             metadata = state["prepare_attn"](input_batch, *args, **kwargs)
-            state["verify_metadata"] = metadata if _verify_batch(input_batch) else None
+            state["verify_metadata"] = (
+                metadata
+                if _verify_batch(input_batch, state["include_skinny"])
+                else None
+            )
             return metadata
 
         def capture_propose(input_batch, *args, **kwargs):
             # The eager drafter creates its own forward context on the last PP rank.
-            state["in_draft_verify"] = _verify_batch(input_batch)
+            state["in_draft_verify"] = _verify_batch(
+                input_batch, state["include_skinny"]
+            )
             try:
                 return state["propose"](input_batch, *args, **kwargs)
             finally:
@@ -62,9 +87,23 @@ class CaptureWorker:
             layer = sys._getframe(1).f_locals.get("layer")
             name = getattr(layer, "prefix", "")
             y = state["linear"](x, w, bias)
-            if (bias is None and name.endswith(SUFFIXES)
-                    and LINEAR_ROUTES.get(linear_key(x, w)) is not None):
-                self._hy4_record("linear", name, x, w, y)
+            if bias is None:
+                matched_bf16 = (
+                    name.endswith(SUFFIXES)
+                    and LINEAR_ROUTES.get(linear_key(x, w)) is not None
+                )
+                matched_skinny = False
+                if state["include_skinny"] and not matched_bf16:
+                    matched_skinny = (
+                        x.ndim == 2
+                        and w.ndim == 2
+                        and 1 <= x.shape[0] <= state["skinny_max_m"]
+                        and x.shape[1] == w.shape[1]
+                        and name.endswith(state["skinny_suffixes"])
+                        and (w.shape[0], w.shape[1]) in state["skinny_shapes"]
+                    )
+                if matched_bf16 or matched_skinny:
+                    self._hy4_record("linear", name, x, w, y)
             return y
 
         def capture_bmm(x, w, *, out=None, **kwargs):

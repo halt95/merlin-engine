@@ -62,6 +62,9 @@ class IncrementalSuffixIndex:
         "max_n",
         "excluded_token_ids",
         "_has_excluded",
+        "keep_place",
+        "kept_place",
+        "_copy_distance",
         "_mid_n",
         "_long_n",
         "_fast_4_8_16",
@@ -83,6 +86,7 @@ class IncrementalSuffixIndex:
         min_n: int = DEFAULT_LOOKUP_MIN_N,
         max_n: int = DEFAULT_LOOKUP_MAX_N,
         excluded_token_ids: frozenset[int] = frozenset(),
+        keep_place: bool = False,
         max_postings_min: int = 64,
         max_postings_mid: int = 32,
         max_postings_long: int = 8,
@@ -95,6 +99,11 @@ class IncrementalSuffixIndex:
         self.max_n = int(max_n)
         self.excluded_token_ids = frozenset(excluded_token_ids)
         self._has_excluded = bool(self.excluded_token_ids)
+        self.keep_place = bool(keep_place)
+        # True iff the last match stayed on the place being copied instead of the newest one.
+        self.kept_place: bool = False
+        # Tokens between the end of the text and the place the last match copies from.
+        self._copy_distance: int = 0
         self._mid_n = self.min_n * 2 if self.max_n >= self.min_n * 2 else 0
         self._long_n = self.max_n if self.max_n > self.min_n else 0
         self._fast_4_8_16 = (
@@ -436,6 +445,37 @@ class IncrementalSuffixIndex:
             return best_len, best_end
         return None
 
+    def _find_match(self) -> tuple[int, int] | None:
+        """``_find_best_match``, staying on the place being copied (``keep_place``).
+
+        Text that repeats (records that begin alike, recurring lines) has several
+        places with an equally long match, and the newest one is often not the one
+        the request is copying. The place the last match copied from moves on with
+        the text, so it stays at a fixed distance from the end. It is used instead
+        of the newest place only when it matches at least as many tokens and its
+        next token may be copied, so a match never gets shorter. The state follows
+        from the committed tokens and the matches made on them, which are the same
+        on every tensor-parallel rank.
+        """
+        found = self._find_best_match()
+        self.kept_place = False
+        if not self.keep_place or found is None:
+            return found
+        toks = self.tokens
+        length = len(toks)
+        match_len, end_pos = found
+        kept = length - self._copy_distance
+        if (
+            kept != end_pos
+            and match_len <= kept < length
+            and toks[kept - match_len : kept] == toks[length - match_len :]
+            and self._is_valid_token(toks[kept])
+        ):
+            end_pos = kept
+            self.kept_place = True
+        self._copy_distance = length - end_pos
+        return match_len, end_pos
+
     def _extract_continuation(self, end_pos: int, max_len: int) -> list[int]:
         toks = self.tokens
         max_end = min(len(toks), end_pos + max_len)
@@ -482,7 +522,7 @@ class IncrementalSuffixIndex:
         if remaining_budget <= 0:
             return miss
 
-        found = self._find_best_match()
+        found = self._find_match()
         if found is None:
             return miss
         match_len, end_pos = found
@@ -508,7 +548,7 @@ class IncrementalSuffixIndex:
         """Find the best suffix match and return up to ``max_window`` continuation tokens."""
         if max_window <= 0 or len(self.tokens) <= self.min_n:
             return None
-        found = self._find_best_match()
+        found = self._find_match()
         if found is None:
             return None
         match_len, end_pos = found
@@ -531,6 +571,7 @@ class LookupMatcher:
         min_n: int = DEFAULT_LOOKUP_MIN_N,
         max_n: int = DEFAULT_LOOKUP_MAX_N,
         excluded_token_ids: frozenset[int] = frozenset(),
+        keep_place: bool = False,
     ) -> None:
         if min_n < 1:
             raise ValueError(f"min_n must be >= 1, got {min_n}")
@@ -539,6 +580,7 @@ class LookupMatcher:
         self.min_n = int(min_n)
         self.max_n = int(max_n)
         self.excluded_token_ids = frozenset(excluded_token_ids)
+        self.keep_place = bool(keep_place)
 
     def create_index(
         self, initial_tokens: Sequence[int] | None = None
@@ -547,6 +589,7 @@ class LookupMatcher:
             min_n=self.min_n,
             max_n=self.max_n,
             excluded_token_ids=self.excluded_token_ids,
+            keep_place=self.keep_place,
         )
         if initial_tokens:
             idx.extend(initial_tokens)

@@ -1,6 +1,6 @@
-# Merlin 3.0.3.3 install and release tooling
+# Merlin 3.0.3.4 install and release tooling
 
-Merlin 3.0.3.3 builds this checkout on **vLLM 0.35.0**. All recipes under
+Merlin 3.0.3.4 builds this checkout on **vLLM 0.35.0**. All recipes under
 [`models/`](../models/README.md) share one environment installer and dependency
 lock. Engine bundles and per-model engine patch series are historical artifacts.
 
@@ -13,7 +13,7 @@ wheel's compiled libraries need glibc 2.34, so running Merlin from the wheel nee
 
 | Files | Current behavior |
 |---|---|
-| [`install-env.sh`](install-env.sh), [`install-0.35.md`](install-0.35.md) | Creates a Python 3.13 venv with uv, installs the hash lock and the FlashInfer tile patch, and installs this checkout with the engine from the release wheel (`MERLIN_WHEEL`) or built for sm_80, sm_86 and sm_89. Checks versions and hashes. `--verify` checks an existing install; `--check` adds a tile check from a server log. |
+| [`install-env.sh`](install-env.sh), [`native_load.py`](native_load.py), [`install-0.35.md`](install-0.35.md) | Creates a Python 3.13 venv with uv, installs the hash lock and the FlashInfer tile patch, and installs this checkout with the engine from the release wheel (`MERLIN_WHEEL`) or built for sm_80, sm_86 and sm_89. Checks versions and hashes. `--verify` checks an existing install; both load each native library in its own process (`native_load.py`, skipped where there is no NVIDIA driver); `--check` adds a tile check from a server log. |
 | [`requirements-0.35.lock`](requirements-0.35.lock) | Exact pins with SHA-256 hashes (torch 2.14.0, triton 3.8.0, FlashInfer 0.7.6.post1, Transformers 5.20.2 and others) for CPython 3.13 / Linux x86_64. Excludes vllm itself and flashinfer-jit-cache. |
 | [`build-wheel.sh`](build-wheel.sh), [`wheel.py`](wheel.py), `merlin-wheel.sha256` | Builds the engine wheel for sm_80, sm_86 and sm_89 from a clean checkout. `merlin-wheel.sha256` names the one wheel a checkout accepts; `install-env.sh` refuses any other. |
 | [`apply-flashinfer-patch.sh`](apply-flashinfer-patch.sh), [`check-tile-proof.sh`](check-tile-proof.sh), [`patches/flashinfer-0.7.6.post1/`](patches/flashinfer-0.7.6.post1/README.md) | The FlashInfer 0.7.6.post1 small-query FP8 verify tile. Off after install; launchers select it with `FLASHINFER_SM8X_FP8_SMALLQ=cta32`. The checker confirms every TP rank selected it. |
@@ -37,8 +37,8 @@ The lock is complete: 224 exact pins with SHA-256 hashes, resolved with uv, and
 a dry-run `--require-hashes` install resolves. From the repository root:
 
 ```bash
-curl -fLO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.3/vllm-0.35.0+merlin3.0.3.3.89ebf9e7a9-cp313-cp313-linux_x86_64.whl
-MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.3.89ebf9e7a9-cp313-cp313-linux_x86_64.whl"   bash release/install-env.sh "$PWD/venv"
+curl -fLO https://github.com/halt95/merlin-engine/releases/download/merlin-v3.0.3.4/vllm-0.35.0+merlin3.0.3.4.ab53b6ca2c-cp313-cp313-linux_x86_64.whl
+MERLIN_WHEEL="$PWD/vllm-0.35.0+merlin3.0.3.4.ab53b6ca2c-cp313-cp313-linux_x86_64.whl"   bash release/install-env.sh "$PWD/venv"
 bash release/install-env.sh --verify "$PWD/venv"
 ```
 

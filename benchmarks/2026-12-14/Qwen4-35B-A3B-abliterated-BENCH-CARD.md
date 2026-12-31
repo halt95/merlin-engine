@@ -4,7 +4,7 @@
 
 ## 1. Single-stream decode
 
-Thinking on, up to 256 tokens out, median. short-coding c1 is single-stream decode with short coding prompts (about 65 tokens in, 1,024 out, thinking off, median of three); the 4K row uses a 4K prompt.
+Thinking on, up to 256 tokens out, median. short-coding c1 is single-stream decode with one short coding prompt, sent three times (about 65 tokens in, 1,024 out, thinking off, median); the 4K row uses a 4K prompt.
 
 | layout | prompt | decode tok/s | default pack, same session | min to max | step ms (median inter-token) |
 |---|---|---|---|---|---|

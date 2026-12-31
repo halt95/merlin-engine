@@ -57,6 +57,12 @@ MEASURED_PIN = 5703667200
 # passed on hardware; 1770 is below the 1820 that passed there. The BF16 trunk with the split head was never run: no pin, so it is refused
 # without KV_BYTES or POOL_ONLY=1.
 MEASURED_PINS = {("1", "1"): MEASURED_PIN, ("1", "0"): 6091008000, ("0", "0"): 5233536000}
+# SPEC=none with the W8A16 trunk: 1750 x 2,956,800 B, 310 of those units less than ("1", "0"). Without the drafter a block takes the same
+# memory on both stages, so the whole pin lands on the first pair too, where the drafting setups put 82 % of it. With 6,091,008,000 B
+# cards 0 and 1 fell to 478 MiB (total minus used; bar 524) at the first 4,096-token prompts on 2026-12-29, and the memory cap
+# (vllm/merlin/nemochonk/memory_cap.py) stayed off, 712 MiB short. This is 874 MiB less: about 1,350 MiB, with the cap and 162 MiB
+# to spare, since the memory outside PyTorch differs by about 72 MiB between starts (calculated, not run).
+NO_DRAFT_PIN = 5174400000
 # Decode context parallelism inside each TP2 pair (DCP2): DCP=2 splits the single KV head's tokens over
 # the pair (about 2x the pool). pp2tp2 row only. The default row ships DCP=2 with the measured ship config:
 # DCP_COMM=ipc, DCP_SELECT=fused, PP_PARTITION=21,19 and the 1929-block KV pin.
@@ -90,6 +96,14 @@ DCP_FUSED_SELECT_ENV = "MERLIN_NEMOCHONK_DCP_FUSED_SELECT"  # set only by DCP_SE
 PAIR_REDUCE_ENV = "MERLIN_NEMOCHONK_PAIR_REDUCE"
 IDX_LOCAL_WIDTH_ENV = "MERLIN_NEMOCHONK_IDX_LOCAL_WIDTH"
 GDP_PREFILL_ENV = "MERLIN_NEMOCHONK_GDP_PREFILL"
+# MTP_PREFILL_KV (on where ROW_DEFAULT_LEVERS names it): a prompt chunk that drafts nothing writes the drafter's cache and skips its index search.
+MTP_PREFILL_KV_ENV = "MERLIN_NEMOCHONK_MTP_PREFILL_KV"
+# INDEXER_F16 (from GitHub #67, default off): sm_86 FP16-folded E4M3 indexer scoring.
+INDEXER_F16_ENV = "MERLIN_NEMOCHONK_INDEXER_F16"
+# SPARSE_MQA_BN64 (from GitHub #68, default off): sm_86 FP8 sparse_mqa BLOCK_N=64 (block_h == 64; rounding changes, KLD-gated).
+SPARSE_MQA_BN64_ENV = "MERLIN_NEMOCHONK_SPARSE_MQA_BN64"
+# TOPK_FAST (from GitHub #67, default off): sm_86 top-k fast path (full smem escalation + two-pass prefill search).
+TOPK_FAST_ENV = "MERLIN_NEMOCHONK_TOPK_FAST"
 FUSED_AR_WIDE_ENV = "MERLIN_NEMOCHONK_FUSED_AR_WIDE"
 SHORTCUT_MOE_OVERLAP_ENV = "MERLIN_NEMOCHONK_SHORTCUT_MOE_OVERLAP"
 # Lever #5 (default off): DCP2 fused multi-step draft decode graphs, post-verify tail + PP0 deferred
@@ -99,6 +113,10 @@ POST_VERIFY_TAIL_GRAPH_ENV = "MERLIN_NEMOCHONK_POST_VERIFY_TAIL_GRAPH"
 # W8A16 trunk (INT8 Marlin on the trunk linears, KLD-gated) and the GDP fused RecoverSSM verify (lever #4, the
 # engine reads it from os.environ and it is not a registered env): both strict 0/1 engine switches, default off in the engine.
 W8A16_TRUNK_ENV = "MERLIN_NEMOCHONK_W8A16_TRUNK"
+# Recorded kernel tuning: KERNEL_PINS=1 starts from KERNEL_PINS_FILE, or from the file shipped for this row, and is
+# the default where there is one; PORTABLE_KEY=1 (default off) keys the compile cache on code content instead of the folder. Both strict 0/1.
+KERNEL_PINS_ENV, KERNEL_PINS_FILE_ENV = "MERLIN_KERNEL_PINS", "MERLIN_KERNEL_PINS_FILE"
+PORTABLE_KEY_ENV = "MERLIN_PORTABLE_COMPILE_KEY"
 GDP_FUSED_VERIFY_ENV = "NEMOCHONK_GDP_FUSED_VERIFY"
 # The four-card split draft head: each PP pair projects disjoint quarters of the full BF16 vocabulary, and
 # a single request's target head is split too. One word, SPLIT_HEAD, sets all three switches; the engine refuses a part.
@@ -109,11 +127,27 @@ SPLIT_HEAD_FLAG = "--enable-batch-sharded-sampling"
 # a strict 0/1 knob and `WORD=0` is its off word: W8A16_TRUNK, GDP_FUSED_VERIFY, SPLIT_HEAD, C1_L5 (the L5 bundle: DCP_DRAFT_GRAPHS,
 # POST_VERIFY_TAIL_GRAPH, PP_COMMIT_AFTER_PROPOSE) and PAIR_REDUCE (6a). Lookup order for a switch: its own word, then its
 # bundle word (C1_L5 / C1_L6), then this table, then off. The tp4 row has no default levers.
-# IDX_LOCAL_WIDTH: indexer prefill rows as wide as the card's own share of the context, same ids; box A/B 12-22: cold 1M
+# IDX_LOCAL_WIDTH: indexer prefill rows as wide as the card's own share of the context, same ids; measured 2026-12-22: cold 1M
 # 255.6 -> 205.8 s, more free memory. Its engine name works as the word too. Read under DCP=2 only.
-# GDP_PREFILL: GDP prefill without the expanded copies, bit-identical; box A/B 12-22: cold 32K to 262K -1.3 to -1.6 %, 1M -0.9 %,
+# GDP_PREFILL: GDP prefill without the expanded copies, bit-identical; measured 2026-12-22: cold 32K to 262K -1.3 to -1.6 %, 1M -0.9 %,
 # about 98 MiB more free memory. Its engine name works as the word too.
-ROW_DEFAULT_LEVERS = {PP2TP2_ROW: ("W8A16_TRUNK", "GDP_FUSED_VERIFY", "C1_L5", "PAIR_REDUCE", "SPLIT_HEAD", "IDX_LOCAL_WIDTH", "GDP_PREFILL")}
+# Two groups from GitHub #67 and GitHub #68 (brandon-nuttall), each measured and switched on as a whole. A name with "GEMM" is an engine
+# switch without a launcher word and goes through _row_default_env.
+FAST_SEARCH = ("TOPK_FAST", "INDEXER_F16")  # same results
+SMALL_KERNELS = ("MERLIN_SM86_SKINNY_GEMM", "NEMOCHONK_MTP_SKINNY_GEMM")  # other rounding, at least as exact
+ROW_DEFAULT_LEVERS = {PP2TP2_ROW: (
+    "W8A16_TRUNK", "GDP_FUSED_VERIFY", "C1_L5", "PAIR_REDUCE", "SPLIT_HEAD", "IDX_LOCAL_WIDTH", "GDP_PREFILL",
+    # 3.0.3.4
+    "MTP_PREFILL_KV",
+)}
+# Engine switches the row starts with; each a strict 0/1, the caller's NAME=0 turns one off (3.0.3.4).
+ROW_DEFAULT_ENV = {PP2TP2_ROW: (
+    # the exchange between the cards
+    "MERLIN_PCIE_IPC_CPU_SETUP",         # The all-reduce is set up on the CPU group
+    # kernels
+)}
+# Rows where --swarm drafts two tokens instead of three from three requests per step on by itself: none; ADAPTIVE_MTP=1 asks for it.
+SWARM_ADAPTIVE_ROWS = ()
 # PP_DECODE_BALANCE=1 (lever 0): the scheduler caps a step at ceil(decoding / pp) decode rows, so the
 # PP2 decode microbatches stay [4, 4] and never settle into [8, 0] (one full batch every other step, the two stages
 # serial). It only changes WHICH decode rows a step schedules, never what a request is fed or samples: scheduling-exact.
@@ -296,9 +330,9 @@ def adaptive_mtp_schedule_refusal(schedule, max_num_seqs=None):
     sec_start, sec_end, sec_k = parsed[1]
     min_end = max(max_num_seqs, ADAPTIVE_HIGH_K_MAX_BATCH + 1) if type(max_num_seqs) is int else (
         ADAPTIVE_HIGH_K_MAX_BATCH + 1)
-    if sec_start != ADAPTIVE_HIGH_K_MAX_BATCH + 1 or sec_k != ADAPTIVE_LOW_K or not min_end <= sec_end <= SEATS_CAP:
+    if sec_start != ADAPTIVE_HIGH_K_MAX_BATCH + 1 or sec_k != ADAPTIVE_LOW_K or not min_end <= sec_end <= SWARM_SEATS_CAP:
         return (f"second adaptive MTP range must be [{ADAPTIVE_HIGH_K_MAX_BATCH + 1}, end, {ADAPTIVE_LOW_K}] "
-                f"with {min_end} <= end <= {SEATS_CAP}, got {list(parsed[1])}")
+                f"with {min_end} <= end <= {SWARM_SEATS_CAP}, got {list(parsed[1])}")
     return None
 
 
@@ -594,8 +628,6 @@ def _validate_kv_ram_cache(L, plan, flags):
             raise L.ConfigRefusal(tier_refusal(
                 f"the extra argument {arg!r} ({name}) is refused with the cache on: it sets the KV geometry or "
                 "connector the cache is qualified on; use the launcher's knobs (DCP, PP_PARTITION, KV_BYTES)"))
-    if (plan.caller_env.get("ADAPTIVE_MTP") or "0").strip() == "1":
-        raise L.ConfigRefusal(tier_refusal(f"ADAPTIVE_MTP=1 is refused with the cache on (tested with fixed K={SPEC_K} only)"))
     want = {"--tensor-parallel-size": str(KV_TIER_TP), "--pipeline-parallel-size": str(KV_TIER_PP),
             "--enable-expert-parallel": "on", "--decode-context-parallel-size": KV_TIER_DCP,
             "--cp-kv-cache-interleave-size": str(DCP_INTERLEAVE), "--use-replayssm": "on"}
@@ -615,12 +647,11 @@ def _validate_kv_ram_cache(L, plan, flags):
         if flag in flags:
             raise L.ConfigRefusal(tier_refusal(f"{flag} is refused with the cache on"))
     spec = json.loads(flags.get("--speculative-config", "{}"))
-    # The drafter the cache is qualified with: MTP at K=SPEC_K. The launcher's merge and the lane's
-    # MTP rule refuse other values first today; the cache keeps its own check, so it holds if either changes.
-    if spec.get("method") != "mtp" or spec.get("num_speculative_tokens") != SPEC_K:
-        raise L.ConfigRefusal(tier_refusal(
-            f"the final speculative method={spec.get('method')!r} num_speculative_tokens="
-            f"{spec.get('num_speculative_tokens')!r} is refused: the cache is qualified with MTP K={SPEC_K} only"))
+    # The drafter the cache takes: MTP at K=SPEC_K, or ADAPTIVE_MTP=1's schedule (GitHub #72, brandon-nuttall). The launcher's
+    # merge and the lane's MTP rule refuse other values first today; the cache keeps its own check, so it holds if either changes.
+    why = kv_tier_spec_refusal(spec, _int_or_one(flags.get("--max-num-seqs")))
+    if why:
+        raise L.ConfigRefusal(tier_refusal(why))
     for key, value in KV_TIER_DRAFT_KEYS.items():
         if spec.get(key) is not None and spec.get(key) != value:
             raise L.ConfigRefusal(tier_refusal(
@@ -668,15 +699,34 @@ def _measured_pin_departures(dcp, partition, vision, seqs, chunk, images, s, dcp
     return out
 
 
-def _lever_word(L, row, original, name, bundle=None):
-    """A lever's 0/1 setting and whether the caller said it: its own word, then its bundle word, then the row's
-    default-on table (ROW_DEFAULT_LEVERS), then off."""
-    for word in (name, bundle):
+def _lever_word(L, row, original, name, bundle=None, engine_name=None):
+    """A lever's 0/1 setting and whether the caller said it: its own word, then the engine's name for it, then its bundle
+    word, then the row's default-on table (ROW_DEFAULT_LEVERS), then off."""
+    for word in (name, engine_name, bundle):
         if word and (original.get(word) or "").strip():
             return _opt_binary_knob(L, original, word), True
     defaults = ROW_DEFAULT_LEVERS.get(row) or G.default_levers(row)  # the measured row's table, then the GPU-class rows' rule
     on = any(w in defaults for w in (name, bundle) if w)
     return ("1" if on else "0"), False
+
+
+def _swarm_adaptive(L, p, original):
+    """Whether --swarm turns ADAPTIVE_MTP on for this start: not beside a word that contradicts it, nor with two seats or fewer."""
+    if p["id"] not in SWARM_ADAPTIVE_ROWS or not L.swarm_requested(original):
+        return False
+    said = lambda name: (original.get(name) or "").strip()  # noqa: E731
+    seats = said("SEQS")
+    return (said("MIXED_DECODE_WIDTHS") != "0" and said("IDX_DECODE") != "flat" and said("LEVER1") != "0"
+            and not (seats.isdigit() and int(seats) <= ADAPTIVE_HIGH_K_MAX_BATCH))
+
+
+def _row_default_env(L, row, original, env, notes):
+    """ROW_DEFAULT_ENV and the engine switches among the row's levers on this start. A caller's 0 or 1 wins."""
+    for name in (*ROW_DEFAULT_ENV.get(row, ()), *(n for n in ROW_DEFAULT_LEVERS.get(row, ()) if n.endswith("_GEMM"))):
+        value = _opt_binary_knob(L, original, name, "1")
+        if value == "0":
+            notes.append(f"note: {name}=0 from your environment overrides the {row} row's {name}=1")
+        env[name] = value
 
 
 def _opt_binary_knob(L, original, name, default="0"):
@@ -686,6 +736,31 @@ def _opt_binary_knob(L, original, name, default="0"):
     if raw not in ("0", "1"):
         raise L.ConfigRefusal(f"{name} must be 0 or 1 (got {raw!r})")
     return raw
+
+
+def _kernel_pins(L, row, original, env, notes, repo):
+    """KERNEL_PINS / PORTABLE_KEY. A missing file or one recorded for another profile leaves the pins off, said in the
+    notes; the engine checks GPU, torch, CUDA, Triton and engine version itself."""
+    if _opt_binary_knob(L, original, "PORTABLE_KEY") == "1":
+        env[PORTABLE_KEY_ENV] = "1"
+        notes.append(f"note: PORTABLE_KEY=1: the compile cache is keyed on code content, not on the folder ({PORTABLE_KEY_ENV}=1)")
+    shipped = repo / "vllm" / "merlin" / "data" / f"kernel_pins_{row}.json"
+    # on by default where the release ships a file for the row; KERNEL_PINS=0 tunes on this machine
+    if _opt_binary_knob(L, original, "KERNEL_PINS", "1" if shipped.is_file() else "0") != "1":
+        return
+    path = (original.get("KERNEL_PINS_FILE") or "").strip() or shipped.as_posix()
+    try:
+        with open(path, encoding="utf-8") as f:
+            pins = json.load(f)
+        profile = pins.get("profile") if isinstance(pins, dict) else None
+    except (OSError, ValueError) as e:
+        notes.append(f"note: KERNEL_PINS=1 has no usable tuning file ({path}: {type(e).__name__}): kernels are tuned on this machine")
+        return
+    if profile != row:
+        notes.append(f"note: KERNEL_PINS=1: {path} was recorded for {profile}, not {row}: kernels are tuned on this machine")
+        return
+    env[KERNEL_PINS_ENV], env[KERNEL_PINS_FILE_ENV] = "1", path
+    notes.append(f"note: KERNEL_PINS=1: kernels start from the recorded tuning in {path} ({KERNEL_PINS_ENV}=1)")
 
 
 def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
@@ -702,7 +777,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     draft = spec_word == "mtp"
     if (env.get("SPEC_K") or str(SPEC_K)) != str(SPEC_K):
         raise L.ConfigRefusal(f"NemoChonk MTP requires SPEC_K={SPEC_K}")
-    adaptive_mtp = (original.get("ADAPTIVE_MTP") or "0").strip()
+    adaptive_said = (original.get("ADAPTIVE_MTP") or "").strip()
+    adaptive_mtp = adaptive_said or ("1" if draft and _swarm_adaptive(L, p, original) else "0")
     if adaptive_mtp not in ADAPTIVE_MTP_MODES:
         raise L.ConfigRefusal(f"ADAPTIVE_MTP must be 0 (default, fixed K={SPEC_K}) or 1 "
                               f"(adaptive K={SPEC_K}/{ADAPTIVE_LOW_K})")
@@ -866,8 +942,10 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     for bundle in ("C1_L6", "C1_L5"):
         _opt_binary_knob(L, original, bundle)  # a bad bundle word is refused even when a sub-word overrides it
     pair_reduce, pair_reduce_said = _lever_word(L, p["id"], original, "PAIR_REDUCE", "C1_L6")
-    fused_ar_wide, _ = _lever_word(L, p["id"], original, "FUSED_AR_WIDE", "C1_L6")
+    fused_ar_wide, fused_ar_said = _lever_word(L, p["id"], original, "FUSED_AR_WIDE", "C1_L6", FUSED_AR_WIDE_ENV)
     shortcut_overlap, _ = _lever_word(L, p["id"], original, "SHORTCUT_MOE_OVERLAP", "C1_L6")
+    if fused_ar_wide == "1" and not fused_ar_said and (allreduce != "ipc" or not latent_ipc):
+        fused_ar_wide = "0"  # the row's default needs the PCIe IPC all-reduce, as PAIR_REDUCE below
     if (pair_reduce == "1" or fused_ar_wide == "1") and tp != 2:
         raise L.ConfigRefusal(
             f"PAIR_REDUCE / FUSED_AR_WIDE require TP2 ({PP2TP2_ROW}); {p['id']} has TP{tp}"
@@ -897,6 +975,13 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
             raise L.ConfigRefusal("SPLIT_HEAD=1 needs SPEC=mtp and SPEED_BATCH=1 (it splits the MTP head's sampled drafts)")
         split_head = "0"
         notes.append("note: SPLIT_HEAD is off for this boot: the four-card draft head needs SPEC=mtp and SPEED_BATCH=1")
+    said_seats = L._flag_values(extra).get("--max-num-seqs")
+    seats = int(seqs) if said_seats is None else L._engine_int(said_seats, False)
+    if split_head == "1" and seats is not None and seats < tp:  # VllmConfig._validate_batch_sharded_sampling
+        if split_head_said:
+            raise L.ConfigRefusal(f"SPLIT_HEAD=1 needs at least {tp} seats (it splits the requests over {tp} cards); this start has {seats}")
+        split_head = "0"
+        notes.append(f"{L.FEW_SEATS_NOTES[0]}: over all four it needs at least {tp} seats, and this start has {seats}")
     if (split_head == "1" and p["id"] != PP2TP2_ROW and p["id"] not in G.SPLIT_HEAD_PIN_ROWS
             and pool_only != "1" and not caller_pin):
         raise L.ConfigRefusal(f"{p['id']}: this row's KV pin was sized without the split draft head, which takes card memory of its own: "
@@ -907,7 +992,7 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         if (w8a16_trunk, split_head) not in MEASURED_PINS:
             raise L.ConfigRefusal(f"{p['id']}: W8A16_TRUNK={w8a16_trunk} with SPLIT_HEAD={split_head} was never run, so it has no KV pin: add "
                                   "SPLIT_HEAD=0, pass KV_BYTES=<bytes>, or use POOL_ONLY=1 for a profiling boot")
-        base_pin = MEASURED_PINS[(w8a16_trunk, split_head)]
+        base_pin = NO_DRAFT_PIN if not draft and w8a16_trunk == "1" else MEASURED_PINS[(w8a16_trunk, split_head)]
         pin = str(base_pin)
         notes.append(f"note: W8A16_TRUNK={w8a16_trunk} SPLIT_HEAD={split_head} changes the memory of each card: this boot uses "
                      f"that setup's own KV pin, {pin} B (not {MEASURED_PIN} B)")
@@ -933,6 +1018,10 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     gdp_fused_verify, _ = _lever_word(L, p["id"], original, "GDP_FUSED_VERIFY")
     idx_local_width, _ = _lever_word(L, p["id"], original, "IDX_LOCAL_WIDTH", IDX_LOCAL_WIDTH_ENV)
     gdp_prefill, _ = _lever_word(L, p["id"], original, "GDP_PREFILL", GDP_PREFILL_ENV)
+    mtp_prefill_kv, _ = _lever_word(L, p["id"], original, "MTP_PREFILL_KV", MTP_PREFILL_KV_ENV)
+    indexer_f16, _ = _lever_word(L, p["id"], original, "INDEXER_F16", None, INDEXER_F16_ENV)
+    sparse_mqa_bn64, _ = _lever_word(L, p["id"], original, "SPARSE_MQA_BN64", None, SPARSE_MQA_BN64_ENV)
+    topk_fast, _ = _lever_word(L, p["id"], original, "TOPK_FAST", engine_name=TOPK_FAST_ENV)
 
     for name, value in SPEED_ENV.items():
         if name in ("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "MERLIN_LATENT_IPC"):
@@ -954,8 +1043,12 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         env.pop("MERLIN_LATENT_IPC", None)
 
     for name in (PAIR_REDUCE_ENV, FUSED_AR_WIDE_ENV, SHORTCUT_MOE_OVERLAP_ENV, W8A16_TRUNK_ENV, GDP_FUSED_VERIFY_ENV,
-                 IDX_LOCAL_WIDTH_ENV, GDP_PREFILL_ENV, *SPLIT_HEAD_ENVS):
+                 IDX_LOCAL_WIDTH_ENV, GDP_PREFILL_ENV, MTP_PREFILL_KV_ENV, INDEXER_F16_ENV, SPARSE_MQA_BN64_ENV,
+                 TOPK_FAST_ENV, *SPLIT_HEAD_ENVS, KERNEL_PINS_ENV,
+                 KERNEL_PINS_FILE_ENV, PORTABLE_KEY_ENV):
         env.pop(name, None)  # no stray export leaks into A arm
+    _kernel_pins(L, p["id"], original, env, notes, repo)
+    _row_default_env(L, p["id"], original, env, notes)
     if split_head == "1":
         for name in SPLIT_HEAD_ENVS:
             env[name] = "1"
@@ -987,6 +1080,34 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
     if gdp_prefill == "1":
         env[GDP_PREFILL_ENV] = "1"
         notes.append("note: GDP_PREFILL=1: GDP prefill without the expanded copies, bit-identical (MERLIN_NEMOCHONK_GDP_PREFILL=1)")
+    if mtp_prefill_kv == "1" and draft:
+        env[MTP_PREFILL_KV_ENV] = "1"
+        notes.append("note: MTP_PREFILL_KV=1: prompt chunks that draft nothing skip the draft head's index search, same drafts "
+                     "(MERLIN_NEMOCHONK_MTP_PREFILL_KV=1)")
+    if indexer_f16 == "1":
+        env[INDEXER_F16_ENV] = "1"
+        notes.append(
+            "note: INDEXER_F16=1: sm_86 FP16-folded E4M3 indexer scoring "
+            "(MERLIN_NEMOCHONK_INDEXER_F16=1)"
+        )
+    if sparse_mqa_bn64 == "1":
+        env[SPARSE_MQA_BN64_ENV] = "1"
+        notes.append(
+            "note: SPARSE_MQA_BN64=1: sm_86 FP8 sparse_mqa BLOCK_N=64, only with more than 32 "
+            "attention heads per card (MERLIN_NEMOCHONK_SPARSE_MQA_BN64=1; rounding changes, KLD-gated)"
+        )
+    if topk_fast == "1":
+        env[TOPK_FAST_ENV] = "1"
+        if "sm_86" in p["match"]["arch"]:
+            notes.append(
+                "note: TOPK_FAST=1: NemoChonk sm_86 top-k fast path (full smem escalation + two-pass prefill search, "
+                "bit-identical on NaN-free fp32 scores, MERLIN_NEMOCHONK_TOPK_FAST=1)"
+            )
+        else:
+            notes.append(
+                "note: TOPK_FAST=1 has no effect on this row: the fast top-k path runs on sm_86 cards only "
+                f"(this row: {', '.join(p['match']['arch'])}), so the stock merlin_persistent_topk path runs"
+            )
     if pair_reduce == "1":
         env[PAIR_REDUCE_ENV] = "1"
         notes.append(
@@ -1222,8 +1343,8 @@ def build(L, reg, p, checkpoint, ckpt, env, extra, repo):
         if p["match"]["arch"] == ["sm_86"]:  # the engine refuses persisted autotune on any other GPU (triton_utils/persisted_autotune.py)
             args += ["--kernel-config", KERNEL_CONFIG]
     # Qwen4 capture rules: explicit cudagraph_mode ("FULL_AND_PIECEWISE") + registry ladder at seats x (K + 1) tokens.
-    base_capture = L.R.capture_sizes_for(int(seqs), SPEC_K if draft else 0)
-    capture_sizes = adaptive_capture_sizes(int(seqs), base_capture, pp) if (draft and adaptive_mtp == "1") else base_capture
+    base_capture = L.R.start_sizes(int(seqs), int(s["max_num_seqs"]), SPEC_K if draft else 0)
+    capture_sizes = adaptive_capture_sizes(max(int(seqs), int(s["max_num_seqs"])), base_capture, pp) if (draft and adaptive_mtp == "1") else base_capture
     if swarm:
         capture_sizes = L._swarm_capture(p, capture_sizes, notes)
     if lever1 == "0":
@@ -1411,7 +1532,8 @@ def validate_plan(L, plan):
     if spec and (spec.get("method") != "mtp" or spec.get("num_speculative_tokens") != SPEC_K
                  or spec.get("use_heterogeneous_vocab", False) or spec.get("draft_vocab_size") is not None):
         raise L.ConfigRefusal(f"NemoChonk requires MTP K={SPEC_K} with the full vocabulary (no reduced draft vocab)")
-    adaptive_asked = (plan.caller_env.get("ADAPTIVE_MTP") or "0").strip() == "1"
+    said = (plan.caller_env.get("ADAPTIVE_MTP") or "").strip()
+    adaptive_asked = said == "1" or (not said and _swarm_adaptive(L, plan.profile, plan.caller_env))
     if adaptive_asked and spec and max_seqs <= ADAPTIVE_HIGH_K_MAX_BATCH:
         raise L.ConfigRefusal(_adaptive_inert_text(max_seqs))
     if adaptive_asked and _int_or_one(flags.get("--pipeline-parallel-size")) > ADAPTIVE_MTP_MAX_PP:

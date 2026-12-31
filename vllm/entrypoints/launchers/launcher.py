@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 import asyncio
 import contextlib
@@ -36,6 +37,10 @@ from .utils.constants import (
 )
 
 logger = init_logger(__name__)
+
+# Seconds that the server waits, after
+# the engine has stopped, for clients to take the end of their replies.
+_STOP_CONNECTIONS_S = 10
 
 # A worker with more connections than another leaves a pending connection to
 # the less loaded one, rechecking every 1 ms, for up to 5 ms (it may be busy).
@@ -160,6 +165,20 @@ class NoSignalServer(uvicorn.Server):
             loads[index] = _NOT_ACCEPTING
         await super().shutdown(sockets)
 
+    def end_connections(self) -> None:
+        """Cut the open connections instead of waiting for their clients."""
+        if self.force_exit:
+            return
+        connections = list(self.server_state.connections)
+        logger.info(
+            "[shutdown] API server: stopped again; cutting %d open connections",
+            len(connections),
+        )
+        self.force_exit = True
+        for connection in connections:
+            if (transport := getattr(connection, "transport", None)) is not None:
+                transport.abort()
+
 
 async def _readable(loop: asyncio.AbstractEventLoop, sock: socket.socket) -> None:
     ready: asyncio.Future[None] = loop.create_future()
@@ -237,6 +256,9 @@ async def serve_http(
     loop = asyncio.get_running_loop()
 
     engine_client = app.state.engine_client
+    # A caller's own limit counts.
+    if engine_client and getattr(config, "timeout_graceful_shutdown", None) is None:
+        config.timeout_graceful_shutdown = _STOP_CONNECTIONS_S
     watchdog_task = (
         loop.create_task(watchdog_loop(server, engine_client))
         if engine_client is not None
@@ -256,9 +278,14 @@ async def serve_http(
     )
 
     shutdown_event = asyncio.Event()
+    engine_stopped = False
 
     def signal_handler() -> None:
         if shutdown_event.is_set():
+            # While the engine finishes
+            # the open replies a second signal does nothing.
+            if engine_stopped:
+                server.end_connections()
             return
         logger.info_once("[shutdown] API server: shutdown triggered")
         shutdown_event.set()
@@ -267,6 +294,7 @@ async def serve_http(
         pass
 
     async def handle_shutdown() -> None:
+        nonlocal engine_stopped
         await shutdown_event.wait()
 
         if engine_client is not None:
@@ -283,6 +311,7 @@ async def serve_http(
                 None, partial(engine_client.shutdown, timeout=timeout)
             )
             logger.info_once("[shutdown] API server: engine client stopped")
+            engine_stopped = True
 
         server.should_exit = True
         logger.info_once("[shutdown] API server: signalling HTTP server shutdown")

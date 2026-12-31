@@ -38,6 +38,8 @@ ADAPTIVE_HIGH_K_MAX_BATCH = 2
 # (vllm/merlin/pp_sampled_width.py) is tested with two. Equal to the launcher's.
 ADAPTIVE_MTP_MAX_PP = 2
 SEATS_CAP = 16
+# Under --swarm (the launcher's SWARM_SEATS_CAP): the largest cap the schedule covers.
+SWARM_SEATS_CAP = 24
 KV_DTYPE = "fp8_ds_mla"
 DRAFT_SAMPLE = "probabilistic"
 
@@ -79,9 +81,9 @@ def build_adaptive_mtp_schedule(max_num_seqs: int) -> list[tuple[int, int, int]]
     ``[(1, 2, 3), (3, max(max_num_seqs, 3), 2)]``: ``K = 3`` for step batch
     sizes ``1..2``, ``K = 2`` for ``3..max_num_seqs``.
     """
-    if not _is_strict_int(max_num_seqs) or not 1 <= max_num_seqs <= SEATS_CAP:
+    if not _is_strict_int(max_num_seqs) or not 1 <= max_num_seqs <= SWARM_SEATS_CAP:
         raise ValueError(
-            f"NemoChonk max_num_seqs must be an int in 1..{SEATS_CAP}, "
+            f"NemoChonk max_num_seqs must be an int in 1..{SWARM_SEATS_CAP}, "
             f"got {max_num_seqs!r}"
         )
     high_end = max(max_num_seqs, ADAPTIVE_HIGH_K_MAX_BATCH + 1)
@@ -125,9 +127,9 @@ def adaptive_decode_request_sizes(
     on a stage with 14 MiB of headroom; a step that does land there
     pads to the next captured size.
     """
-    if not _is_strict_int(max_num_seqs) or not 1 <= max_num_seqs <= SEATS_CAP:
+    if not _is_strict_int(max_num_seqs) or not 1 <= max_num_seqs <= SWARM_SEATS_CAP:
         raise ValueError(
-            f"NemoChonk max_num_seqs must be an int in 1..{SEATS_CAP}, "
+            f"NemoChonk max_num_seqs must be an int in 1..{SWARM_SEATS_CAP}, "
             f"got {max_num_seqs!r}"
         )
     reqs = set(range(1, min(max_num_seqs, 8) + 1))
@@ -209,12 +211,12 @@ def adaptive_mtp_schedule_refusal(
     if (
         sec_start != ADAPTIVE_HIGH_K_MAX_BATCH + 1
         or sec_k != ADAPTIVE_LOW_K
-        or not min_end <= sec_end <= SEATS_CAP
+        or not min_end <= sec_end <= SWARM_SEATS_CAP
     ):
         return (
             f"second adaptive MTP range must be "
             f"[{ADAPTIVE_HIGH_K_MAX_BATCH + 1}, end, {ADAPTIVE_LOW_K}] with "
-            f"{min_end} <= end <= {SEATS_CAP}, got {list(second)}"
+            f"{min_end} <= end <= {SWARM_SEATS_CAP}, got {list(second)}"
         )
     return None
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 """Streaming parser engine that orchestrates token ID scanning,
 incremental lexing, and state-machine-driven semantic event emission."""
 
@@ -478,6 +479,21 @@ class StreamingParserEngine:
                         )
                     ]
                 return []
+
+        # (upstream
+        # vllm-project/vllm#76676, the rule of PR #76757) - in the reasoning
+        # pass a skipped tool block is plain content, so a ``</think>`` in a
+        # call's argument would be absorbed as a duplicate end of thinking and
+        # deleted before the tool pass reads the call. It is the argument's text.
+        if (
+            terminal == "THINK_END"
+            and self.skip_tool_parsing
+            and self._in_skipped_tool_span
+            and self.state == ParserState.CONTENT
+            and transition.next_state == ParserState.CONTENT
+            and not transition.events
+        ):
+            return self._emit_for_state(value, token_count)
 
         if transition.skip_in_token_id_mode and self._ever_had_token_ids:
             return self._emit_for_state(value, token_count)

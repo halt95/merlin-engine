@@ -65,11 +65,14 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.merlin.stand_down import stand_down
 from vllm.v1.worker import guard_telemetry
 
 logger = init_logger(__name__)
 
 ENV_NAME = "VLLM_RECOVERSSM_COMMIT_GRAPH"
+# Opt-in strict 0/1 switch for Mamba-2 commit CUDA graphs
+MAMBA2_COMMIT_GRAPH_ENV = "MERLIN_MAMBA2_COMMIT_GRAPH"
 COMMIT_MODES = ("eager", "staged", "graph")
 _MODE_ALIASES = {
     "": "eager",
@@ -120,6 +123,39 @@ def set_commit_mode(mode: str) -> str:
     if new != old:
         logger.info("[recoverssm-commit] mode=%s (was %s)", new, old)
     return new
+
+
+# Mamba-2 RecoverSSM commit CUDA graph gate & deferred helper
+def mamba2_commit_graph_enabled() -> bool:
+    """Whether opt-in Mamba-2 RecoverSSM commit CUDA graphs are enabled
+    (``MERLIN_MAMBA2_COMMIT_GRAPH=1``, default off)."""
+    import vllm.envs as envs
+
+    return bool(envs.MERLIN_MAMBA2_COMMIT_GRAPH)
+
+
+def _has_mamba2_metadata(step: Sequence[Any] | None) -> bool:
+    if not step:
+        return False
+    from vllm.v1.attention.backends.mamba2_recoverssm import Mamba2RecoverSSMMetadata
+
+    return any(type(m) is Mamba2RecoverSSMMetadata for m in step)
+
+
+def deferred_commit_graph_enabled(step: Sequence[Any] | None = None) -> bool:
+    """Whether PP deferred RecoverSSM commit graphs are enabled for ``step``.
+
+    True when ``MERLIN_NEMOCHONK_POST_VERIFY_TAIL_GRAPH=1`` (all eligible
+    steps) or when ``MERLIN_MAMBA2_COMMIT_GRAPH=1`` and ``step`` carries
+    ``Mamba2RecoverSSMMetadata`` (Stage 0 PP deferred Mamba-2 commit).
+    """
+    from vllm.merlin.nemochonk.post_verify_tail_graph import (
+        post_verify_tail_graph_enabled,
+    )
+
+    if post_verify_tail_graph_enabled():
+        return True
+    return mamba2_commit_graph_enabled() and _has_mamba2_metadata(step)
 
 
 @dataclass
@@ -207,6 +243,8 @@ class _Plan:
     contexts: tuple[Any, ...]
     # Deferred PP snapshot commit flag
     deferred: bool = False
+    # Whether the step contains Mamba-2 RecoverSSM metadata
+    has_mamba2: bool = False
 
 
 @dataclass
@@ -241,6 +279,15 @@ class RecoverSSMCommitGraphs:
         # Read the mode now: a bad env value fails the boot, not the first step.
         # The boot-time mode decides whether warmup captures graphs.
         self.capture_at_warmup = get_commit_mode() != "eager"
+        # Warn once if Mamba-2 commit graph is requested
+        # while VLLM_RECOVERSSM_COMMIT_GRAPH remains eager.
+        if mamba2_commit_graph_enabled() and not self.capture_at_warmup:
+            stand_down(
+                logger,
+                MAMBA2_COMMIT_GRAPH_ENV,
+                "VLLM_RECOVERSSM_COMMIT_GRAPH is eager",
+                "eager Mamba-2 RecoverSSM commit",
+            )
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -268,7 +315,11 @@ class RecoverSSMCommitGraphs:
         deferred: bool = False,
     ) -> _Plan | str:
         """The step's key and staging plan, or the reason it is not eligible."""
+        import vllm.envs as envs
         from vllm.v1.attention.backends.gdn_recoverssm import GDNRecoverSSMMetadata
+        from vllm.v1.attention.backends.mamba2_recoverssm import (
+            Mamba2RecoverSSMMetadata,
+        )
 
         if not step:
             return "empty_step"
@@ -282,18 +333,47 @@ class RecoverSSMCommitGraphs:
         dev = num_sampled.device
         if idx_mapping.device != dev:
             return "device"
+        mamba2_opt_in = mamba2_commit_graph_enabled()
+        has_mamba2 = False
         group_sigs = []
         nc_slots: list[int | None] = []
         nc_sources: list[torch.Tensor] = []
         nc_ptrs: dict[tuple, int] = {}
         contexts = []
         for m in step:
-            if type(m) is not GDNRecoverSSMMetadata:
+            is_mamba2 = type(m) is Mamba2RecoverSSMMetadata
+            if is_mamba2:
+                if not mamba2_opt_in:
+                    return "metadata_type"
+                has_mamba2 = True
+            elif type(m) is not GDNRecoverSSMMetadata:
                 return "metadata_type"
             c = m.recoverssm_commit
             ctx = m.recoverssm_context
             if c is None or ctx is None:
                 return "no_commit"
+            if is_mamba2:
+                # Preserve FP32 SSM state and zero-sync
+                # graph capture invariants for Mamba-2 commits.
+                if (
+                    not getattr(ctx, "checkpoints", None)
+                    or ctx.checkpoints[0].dtype != torch.float32
+                ):
+                    stand_down(
+                        logger,
+                        MAMBA2_COMMIT_GRAPH_ENV,
+                        "Mamba-2 SSM checkpoint is not float32",
+                        "eager Mamba-2 RecoverSSM commit",
+                    )
+                    return "mamba2_state_dtype"
+                if envs.VLLM_RECOVERSSM_CHECK_OWNERSHIP:
+                    stand_down(
+                        logger,
+                        MAMBA2_COMMIT_GRAPH_ENV,
+                        "VLLM_RECOVERSSM_CHECK_OWNERSHIP=1 requires host sync",
+                        "eager Mamba-2 RecoverSSM commit",
+                    )
+                    return "check_ownership"
             n = m.num_spec_decodes
             if n != num_reqs:
                 return "not_uniform_decode"
@@ -337,36 +417,54 @@ class RecoverSSMCommitGraphs:
                 # Deferred commits come from
                 # snapshot-ring slots with per-slot addresses; key on dtype and
                 # trailing dimensions, and stage into persistent buffers.
-                group_sigs.append(
-                    (
-                        "deferred",
-                        id(ctx),
-                        n,
-                        c.state_indices.dtype,
-                        int(c.state_indices.shape[1]),
-                        c.query_start_loc.dtype,
-                        None
-                        if c.block_table is None
-                        else (c.block_table.dtype, int(c.block_table.shape[1])),
-                        c.block_size,
-                        None if nc is None else (slot, nc.dtype),
-                    )
+                sig: tuple[Any, ...] = (
+                    "deferred",
+                    id(ctx),
+                    n,
+                    c.state_indices.dtype,
+                    int(c.state_indices.shape[1]),
+                    c.query_start_loc.dtype,
+                    None
+                    if c.block_table is None
+                    else (c.block_table.dtype, int(c.block_table.shape[1])),
+                    c.block_size,
+                    None if nc is None else (slot, nc.dtype),
                 )
+                if is_mamba2:
+                    # num_tokens clamps bos/eos inside
+                    # Mamba2RecoverSSMCommitContext.commit; pin it in the key.
+                    sig = ("mamba2", *sig, c.num_tokens)
+                group_sigs.append(sig)
             else:
-                group_sigs.append(
-                    (
-                        id(ctx),
-                        n,
-                        _tsig(c.state_indices),
-                        _tsig(c.query_start_loc),
-                        _tsig(c.block_table, shape_dims=(1,)),
-                        c.block_size,
-                        None if nc is None else (slot, nc.dtype),
-                    )
+                sig = (
+                    id(ctx),
+                    n,
+                    _tsig(c.state_indices),
+                    _tsig(c.query_start_loc),
+                    _tsig(c.block_table, shape_dims=(1,)),
+                    c.block_size,
+                    None if nc is None else (slot, nc.dtype),
                 )
+                if is_mamba2:
+                    sig = ("mamba2", *sig, c.num_tokens)
+                group_sigs.append(sig)
+        if mamba2_opt_in and not has_mamba2:
+            stand_down(
+                logger,
+                MAMBA2_COMMIT_GRAPH_ENV,
+                "step has no Mamba-2 RecoverSSM metadata",
+                "existing RecoverSSM commit path",
+            )
         if any(s is not None for s in nc_slots) and state_indices is None:
             return "state_indices"
         if dev.type != "cuda" and self._require_cuda:
+            if has_mamba2:
+                stand_down(
+                    logger,
+                    MAMBA2_COMMIT_GRAPH_ENV,
+                    "non-CUDA device",
+                    "eager Mamba-2 RecoverSSM commit",
+                )
             return "device"
         key = (
             deferred,
@@ -385,6 +483,7 @@ class RecoverSSMCommitGraphs:
             nc_sources,
             tuple(contexts),
             deferred=deferred,
+            has_mamba2=has_mamba2,
         )
 
     # -- staging ---------------------------------------------------------------
@@ -591,6 +690,16 @@ class RecoverSSMCommitGraphs:
             plan.n,
             len(self._graphs),
         )
+        # scope="process" proof line on Mamba-2 activation
+        if plan.has_mamba2:
+            logger.info_once(
+                "%s=1: Mamba-2 RecoverSSM commit CUDA graph ACTIVE "
+                "(captured %sgraph n=%d, fp32_ssm=True)",
+                MAMBA2_COMMIT_GRAPH_ENV,
+                "deferred " if deferred else "",
+                plan.n,
+                scope="process",
+            )
         return True
 
     def capture_warmup(
@@ -626,13 +735,10 @@ class RecoverSSMCommitGraphs:
             num_accepted_tokens=num_accepted_tokens,
             deferred=False,
         )
-        # When post-verify tail graphs are opted
-        # in, also capture the deferred PP commit variant at warmup.
-        from vllm.merlin.nemochonk.post_verify_tail_graph import (
-            post_verify_tail_graph_enabled,
-        )
-
-        if post_verify_tail_graph_enabled():
+        # When post-verify tail graphs
+        # or Mamba-2 commit graphs are opted in, also capture the deferred PP
+        # commit variant at warmup (zero mid-serving compiles/captures).
+        if deferred_commit_graph_enabled(step):
             captured = (
                 self._capture_one(
                     step,
@@ -738,6 +844,15 @@ class RecoverSSMCommitGraphs:
                         "deferred " if deferred else "",
                         plan.n,
                     )
+                if plan.has_mamba2:
+                    logger.info_once(
+                        "%s=1: Mamba-2 RecoverSSM commit CUDA graph ACTIVE "
+                        "(replaying %sgraph n=%d, fp32_ssm=True)",
+                        MAMBA2_COMMIT_GRAPH_ENV,
+                        "deferred " if deferred else "",
+                        plan.n,
+                        scope="process",
+                    )
                 return True
             _stats.fallback("deferred_not_captured" if deferred else "not_captured")
             if not self._logged_uncaptured:
@@ -765,9 +880,12 @@ class RecoverSSMCommitGraphs:
 __all__ = [
     "COMMIT_MODES",
     "ENV_NAME",
+    "MAMBA2_COMMIT_GRAPH_ENV",
     "RecoverSSMCommitGraphs",
     "commit_stats",
+    "deferred_commit_graph_enabled",
     "get_commit_mode",
+    "mamba2_commit_graph_enabled",
     "parse_commit_mode",
     "set_commit_mode",
 ]

@@ -34,6 +34,7 @@ adapter/projection stack.
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from itertools import islice
 from typing import Annotated, Literal
 
@@ -53,7 +54,14 @@ from vllm.distributed import (
 )
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
-from vllm.merlin import muse_rope_once
+from vllm.merlin import muse_qk_rope_fuse, muse_rope_once
+from vllm.merlin.hy4_rope import (
+    OnTheFlyRotaryEmbedding,
+    get_muse_rope,
+    muse_rope_on_the_fly_enabled,
+    rope_forward_scope,
+    share_hy4_rope_inv_freq,
+)
 from vllm.merlin.muse_glimmer_kernels import (
     MAX_FUSED_BLOCK_END_COLS,
     DenseRotation,
@@ -1295,6 +1303,9 @@ class MuseGlimmerQKVGateParallelLinear(QKVParallelLinear):
 
 
 class MuseGlimmerAttention(nn.Module):
+    _fuse_qk_rope: bool = False
+    _store_kv: bool = False
+
     def __init__(
         self,
         config,
@@ -1367,8 +1378,19 @@ class MuseGlimmerAttention(nn.Module):
         self.rotate_in = rotation_block(rotation, "qkvg", formats["qkvg_proj"])
         self.rotate_out = rotation_block(rotation, "o_proj", formats["o_proj"])
 
-        self.rotary_emb = (
-            get_rope(
+        # Opt-in on-the-fly RoPE
+        if not self.use_rope:
+            self.rotary_emb = None
+        elif muse_rope_on_the_fly_enabled():
+            self.rotary_emb = get_muse_rope(
+                self.head_dim,
+                max_position=config.max_position_embeddings,
+                rope_parameters=config.rope_parameters,
+                is_neox_style=True,
+                layer_rope_theta=config.layer_rope_theta[self.layer_idx],
+            )
+        else:
+            self.rotary_emb = get_rope(
                 self.head_dim,
                 max_position=config.max_position_embeddings,
                 rope_parameters=config.rope_parameters,
@@ -1376,9 +1398,6 @@ class MuseGlimmerAttention(nn.Module):
                 # layout via _permute_for_rope
                 is_neox_style=True,
             )
-            if self.use_rope
-            else None
-        )
 
         is_sliding = config.layer_types[self.layer_idx] == "sliding_attention"
         sliding_window = config.sliding_window if is_sliding else None
@@ -1393,6 +1412,9 @@ class MuseGlimmerAttention(nn.Module):
             per_layer_sliding_window=sliding_window,
             prefix=f"{prefix}.attn",
         )
+        # QK-norm, RoPE and KV store in one kernel
+        self._fuse_qk_rope = muse_qk_rope_fuse.takes(self)
+        self._store_kv = self._fuse_qk_rope and muse_qk_rope_fuse.stores(self)
 
     def forward(
         self,
@@ -1405,6 +1427,9 @@ class MuseGlimmerAttention(nn.Module):
         if self.rotate_in:
             hidden_states = dense_rotate(hidden_states, self.rotate_in)
         qkvg, _ = self.qkvg_proj(hidden_states)
+        if self._fuse_qk_rope:
+            output, _ = self.o_proj(self.attend_from_qkvg(positions, qkvg, cos_sin))
+            return output
         qkv, gate = qkvg.split(
             [self.q_size + 2 * self.kv_size, self.q_size], dim=-1
         )
@@ -1452,19 +1477,25 @@ class MuseGlimmerAttention(nn.Module):
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        q = q.reshape(-1, self.head_dim)
-        q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
-        k = k.reshape(-1, self.head_dim)
-        k = self.qk_norm(k).reshape(-1, self.kv_size)
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
+        if self._store_kv:
+            attn_output = muse_qk_rope_fuse.attend(self, positions, qkvg, v, cos_sin)
+        elif self._fuse_qk_rope:
+            q, k = muse_qk_rope_fuse.fused_qk(self, positions, qkvg, cos_sin)
+            attn_output = self.attn(q, k, v)
+        else:
+            q = q.reshape(-1, self.head_dim)
+            q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
+            k = k.reshape(-1, self.head_dim)
+            k = self.qk_norm(k).reshape(-1, self.kv_size)
+            q = q.to(v.dtype)
+            k = k.to(v.dtype)
 
-        if self.rotary_emb is not None and cos_sin is not None:
-            q, k = muse_rope_once.rotate(cos_sin, q, k, self.head_dim, True)
-        elif self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
+            if self.rotary_emb is not None and cos_sin is not None:
+                q, k = muse_rope_once.rotate(cos_sin, q, k, self.head_dim, True)
+            elif self.rotary_emb is not None:
+                q, k = self.rotary_emb(positions, q, k)
 
-        attn_output = self.attn(q, k, v)
+            attn_output = self.attn(q, k, v)
         attn_output = sigmoid_mul(gate, attn_output)
         if self.rotate_out:
             attn_output = dense_rotate(attn_output, self.rotate_out)
@@ -1673,10 +1704,21 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             ),
             prefix=f"{prefix}.layers",
         )
+        # Alias byte-identical inv_freq
+        # buffers across OnTheFlyRotaryEmbedding layers (no-op when off).
+        self._has_otf_rope = any(
+            isinstance(
+                getattr(getattr(layer, "self_attn", None), "rotary_emb", None),
+                OnTheFlyRotaryEmbedding,
+            )
+            for layer in self.layers
+        )
+        if self._has_otf_rope:
+            share_hy4_rope_inv_freq(self)
         # One rotary lookup per pass, off by
         # default: the first layer here that rotates (all share one table)
         self.rope_layer: int | None = None
-        if muse_rope_once.switched_on():
+        if muse_rope_once.switched_on() or self._has_otf_rope:
             self.rope_layer = next(
                 (
                     i
@@ -1685,6 +1727,8 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
                 ),
                 None,
             )
+        # Says in the log what the fused kernel covers
+        muse_qk_rope_fuse.report(config, self.start_layer, self.end_layer)
         # Lever 6: opt-in fused SiLU+FWHT and block-end norms
         import vllm.envs as envs
 
@@ -1768,38 +1812,45 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             hidden_states = intermediate_tensors["hidden_states"]
         residual = None  # overwritten by first layer
         cos_sin = None
-        if self.rope_layer is not None:
-            rope = self.layers[self.rope_layer].self_attn.rotary_emb
-            cos_sin = muse_rope_once.lookup(rope, positions, hidden_states)
-        aux_hidden_states = self._maybe_add_hidden_state(
-            [], self.start_layer, hidden_states, None
+        # Scope per-step RoPE cos/sin reuse
+        rope_scope = (
+            rope_forward_scope(positions)
+            if getattr(self, "_has_otf_rope", False)
+            else nullcontext()
         )
-        normed_in: torch.Tensor | None = None
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
-        ):
-            if (
-                getattr(self, "_fuse_block_end", False)
-                and layer_idx + 1 < self.end_layer
-                and isinstance(self.layers[layer_idx + 1], MuseGlimmerDecoderLayer)
-            ):
-                hidden_states, residual, normed_in = layer.forward_fused_end(
-                    positions,
-                    hidden_states,
-                    residual,
-                    cos_sin,
-                    normed_in,
-                    self.layers[layer_idx + 1].input_layernorm,
-                )
-            else:
-                hidden_states, residual = layer(
-                    positions, hidden_states, residual, cos_sin, normed_in
-                )
-                normed_in = None
-            self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, None
+        with rope_scope:
+            if self.rope_layer is not None:
+                rope = self.layers[self.rope_layer].self_attn.rotary_emb
+                cos_sin = muse_rope_once.lookup(rope, positions, hidden_states)
+            aux_hidden_states = self._maybe_add_hidden_state(
+                [], self.start_layer, hidden_states, None
             )
+            normed_in: torch.Tensor | None = None
+            for layer_idx, layer in enumerate(
+                islice(self.layers, self.start_layer, self.end_layer),
+                start=self.start_layer,
+            ):
+                if (
+                    getattr(self, "_fuse_block_end", False)
+                    and layer_idx + 1 < self.end_layer
+                    and isinstance(self.layers[layer_idx + 1], MuseGlimmerDecoderLayer)
+                ):
+                    hidden_states, residual, normed_in = layer.forward_fused_end(
+                        positions,
+                        hidden_states,
+                        residual,
+                        cos_sin,
+                        normed_in,
+                        self.layers[layer_idx + 1].input_layernorm,
+                    )
+                else:
+                    hidden_states, residual = layer(
+                        positions, hidden_states, residual, cos_sin, normed_in
+                    )
+                    normed_in = None
+                self._maybe_add_hidden_state(
+                    aux_hidden_states, layer_idx + 1, hidden_states, None
+                )
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
                 # Relay hidden_states and DFlash aux taps only

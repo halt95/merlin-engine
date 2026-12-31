@@ -10,7 +10,10 @@ unchanged):
   epilogue) for decode token counts, instead of cuBLAS. The bf16 rounding
   point is the same as the Linear's, but the fp32 summation order differs, so
   the result is not bit-identical (upstream: ~39 % of outputs differ by one
-  bf16 ulp, closer to an fp32 reference).
+  bf16 ulp, closer to an fp32 reference). On sm_86 with Qwen4-35B-A3B's shape
+  it also picks the tiles measured on an RTX 3090 (_SM86_DOWN_TILES),
+  and hc_fused's up kernel takes 16 instead of 8 outputs per program there.
+  That up tile is bit-identical (hc_fused's probe checks it on the device).
 - ``MERLIN_QWEN4_HC_SM8X_SMALL_M`` (upstream vllm#72822): the CuTe DSL small-M
   up-projection + sigmoid + 4-stream mean (``hc_up_gate_mix_small_m``, which
   ships SM80+ but was dispatched on SM90/SM100 only) runs on sm8x for
@@ -20,17 +23,24 @@ unchanged):
 Both choices are made per call with concrete token counts inside opaque custom
 ops (never at trace time), and every M outside a kernel's range runs exactly
 the chain the switch-off path runs.
+
+With MERLIN_QWEN4_HC_SM8X_DOWN set, each worker logs one line: "... active" at
+the first split-K launch (normally while the graphs are captured), or
+stand_down's "is set but does not run" with the reason. Switch off: no line.
 """
 
 import torch
 import torch.nn.functional as F
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .hc import hc_gate_mix, hc_silu, hc_up_gate_mix_small_m_supported
+
+logger = init_logger(__name__)
 
 # vllm#72822 on SM80: the CuTe small-M kernel for M < 32.
 HC_SM8X_SMALL_M_MAX = 31
@@ -56,6 +66,29 @@ def hc_sm8x_down_supported(weight: torch.Tensor, rank: int, hc_count: int) -> bo
         and weight.shape[0] >= rank + hc_count
         and weight.stride(1) == 1
     )
+
+
+# (SPLIT_K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) for one and for
+# eight DFlash2 requests (8 and 64 rows), RTX 3090, cold weights inside CUDA
+# graphs, 80 down + up pairs: 1.498 -> 1.306 ms and 2.553 -> 1.971 ms
+# against cuBLAS down + the 8-output up tile. 33-63 rows run the 64-row grid.
+# 1-7 and 9-32 rows were not measured and keep upstream's tiles.
+_SM86_DOWN_TILES = {8: (8, 16, 32, 128, 4, 3), 64: (16, 64, 64, 64, 4, 3)}
+
+
+def hc_sm86_tile_rows(num_tokens: int, rank: int, hc_count: int, k: int) -> int:
+    """The measured size (8 or 64) whose tiles serve num_tokens, else 0."""
+    if (rank, hc_count, k) != (256, 4, 8192):
+        return 0
+    rows = 8 if num_tokens == 8 else 64 if 32 < num_tokens <= 64 else 0
+    if rows and current_platform.get_device_capability() == (8, 6):
+        return rows
+    return 0
+
+
+def hc_sm86_up_block_j(num_tokens: int, rank: int, hc_count: int, k: int) -> int:
+    """Outputs per program of hc_fused's up kernel beside the split-K down."""
+    return 16 if hc_sm86_tile_rows(num_tokens, rank, hc_count, k) else 8
 
 
 def _hc_down_config(num_tokens: int, n: int, k: int, num_sms: int) -> tuple[int, ...]:
@@ -160,8 +193,11 @@ def hc_down_silu_triton(
     assert xn.stride(1) == 1 and w_down.stride(1) == 1
     assert w_down.shape[1] == K
     n = rank + hc_count
-    split_k, block_m, block_n, block_k, warps, stages = _hc_down_config(
-        num_tokens, n, K, num_compute_units(xn.device.index)
+    rows = hc_sm86_tile_rows(num_tokens, rank, hc_count, K)
+    split_k, block_m, block_n, block_k, warps, stages = (
+        _SM86_DOWN_TILES[rows]
+        if rows
+        else _hc_down_config(num_tokens, n, K, num_compute_units(xn.device.index))
     )
     lowrank = xn.new_empty(num_tokens, rank)
     injection = xn.new_empty(num_tokens, hc_count)
@@ -214,11 +250,32 @@ def hc_down_reference(
     return lowrank.contiguous(), injection
 
 
+_down_active_logged = False
+
+
+def _log_down_active(num_tokens: int, rank: int, hc_count: int, k: int) -> None:
+    """The proof line, once per process, from a launch and not from the
+    eligibility check. Box kits match it up to "active"."""
+    global _down_active_logged
+    _down_active_logged = True
+    logger.info(
+        "[merlin] qwen4_hc_sm8x: MERLIN_QWEN4_HC_SM8X_DOWN=1 active (split-K down "
+        "projection at 1 to %d rows per step, %s; first launch at %d rows)",
+        hc_sm8x_down_max_m(k),
+        "RTX 3090 tiles at 8 and 33 to 64 rows"
+        if hc_sm86_tile_rows(8, rank, hc_count, k)
+        else "general tiles",
+        num_tokens,
+    )
+
+
 def _hc_sm8x_down(
     xn: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int, apply_silu: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
     M, K = xn.shape
     if 1 <= M <= hc_sm8x_down_max_m(K) and xn.stride(1) == 1:
+        if not _down_active_logged:
+            _log_down_active(M, rank, hc_count, K)
         return hc_down_silu_triton(xn, w_down, rank, hc_count, apply_silu)
     return hc_down_reference(xn, w_down, rank, hc_count, apply_silu)
 
@@ -345,15 +402,27 @@ def _stock_gemm(layer: torch.nn.Module) -> bool:
 def hc_sm8x_down_eligible(module: torch.nn.Module) -> bool:
     import vllm.envs as envs
 
+    # A final mixer (use_combine False) has no merged down+inject projection.
     if not envs.MERLIN_QWEN4_HC_SM8X_DOWN or not module.use_combine:
         return False
     layer = module.input_mix_weight_down_block_inject
-    return bool(
-        not envs.VLLM_BATCH_INVARIANT
-        and not module._use_hc_down_silu  # the sm90 CuTe route keeps its path
-        and hc_sm8x_down_supported(layer.weight, module.hc_lowrank, module.hc_count)
-        and _stock_gemm(layer)
+    reason = None
+    if envs.VLLM_BATCH_INVARIANT:
+        reason = "batch-invariant mode is on"
+    elif module._use_hc_down_silu:  # the sm90 CuTe route keeps its path
+        reason = "this card runs the native down + SiLU kernel"
+    elif not hc_sm8x_down_supported(layer.weight, module.hc_lowrank, module.hc_count):
+        reason = "the card is not sm_8x, or the layer's shape or dtype is not covered"
+    elif not _stock_gemm(layer):
+        reason = "the down projection is quantized or runs another GEMM"
+    if reason is None:
+        return True
+    from vllm.merlin.stand_down import stand_down
+
+    stand_down(
+        logger, "MERLIN_QWEN4_HC_SM8X_DOWN", reason, "the stock down projection"
     )
+    return False
 
 
 def hc_sm8x_small_m_eligible(module: torch.nn.Module) -> bool:
@@ -375,6 +444,8 @@ __all__ = [
     "HC_SM8X_SMALL_M_MAX",
     "hc_down_reference",
     "hc_down_silu_triton",
+    "hc_sm86_tile_rows",
+    "hc_sm86_up_block_j",
     "hc_sm8x_down",
     "hc_sm8x_down_eligible",
     "hc_sm8x_down_max_m",

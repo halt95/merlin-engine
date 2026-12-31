@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""NVMe KV tier card KVD-7: GDN endpoint compaction on disk.
+"""NVMe KV tier: GDN endpoint compaction on disk.
 
 A GDN (recurrent) page occupies a padded slot in the arena: the pool pads the
 mamba page up to the attention page (2.25 MiB with the QSA indexer), while the
 state itself (SSM + conv + RecoverSSM record) is ``MambaSpec.state_content_size_bytes``
-(1.20 MiB). KVD-1 stores every arena tensor slice whole. This module stores
+(1.20 MiB). The row store keeps every arena tensor slice whole. This module stores
 only the state prefix of the slices a ``CompactSpec`` names, and puts the
 padding back as zeros on read.
 

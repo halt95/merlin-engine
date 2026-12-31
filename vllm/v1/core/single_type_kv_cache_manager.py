@@ -1887,6 +1887,8 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         max_in_flight_steps: int = 1
         num_lookahead_tokens: int = 0
         """Slots each allocation backs past its target tokens for the drafts."""
+        prompt_tail_margin: int = 0
+        """Tokens backed below that for later prompts (`draft_tail_margin`)."""
 
         @property
         def tail_tokens(self) -> int:
@@ -1895,6 +1897,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             return (
                 self.sliding_window
                 + self.num_speculative_tokens * self.max_in_flight_steps
+                + self.prompt_tail_margin
             )
 
     @classmethod
@@ -2194,6 +2197,8 @@ class InklingSconvTailManager(SlidingWindowManager):
     @dataclass(frozen=True, slots=True)
     class Params(SlidingWindowManager.Params):
         sconv_tail: tuple[int, int, int] = (0, 0, 0)
+        prompt_tail_boundaries: int = 0
+        """Further prefix boundaries backed (`conv_tail_boundaries`)."""
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
@@ -2206,13 +2211,13 @@ class InklingSconvTailManager(SlidingWindowManager):
         max_model_len: int,
     ) -> int | None:
         # One settled tail plus each in-flight step's possible rollback tail;
-        # three independently aligned prefix boundaries.
+        # three independently aligned prefix boundaries, and the prompt tail's.
         params = config.params
         assert isinstance(params, InklingSconvTailManager.Params)
         steps, rollback, lookahead = params.sconv_tail
         history = cls.sliding_window_reach(config)
         tails = (steps + 1) * (cdiv(history + rollback + lookahead, block_size) + 1)
-        boundaries = 3 * cdiv(history, block_size)
+        boundaries = (3 + params.prompt_tail_boundaries) * cdiv(history, block_size)
         return min(cdiv(max_model_len, block_size) + 1, tails + boundaries)
 
     @classmethod

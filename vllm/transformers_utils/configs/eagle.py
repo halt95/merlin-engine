@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 import os
 
@@ -70,7 +71,9 @@ class EAGLEConfig(PreTrainedConfig):
                 arch
                 if arch.startswith("DFlash")
                 or arch.endswith("DFlash")
-                or arch in ("LiLiCorrDraftModel", "DSpineDraftModel")
+
+                or arch
+                in ("LiLiCorrDraftModel", "DSpineDraftModel", "Qwen4DSpine2DraftModel")
                 else f"DFlash{arch}"
                 for arch in self.model.architectures
             ]

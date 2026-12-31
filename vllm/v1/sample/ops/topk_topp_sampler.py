@@ -224,7 +224,7 @@ def apply_top_k_top_p(
     """Apply top-k and/or top-p masking to logits.
 
     has_topp_only_rows is ignored: the split top-p choice follows batch size
-    and SM count only (split-topp-032).
+    and SM count only.
     """
     del has_topp_only_rows
 

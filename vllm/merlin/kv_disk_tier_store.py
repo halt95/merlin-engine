@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Merlin NVMe KV tier, card KVD-1: on-disk row store and unit index.
+"""On-disk row store and unit index for the NVMe KV tier.
 
-A pure library: nothing in the engine imports it yet (cards KVD-2+ wire it).
-Design: sections 2.1-2.4 and 4 of the NVMe KV tier design (KVD-1).
+A library of its own: ``kv_disk_tier`` wires it into the engine.
 
 Layout under ``<kv-disk-dir>``::
 
@@ -1367,9 +1366,9 @@ class UnitManifest:
     bytes_per_rank: tuple[int, ...]
     created: float
     last_use: float
-    # Engine-side unit description (KVD-3/4): every unit key with its row
+    # Engine-side unit description: every unit key with its row
     # index, flags and the primary row's hashed-token count. None for a
-    # unit published without one (KVD-1 callers, the bench).
+    # unit published without one (direct callers, the bench).
     meta: Mapping[str, Any] | None = None
 
     @property

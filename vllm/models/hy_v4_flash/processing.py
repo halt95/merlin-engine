@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Image-only port of #68296 HYV4VL processing for the 0.33 runner."""
+"""Image-only port of #68296 HYV4VL processing."""
 
 import json
 import math
@@ -127,7 +127,21 @@ class HY4ProcessingInfo(BaseProcessingInfo):
 
     def options(self, kwargs):
         resolved = self._merge_and_resolve_mm_processor_kwargs(kwargs)
-        return {**self.defaults, **resolved.get("images_kwargs", {})}
+        options = {**self.defaults, **resolved.get("images_kwargs", {})}
+        if kwargs and "max_pixels" in options:
+            self.refuse_more_pixels(options["max_pixels"])
+        return options
+
+    def refuse_more_pixels(self, asked):
+        """The encoder's memory is measured at the server's own limit: a request
+        may ask for less than that, not for more."""
+        limit = self.options({}).get("max_pixels", IMAGE_PIXELS)
+        # "not <=" also refuses NaN, which JSON can carry and no ">" ever catches.
+        if not isinstance(asked, (int, float)) or not asked <= limit:
+            raise VLLMValidationError(
+                f"max_pixels must be a number up to {limit}, this server's own limit for a picture.",
+                parameter="mm_processor_kwargs", value=asked,
+            )
 
     def get_image_size_with_most_features(self):
         options = self.options({})

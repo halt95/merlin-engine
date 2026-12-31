@@ -3,20 +3,28 @@
 NVIDIA's Nemotron 3.5 Super VL (our W4A16 build with an INT4 MTP head) at its native 1M context on four RTX 3090 with P2P: TP2×PP2 with expert parallelism, Mamba-2 RecoverSSM, MTP speculative decoding and prefix caching, behind one OpenAI-compatible endpoint.
 **Status: tested on the reference host** (profile `svl-quad-3090`); the KV pin has had no sustained-load test.
 
+On a new machine this installs Merlin, downloads and checks the pack and starts the server ([SETUP](../../docs/SETUP.md)):
+
+```bash
+git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine && ./setup.sh --model nemotron-super-vl
+```
+
+With Merlin installed and the pack in a folder:
+
 ```bash
 merlin serve nemotron-super-vl ~/models/nemotron-super-vl
 # or: MODEL=~/models/nemotron-super-vl PORT=8100 bash models/nemotron-super-vl/serve.sh
 ```
 
-Headline numbers, 4× RTX 3090 (Merlin 3.0.2.1 bench card, 2026-11-12; not re-measured since):
+Headline numbers, 4× RTX 3090 (Merlin 3.0.3.4 [bench card](../../benchmarks/2026-12-30/Super-VL-BENCH-CARD.md), 2026-12-30 to 2026-12-31):
 
-- Decode at 4K / 131K / 262K: 105 / 102 / 101 tok/s
-- Cold prefill at 10K / 100K / 262K: 4,874 / 5,082 / 4,193 tok/s
-- 8 agents at once (16K conversations): 444 tok/s thinking on, 417 off
-- GSM8K-200: 196 thinking on, 194 off
+- Decode at 4K / 131K / 262K: 178 / 176 / 145 tok/s
+- Cold prefill at 10K / 100K / 262K: 4,982 / 5,141 / 4,260 tok/s
+- 8 agents at once (16K conversations): 603 tok/s thinking on, 572 off
+- GSM8K-200: 196 thinking on, 195 off
 - KV pool: 1,856,367 tokens (one 1M session or 5 × 262K)
 
-Links: [Hugging Face](https://huggingface.co/halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin) · [3.0.2.1 bench card](../../benchmarks/2026-11-12/Super-VL-BENCH-CARD.md) · [hardware](../../docs/merlin/hardware-matrix.md) · [changes by release](../../docs/CHANGELOG.md)
+Links: [Hugging Face](https://huggingface.co/halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin) · [3.0.3.4 bench card](../../benchmarks/2026-12-30/Super-VL-BENCH-CARD.md) · [hardware](../../docs/merlin/hardware-matrix.md) · [changes by release](../../docs/CHANGELOG.md)
 
 ## Settings
 
@@ -46,13 +54,14 @@ Extra arguments go to `vllm serve` after the launcher's flags (later flags win).
 | `VENV` (`<repo>/venv`), `TREE`, `CACHE_ROOT` | Environment, optional engine tree on `PYTHONPATH`, cache location |
 | `KV_BYTES`, `MNBT`, `SEQS`, `MAXLEN`, `BLOCK`, `PP_PARTITION` | KV pin, batched tokens, sessions, context, block size, partition |
 | `MAX_PIXELS` | Admission limit `VLLM_MAX_IMAGE_PIXELS` (unset by default, at least 8,388,608) |
+| `MERLIN_SPEC_COUNTS_ON_HOST=0`, `MERLIN_MAMBA2_COMMIT_GRAPH=0`, `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0`, `MERLIN_CAUSAL_CONV1D_NOSPEC=0`, `MERLIN_PREFILL_JIT_WARMUP=0`, `VLLM_RECOVERSSM_COMMIT_AFTER_PROPOSE=0`, `VLLM_RECOVERSSM_PP_SPLIT_RECV=0` | Each turns off one of the speed switches that are on by default with P2P since 3.0.3.4 |
+| `MERLIN_NEMOTRON_UNIFORM_VERIFY=0` | Draft check and drafter without complete CUDA graphs (on by default since 3.0.3.4; off: about twice the time per step with one request) |
 | `VLLM_HOST_EMBED_TABLE=0` | Keep token embeddings on the GPU (default: pinned host RAM, about 1 GiB bf16 per table) |
 
 ## Known limits
 
 - Images: 8 MP input is accepted; the model's processor downscales to about 3.4 MP (13,312 patches). No `--mm-processor-kwargs` cap applies.
 - After boot, check that stage 0's two cards show the same free memory (the image preprocessor runs eagerly so GPU 0 has no extra CUDA context; about 9 % slower on an 8 MP image).
-- Sessions held at once (5 × 262K, 9 × 131K) and the 8 MP image run are from the 3.0.0 card.
 
 ## License
 

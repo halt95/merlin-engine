@@ -1646,6 +1646,11 @@ package_data = {
         "models/inkling2/nvidia/ops/*.cu",
         # Pinned PCIe IPC all-reduce tactics
         "merlin/data/*.json",
+        "merlin/chat_page/*.html",
+        "merlin/chat_page/*.js",
+        "merlin/chat_page/*.css",
+        "merlin/chat_page/*.png",
+        "merlin/chat_page/*.svg",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         "third_party/flash_linear_attention/LICENSE",

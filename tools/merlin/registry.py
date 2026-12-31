@@ -8,7 +8,7 @@ Standard library only (Python >= 3.10), no GPU needed. The registry lives in
 * ``flash-next.json``: Flash-Next (Qwen3.8-Flash-Next W4A16 Merlin) profiles. Every
   row is a flat record (layout, serving numbers, interconnect environment, capacity
   estimate, evidence, status label). ``fn-quad-3090`` is the reference row; the Swift 1.5 and
-  Huihui quads were qualified on the 3.0.0 bench card. Rows whose full-model runs passed on cloud-hosted hardware (4 x RTX 4090 24 GB,
+  Huihui quads were qualified on the 3.0.0 bench card. Rows whose full-model runs passed on cloud-hosted hardware (RTX 4090 24 GB,
   CMP 170HX 64 GB) are labelled "testing" until kernel parity qualification runs; every
   other row is labelled "untested / community-validated" until a run says otherwise. A row with a ``blocked``
   reason (a hardware class with no proven fit) is listed but refused by preflight, merlin serve and launch.py. A row's
@@ -304,23 +304,14 @@ def _dflash2_min_blocks(sessions_262k: int, blocks_per_262k: int) -> int:
     return sessions_262k * (blocks_per_262k + 1) + 1
 
 
-def dflash2_fit_262k(profiles_dir: Path | None = None) -> int:
-    """The 262K sessions the Flash-Next serve.dflash2 pool holds (fit_262k, one value shared by every row with that geometry)."""
-    reg = load_registry("flash-next", profiles_dir)
-    fits = {p["serve"]["dflash2"]["fit_262k"] for p in reg["profiles"] if p.get("serve", {}).get("dflash2")}
-    if len(fits) != 1:
-        raise ProfileError(f"serve.dflash2 rows disagree on fit_262k: {sorted(fits)}")
-    return fits.pop()
+def dflash2_row(profiles_dir: Path | None = None, pid: str = "fn-quad-3090") -> dict[str, Any]:
+    """The profile whose serve.dflash2 figures a text quotes. Rows can differ (another split, step or card size), so a text about a
+    start passes the row it starts; the default is the one the speed against MTP was measured on."""
+    p = get_profile(load_registry("flash-next", profiles_dir), pid)
+    if not p.get("serve", {}).get("dflash2"):
+        raise ProfileError(f"{pid} has no serve.dflash2 block")
+    return p
 
-
-def dflash2_pool_tokens(profiles_dir: Path | None = None) -> int:
-    """The measured DFlash2 pool the notes quote: the Flash-Next profiles' serve.dflash2 pool_tokens, one value shared
-    by every row with that geometry."""
-    reg = load_registry("flash-next", profiles_dir)
-    pools = {p["serve"]["dflash2"]["pool_tokens"] for p in reg["profiles"] if p.get("serve", {}).get("dflash2")}
-    if len(pools) != 1:
-        raise ProfileError(f"serve.dflash2 rows disagree on pool_tokens: {sorted(pools)}")
-    return pools.pop()
 
 # vLLM-style capture-size ladder used by the shipped profile; extended in steps of 16 above 32,
 # matching the octo profiles ([.., 32, 40, 48, 64, 80, 96, 112, 128]).
@@ -354,6 +345,10 @@ def load_registry(
     path = (profiles_dir or PROFILES_DIR) / name
     with open(path, encoding="utf-8") as f:
         reg = json.load(f)
+    if model == "muse-glimmer":  # the file holds the tested profiles, the others are calculated
+        import gpu_plan
+
+        reg["profiles"] = gpu_plan.fill(reg["profiles"])
     try:  # a fine-tune's rows are its base's rows plus its listed changes
         reg = profile_variants.expand(reg)
         shared = [(name, profile_variants.for_checkpoint(reg, name))
@@ -394,6 +389,20 @@ def capture_sizes_for(max_num_seqs: int, k: int = MTP_K) -> list[int]:
     return sizes
 
 
+def start_sizes(seqs: int, own: int, k: int, sizes: list[int] | None = None, own_sizes: list[int] | None = None) -> list[int]:
+    """Capture sizes of a start with ``seqs`` seats where the profile by itself, without --swarm, has ``own`` (``sizes`` and ``own_sizes``: their
+    lists, else the ladder). Fewer seats take the list of the profile's own start as it is: a prompt's last piece has any
+    length, and above the largest graph each length runs with its own rows, for which kernels then compiled while
+    serving. The engine rounds every size up to whole requests and stops at the seats, so the full checks of 1 to ``seqs``
+    requests are in it, and the exchange over PCIe keeps the sizes it was tuned for. The graphs fit, because the KV pin is
+    the same for every number of seats and was read with them."""
+    sizes = capture_sizes_for(seqs, k) if sizes is None else list(sizes)
+    if seqs >= own:
+        return sizes
+    own_sizes = list(own_sizes or capture_sizes_for(own, k))
+    return own_sizes if own_sizes[-1] >= seqs * (k + 1) else sorted({*sizes, *own_sizes})
+
+
 # Nominal VRAM classes (GiB). The +-7 % windows are disjoint: 20 x 1.07 = 21.4 < 24 x 0.93 = 22.32, so a 22.5 GiB
 # A10 / L4 stays in the 24 GiB class and a 20 GB card (RTX 3080 20GB, RTX A4500, RTX 4000 Ada) is in the 20 GiB class.
 VRAM_CLASSES = (20, 24, 32, 40, 48, 64, 80)
@@ -407,6 +416,11 @@ def vram_class(gib: float) -> int | None:
         if nominal * (1 - VRAM_SLACK) <= gib <= nominal * (1 + VRAM_SLACK):
             return nominal
     return None
+
+
+def card_gib(gib: float) -> int:
+    """The memory class of a card, or its whole GiB where no class is near: a 12 GB card reports 12,282 MiB, a 16 GB one 16,376."""
+    return vram_class(gib) or int(gib + 0.05)
 
 
 def blocked_reason(p: dict[str, Any]) -> str | None:
@@ -444,8 +458,30 @@ ROW_COLD_EXPERTS = ("MERLIN_COLD_EXPERTS", "MERLIN_COLD_EXPERTS_LAYERS", "MERLIN
 # official-Qwen4 PLE request path (the main thread sends the request, the request thread waits for the copy), and
 # The sm8x fused HyperConnection prefill kernel (probe-gated, bit-identical), and
 # The SM86 CuTe DSL skinny-GEMM decode linears (not bit-identical; the Qwen4 2x row only).
-ROW_FN_MERLIN_WORDS = ("MERLIN_SAMPLED_VERIFY_EXACT_MASK", "MERLIN_QWEN4_PLE_GPU_READY", "MERLIN_QWEN4_HC_PREFILL_FUSED",
-                       "MERLIN_SM86_SKINNY_GEMM")
+ROW_FN_MERLIN_WORDS = (
+    "MERLIN_SAMPLED_VERIFY_EXACT_MASK", "MERLIN_QWEN4_PLE_GPU_READY", "MERLIN_QWEN4_HC_PREFILL_FUSED",
+    "MERLIN_SM86_SKINNY_GEMM",
+    # 3.0.3.4: on where a box run measured them, each one a 0/1 engine switch that says when it can't run
+    "MERLIN_FOUR_CARD_DRAFT_GRAPHS",      # MTP drafter only, launch.py FN_MTP_ONLY_ENV
+    "MERLIN_FOUR_CARD_HEAD_PP_COMM",      # MTP drafter only
+    "MERLIN_SPEC_COUNTS_ON_HOST",         # MTP drafter only
+    "MERLIN_QWEN4_SPARSE_VERIFY_LOGITS",
+    "MERLIN_QWEN4_GDN_BA_OVERLAP",
+    "MERLIN_QWEN4_HC_FUSED",
+    "MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT",
+    "MERLIN_PCIE_IPC_CPU_SETUP",
+    "MERLIN_HOST_METADATA_REUSE",
+    "MERLIN_QWEN4_FINAL_LAYER_KV",
+    "MERLIN_QWEN4_SM86_QSA_DECODE",
+    "MERLIN_QWEN4_QSA_PAD_ZERO",
+    # short prompts: numbers, 0 = off; the engine checks them
+    "MERLIN_IDLE_BATCH_WAIT_MS",
+    "MERLIN_QSA_PREFILL_CUT_TOPK",
+    "MERLIN_MOE_TIGHT_WORKSPACE",
+    "MERLIN_QWEN4_HC_SM8X_DOWN",
+    "MERLIN_GDN_PREFILL_INLINE_WY",
+    "MERLIN_SPEC_LOOKUP_KEEP_PLACE",
+)
 # The Hy4 speed flags a hy4flash row may default on
 # (3.0.2.2); each is a 0/1 engine knob, and a caller's export wins (NAME=0 = off)
 ROW_HY4_SPEED = (
@@ -488,6 +524,11 @@ ROW_HY4_CAPACITY = ("MERLIN_HY4_INDEXPAGE", "MERLIN_HY4_PREFILL_WORKSPACE")
 # The Inkling speed word an inkling2-mini row may default on (3.0.2.3): a 0/1 engine knob, a caller's export
 # wins (NAME=0 = off). inkling2_lane applies it only where it acts (P2P on, TP2/TP4).
 ROW_INK_SPEED = ("MERLIN_INKLING2_PCIE_IPC_AR",)
+# Host-RAM exact-size pinned UVA allocator: allowed on inkling2-mini and muse-glimmer rows (0 or 1; caller wins).
+# A second question on the same text hits the prefix cache: whole tokens, 0 = off, a multiple of the 128-token hit step.
+ROW_INK_TAIL = "MERLIN_KV_PROMPT_TAIL_TOKENS"
+ROW_INK_ENV = ROW_INK_SPEED + ("MERLIN_PINNED_UVA_EXACT", ROW_INK_TAIL)
+ROW_MUSE_ENV = ("MERLIN_PINNED_UVA_EXACT",)
 # The IndexPool scoring-logits cap (MiB) a hy4flash row may carry: a whole number
 # 1..512 (the engine's own default is 512). The launcher default is 64; a caller's export wins over both.
 ROW_HY4_LOGITS_CAP = "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"
@@ -528,24 +569,38 @@ def _check_row_env(reg: dict[str, Any], p: dict[str, Any]) -> list[str]:
         if cap is not None and not (isinstance(cap, str) and cap.isascii() and cap.isdigit() and 1 <= int(cap) <= 512):
             return [f"{pid}: a hy4flash row's {ROW_HY4_LOGITS_CAP} must be a whole number of MiB, 1 to 512"]
     elif reg.get("model") == "inkling2-mini":
-        extra = sorted(k for k in env if k not in ROW_INK_SPEED)
+        extra = sorted(k for k in env if k not in ROW_INK_ENV)
         if extra:
-            return [f"{pid}: an inkling2-mini row's env may set only {', '.join(ROW_INK_SPEED)}, not {', '.join(extra)}"]
+            return [f"{pid}: an inkling2-mini row's env may set only {', '.join(ROW_INK_ENV)}, not {', '.join(extra)}"]
+        bad = sorted(k for k in env if k != ROW_INK_TAIL and env[k] not in ("0", "1"))
+        if bad:
+            return [f"{pid}: an inkling2-mini row's env values must be \"0\" or \"1\": {', '.join(bad)}"]
+        tail = env.get(ROW_INK_TAIL, "0")
+        if not (isinstance(tail, str) and tail.isascii() and tail.isdigit() and int(tail) % 128 == 0 and int(tail) <= 1024):
+            return [f"{pid}: an inkling2-mini row's {ROW_INK_TAIL} must be 0 or a multiple of 128 up to 1024"]
+    elif reg.get("model") == "muse-glimmer":
+        extra = sorted(k for k in env if k not in ROW_MUSE_ENV)
+        if extra:
+            return [f"{pid}: a muse-glimmer row's env may set only {', '.join(ROW_MUSE_ENV)}, not {', '.join(extra)}"]
         bad = sorted(k for k in env if env[k] not in ("0", "1"))
         if bad:
-            return [f"{pid}: an inkling2-mini row's speed words must be \"0\" or \"1\": {', '.join(bad)}"]
+            return [f"{pid}: a muse-glimmer row's env values must be \"0\" or \"1\": {', '.join(bad)}"]
     elif reg.get("model") != "flash-next":
-        return [f"{pid}: env is for Flash-Next rows only (and the inkling2-mini speed word)"]
+        return [f"{pid}: env is for Flash-Next rows only (and the inkling2-mini / muse-glimmer allowlisted words)"]
     if not isinstance(env, dict) or not env:
         return [f"{pid}: env must be a non-empty object of NAME: string value"]
     errs = []
+    ink = reg.get("model") == "inkling2-mini"
+    muse = reg.get("model") == "muse-glimmer"
     for k, v in env.items():
         if not (isinstance(k, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*", k)) or not isinstance(v, str) or not v.strip():
             errs.append(f"{pid}: env {k!r} must be an upper-case name with a non-empty string value")
         elif k in ROW_ENV_RESERVED:
             errs.append(f"{pid}: env may not set {k} (the layout / interconnect / launcher decides it, or it is instrumentation)")
         elif (k.startswith("MERLIN_") and k not in ROW_COLD_EXPERTS
-              and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY) and k not in ROW_INK_SPEED
+              and not (hy4 and k in ROW_HY4_SPEED + ROW_HY4_CAPACITY)
+              and not (ink and k in ROW_INK_ENV)
+              and not (muse and k in ROW_MUSE_ENV)
               and k not in ROW_FN_MERLIN_WORDS):
             errs.append(f"{pid}: env may set only {', '.join(ROW_COLD_EXPERTS)} among the MERLIN_ knobs, not {k}")
     prof = env.get(ROW_COLD_EXPERTS[0])
@@ -625,7 +680,7 @@ QWEN4_DERIVED_CHECKPOINTS = ("qwen4-35b-a3b-abliterated", "qwen4-35b-a3b-thinkin
 QWEN4_CHECKPOINT_NAMES = (QWEN4_BASE_CHECKPOINT, *QWEN4_DERIVED_CHECKPOINTS)
 
 QWEN4_DFLASH2_KEYS = ("draft", "draft_revision", "num_speculative_tokens", "kv_cache_memory", "kv_blocks",
-                      "pool_tokens", "fit_262k", "status", "basis")
+                      "pool_tokens", "fit_262k", "fit_131k", "status", "basis")
 # The engine words a Qwen4 DFlash2 geometry may default on (GitHub #50)
 QWEN4_DFLASH2_ENV = ("MERLIN_FA2_TRITON_SPLITKV", "MERLIN_DFLASH_SM86_LINEAR", "VLLM_MERLIN_FOUR_CARD_DRAFT_HEAD")
 
@@ -646,7 +701,7 @@ def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
     rev = str(geo["draft_revision"])
     if len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
         errs.append(f"{pid}: serve.qwen4_dflash2 draft_revision must be a full 40-hex commit")
-    sizes = ("num_speculative_tokens", "kv_cache_memory", "kv_blocks", "pool_tokens", "fit_262k")
+    sizes = ("num_speculative_tokens", "kv_cache_memory", "kv_blocks", "pool_tokens", "fit_262k", "fit_131k")
     if not all(isinstance(geo[k], int) and not isinstance(geo[k], bool) and geo[k] >= 0 for k in sizes):
         errs.append(f"{pid}: serve.qwen4_dflash2 sizes must be non-negative integers")
     elif geo["kv_cache_memory"] >= srv["kv_cache_memory"]:
@@ -660,6 +715,12 @@ def _check_qwen4_dflash2(p: dict[str, Any]) -> list[str]:
         errs.append(f"{pid}: serve.qwen4_dflash2 status must be untested or tested")
     if not str(geo["basis"]).strip():
         errs.append(f"{pid}: serve.qwen4_dflash2 needs a basis")
+    # optional: a layer split of its own beside the layout's, which the MTP head keeps
+    split, lay = geo.get("partition"), p.get("layout") or {}
+    if split is not None and not (isinstance(split, list) and all(type(n) is int and n > 0 for n in split)
+                                  and len(split) == lay.get("pp") and sum(split) == sum(lay.get("partition") or [])):
+        errs.append(f"{pid}: serve.qwen4_dflash2 partition must have one positive layer count per stage and as many layers "
+                    "as the layout's")
     # Optional: engine words the DFlash2 lane sets by default (the MTP lane never gets
     # them), only the GitHub #50 step-time switches, each "0" or "1"; the four-card head is a TP2 x PP2 split.
     wenv = geo.get("env")
@@ -878,6 +939,12 @@ def _check_flash_next_profile(
         for key in ("kv_blocks", "pool_tokens", "fit_262k", "fit_131k"):
             if not isinstance(opt_in.get(key), int) or opt_in[key] < 1:
                 errs.append(f"{pid}: capacity_fp8_opt_in needs positive {key}")
+    before = srv.get("kv_cache_memory_unmeasured")  # the pin of the starts kv_cache_memory wasn't measured with
+    if before is not None and not (type(before) is int and 0 < before < srv.get("kv_cache_memory", 0)):
+        errs.append(f"{pid}: serve.kv_cache_memory_unmeasured must be a positive integer below serve.kv_cache_memory when present")
+    longer = srv.get("kv_cache_memory_long")  # the pin of starts with more than the usual context
+    if longer is not None and not (type(longer) is int and 0 < longer < srv.get("kv_cache_memory", 0)):
+        errs.append(f"{pid}: serve.kv_cache_memory_long must be a positive integer below serve.kv_cache_memory when present")
     for dtype, alt in srv.get("kv_alt", {}).items():
         if dtype == srv["kv_cache_dtype"] or dtype not in ("fp8_e4m3", "bfloat16"):
             errs.append(f"{pid}: kv_alt dtype {dtype!r} must be the other KV dtype")
@@ -898,8 +965,10 @@ def _check_flash_next_profile(
             errs.append(f"{pid}: serve.dflash2 needs {', '.join((*keys, *DFLASH2_GEOMETRY_KEYS))}")
         else:
             dpart = dfl["partition"]
-            if lay["pp"] < 2 or not isinstance(dpart, list) or len(dpart) != lay["pp"] or sum(dpart) != n_layers:
-                errs.append(f"{pid}: serve.dflash2 partition {dpart} must have pp={lay['pp']} (>= 2) entries summing to {n_layers}")
+            if not isinstance(dpart, list) or len(dpart) != lay["pp"] or sum(dpart) != n_layers:
+                errs.append(f"{pid}: serve.dflash2 partition {dpart} must have pp={lay['pp']} entries summing to {n_layers}")
+            if dfl.get("status") not in (None, "untested"):  # untested: calculated for these cards, the launcher says so at every start
+                errs.append(f"{pid}: serve.dflash2.status is \"untested\" or left out")
             sizes = (*keys[1:6], *DFLASH2_GEOMETRY_KEYS)
             if not all(isinstance(dfl[k], int) and not isinstance(dfl[k], bool) and dfl[k] > 0 for k in sizes):
                 errs.append(f"{pid}: serve.dflash2 sizes must be positive integers")
@@ -930,6 +999,20 @@ def _check_flash_next_profile(
                 errs.append(f"{pid}: serve.dflash2 is qualified with FP8 KV only")
             if not str(dfl["basis"]).strip():
                 errs.append(f"{pid}: serve.dflash2 needs a basis")
+            drafts = dfl.get("num_speculative_tokens")  # optional: the draft tokens per step; the MTP head's number without it
+            if drafts is not None and not (type(drafts) is int and 1 <= drafts <= 7):
+                errs.append(f"{pid}: serve.dflash2.num_speculative_tokens must be 1..7 (the drafter's block holds 8)")
+            wenv = dfl.get("env")
+            if wenv is not None:
+                allowed = ("MERLIN_FA2_TRITON_SPLITKV", "MERLIN_DFLASH_SM86_LINEAR")
+                if not isinstance(wenv, dict) or not wenv:
+                    errs.append(f"{pid}: serve.dflash2.env must be a non-empty object of NAME: \"0\" or \"1\"")
+                else:
+                    extra = sorted(k for k in wenv if k not in allowed)
+                    if extra:
+                        errs.append(f"{pid}: serve.dflash2.env may set only {', '.join(allowed)}, not {', '.join(extra)}")
+                    if any(v not in ("0", "1") for v in wenv.values()):
+                        errs.append(f"{pid}: serve.dflash2.env values must be \"0\" or \"1\"")
             # GitHub #51: optional, the swarm launch's own pin with DFlash2 on a Flash-Next row,
             # under the rules of serve.qwen4_dflash2.swarm, except that it may equal the DFlash2 pin (fn-quad-3090 swarm takes
             # the row's own 3.628e9 pin, 173 whole blocks: its 20 MiB engine stride makes the lower 3.0e9 pin a 1.56x pool)
@@ -1228,6 +1311,8 @@ def variant_profile(p: dict[str, Any], dtype: str) -> dict[str, Any]:
     srv.pop("kv_alt", None)
     srv.pop("dflash2", None)  # the DFlash2 geometry is qualified for the row's own KV dtype only
     srv.pop("kv_tier_seqs", None)  # so is the swarm session cap: the variant keeps its own seqs
+    srv["kv_cache_memory"] = srv.pop("kv_cache_memory_unmeasured", srv["kv_cache_memory"])
+    srv.pop("kv_cache_memory_long", None)
     srv["kv_cache_dtype"] = dtype
     srv["max_num_seqs"] = alt["max_num_seqs"]
     srv["capture_sizes"] = capture_sizes_for(alt["max_num_seqs"])
@@ -1379,6 +1464,11 @@ def profiles_for(reg: dict[str, Any], name: str) -> list[dict[str, Any]]:
 def get_profile(reg: dict[str, Any], profile_id: str) -> dict[str, Any]:
     for p in reg["profiles"]:
         if p["id"] == profile_id:
+            return p
+    if reg.get("model") == "muse-glimmer":  # a calculated profile nobody listed
+        import gpu_plan
+
+        if p := gpu_plan.row_of(profile_id):
             return p
     if profile_id in (reg.get("omitted") or {}):
         raise ProfileError(f"profile {profile_id} is not offered for this checkpoint: {reg['omitted'][profile_id]}")

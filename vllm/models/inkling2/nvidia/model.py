@@ -595,6 +595,11 @@ class Inkling2ForConditionalGeneration(
             soft_cap=text_config.final_logit_softcapping,
         )
 
+    # The start's warm-up looks for the picture encoder by this name.
+    @property
+    def vision_encoder(self) -> Inkling2VisionEncoder | None:
+        return self.visual
+
     def get_language_model(self) -> nn.Module:
         return self
 

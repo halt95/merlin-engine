@@ -5,10 +5,34 @@
 Inkling target sconv/attention and DSpark run in warm_runner."""
 
 import sys
+from contextlib import contextmanager
+from functools import partial
 from itertools import product
 
 from vllm.merlin.prefill_jit import _ints
 from vllm.merlin.serving_jit import iter_layers
+
+
+@contextmanager
+def compile_only(module, *kernels):
+    """Launches of these Triton kernels of ``module`` compile their variant and run nothing. The arguments, and so
+    Triton's key, stay those of the function that launches them. ``triton_preload`` loads what was compiled."""
+
+    class CompileOnly:
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            return partial(self.kernel.warmup, grid=grid)
+
+    real = {name: getattr(module, name) for name in kernels}
+    try:
+        for name, kernel in real.items():
+            setattr(module, name, CompileOnly(kernel))
+        yield
+    finally:
+        for name, kernel in real.items():
+            setattr(module, name, kernel)
 
 
 def _scratch(cache):
@@ -67,11 +91,13 @@ def warm_checkpoint(layer, dtype):
         if is_ssd:
             # 0.35 (vllm 6dc6d2c0f3) dropped ssd_checkpoint: Mamba2 prefill
             # checkpoints go through the shared exporter, as in mamba_mixer2.
-            MambaPrefillCheckpointExporter(state_len).export(
-                cp, raw_qkv=raw, conv_state=conv, cu_seqlens=cu,
-                recurrent_checkpoint=checkpoints, recurrent_state=state,
-                recurrent_rows=rows,
-            )
+            # The row numbers are int64 while serving (mamba_attn.py, ckpt_idx_p).
+            for index_dtype in (torch.int32, torch.int64):
+                MambaPrefillCheckpointExporter(state_len).export(
+                    cp, raw_qkv=raw, conv_state=conv, cu_seqlens=cu,
+                    recurrent_checkpoint=checkpoints, recurrent_state=state,
+                    recurrent_rows=rows.to(index_dtype),
+                )
         else:
             exporter = MambaPrefillCheckpointExporter(state_len)
             for index_dtype in (torch.int32, torch.int64):
@@ -279,6 +305,56 @@ def warm_ple_short_conv(layer, dtype, warmed_shapes):
                      query_start_loc=qsl_s, num_accepted_tokens=num_acc,
                      spec_query_len=spec_query_len, token_indices=tok_map)
 
+    # Prompts beside one-token rows (a prompt with one token left; without a drafter every reply): their state indices
+    # start behind those rows, 16-byte aligned only after every fourth one, and the token map of the rows starts behind
+    # the draft checks. A Flash-Next server compiled the first of these while serving (2026-12-27). In the buffer of
+    # the CUDA graphs, and everywhere without ReplaySSM, a request's state indices are a whole window apart.
+    from vllm.models.qwen4_exp.common.ops import ple
+
+    shared = dict(conv_state=conv_state, conv_weights=conv_weights, dilation=dilation)
+    prompt = dict(shared, inputs=inputs[:4], residual=residual[:4], outer_residual=outer[:4], mode="prefill",
+                  query_start_loc=qsl_p, has_initial_states=has_init)
+    one_token = dict(shared, inputs=inputs[:2], residual=residual[:2], outer_residual=outer[:2], mode="decode",
+                     has_initial_states=has_init)
+    replay = getattr(getattr(layer, "cache_config", None), "use_replayssm", True)
+    with compile_only(ple, "_ple_conv_kernel", "_ple_conv_writeback_kernel"):
+        behind = torch.ones(3, dtype=torch.int32, device=device)[1:]
+        for tok_map in (None, tok[:4], tok[1:5]):
+            ple_conv(state_indices=behind, token_indices=tok_map, **prompt)
+        ple_conv(state_indices=state_indices, token_indices=tok[1:3], **one_token)
+        apart = torch.ones((2, 1 + num_spec), dtype=torch.int32, device=device)[:, 0]
+        ple_conv(state_indices=apart, **one_token)
+        if num_spec > 0 and not replay:
+            ple_conv(state_indices=apart, **prompt)
+            ple_conv(inputs=inputs[:n], residual=residual[:n], outer_residual=outer[:n], mode="spec",
+                     state_indices=apart, query_start_loc=qsl_s, num_accepted_tokens=num_acc,
+                     spec_query_len=spec_query_len, **shared)
+
+
+def warm_gdn_post_conv(layer, dtype):
+    """Compile ``_fused_post_conv_kernel`` for prompts beside one-token rows, as the GDN layer launches it.
+
+    ``qwen_triton_warmup`` has b and a as tensors of their own, as in a step with draft checks. Without them b and a
+    are the two halves of one projection: their rows are twice as far apart, and Triton keys on whether that is a
+    multiple of 16 (Flash-Next at TP2: 48 instead of 24, compiled while serving on 2026-12-27)."""
+    import torch
+
+    from vllm.model_executor.warmup.qwen_triton_warmup import _FLA_POST_CONV_WARMUP_LENGTHS
+    from vllm.third_party.flash_linear_attention.ops import fused_gdn_prefill_post_conv as post_conv
+
+    device = layer.kv_cache[0].device
+    h, hv = layer.num_k_heads // layer.tp_size, layer.num_v_heads // layer.tp_size
+    k, v = layer.head_k_dim, layer.head_v_dim
+    width = 2 * (layer.num_v_heads if layer.disable_tp_for_ba_proj else hv)
+    with compile_only(post_conv, "_fused_post_conv_kernel"):
+        for length in _FLA_POST_CONV_WARMUP_LENGTHS:
+            b, a = layer.split_ba(torch.empty((length, width), dtype=dtype, device=device))
+            post_conv.fused_post_conv_prep(
+                torch.empty((length, 2 * h * k + hv * v), dtype=dtype, device=device),
+                a, b, layer.A_log, layer.dt_bias, h, k, v, apply_l2norm=True,
+                output_g_exp=layer.gdn_prefill_backend == "flashinfer", beta_scale=layer.beta_scale,
+            )
+
 
 def warm_gdn_spec_conv(layer, dtype):
     """Warm ``_causal_conv1d_update_kernel`` as the GDN spec-decode path
@@ -366,6 +442,102 @@ def warm_gdn_recoverssm_verify(layer, dtype):
         spec_query_len=query_len,
         use_qk_l2norm_in_kernel=True,
     )
+
+
+def warm_gdp_spec_decode(layer, dtype):
+    """Warm the two kernels of NemoChonk's draft check outside the captured graphs, as ``_forward_spec`` launches them:
+    ``_causal_conv1d_update_kernel`` and ``_gdp_recoverssm_verify_kernel``, on scratch copies of the layer's caches.
+
+    With 8 requests both compiled while serving on both stages (2026-12-22): its layers aren't Qwen's, so the two
+    warm-ups above never saw them. Compiled only, nothing is launched."""
+    import torch
+
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+    from vllm.model_executor.layers.mamba.ops import causal_conv1d
+    from vllm.models.mistral.mistral_large5 import gdp_recoverssm
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    conv_state, state, replay = (_scratch(cache) for cache in layer.kv_cache[:3])
+    if not is_conv_state_dim_first():
+        conv_state = conv_state.transpose(-1, -2)
+    query_len, device = int(layer.num_spec) + 1, conv_state.device
+    with (
+        compile_only(causal_conv1d, "_causal_conv1d_update_kernel"),
+        compile_only(gdp_recoverssm, "_gdp_recoverssm_verify_kernel"),
+    ):
+        for windows in (1, 3, 16):
+            tokens = windows * query_len
+            indices = torch.full((windows,), NULL_BLOCK_ID, dtype=torch.int32, device=device)
+            starts = torch.arange(0, tokens + 1, query_len, dtype=torch.int32, device=device)
+            mixed_qkv = causal_conv1d.causal_conv1d_update(
+                torch.zeros((tokens, conv_state.shape[1]), dtype=dtype, device=device), conv_state, layer.conv1d.weight,
+                None, "silu", conv_state_indices=indices, num_accepted_tokens=torch.ones_like(indices),
+                query_start_loc=starts, max_query_len=query_len, validate_data=False,
+            )
+        q, k, v = layer._split_qkv(mixed_qkv)
+        gates = torch.zeros((tokens, layer.local_v_heads, layer.num_householder), dtype=torch.float32, device=device)
+        gdp_recoverssm.gdp_recoverssm_verify(
+            q.contiguous(), k.contiguous(), v.contiguous(), gates[:, :, 0].contiguous(), gates, checkpoint_state=state,
+            replay_cache=replay, query_start_loc=starts, state_indices=indices, spec_query_len=query_len,
+        )
+
+
+def warm_mamba2_spec_decode(layer, dtype, vllm_config):
+    """Warm ``_causal_conv1d_update_kernel`` and ``_recoverssm_mamba2_verify_kernel``
+    as a Mamba-2 layer with RecoverSSM launches them for a draft check.
+
+    Nemotron Super VL with complete CUDA graphs compiled both in its first request
+    (2026-12-25): the checks outside the graphs pass slices whose int32 pointers
+    aren't 16-byte aligned, and Triton keys on that. So the layer's own step runs once
+    per request count (1, neither, a multiple of 16; tokens follow) and per
+    alignment of the three index tensors. The rows of the block table are one entry
+    apart, or a whole window in the buffer of the CUDA graphs. Every row is the null block: the conv kernel
+    returns before it touches a state, the check writes zeros into its own scratch
+    output and no record."""
+    from dataclasses import MISSING, fields
+    from itertools import product
+
+    import torch
+
+    from vllm.forward_context import set_forward_context
+    from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    device = layer.kv_cache[1].device
+    query_len = int(layer.num_spec) + 1
+    width = layer.tped_intermediate_size + layer.tped_conv_size + layer.tped_dt_size
+    needed = {f.name: None for f in fields(Mamba2AttentionMetadata)
+              if f.default is MISSING and f.default_factory is MISSING}
+
+    def ints(values, aligned):
+        room = torch.zeros(len(values) + 1, dtype=torch.int32, device=device)
+        part = room[:-1] if aligned else room[1:]
+        part.copy_(torch.tensor(values, dtype=torch.int32))
+        return part
+
+    # (columns of the block table, alignment of table, accepted counts and offsets)
+    layouts = [(1, *a) for a in product((True, False), repeat=3)]
+    layouts += [(query_len, True, True, a) for a in (True, False)]
+
+    # The last one is a single request without drafts: one token in all, which Triton compiles on its own.
+    for rows, length in (*((n, query_len) for n in (1, 3, 4, 16)), (1, 1)):
+        if rows > vllm_config.scheduler_config.max_num_seqs:
+            continue
+        tokens = rows * length
+        projected = torch.zeros((tokens, width), dtype=dtype, device=device)
+        output = torch.empty((tokens, layer.tped_dt_size * layer.head_dim),
+                             dtype=dtype, device=device)
+        for columns, a, b, c in layouts:
+            metadata = Mamba2AttentionMetadata(**{
+                **needed, "num_prefills": 0, "num_prefill_tokens": 0,
+                "num_decodes": rows, "num_decode_tokens": tokens, "num_reqs": rows,
+                "state_indices_tensor_d": ints([NULL_BLOCK_ID] * rows * columns, a).view(rows, columns),
+                "num_accepted_tokens": ints([1] * rows, b),
+                "query_start_loc_d": ints(range(0, tokens + 1, length), c),
+            })
+            with set_forward_context({layer.prefix: metadata}, vllm_config,
+                                     num_tokens=tokens):
+                layer.conv_ssm_forward(projected, output)
 
 
 def _is_ple_conv_layer(layer):

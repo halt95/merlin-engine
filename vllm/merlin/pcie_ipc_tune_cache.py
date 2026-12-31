@@ -457,13 +457,16 @@ class PinRequest(NamedTuple):
     FlashInfer's topology profile for the group (a collective, called on every
     rank alike, and only when the static fingerprint already matches);
     ``metadata`` returns this rank's FlashInfer ``_collect_metadata()`` (default:
-    FlashInfer's own); ``tables`` overrides the shipped tables (tests)."""
+    FlashInfer's own); ``tables`` overrides the shipped tables (tests); ``pack``
+    is this rank's accepted tuning file (vllm/merlin/kernel_pins.py): its tables
+    are tried first, and only when every rank accepted the same file."""
 
     fields: dict[str, Any]
     mode: str
     topology: Callable[[], str | None]
     metadata: Callable[[], dict[str, Any] | None] | None = None
     tables: Sequence[dict[str, Any]] | None = None
+    pack: dict[str, Any] | None = None
 
 
 class PinDecision(NamedTuple):
@@ -616,7 +619,10 @@ def decide_pin(
     environment differs cannot split the group into seeders and tuners."""
     if pin.mode not in MODES:
         raise ValueError(f"{PINNED_ENV} must be one of {MODES}, got {pin.mode!r}")
-    facts = gather({"mode": pin.mode, "meta": _live_metadata(pin)})
+    fact = {"mode": pin.mode, "meta": _live_metadata(pin)}
+    if pin.pack is not None:
+        fact["pack"] = pin.pack["sha256"]
+    facts = gather(fact)
     mode = MODE_FRESH if any(f["mode"] == MODE_FRESH for f in facts) else MODE_PINNED
     if mode == MODE_FRESH:
         return PinDecision(
@@ -625,6 +631,8 @@ def decide_pin(
             f"{PINNED_ENV}=fresh: pinned table skipped, tune file set aside",
         )
     tables = list(pin.tables) if pin.tables is not None else load_pinned_tables()
+    if pin.pack and all(f.get("pack") == pin.pack["sha256"] for f in facts):
+        tables = [t for t in pin.pack["tactics"] if _valid_table(t)] + tables
     if not tables:
         return PinDecision(mode, None, "no pinned table shipped")
     metas = [f["meta"] for f in facts]

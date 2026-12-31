@@ -27,6 +27,7 @@ any divergence.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -2464,13 +2465,16 @@ class CommittedRowsIndex:
         self.units = units
         self._wd = walker_dirty
         self._subtotals: dict[int, _UnitSubtotal] = {}
-        self._by_key: dict[BlockHashWithGroupId, set[int]] = {}
         self._by_gpu: dict[int, set[int]] = {}
 
     def clear(self) -> None:
         self._subtotals.clear()
-        self._by_key.clear()
         self._by_gpu.clear()
+
+    def _keying(self, key: BlockHashWithGroupId) -> set[int]:
+        """The tracked units keying ``key``."""
+        owners = self.units._key_units.get(key)
+        return self._subtotals.keys() & owners if owners else set()
 
     def _host_bid(self, key: BlockHashWithGroupId) -> int | None:
         return self.units.host_pool.cached_block_hash_to_block._cache.get(key)
@@ -2501,33 +2505,28 @@ class CommittedRowsIndex:
         uid = unit.uid
         keys = tuple(self.units.ordered(unit))
         st = _UnitSubtotal(uid, keys)
-        by_key = self._by_key
         by_gpu = self._by_gpu
-        for k in keys:
-            s = by_key.get(k)
+        # C-level passes over ~1.4k keys (24-agent swarm test: several units
+        # a step come into progress).
+        host = self.units.host_pool.cached_block_hash_to_block._cache.get
+        st.key_host = dict(zip(keys, map(host, keys)))
+        st.host_mult = Counter(st.key_host.values())
+        st.host_mult.pop(None, None)
+        st.host_count = len(st.host_mult)
+        cache = self.units.gpu_pool.cached_block_hash_to_block
+        st.key_gpu = dict(zip(keys, map(cache._cache.get, keys)))
+        for k in cache._dup_ids.keys() & st.key_gpu.keys():
+            st.key_gpu[k] = self._gpu_bid(k)
+        st.gpu_mult = Counter(st.key_gpu.values())
+        st.gpu_mult.pop(None, None)
+        for gb in st.gpu_mult:
+            s = by_gpu.get(gb)
             if s is None:
-                s = by_key[k] = _int_set()
+                s = by_gpu[gb] = _int_set()
             s.add(uid)
-            hb = self._host_bid(k)
-            st.key_host[k] = hb
-            if hb is not None:
-                cnt = st.host_mult.get(hb, 0)
-                if cnt == 0:
-                    st.host_count += 1
-                st.host_mult[hb] = cnt + 1
-            gb = self._gpu_bid(k)
-            st.key_gpu[k] = gb
-            if gb is not None:
-                cnt = st.gpu_mult.get(gb, 0)
-                if cnt == 0:
-                    s = by_gpu.get(gb)
-                    if s is None:
-                        s = by_gpu[gb] = _int_set()
-                    s.add(uid)
-                    if self._is_pending(gb):
-                        st.pending_gpu.add(gb)
-                        st.pending_gpu_count += 1
-                st.gpu_mult[gb] = cnt + 1
+        st.pending_gpu.update(filter(self._wd.__getitem__, st.gpu_mult))
+        st.pending_gpu.update(self.wb.in_flight.keys() & st.gpu_mult.keys())
+        st.pending_gpu_count = len(st.pending_gpu)
         self._subtotals[uid] = st
         return st
 
@@ -2535,13 +2534,6 @@ class CommittedRowsIndex:
         st = self._subtotals.pop(uid, None)
         if st is None:
             return
-        by_key = self._by_key
-        for k in st.keys:
-            s = by_key.get(k)
-            if s is not None:
-                s.discard(uid)
-                if not s:
-                    del by_key[k]
         by_gpu = self._by_gpu
         for gb in st.gpu_mult:
             s = by_gpu.get(gb)
@@ -2553,10 +2545,9 @@ class CommittedRowsIndex:
     def on_host_keys_changed(self, keys: Iterable[BlockHashWithGroupId]) -> None:
         if not self._subtotals:
             return
-        by_key = self._by_key
         subs = self._subtotals
         for k in keys:
-            uids = by_key.get(k)
+            uids = self._keying(k)
             if not uids:
                 continue
             new_h = self._host_bid(k)
@@ -2582,11 +2573,10 @@ class CommittedRowsIndex:
     def on_gpu_keys_changed(self, keys: Iterable[BlockHashWithGroupId]) -> None:
         if not self._subtotals:
             return
-        by_key = self._by_key
         by_gpu = self._by_gpu
         subs = self._subtotals
         for k in keys:
-            uids = by_key.get(k)
+            uids = self._keying(k)
             if not uids:
                 continue
             new_g = self._gpu_bid(k)

@@ -32,6 +32,8 @@ from flashinfer.utils import (
 from typing_extensions import override
 
 from vllm.v1.qwen35_series import (
+    moe_draft_seq_lens_nosync_active,
+    moe_plan_cache_active,
     series_active,
     target_seq_lens_active,
 )
@@ -49,6 +51,7 @@ from vllm.distributed.parallel_state import (
     get_dcp_world_size_and_rank,
 )
 from vllm.logger import init_logger
+from vllm.merlin import muse_long_prefill_attn
 from vllm.merlin.flashinfer_smallq import (
     decode_wrapper_key,
     note_event,
@@ -1112,7 +1115,9 @@ class FlashInferBackend(AttentionBackend):
 class FIPrefill:
     """Metadata for the native FlashInfer prefill pathway (non-TRTLLM)."""
 
-    wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper
+    # None when long_prefill runs the step
+    wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper | None
+    long_prefill: muse_long_prefill_attn.LongPrefillStep | None = None
 
 
 @dataclass(slots=True)
@@ -1244,9 +1249,20 @@ class FlashInferMetadata:
     mm_prefill_ranges: torch.Tensor | None = None
 
 
+def _refuse_capture_without_graph_wrapper(wrapper) -> None:
+    """A CUDA graph keeps the addresses of the wrapper's buffers, and the next plan of an ordinary wrapper replaces them."""
+    if not wrapper.is_cuda_graph_enabled and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "FlashInfer decode attention is captured in a CUDA graph without a graph wrapper: "
+            "its metadata was not built for a capture."
+        )
+
+
 class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
     kv_cache_spec: AttentionSpec
     reorder_batch_threshold: int = 1
+
+    _long_prefill: muse_long_prefill_attn.LongPrefill | None = None
 
     def __init__(
         self,
@@ -1260,6 +1276,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # 27B series patches are family/device-gated (dense Qwen3.5 on sm_86 only),
         # asked about this builder's own execution device.
         self._qwen35_series = series_active(vllm_config, device=device)
+        # Separate opt-in gates for Qwen3.5-MoE on sm_86;
+        # series_active() stays dense-only and VLLM_DRAFT_BOUNDED_PLAN stays off.
+        self._moe_plan_cache = moe_plan_cache_active(vllm_config, device=device)
+        self._moe_draft_nosync = moe_draft_seq_lens_nosync_active(
+            vllm_config, device=device
+        )
         self._workload_tile = (
             self._qwen35_series and envs.MERLIN_FLASHINFER_WORKLOAD_TILE
         )
@@ -1617,6 +1639,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             and any(p.window_left < 0 for p in per_layer_parameters.values())
             else None
         )
+
+        self._long_prefill = muse_long_prefill_attn.create(self)
 
     def _resolve_cache_dtype(self) -> str:
         cache_dtype = self.cache_config.cache_dtype
@@ -1993,12 +2017,23 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         use_cudagraph: bool = False,
         q_len_per_req: int = 1,
         smallq_mode: int = -1,
+        *,
+        for_capture: bool = False,
     ):
 
         use_cudagraph = use_cudagraph and smallq_mode != 0
         key = decode_wrapper_key(batch_size, q_len_per_req, smallq_mode)
+        # Each graph wrapper keeps 8 MiB on the card, and only a captured
+        # graph replays it, so only a capture adds one. A step without a graph takes the wrapper that plans anew each
+        # time; else every new pair of requests and tokens per request took 8 MiB for good (Muse Glimmer on four cards
+        # ran out of memory).
         if use_cudagraph:
             decode_wrapper = self._decode_wrappers_cudagraph.get(key)
+            if decode_wrapper is not None:
+                return decode_wrapper
+            use_cudagraph = for_capture
+        if use_cudagraph:
+            decode_wrapper = None
         elif smallq_mode != -1:
             decode_wrapper = self._decode_wrappers_smallq.get(smallq_mode)
         else:
@@ -2042,8 +2077,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     logger.info,
                 )
             # plan cache (27B series) only on dense Qwen3.5 / sm_86 wrappers
-            # Or where the target plans without the sync
-            decode_wrapper._vllm_plan_cache_ok = self._qwen35_series or self._tsl_ok
+            # Or opted-in
+            # Qwen3.5-MoE on sm_86, or where the target plans without the sync
+            decode_wrapper._vllm_plan_cache_ok = (
+                self._qwen35_series or self._moe_plan_cache or self._tsl_ok
+            )
 
             # save the decode wrapper
             if use_cudagraph:
@@ -2441,6 +2479,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             workload_prefill_flags=(
                 [False] * common_attn_metadata.num_reqs if self._workload_tile else None
             ),
+            for_capture=True,
         )
 
     @_abort_plan_staging_on_error
@@ -2451,6 +2490,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         fast_build: bool = False,
 
         workload_prefill_flags: list[bool] | None = None,
+        *,
+        for_capture: bool = False,
     ) -> FlashInferMetadata:
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
@@ -2645,7 +2686,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 seq_lens_cpu = _bp.ub_cpu
                 _dsl["bp_nosync"] += 1
             elif (
-                self._qwen35_series
+                (self._qwen35_series or self._moe_draft_nosync)
                 and _dsl_next is not None
                 and _dsl_next.shape[0] == common_attn_metadata.seq_lens.shape[0]
                 and _dsl_next_buf == common_attn_metadata.seq_lens.data_ptr()
@@ -2711,7 +2752,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         seq_lens_cpu,
                         common_attn_metadata.seq_lens.data_ptr(),
                     )
-            if _dsl["enabled"] and self._qwen35_series:
+            if _dsl["enabled"] and (
+                self._qwen35_series or self._moe_draft_nosync
+            ):
                 # Invalidate now, publish at the end of a successful build: a build
                 # that raises after this point must not leave its CPU lengths as the
                 # source of the next derivation (a retried draft step would take them
@@ -2891,6 +2934,24 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     max_seq_len=max_seq_len,
                     variable_window_bounds=variable_window_bounds,
                     token_causal=token_causal,
+                )
+            # These steps need no FlashInfer plan
+            elif (
+                self._long_prefill is not None
+                and causal is True
+                and not use_mm_prefix
+                and (
+                    long_prefill := self._long_prefill.plan(
+                        qo_indptr_prefill_cpu,
+                        self.paged_kv_indptr.np[prefill_start : num_reqs + 1],
+                        seq_lens_np[prefill_start:num_reqs],
+                        paged_kv_indices,
+                    )
+                )
+                is not None
+            ):
+                attn_metadata.prefill = FIPrefill(
+                    wrapper=None, long_prefill=long_prefill
                 )
             else:
                 prefill_wrapper = self._get_prefill_wrapper(causal=attn_metadata.causal)
@@ -3113,6 +3174,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     use_cudagraph,
                     q_len_per_req=decode_q_len,
                     smallq_mode=smallq_mode,
+                    for_capture=for_capture,
                 )
                 # Use the persistent buffer with padding length,
                 # instead of the same address but chunked version
@@ -3198,7 +3260,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     _plan_decode(paged_kv_indices)
                     self._plan_staging.commit(decode_wrapper, _staged)
                     self._bp_ring_after_plan(decode_wrapper, _bp_plan_before)
-                    if _DRAFT_SEQ_LENS["enabled"] and self._qwen35_series:
+                    if _DRAFT_SEQ_LENS["enabled"] and (
+                        self._qwen35_series or self._moe_draft_nosync
+                    ):
                         _dsl_staged = (
                             seq_lens_cpu,
                             common_attn_metadata.seq_lens.data_ptr(),
@@ -3641,6 +3705,19 @@ class FlashInferImpl(AttentionImpl):
                         output_scale,
                         output=output[num_decode_tokens:].view(num_prefill_tokens, -1),
                     )
+
+            elif (
+                isinstance(attn_metadata.prefill, FIPrefill)
+                and attn_metadata.prefill.long_prefill is not None
+            ):
+                attn_metadata.prefill.long_prefill.run(
+                    prefill_query,
+                    *kv_cache_tuple,
+                    output[num_decode_tokens:],
+                    sm_scale=self.scale,
+                    k_scale=layer._k_scale_float,
+                    v_scale=layer._v_scale_float,
+                )
             elif not prefill_use_trtllm:
                 assert isinstance(attn_metadata.prefill, FIPrefill)
                 prefill_wrapper = attn_metadata.prefill.wrapper
@@ -3899,6 +3976,7 @@ class FlashInferImpl(AttentionImpl):
                 assert isinstance(attn_metadata.decode, FIDecode)
                 decode_wrapper = attn_metadata.decode.wrapper
                 assert decode_wrapper is not None
+                _refuse_capture_without_graph_wrapper(decode_wrapper)
                 assert decode_wrapper._window_left == self.window_left
                 assert decode_wrapper._logits_soft_cap == (self.logits_soft_cap or 0.0)
                 assert decode_wrapper._sm_scale == self.scale

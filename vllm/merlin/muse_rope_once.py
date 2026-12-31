@@ -16,6 +16,7 @@ from typing import Any
 import torch
 
 from vllm.ir.ops.rotary_embedding import _apply_rope
+from vllm.merlin.hy4_rope import OnTheFlyRotaryEmbedding
 
 
 def switched_on() -> bool:
@@ -27,6 +28,17 @@ def switched_on() -> bool:
 def lookup(rotary_emb: Any, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
     """[tokens, head_dim] cosines and sines. Sized by the hidden states, as the op itself does,
     so that positions and tokens stay separate symbols in the compiled graph."""
+    if isinstance(rotary_emb, OnTheFlyRotaryEmbedding):
+        pos = (
+            positions
+            if (
+                not torch.compiler.is_compiling()
+                and positions.ndim == 1
+                and positions.shape[0] == hidden_states.shape[0]
+            )
+            else positions[: hidden_states.shape[0]]
+        )
+        return rotary_emb.compute_cos_sin(pos, hidden_states.dtype)
     rows = rotary_emb.cos_sin_cache.index_select(0, positions[: hidden_states.shape[0]])
     return rows.to(hidden_states.dtype)
 

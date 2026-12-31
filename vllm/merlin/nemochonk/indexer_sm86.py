@@ -30,9 +30,17 @@ import os
 
 import torch
 
+from vllm.logger import init_logger
+from vllm.merlin.nemochonk.e4m3 import (
+    e4m3_to_f16_scaled_sw,
+    e4m3_to_f32_sw,
+    f32_to_e4m3,
+)
 from vllm.merlin.nemochonk.sparse_mqa_sm86 import MMA_TY
-from vllm.merlin.nemochonk.e4m3 import e4m3_to_f32_sw, f32_to_e4m3
+from vllm.merlin.stand_down import stand_down
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 _INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 
@@ -41,6 +49,85 @@ INDEX_ROW_BYTES = INDEX_HEAD_DIM + 4
 FP8_MAX = 448.0
 DEFAULT_AMAX_FLOOR = 1e-10
 _BLOCK_N = 64
+# Opt-in FP16-folded E4M3 scoring bundle constants (GitHub #67, brandon-nuttall,
+# Apache-2.0). Active only when MERLIN_NEMOCHONK_INDEXER_F16=1 on sm_86.
+INDEXER_F16_ENV = "MERLIN_NEMOCHONK_INDEXER_F16"
+_RAGGED_BLOCK_N = 128
+_RAGGED_F16_NUM_STAGES = 1
+_F16_PAGED_SLOTS_PER_REQ = 1024
+_F16_PAGED_NUM_STAGES = 3
+_F16_SPARSE_MQA_NUM_STAGES = 2
+
+
+def _is_sm86(device: torch.device | None = None) -> bool:
+    if device is not None and device.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability(device)
+    except Exception:
+        return False
+    return major == 8 and minor == 6
+
+
+def indexer_f16_enabled(device: torch.device | None = None) -> bool:
+    """True when MERLIN_NEMOCHONK_INDEXER_F16=1 on an sm_86 CUDA device outside
+    TRITON_INTERPRET. Logs one ACTIVE proof line (scope='process') when active
+    and calls stand_down once when explicitly set on an unsupported device."""
+    import vllm.envs as envs
+
+    if not envs.MERLIN_NEMOCHONK_INDEXER_F16:
+        return False
+    instead = (
+        "the BF16 scoring path (USE_F16=False, BLOCK_N=64, "
+        "PAGED_SLOTS_PER_REQ=512, sparse_mqa num_stages=1)"
+    )
+    if _INTERPRET:
+        stand_down(
+            logger,
+            INDEXER_F16_ENV,
+            "TRITON_INTERPRET=1 does not support the FP16-folded tensor-core path",
+            instead,
+        )
+        return False
+    if device is not None and device.type != "cuda":
+        stand_down(
+            logger,
+            INDEXER_F16_ENV,
+            "tensor is not on CUDA",
+            instead,
+            detail=f"device={device}",
+        )
+        return False
+    if not _is_sm86(device):
+        cap = "unavailable"
+        if torch.cuda.is_available():
+            try:
+                major, minor = torch.cuda.get_device_capability(device)
+                cap = f"sm_{major}{minor}"
+            except Exception:
+                cap = "unknown"
+        stand_down(
+            logger,
+            INDEXER_F16_ENV,
+            "requires an sm_86 CUDA device",
+            instead,
+            detail=cap,
+        )
+        return False
+    logger.info_once(
+        "NemoChonk sm_86 indexer FP16-folded scoring ACTIVE "
+        "(%s=1; USE_F16=True, ragged BLOCK_N=%d, paged slots=%d, "
+        "paged num_stages=%d, sparse_mqa num_stages=%d with a 64-head tile)",
+        INDEXER_F16_ENV,
+        _RAGGED_BLOCK_N,
+        _F16_PAGED_SLOTS_PER_REQ,
+        _F16_PAGED_NUM_STAGES,
+        _F16_SPARSE_MQA_NUM_STAGES,
+        scope="process",
+    )
+    return True
 
 
 @triton.jit
@@ -155,9 +242,14 @@ def indexer_q_quant_sm86(
 
 
 @triton.jit
-def _score_tile(q_bf, w, k_codes, k_scale, mask_n, MMA: tl.constexpr):
+def _score_tile(
+    q_bf, w, k_codes, k_scale, mask_n, MMA: tl.constexpr, USE_F16: tl.constexpr = False
+):
     """[BLOCK_H, D] q (MMA dtype), [BLOCK_H] fp32 w, [BLOCK_N, D] codes -> [BLOCK_N]."""
-    k_bf = e4m3_to_f32_sw(k_codes).to(MMA)
+    if USE_F16:
+        k_bf = e4m3_to_f16_scaled_sw(k_codes)
+    else:
+        k_bf = e4m3_to_f32_sw(k_codes).to(MMA)
     s = tl.dot(q_bf, tl.trans(k_bf))  # [BLOCK_H, BLOCK_N] fp32
     s = tl.maximum(s, 0.0) * w[:, None]
     score = tl.sum(s, axis=0) * k_scale
@@ -183,6 +275,7 @@ def _ragged_logits_kernel(
     D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MMA: tl.constexpr,
+    USE_F16: tl.constexpr = False,
 ):
     m = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
@@ -195,11 +288,16 @@ def _ragged_logits_kernel(
     mask_n = n < end
     hh = tl.arange(0, BLOCK_H)
     dd = tl.arange(0, D)
-    q = e4m3_to_f32_sw(tl.load(q_ptr + (m * H + hh[:, None]) * D + dd[None, :], mask=hh[:, None] < H, other=0))
+    q_codes = tl.load(q_ptr + (m * H + hh[:, None]) * D + dd[None, :], mask=hh[:, None] < H, other=0)
     w = tl.load(w_ptr + m * H + hh, mask=hh < H, other=0.0)
     codes = tl.load(k_ptr + n.to(tl.int64)[:, None] * D + dd[None, :], mask=mask_n[:, None], other=0)
     ksc = tl.load(kscale_ptr + n, mask=mask_n, other=0.0)
-    score = _score_tile(q.to(MMA), w, codes, ksc, mask_n, MMA)
+    if USE_F16:
+        q_op = e4m3_to_f16_scaled_sw(q_codes)
+        w = w * 65536.0
+    else:
+        q_op = e4m3_to_f32_sw(q_codes).to(MMA)
+    score = _score_tile(q_op, w, codes, ksc, mask_n, MMA, USE_F16)
     tl.store(out_ptr + m * out_stride + col, score, mask=col < max_len)
 
 
@@ -218,7 +316,7 @@ _INTERP_BLOCK_M = 16
 _STACK_BLOCK_M = 16  # box 12-18: 6.0x rows1 at 128K/1M, 8.4x at 8K; 32 no better
 
 
-@triton.jit(do_not_specialize=["num_rows", "max_len", "rows_key", "len_key"])
+@triton.jit(do_not_specialize=["out_stride", "num_rows", "max_len", "rows_key", "len_key"])
 def _ragged_logits_tiled_kernel(
     q_ptr,
     w_ptr,
@@ -240,6 +338,7 @@ def _ragged_logits_tiled_kernel(
     BLOCK_M: tl.constexpr,
     STACK: tl.constexpr,
     HSUM: tl.constexpr,
+    USE_F16: tl.constexpr = False,
 ):
     """One program per (BLOCK_M query rows, key tile). The key tile is loaded
     and E4M3-decoded once for the rows that share the block's first start
@@ -278,14 +377,22 @@ def _ragged_logits_tiled_kernel(
         mask_sh = n_sh < e_sh
         codes = tl.load(k_ptr + n_sh.to(tl.int64)[:, None] * D + dd[None, :], mask=mask_sh[:, None], other=0)
         ksc_sh = tl.load(kscale_ptr + n_sh, mask=mask_sh, other=0.0)
-        k_bf = e4m3_to_f32_sw(codes).to(MMA)
+        if USE_F16:
+            k_bf = e4m3_to_f16_scaled_sw(codes)
+        else:
+            k_bf = e4m3_to_f32_sw(codes).to(MMA)
         if STACK and uniform:
             QR: tl.constexpr = BLOCK_M * H
             qr = tl.arange(0, QR)
             qmask = (m0 + qr // H) < num_rows
-            q = e4m3_to_f32_sw(tl.load(q_ptr + (m0 * H + qr)[:, None] * D + dd[None, :], mask=qmask[:, None], other=0))
+            q_codes = tl.load(q_ptr + (m0 * H + qr)[:, None] * D + dd[None, :], mask=qmask[:, None], other=0)
             w = tl.load(w_ptr + m0 * H + qr, mask=qmask, other=0.0)
-            s = tl.dot(q.to(MMA), tl.trans(k_bf))  # [4 * BLOCK_M, BLOCK_N] fp32
+            if USE_F16:
+                q_op = e4m3_to_f16_scaled_sw(q_codes)
+                w = w * 65536.0
+            else:
+                q_op = e4m3_to_f32_sw(q_codes).to(MMA)
+            s = tl.dot(q_op, tl.trans(k_bf))  # [4 * BLOCK_M, BLOCK_N] fp32
             s = tl.maximum(s, 0.0) * w[:, None]
             # [BLOCK_M, 4, N] -> [BLOCK_M, N, hi, lo] with head = 2 * hi + lo.
             s = tl.permute(tl.reshape(s, [BLOCK_M, 2, 2, BLOCK_N]), (0, 3, 1, 2))
@@ -314,16 +421,23 @@ def _ragged_logits_tiled_kernel(
                     n = start + col
                     mask_n = n < end
                     if tile * BLOCK_N < end - start:
-                        q = e4m3_to_f32_sw(
-                            tl.load(q_ptr + (m * H + hh[:, None]) * D + dd[None, :], mask=hh[:, None] < H, other=0)
+                        q_codes = tl.load(
+                            q_ptr + (m * H + hh[:, None]) * D + dd[None, :],
+                            mask=hh[:, None] < H,
+                            other=0,
                         )
                         w = tl.load(w_ptr + m * H + hh, mask=hh < H, other=0.0)
+                        if USE_F16:
+                            q_op = e4m3_to_f16_scaled_sw(q_codes)
+                            w = w * 65536.0
+                        else:
+                            q_op = e4m3_to_f32_sw(q_codes).to(MMA)
                         if start == s0:
-                            score = _score_decoded(q.to(MMA), w, k_bf, ksc_sh, mask_n)
+                            score = _score_decoded(q_op, w, k_bf, ksc_sh, mask_n)
                         else:
                             own = tl.load(k_ptr + n.to(tl.int64)[:, None] * D + dd[None, :], mask=mask_n[:, None], other=0)
                             ksc = tl.load(kscale_ptr + n, mask=mask_n, other=0.0)
-                            score = _score_tile(q.to(MMA), w, own, ksc, mask_n, MMA)
+                            score = _score_tile(q_op, w, own, ksc, mask_n, MMA, USE_F16)
                     else:
                         score = ninf
                     tl.store(out_ptr + m * out_stride + col, score, mask=col < max_len)
@@ -358,6 +472,10 @@ def fp8_mqa_logits_sm86(
     mode: str | None = None,
     block_m: int | None = None,
     out: torch.Tensor | None = None,
+    *,
+    use_f16: bool | None = None,
+    block_n: int | None = None,
+    num_stages: int | None = None,
 ) -> torch.Tensor:
     """Ragged logits [M, max_seqlen_k] fp32 (DeepGEMM `fp8_mqa_logits` shape).
 
@@ -371,13 +489,40 @@ def fp8_mqa_logits_sm86(
     bit-identical to `rows1` by construction) or `rows1` (one row per
     program). `block_m` (default MERLIN_NEMOCHONK_IDX_BLOCK_M; 0 = stack 16,
     tiled autotuned) sets the rows per program. `out` (default: a new tensor)
-    is the contiguous [M, max_seqlen_k] fp32 tensor to write and return."""
+    is the contiguous [M, max_seqlen_k] fp32 tensor to write and return.
+    Optional `use_f16` / `block_n` / `num_stages` default to the
+    `MERLIN_NEMOCHONK_INDEXER_F16` sm_86 gate (off by default)."""
     return _mqa_logits(
-        q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, block_m, out=out
+        q,
+        kv,
+        weights,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        max_seqlen_k,
+        mode,
+        block_m,
+        out=out,
+        use_f16=use_f16,
+        block_n=block_n,
+        num_stages=num_stages,
     )
 
 
-def _mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, block_m, hsum=_HSUM_PAIR, out=None):
+def _mqa_logits(
+    q,
+    kv,
+    weights,
+    cu_seqlen_ks,
+    cu_seqlen_ke,
+    max_seqlen_k,
+    mode,
+    block_m,
+    hsum=_HSUM_PAIR,
+    out=None,
+    use_f16=None,
+    block_n=None,
+    num_stages=None,
+):
     """`fp8_mqa_logits_sm86` with the stacked head-sum order selectable
     (`hsum`, for the order A/B in the benchmark script)."""
     m, h, d = q.shape
@@ -397,11 +542,15 @@ def _mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, 
         block_m = envs.MERLIN_NEMOCHONK_IDX_BLOCK_M if block_m is None else block_m
     block_h = max(16, triton.next_power_of_2(h))
     if mode == "rows1":
-        grid = (m, triton.cdiv(max_seqlen_k, _BLOCK_N))
+        use_f16_rows = bool(use_f16) if use_f16 is not None else False
+        bn = _BLOCK_N if block_n is None else block_n
+        grid = (m, triton.cdiv(max_seqlen_k, bn))
+        launch_kw = {} if num_stages is None else {"num_stages": num_stages}
         _ragged_logits_kernel[grid](
             q.contiguous(), weights.contiguous(), k, ksc, cu_seqlen_ks, cu_seqlen_ke,
             out, out.stride(0), max_seqlen_k,
-            H=h, BLOCK_H=block_h, D=d, BLOCK_N=_BLOCK_N, MMA=MMA_TY, num_warps=4,
+            H=h, BLOCK_H=block_h, D=d, BLOCK_N=bn, MMA=MMA_TY,
+            USE_F16=use_f16_rows, num_warps=4, **launch_kw,
         )  # fmt: skip
         return out
     assert mode in _TILED_MODES, f"unknown indexer prefill mode {mode!r}"
@@ -414,19 +563,37 @@ def _mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k, mode, 
         q.contiguous(), weights.contiguous(), k, ksc, cu_seqlen_ks, cu_seqlen_ke,
         out, out.stride(0), m, max_seqlen_k,
     )  # fmt: skip
-    meta = dict(H=h, BLOCK_H=block_h, D=d, BLOCK_N=_BLOCK_N, MMA=MMA_TY, STACK=stack, HSUM=hsum)
+    if use_f16 is None:
+        use_f16 = bool(stack and indexer_f16_enabled(q.device))
+    else:
+        use_f16 = bool(use_f16)
+    bn = (_RAGGED_BLOCK_N if use_f16 else _BLOCK_N) if block_n is None else block_n
+    stages = _RAGGED_F16_NUM_STAGES if (use_f16 and num_stages is None) else num_stages
+    launch_kw = {} if stages is None else {"num_stages": stages}
+    meta = dict(
+        H=h,
+        BLOCK_H=block_h,
+        D=d,
+        BLOCK_N=bn,
+        MMA=MMA_TY,
+        STACK=stack,
+        HSUM=hsum,
+        USE_F16=use_f16,
+    )
     if stack and not block_m and not _INTERPRET:
         block_m = _STACK_BLOCK_M
     if block_m or _INTERPRET or not q.is_cuda:
         bm = block_m or _INTERP_BLOCK_M
-        grid = (triton.cdiv(m, bm), triton.cdiv(max_seqlen_k, _BLOCK_N))
-        _ragged_logits_tiled_kernel[grid](*args, *_tune_keys(m, max_seqlen_k), BLOCK_M=bm, num_warps=4, **meta)
+        grid = (triton.cdiv(m, bm), triton.cdiv(max_seqlen_k, bn))
+        _ragged_logits_tiled_kernel[grid](
+            *args, *_tune_keys(m, max_seqlen_k), BLOCK_M=bm, num_warps=4, **launch_kw, **meta
+        )
         return out
 
     def grid(meta):
-        return (triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(max_seqlen_k, _BLOCK_N))
+        return (triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(max_seqlen_k, bn))
 
-    _ragged_tiled_tuned[grid](*args, *_tune_keys(m, max_seqlen_k), **meta)
+    _ragged_tiled_tuned[grid](*args, *_tune_keys(m, max_seqlen_k), **launch_kw, **meta)
     return out
 
 
@@ -460,6 +627,7 @@ def _paged_logits_kernel(
     D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MMA: tl.constexpr,
+    USE_F16: tl.constexpr = False,
 ):
     """One program per (request, tile slot). The slot walks the request's
     key tiles `slot, slot + nprog, ...` up to its longest row (device
@@ -489,7 +657,10 @@ def _paged_logits_kernel(
         base = cache_ptr + blk * block_stride
         codes = tl.load(base[:, None] + off[:, None] * D + dd[None, :], mask=mask_req[:, None], other=0)
         ksc = tl.load((base + block_size * D + off * 4).to(tl.pointer_type(tl.float32)), mask=mask_req, other=0.0)
-        k_bf = e4m3_to_f32_sw(codes).to(MMA)
+        if USE_F16:
+            k_bf = e4m3_to_f16_scaled_sw(codes)
+        else:
+            k_bf = e4m3_to_f32_sw(codes).to(MMA)
         for j in tl.static_range(NEXT_N):
             row = req * NEXT_N + j
             if lens_per_row:
@@ -497,17 +668,25 @@ def _paged_logits_kernel(
             else:
                 length = tl.load(lens_ptr + req) - NEXT_N + j + 1
             mask_n = col < length
-            q = e4m3_to_f32_sw(
-                tl.load(q_ptr + (row * H + hh[:, None]) * D + dd[None, :], mask=hh[:, None] < H, other=0)
+            q_codes = tl.load(
+                q_ptr + (row * H + hh[:, None]) * D + dd[None, :],
+                mask=hh[:, None] < H,
+                other=0,
             )
             w = tl.load(w_ptr + row * H + hh, mask=hh < H, other=0.0)
-            score = _score_decoded(q.to(MMA), w, k_bf, ksc, mask_n)
+            if USE_F16:
+                q_op = e4m3_to_f16_scaled_sw(q_codes)
+                w = w * 65536.0
+            else:
+                q_op = e4m3_to_f32_sw(q_codes).to(MMA)
+            score = _score_decoded(q_op, w, k_bf, ksc, mask_n)
             tl.store(out_ptr + row * out_stride + col, score, mask=col < max_len)
 
 
 # Tile slots per request in the decode grid. A slot loops over the tiles of
 # its request, so this only bounds parallelism per request (1M keys = 16384
 # tiles of 64: 32 per slot); it keeps the grid of a 1M-wide capture small.
+# Default stays 512; MERLIN_NEMOCHONK_INDEXER_F16=1 on sm_86 uses 1024.
 PAGED_SLOTS_PER_REQ = 512
 
 
@@ -521,10 +700,13 @@ def paged_logits_width(max_seq_len: int | None, max_model_len: int) -> int:
     return max(1, min(max_model_len, triton.cdiv(max(int(max_seq_len), 1), _BLOCK_N) * _BLOCK_N))
 
 
-def paged_logits_grid(batch: int, width: int) -> tuple[int, int]:
+def paged_logits_grid(
+    batch: int, width: int, slots_per_req: int | None = None
+) -> tuple[int, int]:
     """Decode grid: (requests, tile slots). Depends only on the batch size
     and the width, so it is fixed per CUDA-graph capture size."""
-    return (batch, max(1, min(triton.cdiv(width, _BLOCK_N), PAGED_SLOTS_PER_REQ)))
+    slots = PAGED_SLOTS_PER_REQ if slots_per_req is None else slots_per_req
+    return (batch, max(1, min(triton.cdiv(width, _BLOCK_N), slots)))
 
 
 def fp8_paged_mqa_logits_sm86(
@@ -536,6 +718,10 @@ def fp8_paged_mqa_logits_sm86(
     max_model_len: int,
     max_seq_len: int | None = None,
     out: torch.Tensor | None = None,
+    *,
+    use_f16: bool | None = None,
+    slots_per_req: int | None = None,
+    num_stages: int | None = None,
 ) -> torch.Tensor:
     """Paged logits [B * next_n, W] fp32, W = `paged_logits_width(max_seq_len,
     max_model_len)` (DeepGEMM `fp8_paged_mqa_logits` shape when W is
@@ -565,14 +751,76 @@ def fp8_paged_mqa_logits_sm86(
     if rows == 0 or max_model_len == 0:
         return out
     per_row = context_lens.dim() == 2
-    _paged_logits_kernel[paged_logits_grid(b, width)](
+    if use_f16 is None:
+        use_f16 = indexer_f16_enabled(q.device)
+    else:
+        use_f16 = bool(use_f16)
+    slots = (
+        (_F16_PAGED_SLOTS_PER_REQ if use_f16 else PAGED_SLOTS_PER_REQ)
+        if slots_per_req is None
+        else slots_per_req
+    )
+    stages = _F16_PAGED_NUM_STAGES if (use_f16 and num_stages is None) else num_stages
+    launch_kw = {} if stages is None else {"num_stages": stages}
+    _paged_logits_kernel[paged_logits_grid(b, width, slots)](
         q.contiguous(), weights.contiguous(), kv_cache, kv_cache.stride(0), kv_cache.shape[1],
         context_lens.contiguous(), per_row, block_tables, block_tables.stride(0),
         out, out.stride(0), width,
         NEXT_N=next_n, H=h, BLOCK_H=max(16, triton.next_power_of_2(h)), D=d,
-        BLOCK_N=_BLOCK_N, MMA=MMA_TY, num_warps=4,
+        BLOCK_N=_BLOCK_N, MMA=MMA_TY, USE_F16=use_f16, num_warps=4, **launch_kw,
     )  # fmt: skip
     return out
+
+
+def warm_indexer_f16_kernels(
+    device: torch.device,
+    h: int = 4,
+    next_n: int = 4,
+    block_size: int = 64,
+) -> None:
+    """Explicitly warm the FP16-folded indexer specializations so no Triton
+    compile occurs mid-serve when MERLIN_NEMOCHONK_INDEXER_F16=1."""
+    if _INTERPRET or device.type != "cuda" or not indexer_f16_enabled(device):
+        return
+    q_r = torch.zeros((_STACK_BLOCK_M, h, INDEX_HEAD_DIM), dtype=torch.uint8, device=device)
+    w_r = torch.zeros((_STACK_BLOCK_M, h), dtype=torch.float32, device=device)
+    k_r = torch.zeros((_RAGGED_BLOCK_N, INDEX_HEAD_DIM), dtype=torch.uint8, device=device)
+    ks_r = torch.zeros((_RAGGED_BLOCK_N,), dtype=torch.float32, device=device)
+    starts = torch.zeros((_STACK_BLOCK_M,), dtype=torch.int32, device=device)
+    ends = torch.full((_STACK_BLOCK_M,), _RAGGED_BLOCK_N, dtype=torch.int32, device=device)
+    fp8_mqa_logits_sm86(
+        q_r,
+        (k_r, ks_r),
+        w_r,
+        starts,
+        ends,
+        _RAGGED_BLOCK_N,
+        mode="stack",
+        block_m=_STACK_BLOCK_M,
+        use_f16=True,
+        block_n=_RAGGED_BLOCK_N,
+        num_stages=_RAGGED_F16_NUM_STAGES,
+    )
+    q_p = torch.zeros((1, next_n, h, INDEX_HEAD_DIM), dtype=torch.uint8, device=device)
+    w_p = torch.zeros((next_n, h), dtype=torch.float32, device=device)
+    cache = torch.zeros((1, block_size, INDEX_ROW_BYTES), dtype=torch.uint8, device=device)
+    bt = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    for lens in (
+        torch.full((1,), block_size, dtype=torch.int32, device=device),
+        torch.full((1, next_n), block_size, dtype=torch.int32, device=device),
+    ):
+        fp8_paged_mqa_logits_sm86(
+            q_p,
+            cache,
+            w_p,
+            lens,
+            bt,
+            block_size,
+            max_seq_len=block_size,
+            use_f16=True,
+            slots_per_req=_F16_PAGED_SLOTS_PER_REQ,
+            num_stages=_F16_PAGED_NUM_STAGES,
+        )
 
 
 def indexer_topk_ref(logits: torch.Tensor, lengths: torch.Tensor, topk: int) -> torch.Tensor:

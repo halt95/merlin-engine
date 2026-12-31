@@ -419,7 +419,7 @@ class SimpleCPUOffloadWorker:
         )
 
     def _maybe_init_disk_tier(self) -> None:
-        """The NVMe tier's row store over this rank's arena (KVD-2). With
+        """The NVMe tier's row store over this rank's arena. With
         ``MERLIN_KV_DISK_TIER_GIB`` unset nothing is set on the worker."""
         from vllm.merlin import kv_disk_tier
 
@@ -428,7 +428,7 @@ class SimpleCPUOffloadWorker:
         self.disk_tier = kv_disk_tier.DiskTierWorker(
             self.cpu_kv_caches, self.vllm_config.parallel_config.rank
         )
-        # KVD-6: the fused restore uploads through the DMA backend (private
+        # The fused restore uploads through the DMA backend (private
         # event ids; the ordered load high-water mark is never touched).
         if isinstance(self._backend, DmaCopyBackend):
             from vllm.merlin import kv_disk_tier_fused
@@ -540,7 +540,7 @@ class SimpleCPUOffloadWorker:
         disk = getattr(self, "disk_tier", None)
         if disk is not None:
             disk.bind(metadata)
-            # KVD-6: a fused fill's load event is completed by its op (the rank's
+            # A fused fill's load event is completed by its op (the rank's
             # read + H2D pipeline), never by the ordered DMA high-water mark.
             self._pending_load_event_indices.difference_update(disk.fused_event_ids(metadata))
         if metadata.store_event >= 0:
@@ -568,7 +568,7 @@ class SimpleCPUOffloadWorker:
                 compute_done.record(torch.cuda.current_stream())
             # One copy (one event) per transfer.
             # An empty transfer still records its completion event.
-            disk = getattr(self, "disk_tier", None)  # (KVD-6)
+            disk = getattr(self, "disk_tier", None)
             fused_events = disk.fused_event_ids(metadata) if disk is not None else ()
             ledger = self._ledger()
             for event, gpu_blocks, cpu_blocks in metadata.load_transfer_list():
@@ -733,7 +733,7 @@ class SimpleCPUOffloadWorker:
         if getattr(self, "host_tier", False):
             finished_recving.update(self._failed_recving)
 
-        disk = getattr(self, "disk_tier", None)  # (KVD-6)
+        disk = getattr(self, "disk_tier", None)
         if disk is not None and getattr(self, "host_tier", False):
             for event_idx, ok in disk.take_fused_loads():
                 self._init_event_leases()

@@ -15,6 +15,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.merlin.draft_workspace import share_workspace
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -52,6 +53,8 @@ if TYPE_CHECKING:
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,6 +465,41 @@ def build_slot_mappings_by_layer(
     return slot_mappings_by_layer
 
 
+def _update_reused_metadata(
+    groups: list[AttentionGroup],
+    cached_metadata: dict[tuple[KVCacheSpec, type], Any],
+    attn_metadata: dict[str, Any],
+    block_table: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    ubatch_idx: int,
+) -> bool:
+    """Fill one KV cache group from cached Mamba metadata, all or nothing.
+
+    False, with nothing written, if any attention group needs a build.
+    """
+    reused = []
+    for attn_group in groups:
+        builder = attn_group.get_metadata_builder(ubatch_idx)
+        if not (
+            builder.supports_update_block_table
+            and isinstance(attn_group.kv_cache_spec, MambaSpec)
+        ):
+            return False
+        key = (attn_group.kv_cache_spec, type(builder))
+        if key not in cached_metadata:
+            return False
+        reused.append((attn_group, builder, cached_metadata[key]))
+    logger.info_once(
+        "Host metadata reuse: reused Mamba cache groups build no "
+        "CommonAttentionMetadata (MERLIN_HOST_METADATA_REUSE=1)"
+    )
+    for attn_group, builder, source in reused:
+        metadata = builder.update_block_table(source, block_table, slot_mapping)
+        for layer_name in attn_group.layer_names:
+            attn_metadata[layer_name] = metadata
+    return True
+
+
 def build_attn_metadata(
     attn_groups: list[list[AttentionGroup]],
     num_reqs: int,
@@ -511,6 +549,8 @@ def build_attn_metadata(
     # indices, so later groups re-gather those from the first group's metadata.
     # Also at capture, so FULL graphs share the batch-level buffers.
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
+
+    host_metadata_reuse = envs.MERLIN_HOST_METADATA_REUSE
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         groups = groups_with_metadata_builders(attn_groups[i])
@@ -518,6 +558,17 @@ def build_attn_metadata(
             continue
         block_table = block_tables[i]
         slot_mapping = slot_mappings[i]
+        # A KV cache group that only runs
+        # update_block_table() never reads CommonAttentionMetadata (vllm#74289).
+        if host_metadata_reuse and _update_reused_metadata(
+            groups,
+            cached_metadata,
+            attn_metadata,
+            block_table,
+            slot_mapping,
+            ubatch_idx,
+        ):
+            continue
         # Per-group causal for hybrid drafters (mixed SWA/full attention).
         group_causal = (
             causal if isinstance(causal, (bool, torch.Tensor)) else causal.get(i, True)

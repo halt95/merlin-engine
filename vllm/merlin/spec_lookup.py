@@ -254,8 +254,12 @@ class LookupSourceStats:
         log_interval_s: float = 30.0,
         *,
         log_enabled: bool | None = None,
+        keep_place: bool = False,
     ) -> None:
         self.mode = mode
+        self.keep_place = bool(keep_place)
+        # Matches that stayed on the place being copied (MERLIN_SPEC_LOOKUP_KEEP_PLACE).
+        self.kept_places: int = 0
         self.log_interval_s = float(log_interval_s)
         self._log_enabled = (
             _is_tp_rank_zero() if log_enabled is None else bool(log_enabled)
@@ -388,6 +392,7 @@ class LookupSourceStats:
             "lookup_misses": self.lookup_misses,
             "lookup_hit_rate": self.lookup_hit_rate,
             "cutoff_steps": self.cutoff_steps,
+            "kept_places": self.kept_places,
             "total_steps": total_steps,
             "total_emitted_tokens": total_emitted,
             "overall_tokens_per_step": (
@@ -426,6 +431,8 @@ class LookupSourceStats:
         ]
         if snap["cutoff_steps"] > 0:
             parts.append(f"cutoff_steps={snap['cutoff_steps']}")
+        if self.keep_place:
+            parts.append(f"kept_places={snap['kept_places']}")
         for name in VALID_SOURCES:
             b = snap["by_source"][name]
             if b["steps"] == 0:
@@ -994,8 +1001,11 @@ class LookupProposeHook:
             min_n=min_n,
             max_n=max_n,
             excluded_token_ids=excluded,
+            keep_place=bool(envs.MERLIN_SPEC_LOOKUP_KEEP_PLACE),
         )
-        self.stats = LookupSourceStats(mode=self.mode)
+        self.stats = LookupSourceStats(
+            mode=self.mode, keep_place=self.matcher.keep_place
+        )
         # No-drafter concurrency cutoff: propose only at <= this many requests.
         # None (DFlash2/MTP) = no cutoff; those modes keep their verify width.
         self._max_batch: int | None = (
@@ -1776,6 +1786,7 @@ class LookupProposeHook:
                         max_model_len=self.max_model_len,
                         pad_token_id=idx.last_valid_token(0),
                     )
+                    self.stats.kept_places += m.matched and idx.kept_place
                 cpu_matches[row_i] = m
                 if m.matched:
                     # Fewer than K tokens to copy: the drafter runs and keeps its own full row.
@@ -1788,6 +1799,7 @@ class LookupProposeHook:
                 ext: ExtendedMatch | None = None
                 if ready and len(idx) > self.matcher.min_n:
                     ext = idx.match_extended(max_window=max_shift + cap_k)
+                    self.stats.kept_places += ext is not None and idx.kept_place
                 # Decide candidate vs confirmed miss strictly from committed
                 # history (rank-identical across TP). GPU shift requires
                 # actual_shift >= 1 and avail_drafts >= 1, so len(cont) <= 1

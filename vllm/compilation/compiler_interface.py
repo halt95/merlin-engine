@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 import contextlib
 import copy
 import os
@@ -30,6 +31,10 @@ def initialize_inductor_cache(base_cache_dir: str) -> None:
     inductor_cache = os.path.join(base_cache_dir, "inductor_cache")
     os.makedirs(inductor_cache, exist_ok=True)
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
+    # No-op unless MERLIN_KERNEL_PINS=1.
+    from vllm.merlin import kernel_pins
+
+    kernel_pins.seed(inductor_cache)
     triton_cache = os.environ.get("TRITON_CACHE_DIR")
     # A directory assigned by an earlier adaptor is still a model-local
     # default, rather than a caller override for subsequent models.

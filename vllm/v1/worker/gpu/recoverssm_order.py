@@ -35,6 +35,9 @@ def commit_after_propose_eligibility(
         return False, "RecoverSSM is off"
     if not getattr(model_state, "supports_deferred_postprocess", False):
         return False, "model state cannot defer its postprocess"
+    # The draft step needs the committed state.
+    if getattr(speculator, "reads_target_state", False):
+        return False, "the drafter reads the target's recurrent state"
     groups = getattr(speculator, "attn_groups", None)
     if not isinstance(groups, list) or not groups:
         return False, "drafter attention groups not initialized"

@@ -18,6 +18,7 @@ GUARDED_PREFIX = (
     "/generative_scoring",
     "/tokenize",
     "/detokenize",
+    "/chat/settings",  # names the model and the release
 )
 
 

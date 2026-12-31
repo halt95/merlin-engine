@@ -87,10 +87,12 @@ deadlocked by the cap. Pinned restore sources are reported as
 ``promote_pins``.
 """
 
+import operator
 import os
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import compress
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -160,6 +162,11 @@ ROOM_PLAN_AHEAD_ENV = "MERLIN_KV_HOST_TIER__ROOM_PLAN_AHEAD"
 # Host eviction takes free-pool duplicates before host-only units
 # (``kv_host_tier_units``); 1 or unset = on, 0 = the order without it.
 DUP_FIRST_ENV = "MERLIN_KV_HOST_TIER__EVICT_DUPLICATES_FIRST"
+# Host copies whose GPU pages are reused next are evicted last, and never for
+# pages reused later (``kv_host_tier_units``); units in progress count a page
+# they share once (``WriteBack._over_host``). 1 = on (acts only with
+# DUP_FIRST_ENV on), 0/unset = off (the default).
+NEAR_LAST_ENV = "MERLIN_KV_HOST_TIER__EVICT_NEAR_DUPLICATES_LAST"
 # A waiting restore's copy starts on any step a restore slot is free, not
 # only on a step with a free running seat (``kv_host_tier_plans``); 1 = on,
 # 0/unset = off (the default).
@@ -189,7 +196,7 @@ DUP_FIRST_DRAW_WAIT_WALKS = 2
 GATE_ENVS = (
     CREDITS_ENV, ESCAPE_ENV, N_RESTORE_ENV, ASSEMBLING_ENV,
     CREDITS_D_ENV, BYTES_D_ENV, STORE_PINS_ENV, FALLBACK_ENV, SHARED_LONE_ENV,
-    DUP_FIRST_ENV, ROOM_PLAN_CAP_ENV, ROOM_PLAN_AHEAD_ENV,
+    DUP_FIRST_ENV, NEAR_LAST_ENV, ROOM_PLAN_CAP_ENV, ROOM_PLAN_AHEAD_ENV,
     START_ANY_STEP_ENV, CREDITS_PER_SLOT_ENV, SEAT_HOLD_ENV,
     "MERLIN_KV_HOST_TIER__VERIFY_RESTORE",
 )
@@ -274,6 +281,14 @@ def evict_duplicates_first() -> bool:
     from vllm.merlin.envs import _e2_strict_switch
 
     return bool(_e2_strict_switch(DUP_FIRST_ENV, default=True))
+
+
+def evict_near_duplicates_last() -> bool:
+    """Whether host eviction takes the copies whose GPU pages are reused next
+    last, and none for pages reused later (exactly 0 or 1; unset = off)."""
+    from vllm.merlin.envs import _e2_strict_switch
+
+    return bool(_e2_strict_switch(NEAR_LAST_ENV, default=False))
 
 
 def restore_start_any_step() -> bool:
@@ -595,6 +610,9 @@ class DemoteTxn:
     acks: "TxnAcks | None" = None
 
 
+_REF_CNT = operator.attrgetter("ref_cnt")
+
+
 class _WalkUnit:
     """One owner set's unit as the walk sees it (``WriteBack._walk_order``).
 
@@ -610,14 +628,14 @@ class _WalkUnit:
     __slots__ = (
         "owners", "members", "idset", "pos", "dirty", "host_ids", "ukeys",
         "seen", "gpu_rows", "infl_any", "act", "pk_cur", "res_first", "res_cur",
-        "act_ver", "agg_key", "agg", "credits_ver",
+        "act_ver", "agg_key", "agg", "credits_ver", "thr_key", "thr",
     )
 
-    def __init__(self, owners, members, dirty, host_ids, ukeys) -> None:
+    def __init__(self, owners, members, ids, dirty, host_ids, ukeys) -> None:
         self.owners = owners
-        self.members = members
-        self.idset = {m.block_id for m in members}
-        self.pos = {m.block_id: i for i, m in enumerate(members)}
+        self.members = members  # ``ids``: their block ids
+        self.idset = set(ids)
+        self.pos = dict(zip(ids, range(len(ids))))
         self.dirty = dirty
         self.host_ids = host_ids
         self.ukeys = ukeys
@@ -635,6 +653,11 @@ class _WalkUnit:
         self.agg_key: tuple | None = None
         self.agg: tuple | None = None
         self.credits_ver = -1  # ``act_ver`` its members were credit-dropped at
+        # ``WriteBack._protect_threatened``: the ``fresh`` members a hold-ahead
+        # of this owner set would pin, kept while ``agg`` and the unit table
+        # are unchanged.
+        self.thr_key: tuple | None = None
+        self.thr: tuple | None = None
 
 
 class WriteBack:
@@ -647,6 +670,8 @@ class WriteBack:
     _unit_memo = True
     # Tests: every memo answer is compared with the full computation.
     _unit_memo_check = False
+    # ``_walk_fresh``'s last answer: (met block id, memo entry, aggregate key).
+    _fresh_from: tuple | None = None
 
     def __init__(
         self,
@@ -686,6 +711,9 @@ class WriteBack:
         self.shared_row_lone = shared_row_lone()
         self.room_plan_cap = room_plan_cap()
         self.room_plan_ahead = room_plan_ahead()
+        # The rows of the units in progress,
+        # each once (``_over_host``): (their dict, uids read, host rows, GPU pages).
+        self._together: tuple[dict, set[int], set[int], set[int]] | None = None
         # ``MERLIN_KV_TIER_GC_FREEZE`` (default off).
         from vllm.merlin.kv_host_tier_gc import TierGcFreeze, gc_freeze_on
 
@@ -824,6 +852,8 @@ class WriteBack:
         self._members_memo: dict[int, list] = {}
         # Per-walk unit memo (``_walk_order``), replaced at each walk.
         self._walk_units: dict[tuple, _WalkUnit] = {}
+        # The GPU block of each unit key a walk read (``owner_set_view``).
+        self._walk_gpu_of: dict = {}
         self._walk_fp: tuple | None = None
         self._walk_res_log: list[int] = []  # block ids reserved this walk
         self._walk_epoch = 0  # host rows left the directory (``_alloc_rows``, ``room``)
@@ -989,6 +1019,11 @@ class WriteBack:
             self._row_bytes,
             "on" if self.gate_running else "off",
         )
+        if self._near_last:
+            logger.info(
+                "host-RAM KV tier: copies whose GPU pages are reused next are "
+                "evicted last (%s=1)", NEAR_LAST_ENV,
+            )
 
     def bind_manager(self, kv_cache_manager: Any) -> Any:
         """Give the copy scheduler the KVCacheManager (grace
@@ -1155,9 +1190,12 @@ class WriteBack:
         referenced and since released by their request.
         In-flight copy sources are not holds (the DMA needs them) and are
         bounded by the credits instead."""
-        return sum(
-            1 for bid, b in self._held_gpu.items()
-            if b.ref_cnt == 1 and bid not in self.in_flight
+        held = self._held_gpu
+        # One C-level pass: the walk asks once per judged unit.
+        n = list(map(_REF_CNT, held.values())).count(1)
+        return n - sum(
+            1 for bid in held.keys() & self.in_flight.keys()
+            if held[bid].ref_cnt == 1
         )
 
     def _shed_holds(self, headroom: int) -> None:
@@ -1325,6 +1363,79 @@ class WriteBack:
             for u in active.values()
         )
 
+
+    @property
+    def _near_last(self) -> bool:
+        return self.units is not None and getattr(self.units, "near_last", False)
+
+    def _near_args(self, blocks=(), *, spare: bool = False) -> dict[str, int]:
+        """``UnitTable.plan``'s ``before`` for room for copies of the GPU pages
+        ``blocks`` (empty with the switch off). ``spare``: take no near
+        duplicate at all, for a unit-less copy (complete units outrank
+        fragments, rule A) and for rows wanted ahead of the need."""
+        if not self._near_last:
+            return {}
+        from vllm.merlin.kv_host_tier_units import NEVER_REUSED
+
+        if spare:
+            return {"before": NEVER_REUSED}
+        return {"before": self.units.reuse_position(blocks, self.step)}
+
+    def _over_host(
+        self, active: dict, committed: int, rows: int, order=None, host=None,
+        node_units=(),
+    ) -> bool:
+        """Whether the units in progress (``active``) and ``rows`` more exceed
+        the host. ``committed`` (``_committed_rows``) counts a page once per
+        unit that shares it, and one page of a session's copy brings all its
+        turns into ``active``: ten turns count as ten whole units.
+        with the switch on, a sum that is too
+        large is checked again with each page counted once: ``active`` and,
+        when ``order`` is given, the unit it lists (``host``: its host row
+        ids, read from ``node_units`` when None). Not on the Hy4 lane, whose
+        gate holds every allocation by its own rule (``_preserve_units``)."""
+        cap = self._host_capacity()
+        if committed + rows <= cap:
+            return False
+        if not self._near_last or self._preserve_units or rows > cap:
+            return True
+        # The host backing of a unit in progress is protected and its state
+        # moves only between walks, so one reading per ``active`` lasts; a
+        # start adds its unit.
+        got = self._together
+        if got is None or got[0] is not active:
+            got = self._together = (active, set(), set(), set())
+        _, seen, all_host, all_gpu = got
+        pending: dict[int, bool] = {}
+
+        def waits(m: "KVCacheBlock") -> bool:
+            out = pending.get(m.block_id)
+            if out is None:
+                out = pending[m.block_id] = (
+                    m.block_id in self.in_flight or self._dirty(m)
+                )
+            return out
+
+        new = [u for uid, u in active.items() if uid not in seen]
+        if new:
+            # One read for all of them: the turns of a session list mostly the
+            # same pages.
+            seen.update(u.uid for u in new)
+            members, _, host_ids, _ = self.units.owner_set_view(new, {})
+            all_host.update(host_ids)
+            all_gpu.update(m.block_id for m in members if waits(m))
+        if order is not None:
+            if host is None:
+                host = self._host_rows_of(node_units)
+            rows = len(set(host) - all_host) + sum(
+                1 for m in order if m.block_id not in all_gpu and waits(m)
+            )
+        over = len(all_host) + len(all_gpu) + rows > cap
+        nd = self.units.near_dup_counters
+        if nd is not None and not over:
+            nd.near_dup_shared_fits += 1
+        return over
+
     def _active_units(self) -> dict:
         """Units in progress (MAX_ASSEMBLING, protection, committed
         footprint): from the start of their reservation until they publish
@@ -1389,17 +1500,21 @@ class WriteBack:
         displace for the rest) took every slot, so the walk refused the
         start of a unit at the free-queue head (``assembly``) and the
         running allocation reclaimed it (missed_copy; an abandoned one,
-        stall). CPU repro: 9 in progress, 4 with work, 2 units lost."""
-        work = self._slot_work
+        stall). CPU repro: 9 in progress, 4 with work, 2 units lost.
+
+        Only a started unit, or one that holds a reservation. A page of its
+        copy that others share is work of theirs too in ``_slot_work``, but
+        nothing of theirs is in progress. Counted, one session page in
+        flight took every slot (one per turn, 10 to 30), and the walk refused
+        all starts with the copy credits free (box run 12-22:
+        ``assembly``, 19 in progress)."""
+        work = self._slot_work & (self._started | self._res.keys())
         return sum(1 for uid in active if uid in work)
 
     def _host_rows_of(self, units) -> set[int]:
         """Host row ids ``units`` depend on (an extending unit's keys include
         its predecessor's prefix, so its visible rows are among them)."""
-        out: set[int] = set()
-        for unit in units:
-            out.update(b.block_id for b in self.units.host_members(unit))
-        return out
+        return self.units.host_rows_of(units)
 
     def _alloc_rows(self, n: int, guarded: bool = False) -> list["KVCacheBlock"]:
         """Allocate ``n`` host rows, exactly the idle ownerless rows the
@@ -1740,7 +1855,8 @@ class WriteBack:
                 self.units.note_skip(unit, cause, block)
 
     def _met_members(
-        self, block: "KVCacheBlock", *, cached: bool = True
+        self, block: "KVCacheBlock", *, cached: bool = True, picked_ids=(),
+        owners_out: list | None = None,
     ) -> list["KVCacheBlock"]:
         """What the walk (and the admission mirror) takes as the unit of a
         met block: its owners' GPU members (``_unit_members``), or with
@@ -1757,7 +1873,11 @@ class WriteBack:
         lands once and every owner it completes publishes; an owner it
         leaves incomplete holds the row (``hold_unpublished``) without an
         assembly slot (``_active_units``) until it publishes or a co-owner's
-        publication makes the row visible."""
+        publication makes the row visible.
+
+        Owners that can never start together (``_too_wide``) but would fit
+        the host are met as one of them (``_one_owner``). ``owners_out``
+        receives the owners met."""
         if self.units is None:
             return [block] if cached else []
         members = (
@@ -1772,7 +1892,55 @@ class WriteBack:
                     if cached:  # the walk's own take, not the gate's mirror
                         self._lone_owners.update(u.uid for u in owners)
                     return [block]
+        owners = self.units.unit_of_block(block)
+        if (
+            len(owners) > 1 and self._too_wide(len(members))
+            and any(m is block for m in members)
+            and self._too_wide(self._sources(members, picked_ids))
+            and self._unit_rows(owners, members) <= self._host_capacity()
+        ):
+            owners = self._one_owner(owners)
+            members = self.units.gpu_members(owners[0])
+        if owners_out is not None:
+            owners_out[:] = owners
         return members
+
+    def _is_unit_page(self, block: "KVCacheBlock") -> bool:
+        """``block`` is the GPU copy its owners' members resolve to, not a
+        duplicate of it."""
+        return any(self.units._gpu_block(k) is block for k in self._gpu_keys(block))
+
+    def _sources(self, members, picked_ids=()) -> int:
+        """The ``members`` still to copy that the hold budget pays for: free,
+        or off the free queue by the tier's pin alone (``_walk_aggr`` counts
+        the same)."""
+        return sum(
+            1 for m in members
+            if (m.ref_cnt == 0 or (m.ref_cnt == 1 and m.block_id in self._held_gpu))
+            and m.block_id not in picked_ids
+            and m.block_id not in self.in_flight
+            and m.block_id not in self._res_members
+            and self._dirty(m)
+        )
+
+    def _too_wide(self, sources: int) -> bool:
+        """An owner set with ``sources`` copy sources to hold can never start:
+        the hold cap is one unit's worth. A session's turns share a page and
+        each keep ~150 pages of their own, so about ten uncopied turns met
+        together were refused ``held_capped`` on every walk, with the copy
+        pipeline idle, and counted as judged: the walk then passed over the
+        pages of any one of them at the head of the GPU free queue, and the
+        next allocation reclaimed those uncopied (box run 12-22)."""
+        # Preserve mode (Hy4) starts a waiting head's victims past the cap.
+        return not self._preserve_units and sources > self._hold_cap()
+
+    def _one_owner(self, owners: list) -> list:
+        """The one of ``owners`` a block they share is copied with (the oldest
+        that has not given up its start): the copy serves every owner."""
+        for u in owners:
+            if not self.units.is_abandoned(u.uid):
+                return [u]
+        return owners[:1]
 
     def _unit_members(self, block: "KVCacheBlock") -> list["KVCacheBlock"]:
         if self.units is None:
@@ -1813,48 +1981,24 @@ class WriteBack:
         sizes). Reservations and picks are followed from the walk's logs;
         copies in flight, landings, registrations and GPU changes are
         outside the walk."""
-        units = self.units
-        tier = self.tier
-        owners = units.unit_of_block(node)
-        entry = None
-        if owners:
-            fp = (len(units.units), len(units._key_units))
-            memo = self._walk_units
-            if fp != self._walk_fp:
-                memo.clear()
-                self._walk_fp = fp
-            ident = tuple(u.uid for u in owners)
-            entry = memo.get(ident)
-            if entry is None:
-                entry = self._walk_build(owners, picked, picked_ids)
-                if entry is not None:
-                    memo[ident] = entry
-                    self.memo_builds += 1
-            else:
-                self.memo_hits += 1
+        owners = self.units.unit_of_block(node)
+        entry = self._walk_entry(owners, picked, picked_ids) if owners else None
+        wide = (
+            entry is not None and len(owners) > 1
+            and len(entry.host_ids) + entry.gpu_rows <= self._host_capacity()
+            and self._too_wide(self._walk_aggr(entry)[6])
+        )
+        if wide and node.block_id in entry.idset:
+            wide = False
+            owners = self._one_owner(owners)
+            entry = self._walk_entry(owners, picked, picked_ids)
         if entry is None:
-            members = self._met_members(node)
+            members = self._met_members(node, picked_ids=picked_ids)
             order = [node] + [m for m in members if m is not node]
             if len(order) > 1:
                 step_seen.update(m.block_id for m in order)
             return order, len(order), None, None
         idset = entry.idset
-        if entry.pk_cur < len(picked):
-            new = {
-                b.block_id for b in picked[entry.pk_cur:] if b.block_id in idset
-            }
-            entry.pk_cur = len(picked)
-            if new:
-                entry.act = [m for m in entry.act if m.block_id not in new]
-                entry.act_ver += 1
-        log = self._walk_res_log
-        if entry.res_cur < len(log):
-            for b in log[entry.res_cur:]:
-                if b in idset:
-                    p = entry.pos[b]
-                    if entry.res_first is None or p < entry.res_first:
-                        entry.res_first = p
-            entry.res_cur = len(log)
         bid = node.block_id
         res, infl = self._res_members, self.in_flight
         inside = bid in idset
@@ -1884,35 +2028,66 @@ class WriteBack:
         if self._unit_memo_check:
             self._walk_check(node, order, n_order, entry, agg, picked_ids)
         if n_order > 1:
-            if not entry.seen:
+            # A duplicate copy of a page of owners that never start together
+            # is refused with all of them: that judges none of them.
+            if not entry.seen and not wide:
                 step_seen.update(idset)
                 entry.seen = True
             step_seen.add(bid)
         return order, n_order, entry, agg
 
+    def _walk_entry(self, owners, picked: list, picked_ids: set):
+        """The walk's ``_WalkUnit`` of ``owners``, caught up with the walk's
+        picks and reservations (None: ``_walk_build``)."""
+        units = self.units
+        fp = (len(units.units), len(units._key_units))
+        memo = self._walk_units
+        if fp != self._walk_fp:
+            memo.clear()
+            self._walk_fp = fp
+        ident = tuple(u.uid for u in owners)
+        entry = memo.get(ident)
+        if entry is None:
+            entry = self._walk_build(owners, picked, picked_ids)
+            if entry is None:
+                return None
+            memo[ident] = entry
+            self.memo_builds += 1
+        else:
+            self.memo_hits += 1
+        idset = entry.idset
+        if entry.pk_cur < len(picked):
+            new = {
+                b.block_id for b in picked[entry.pk_cur:] if b.block_id in idset
+            }
+            entry.pk_cur = len(picked)
+            if new:
+                entry.act = [m for m in entry.act if m.block_id not in new]
+                entry.act_ver += 1
+        log = self._walk_res_log
+        if entry.res_cur < len(log):
+            for b in log[entry.res_cur:]:
+                if b in idset:
+                    p = entry.pos[b]
+                    if entry.res_first is None or p < entry.res_first:
+                        entry.res_first = p
+            entry.res_cur = len(log)
+        return entry
+
     def _walk_build(self, owners, picked: list, picked_ids: set):
         """The ``_WalkUnit`` of ``owners`` now (None: none of them has a GPU
         member, the caller takes the full path)."""
         units, tier = self.units, self.tier
-        members: list = []
-        seen: set[int] = set()
-        for unit in owners:
-            for m in units.gpu_members(unit):
-                if m.block_id not in seen:
-                    seen.add(m.block_id)
-                    members.append(m)
+        members, ids, host, ukeys = units.owner_set_view(owners, self._walk_gpu_of)
         if not members:
             return None
-        host: set[int] = set()
-        for unit in owners:
-            host.update(b.block_id for b in units.host_members(unit))
         hub = getattr(tier, "_index_hub", None)
         use_hub = self._walk_hub_dirty and hub is not None and hub.active
         if use_hub:
             if hub._has_pending or tier.acked_step != hub._last_acked_step:
                 hub.flush()
             wd = hub._walker_dirty
-            dirty = [m for m in members if wd[m.block_id]]
+            dirty = list(compress(members, map(wd.__getitem__, ids)))
             if _kts._STEPCOST_PARITY:
                 tc = tier.counters
                 saved = (tc.backing_unproven, tc.backing_foreign)
@@ -1931,12 +2106,12 @@ class WriteBack:
         else:
             dirty = [m for m in members if tier.state(m) is BlockState.DIRTY]
         entry = _WalkUnit(
-            owners, members,
+            owners, members, ids,
             dirty,
-            host, frozenset().union(*(units.ordered(u) for u in owners)),
+            host, ukeys,
         )
         infl = self.in_flight
-        rows = {b for b in infl if b in entry.idset}
+        rows = infl.keys() & entry.idset
         entry.infl_any = bool(rows)
         if use_hub:
             rows.update(m.block_id for m in dirty)
@@ -1948,21 +2123,21 @@ class WriteBack:
             if m.block_id not in picked_ids and m.block_id not in infl
         ]
         entry.pk_cur = len(picked)
-        for b in self._res_members:
-            if b in entry.idset:
-                p = entry.pos[b]
-                if entry.res_first is None or p < entry.res_first:
-                    entry.res_first = p
+        entry.res_first = min(
+            map(entry.pos.__getitem__, self._res_members.keys() & entry.idset),
+            default=None,
+        )
         entry.res_cur = len(self._walk_res_log)
         return entry
 
     def _walk_aggr(self, entry):
-        """``(copies, fresh, fresh_pos, free, ready, act_pos)`` over
+        """``(copies, fresh, fresh_pos, free, ready, act_pos, sources)`` over
         ``entry.act``: how many members ``copies`` counts, the members
         ``_start_verdict``'s ``fresh`` holds (in ``act`` order) and their
         positions, how many of those pin a free GPU block (``free_members``),
         whether all of them are ready or a live frontier (``_issues_whole``),
-        and each ``act`` member's position.
+        each ``act`` member's position, and how many of ``fresh`` the hold
+        budget pays for (``_sources``).
 
         Every judgment of an owner set reads these over the same members: a
         duplicate-key twin of a prefix every seat shares maps to every seat's
@@ -1978,7 +2153,7 @@ class WriteBack:
             return entry.agg
         tier = self.tier
         res, held = self._res_members, self._held_gpu
-        ncopy = nfree = 0
+        ncopy = nfree = nheld = 0
         ready = True
         fresh: list = []
         for m in entry.act:
@@ -1989,13 +2164,16 @@ class WriteBack:
             if m.block_id in res:
                 continue
             fresh.append(m)
-            if m.ref_cnt == 0 and m.block_id not in held:
+            if m.block_id in held:
+                nheld += m.ref_cnt <= 1
+            elif m.ref_cnt == 0:
                 nfree += 1
             if ready and not (ok or tier.is_frontier(m)):
                 ready = False
         entry.agg = (
             ncopy, fresh, {m.block_id: i for i, m in enumerate(fresh)}, nfree,
             ready, {m.block_id: i for i, m in enumerate(entry.act)},
+            nfree + nheld,
         )
         entry.agg_key = key
         return entry.agg
@@ -2006,8 +2184,9 @@ class WriteBack:
         members, free pins and readiness, from ``_walk_aggr`` and the met
         block's own state (it leads ``order``)."""
         tier = self.tier
-        ncopy, fresh_a, fpos, nfree, ready, apos = self._walk_aggr(entry)
+        ncopy, fresh_a, fpos, nfree, ready, apos, _ = self._walk_aggr(entry)
         bid = node.block_id
+        self._fresh_from = (bid, entry, entry.agg_key)
         if bid in apos:  # ``node`` is in ``act``: counted there
             need = ncopy
         else:
@@ -2032,7 +2211,8 @@ class WriteBack:
     def _walk_check(self, node, order, n_order, entry, agg, picked_ids) -> None:
         """Tests: the memoized answer against the full computation."""
         tier = self.tier
-        full = self._met_members(node)
+        owners: list = []
+        full = self._met_members(node, picked_ids=picked_ids, owners_out=owners)
         order_f = [node] + [m for m in full if m is not node]
         if n_order == 1 and len(order_f) == 1:
             return  # the lone-row branch (or a one-block unit)
@@ -2043,8 +2223,9 @@ class WriteBack:
             if tier.state(m) is BlockState.DIRTY
             and m.block_id not in picked_ids and m.block_id not in infl
         ]
+        assert owners == entry.owners, (bid, len(owners), len(entry.owners))
         host: set[int] = set()
-        for u in self.units.unit_of_block(node):
+        for u in owners:
             host.update(b.block_id for b in self.units.host_members(u))
         rows = sum(1 for m in order_f if m.block_id in infl or self._dirty(m))
         key = next((res[m.block_id] for m in order_f if m.block_id in res), None)
@@ -2527,6 +2708,7 @@ class WriteBack:
             )
         self._members_memo.clear()
         self._walk_units = {}
+        self._walk_gpu_of = {}
         self._walk_fp = None
         self._walk_res_log = []
         self._walk_abandoned_inflight = None
@@ -2678,7 +2860,7 @@ class WriteBack:
 
         def room(
             n: int, evict: bool = True, src=None, units=(),
-            displace: bool = True,
+            displace: bool = True, blocks=(),
         ) -> bool:
             """Idle host rows for ``n`` more rows this step: ownerless rows,
             else (``evict``) the rows an ``UnitTable.plan`` frees, applied
@@ -2689,6 +2871,9 @@ class WriteBack:
             plan may take published host-only content (copy-queue lanes map
             ``may_displace`` here; False = idle rows and running-twin
             duplicates only).
+
+            ``blocks``: the GPU pages the room is for (
+            kvtier-near-last: a copy of pages reused no later stays).
 
             ``src``: a unit-less block (an intermediate checkpoint, a lookup-
             visible boundary of its own). Rule A, "complete units
@@ -2727,7 +2912,9 @@ class WriteBack:
                 # The idle check counts rows; it does not walk the queue.
                 have = self.units.idle_count(look)
                 if have < want:
-                    memo = (displace, tuple(units), self.units.plan_state())
+                    near = self._near_args(blocks, spare=src is not None)
+                    key = (displace, tuple(units), *near.values())
+                    memo = (*key, self.units.plan_state())
                     if want - have >= short_plans.get(memo, want - have + 1):
                         c.room_short_memo += 1
                     elif plan_cap and plans_done >= plan_cap:
@@ -2748,9 +2935,12 @@ class WriteBack:
                             plans_done += 1
                             c.room_plans += 1
                             c.room_plans_ahead += 1
+                            # Rows wanted
+                            # ahead take no near duplicate, whatever the need.
                             pa = self.units.plan(
                                 look, self.step, displace_published=displace,
                                 for_units=units,
+                                **self._near_args(spare=True),
                             )
                             if pa.satisfied and not pa.empty:
                                 plan = pa
@@ -2761,7 +2951,7 @@ class WriteBack:
                             c.room_plans += 1
                             plan = self.units.plan(
                                 want, self.step, displace_published=displace,
-                                for_units=units,
+                                for_units=units, **near,
                             )
                         if plan.satisfied and not plan.empty:
                             self.units.apply(plan)
@@ -2779,7 +2969,7 @@ class WriteBack:
                             # Keyed there too, the walk's next room call does
                             # not re-run the same short plan (24-agent swarm
                             # test: every short plan of the bursts ran twice).
-                            post = (displace, tuple(units), self.units.plan_state())
+                            post = (*key, self.units.plan_state())
                             if post != memo:
                                 short_plans[post] = min(
                                     want - have, short_plans.get(post, want - have)
@@ -2883,7 +3073,7 @@ class WriteBack:
             reserved = bid in self._res_members
             unitless = self.units is not None and not self.units.has_unit(block)
             if not reserved and (
-                not room(1, src=block if unitless else None)
+                not room(1, src=block if unitless else None, blocks=(block,))
                 or (unitless and not fresh_room())
             ):
                 if not lone:
@@ -3417,17 +3607,26 @@ class WriteBack:
                     if ahead_units >= self.max_assembling:
                         break
                 entry = agg = None
+                owners: list = []
                 epoch = self._walk_epoch
                 if self._unit_memo and self.units is not None and not self._diag:
                     order, n_order, entry, agg = self._walk_order(
                         node, step_seen, picked, picked_ids
                     )
                 else:
-                    members = self._met_members(node)
+                    members = self._met_members(
+                        node, picked_ids=picked_ids, owners_out=owners
+                    )
                     # The met member first, then the rest of its unit.
                     order = [node] + [m for m in members if m is not node]
                     n_order = len(order)
-                    if n_order > 1:
+                    if (
+                        len(owners) > 1 and n_order > len(members)
+                        and self._too_wide(self._sources(members, picked_ids))
+                        and self._unit_rows(owners, members) <= self._host_capacity()
+                    ):
+                        step_seen.add(node.block_id)  # as ``_walk_order``
+                    elif n_order > 1:
                         step_seen.update(m.block_id for m in order)
                 if self._tiny(node):
                     # Too small to be worth a restore: the next eviction.
@@ -3460,7 +3659,7 @@ class WriteBack:
                         # it idle; a full host is counted there). Only for a
                         # copy that may issue: a refused one (credits, pin
                         # cap, headroom) would leave the evicted row idle.
-                        room(need, units=node_uids)
+                        room(need, units=node_uids, blocks=(node,))
                     # A full host: ``take`` counts it host-full dropped.
                     if not take(node):
                         if budget <= 0 and tier.is_ready(node):
@@ -3477,6 +3676,7 @@ class WriteBack:
                     host=None if entry is None else entry.host_ids, agg=agg,
                     fresh_agg=fresh_agg, walk_cache=True,
                     credits_back=credits_back(),
+                    owners=(entry.owners if entry is not None else owners) or None,
                 )
                 node_units, rows, key, owned, fresh, is_whole = start
                 self._diag_verdict(
@@ -3496,7 +3696,7 @@ class WriteBack:
                         charged=self._charged() + pending_charged,
                         picked_ids=picked_ids,
                         host=None if entry is None else entry.host_ids,
-                        agg=agg, fresh_agg=fresh_agg,
+                        agg=agg, fresh_agg=fresh_agg, owners=node_units,
                     )
                     if took is not None:
                         start, n = took
@@ -3518,7 +3718,7 @@ class WriteBack:
                     gpu_free, pending_charged = self._protect_threatened(
                         node, order, fresh, ahead_prev, displaced, pins,
                         picked_ids, gpu_free=gpu_free, headroom=headroom,
-                        pending_charged=pending_charged,
+                        pending_charged=pending_charged, entry=entry,
                     )
                 if ahead:
                     ahead_units += 1
@@ -3604,7 +3804,8 @@ class WriteBack:
                     own = self._host_rows_of(node_units)
                     self.units.protect(protected | own)
                     if not room(
-                        len(fresh), units=[u.uid for u in node_units]
+                        len(fresh), units=[u.uid for u in node_units],
+                        blocks=fresh,
                     ):
                         self.units.protect(protected)  # roll back
                         # Fits the cache, but its rows are pinned now.
@@ -3800,14 +4001,15 @@ class WriteBack:
                         # Assembly ledger (unique rows): every unit in
                         # progress plus this one fits the host cache.
                         extra = 0 if unit.uid in active else len(fresh)
-                        if committed + extra > self._host_capacity():
+                        if self._over_host(active, committed, extra):
                             c.demote_assembly_waits += 1
                             c.copyq_offer_skipped += 1
                             continue
                         own = self._host_rows_of([unit])
                         self.units.protect(protected | own)
                         if not room(
-                            len(fresh), units=[unit.uid], displace=displace
+                            len(fresh), units=[unit.uid], displace=displace,
+                            blocks=fresh,
                         ):
                             self.units.protect(protected)
                             c.copyq_offer_skipped += 1
@@ -4583,7 +4785,7 @@ class WriteBack:
     def _protect_threatened(
         self, node, order, fresh, ahead_prev: dict, displaced: dict,
         pins: list, picked_ids, *, gpu_free: int, headroom: int,
-        pending_charged: int,
+        pending_charged: int, entry=None,
     ) -> tuple[int, int]:
         """Hold ahead the unit of a threatened dirty reclaim victim ``node``
         (a window victim or an exact draw's) that the walk refused for now
@@ -4607,42 +4809,106 @@ class WriteBack:
         store-pin cap). A unit with more copy sources than the store-pin cap
         is never held (it can never start). Nothing is copied or reserved. A
         victim left unpinned is counted (``demote_threat_unprotected``).
-        Returns ``(gpu_free, pending_charged)``."""
+        Returns ``(gpu_free, pending_charged)``.
+
+        ``entry``: the walk's memo of the owner set (``_walk_order``) when
+        ``fresh`` came from its aggregate (``_walk_fresh``). A duplicate-key
+        twin of a prefix every seat shares maps to every seat's units, so the
+        walk met the same owner set once per twin in the window and scanned
+        its thousands of ``fresh`` members each time, mostly to find the hold
+        budget short (24 seats on the engine defaults: 677 calls and
+        2 million member tests per walk, 5.5 s a step). The members a hold
+        would pin are read once per aggregate state and unit-table version
+        (``_WalkUnit.thr``); the list is built only when the budget allows
+        the hold. ``_unit_memo_check`` compares every answer with the scan."""
         c = self.counters
         if self.max_store_pins and len(fresh) > self.max_store_pins:
             # More copy sources than the store-pin cap: ``_start_verdict``
             # refuses it for good, not for now; holding it only takes budget.
             c.demote_threat_unprotected += 1
             return gpu_free, pending_charged
-        want = []
-        seen: set[int] = set()
-        for m in [node, *fresh]:
+        held = self._held_gpu
+
+        def wanted(m) -> bool:
             bid = m.block_id
-            if bid in seen:
-                continue
-            seen.add(bid)
-            if (
-                m.ref_cnt == 0 and bid not in self._held_gpu
+            return (
+                m.ref_cnt == 0 and bid not in held
                 and bid not in self.in_flight and bid not in picked_ids
                 and self._dirty(m) and self._in_unit(m)
-            ):
-                want.append(m)
-        if not want or want[0] is not node:
-            return gpu_free, pending_charged
+            )
+
+        def scan() -> tuple[list, set[int]]:
+            out = []
+            seen: set[int] = set()
+            for m in [node, *fresh]:
+                bid = m.block_id
+                if bid in seen:
+                    continue
+                seen.add(bid)
+                if wanted(m):
+                    out.append(m)
+            return out, seen
+
+        node_id = node.block_id
+        tail = None
+        if (
+            entry is not None
+            and self._fresh_from is not None
+            and self._fresh_from[0] == node_id
+            and self._fresh_from[1] is entry
+        ):
+            agg = self._walk_aggr(entry)
+            if entry.agg_key == self._fresh_from[2]:
+                if not wanted(node):
+                    if self._unit_memo_check:
+                        ref = scan()[0]
+                        assert not ref or ref[0] is not node, node_id
+                    return gpu_free, pending_charged
+                key = (
+                    entry.agg_key,
+                    getattr(self.units, "_struct_version", None),
+                )
+                if entry.thr_key != key:
+                    pin = [m for m in agg[1] if wanted(m)]
+                    entry.thr = (pin, {m.block_id for m in pin})
+                    entry.thr_key = key
+                tail, tail_ids = entry.thr
+                n_want = len(tail) + (0 if node_id in tail_ids else 1)
+                act_pos = agg[5]
+                if self._unit_memo_check:
+                    ref, ref_seen = scan()
+                    ref_own = {m.block_id for m in order} | ref_seen
+                    got = [node] + [m for m in tail if m is not node]
+                    assert [m.block_id for m in ref] == [
+                        m.block_id for m in got
+                    ] and len(ref) == n_want, (node_id, len(ref), n_want)
+                    assert ref_own == set(act_pos) | {node_id}, node_id
+        if tail is None:
+            want, seen = scan()
+            if not want or want[0] is not node:
+                return gpu_free, pending_charged
+            n_want = len(want)
         charged = self._charged() + pending_charged
-        over = charged + len(want) - self._hold_cap()
+        over = charged + n_want - self._hold_cap()
         took: list[int] = []
         if over > 0:
-            own = {m.block_id for m in order}
-            own.update(seen)
-            for bid in reversed(list(ahead_prev)):
+            if tail is None:
+                own = {m.block_id for m in order}
+                own.update(seen)
+            else:  # ``order`` is the met block and ``act``; ``fresh`` is in it
+                own = act_pos
+            for bid in reversed(ahead_prev):
                 if len(took) >= over:
                     break
-                b = self._held_gpu.get(bid)
+                b = held.get(bid)
                 if (
                     b is None or bid in displaced or bid in own
+                    or bid == node_id
                     or bid in self._threat_held
                     or b.ref_cnt != 1 or bid in self.in_flight
+                    # ``act`` leaves out the unit's members picked this walk.
+                    or (tail is not None and bid in picked_ids
+                        and bid in entry.idset)
                 ):
                     continue
                 took.append(bid)
@@ -4650,6 +4916,8 @@ class WriteBack:
                 c.demote_threat_unprotected += 1
                 return gpu_free, pending_charged
         n = len(took)
+        if tail is not None:
+            want = [node] + [m for m in tail if m is not node]
         # ``_hold``'s refusals here are not the walk's stall signal (the
         # unit's own verdict was counted), as in ``hold_recorded``.
         capped, held_n = c.demote_held_capped, c.demote_held
@@ -4722,11 +4990,12 @@ class WriteBack:
         budget: int, active: dict, committed: int, picked_ids=frozenset(),
         head_need: int = 0, charged: int | None = None, host=None, agg=None,
         fresh_agg=None, walk_cache: bool = False,
-        credits_back: bool | None = None,
+        credits_back: bool | None = None, owners: list | None = None,
     ):
         """Whether the walker starts (or continues) the multi-member unit it
         meets at ``node`` now, before host rows: the ONE predicate the walk
-        and the admission gate's mirror share. Returns
+        and the admission gate's mirror share. ``owners``: the owners ``node``
+        is met with (``_met_members``; None: all of its owners). Returns
         ``(verdict, (node_units, rows, key, owned, fresh, whole))``; ``verdict``
         is
         None (go on to host rows) or why not: ``never_fit`` (larger than the
@@ -4742,7 +5011,7 @@ class WriteBack:
         False whenever the floor does not bind."""
         tier = self.tier
         units = self.units
-        node_units = units.unit_of_block(node)
+        node_units = units.unit_of_block(node) if owners is None else owners
         if agg is None:
             rows = self._unit_rows(node_units, order, host)
             key = next(
@@ -4782,7 +5051,9 @@ class WriteBack:
                 return "not_ready", start
             if (
                 self._slots_taken(active) >= self.max_assembling
-                or committed + rows > self._host_capacity()
+                or self._over_host(
+                    active, committed, rows, order, host, node_units
+                )
             ):
                 return "assembly", start
         if fresh:
@@ -4976,6 +5247,7 @@ class WriteBack:
                 plan = units.plan(
                     len(fresh), self.step,
                     for_units=[u.uid for u in node_units], count=False,
+                    **self._near_args(fresh),
                 )
             finally:
                 units.protect(prev)
@@ -5029,7 +5301,9 @@ class WriteBack:
             return True
         if self.units.idle_count(1):
             return False
-        return self.units.can_reserve(1, self.step)
+        return self.units.can_reserve(
+            1, self.step, **self._near_args(spare=True)
+        )
 
     def _is_rule_a_unitless_drop(self, block: "KVCacheBlock") -> bool:
         """True when ``block`` is a unit-less intermediate block refused by
@@ -5079,7 +5353,8 @@ class WriteBack:
 
         if self._tiny(block):
             return []
-        members = self._met_members(block, cached=False)
+        owners: list = []
+        members = self._met_members(block, cached=False, owners_out=owners)
         order = [block] + [m for m in members if m is not block]
         copies = [m for m in order if copyable(m)]
         if self.units is None:
@@ -5135,13 +5410,15 @@ class WriteBack:
                 # The walk stops: its pin would take the headroom or the
                 # waiting head's blocks (as ``take``).
                 return []
-            if not unitless and not self.units.can_reserve(1, self.step):
+            if not unitless and not self.units.can_reserve(
+                1, self.step, **self._near_args((block,))
+            ):
                 return []
             return copies
         if ctx is None:
             ctx = self._gate_context()
         verdict, (node_units, _rows, _key, _owned, fresh, _whole) = self._start_verdict(
-            block, order, len(copies), **ctx
+            block, order, len(copies), owners=owners or None, **ctx
         )
         if verdict is not None:
             # A running-gated lane waits briefly for in-flight or backlog copies
@@ -5162,7 +5439,9 @@ class WriteBack:
                 self.units._protected_rows | self._host_rows_of(node_units)
             )
             try:
-                if not self.units.can_reserve(len(fresh), self.step):
+                if not self.units.can_reserve(
+                    len(fresh), self.step, **self._near_args(fresh)
+                ):
                     return []  # its rows are pinned: it waits
             finally:
                 self.units.protect(prev)
@@ -5197,6 +5476,10 @@ class WriteBack:
         # for host rows.
         decided: dict[tuple, frozenset[int]] = {}
         host_full: set[tuple] = set()
+        # Owner sets judged by a duplicate copy of one of their pages while
+        # they are too wide to start together: that decides for duplicates
+        # only, the page itself is met with one owner (``_met_members``).
+        by_duplicate: set[tuple] = set()
         # The walker's start inputs, read once per call (``_gate_context``).
         ctx_box: list = [None]
         row_ok: list[bool] = []  # ``_unitless_row_ok``, once per call
@@ -5213,6 +5496,8 @@ class WriteBack:
                 return 1
             owners = tuple(sorted(u.uid for u in self.units.unit_of_block(block)))
             ident = owners or ("block", block.block_id)
+            if ident in by_duplicate and self._is_unit_page(block):
+                ident = ("page", *owners)
             chosen = decided.get(ident)
             if chosen is None:
                 if ctx_box[0] is None and self.units is not None:
@@ -5226,6 +5511,12 @@ class WriteBack:
                 )
                 if why:
                     host_full.add(ident)
+                if (
+                    not chosen and len(owners) > 1 and ident == owners
+                    and not self._preserve_units
+                    and not self._is_unit_page(block)
+                ):
+                    by_duplicate.add(ident)
             if block.block_id in chosen:
                 if victims is not None:
                     victims.append(block)

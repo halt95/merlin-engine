@@ -47,7 +47,6 @@ from vllm.merlin.kv_tier_lookup import (
     _sources,
     tier_version,
 )
-from vllm.v1.core import kv_tier_state as _kts
 from vllm.v1.core.kv_cache_utils import owner_pool
 
 if TYPE_CHECKING:
@@ -285,7 +284,7 @@ class TierPlans:
         # and the miss is settled once at admission (``_settle_miss``).
         # Cleared on admission / forget / reset.
         self._looked_up: set[str] = set()
-        # (KVD-6): host rows of a fused disk fill that
+        # Host rows of a fused disk fill that
         # the plan being resolved or handed off may see before the unit is published.
         self._fused_rows: frozenset[int] = frozenset()
         # Restore admissions refused for GPU room, until their admission.
@@ -362,7 +361,7 @@ class TierPlans:
         if (
             units is not None
             and pool is self.sched.cpu_block_pool
-            and block.block_id not in self._fused_rows  # (KVD-6)
+            and block.block_id not in self._fused_rows
             and units.is_staged(block)
         ):
             return None
@@ -701,83 +700,31 @@ class TierPlans:
         if units is None:
             return
         step = self.sched._sched_step
-        if getattr(units, "_touch_index_on", False):
-            to_touch = self._touch_units_indexed(plan, request, units, restore)
-            if _kts._STEPCOST_PARITY:
-                ref_touch = self._touch_units_ref_list(plan, request, units, restore)
-                if to_touch != ref_touch:
-                    raise AssertionError(
-                        f"touch index parity mismatch at boundary={plan.boundary}: "
-                        f"got={to_touch} vs ref={ref_touch}"
-                    )
-            note_reuse = getattr(units, "note_reuse", None)
-            for uid, host_use in to_touch:
-                units.touch(uid, step, host_use=host_use)
-                if note_reuse is not None:
-                    note_reuse(uid)
-                self.counters.touch_scoped += 1
-            return
         # Host use is per unit: only a unit owning a row this
         # admission restores from the host; a GPU-served unit on the same
         # chain (the shared-prefix unit at the junction) is not promoted.
-        host_uids = {
-            u.uid
-            for slot in restore
-            if slot.source.tier is not Tier.GPU
-            for u in units.unit_of_block(slot.source.block)
-        }
-        hbs = max(1, units.hash_block_size)
-        hashes = request.block_hashes
-        chain = len(hashes) * hbs
-        full = [g for g in units.groups if g.kind is GroupKind.FULL]
-        seen: set[int] = set()
-        for group in plan.groups:
-            for source in _sources(group):  # the non-None sources
-                for unit in units.unit_of_block(source.block):
-                    if unit.uid in seen:
-                        continue
-                    seen.add(unit.uid)
-                    b = unit.boundary
-                    # Supersede-at-publish: a kept predecessor is still in
-                    # ``unit_of_block``. Below the adopted boundary its
-                    # successor carries the use; AT the adopted boundary the
-                    # predecessor IS what this admission restores (the
-                    # successor is still incomplete), so it is touched.
-                    if units.is_superseded(unit.uid) and b < plan.boundary:
-                        continue
-                    on_chain = (
-                        0 < b <= plan.boundary
-                        and b <= chain
-                        and b % hbs == 0
-                        and any(
-                            # 0.35: no EAGLE proof key at b + hbs (vllm#66234
-                            # removed the drop; the 0.33 proof-key arm is
-                            # not ported).
-                            unit_key(hashes, hbs, b, g.group_id) in unit.required
-                            for g in full
-                        )
-                    )
-                    if not on_chain:
-                        self.counters.touch_skipped_offchain += 1
-                        continue
-                    # The unit table's ``touch``: a host restore is host use; a GPU-only
-                    # hit refreshes the LRU position only.
-                    units.touch(unit.uid, step, host_use=unit.uid in host_uids)
-                    note_reuse = getattr(units, "note_reuse", None)
-                    if note_reuse is not None:
-                        note_reuse(unit.uid)
-                    self.counters.touch_scoped += 1
+        note_reuse = getattr(units, "note_reuse", None)
+        for uid, host_use in self._touch_units_indexed(
+            plan, request, units, restore
+        ):
+            # The unit table's ``touch``: a host restore is host use; a GPU-only
+            # hit refreshes the LRU position only.
+            units.touch(uid, step, host_use=host_use)
+            if note_reuse is not None:
+                note_reuse(uid)
+            self.counters.touch_scoped += 1
 
-    @staticmethod
     def _touch_units_indexed(
-        plan, request: Request, units, restore
+        self, plan, request: Request, units, restore
     ) -> list[tuple[int, bool]]:
-        """Boundary-key indexed ``_touch_units`` (``MERLIN_KV_TIER_TOUCH_INDEX``).
+        """``(uid, host_use)`` of each unit this admission uses, in the order
+        a walk over the plan's blocks and their owners meets them.
 
-        Queries ``units.boundary_candidates`` for the requester's hashes at or
-        below ``plan.boundary``, filters by ``on_chain`` and ``is_superseded``,
-        and establishes exact reference first-encounter order (and plan
-        membership) without calling ``unit_of_block`` on shared-prompt rows.
+        Only units whose boundary key is one of the requester's own hashes at
+        or below ``plan.boundary`` are looked at (``boundary_candidates``): a
+        page of the shared prompt belongs to every unit of a swarm, and
+        listing those owners cost ~175 us per foreign unit per admission
+.
         """
         hbs = max(1, units.hash_block_size)
         hashes = request.block_hashes
@@ -789,8 +736,14 @@ class TierPlans:
         cand = []
         for unit in units.boundary_candidates(hashes, limit):
             b = unit.boundary
+            # Supersede-at-publish: a kept predecessor is still in the table.
+            # Below the adopted boundary its successor carries the use; AT the
+            # adopted boundary the predecessor IS what this admission restores
+            # (the successor is still incomplete), so it is touched.
             if units.is_superseded(unit.uid) and b < plan.boundary:
                 continue
+            # 0.35: no EAGLE proof key at b + hbs (vllm#66234 removed the
+            # drop; the 0.33 proof-key arm is not ported).
             on_chain = (
                 0 < b <= plan.boundary
                 and b <= chain
@@ -802,6 +755,8 @@ class TierPlans:
             )
             if on_chain:
                 cand.append(unit)
+            else:
+                self.counters.touch_skipped_offchain += 1
         if not cand:
             return []
         ordered = []
@@ -852,44 +807,6 @@ class TierPlans:
                 for u in ordered
             ]
         return [(u.uid, False) for u in ordered]
-
-    @staticmethod
-    def _touch_units_ref_list(
-        plan, request: Request, units, restore
-    ) -> list[tuple[int, bool]]:
-        """Reference ``_touch_units`` traversal without side effects (parity)."""
-        host_uids = {
-            u.uid
-            for slot in restore
-            if slot.source.tier is not Tier.GPU
-            for u in units.unit_of_block(slot.source.block)
-        }
-        hbs = max(1, units.hash_block_size)
-        hashes = request.block_hashes
-        chain = len(hashes) * hbs
-        full = [g for g in units.groups if g.kind is GroupKind.FULL]
-        seen: set[int] = set()
-        out: list[tuple[int, bool]] = []
-        for group in plan.groups:
-            for source in _sources(group):
-                for unit in units.unit_of_block(source.block):
-                    if unit.uid in seen:
-                        continue
-                    seen.add(unit.uid)
-                    b = unit.boundary
-                    if units.is_superseded(unit.uid) and b < plan.boundary:
-                        continue
-                    if (
-                        0 < b <= plan.boundary
-                        and b <= chain
-                        and b % hbs == 0
-                        and any(
-                            unit_key(hashes, hbs, b, g.group_id) in unit.required
-                            for g in full
-                        )
-                    ):
-                        out.append((unit.uid, unit.uid in host_uids))
-        return out
 
     # -- restore-cap wait -----------------------------------------------------
     def restore_stall_steps(self) -> int:
@@ -1048,14 +965,14 @@ class TierPlans:
         sliced."""
         t0 = time.perf_counter()
         try:
-            # (KVD-4) - wait while this request's
+            # Wait while this request's
             # deepest NVMe unit is promoted into host rows; the plan below
             # then restores it like any host unit.
             disk = getattr(self.sched, "disk_tier", None)
             if disk is not None:
                 if disk.hold(request, self.sched._sched_step):
                     return None
-                # KVD-6: a fused fill's staged rows are visible to its owner only.
+                # A fused fill's staged rows are visible to its owner only.
                 self._fused_rows = disk.visible_rows(request.request_id)
             return self._admit(request, max_tokens)
         finally:
@@ -1307,7 +1224,7 @@ class TierPlans:
     def on_admitted(self, request: Request, blocks) -> bool:
         """``update_state_after_alloc`` for a plan admission. False: not a
         plan admission."""
-        disk = getattr(self.sched, "disk_tier", None)  # (KVD-6)
+        disk = getattr(self.sched, "disk_tier", None)
         self._fused_rows = disk.visible_rows(request.request_id) if disk is not None else frozenset()
         try:
             return self._on_admitted(request, blocks)
@@ -1604,7 +1521,7 @@ class TierPlans:
             return None
         budget = self._tick_budget
         n = min(len(pending), max(0, budget))
-        disk = getattr(self.sched, "disk_tier", None)  # (KVD-6)
+        disk = getattr(self.sched, "disk_tier", None)
         if n and disk is not None and disk.fused_owner(request_id):
             n = len(pending)  # one transfer, one event: the fused op runs it whole
         if n == 0:

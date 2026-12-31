@@ -88,6 +88,12 @@
     "Run headless on the card. 4 MP measured with these settings (a second 3090 host and the reference host, 2026-10-21): 563 / 558 MiB minimum free at one and two sequences and after a 262K needle (bar 524), identity and the 262K needle OK, GSM8K-200 194/200. 8 MP stays short (483 / 478 MiB) and the pool is never cut to make it fit.",
     "MTP K=4 (fixed), RecoverSSM on (--use-replayssm), prefix caching + retention on."
    ],
+   "host_sync_env": {
+    "VLLM_DRAFT_BOUNDED_PLAN": "1",
+    "VLLM_GDN_DECODE_FASTPATH": "1",
+    "VLLM_GDN_SHARED_ALIGN_INDEX": "1",
+    "VLLM_TARGET_SEQ_LENS_ASYNC": "1"
+   },
    "launch_shape": "tp1"
   },
   {
@@ -158,6 +164,12 @@
     "VLLM_GDN_SHARED_ALIGN_INDEX": "1",
     "VLLM_TARGET_SEQ_LENS_ASYNC": "1"
    },
+   "host_sync_env": {
+    "VLLM_DRAFT_BOUNDED_PLAN": "1",
+    "VLLM_GDN_DECODE_FASTPATH": "1",
+    "VLLM_GDN_SHARED_ALIGN_INDEX": "1",
+    "VLLM_TARGET_SEQ_LENS_ASYNC": "1"
+   },
    "launch_shape": "tp2"
   },
   {
@@ -216,6 +228,12 @@
     "Images are capped at 8,388,608 pixels (8 MP) by default (MAX_PIXELS).",
     "RecoverSSM: the TP2 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2 (MTP + prefix caching); the 960-token block and 883-block pin are RecoverSSM-on K=4 figures. Align commits need the single-traversal fix; dense Qwen3.5 refuses Model Runner V1."
    ],
+   "host_sync_env": {
+    "VLLM_DRAFT_BOUNDED_PLAN": "1",
+    "VLLM_GDN_DECODE_FASTPATH": "1",
+    "VLLM_GDN_SHARED_ALIGN_INDEX": "1",
+    "VLLM_TARGET_SEQ_LENS_ASYNC": "1"
+   },
    "launch_shape": "tp2"
   },
   {
@@ -293,6 +311,12 @@
     "VLLM_GDN_SHARED_ALIGN_INDEX": "1",
     "VLLM_TARGET_SEQ_LENS_ASYNC": "1"
    },
+   "host_sync_env": {
+    "VLLM_DRAFT_BOUNDED_PLAN": "1",
+    "VLLM_GDN_DECODE_FASTPATH": "1",
+    "VLLM_GDN_SHARED_ALIGN_INDEX": "1",
+    "VLLM_TARGET_SEQ_LENS_ASYNC": "1"
+   },
    "launch_shape": "tp4"
   },
   {
@@ -361,6 +385,12 @@
     "ThinkingCap serves on this row too (merlin serve 27b-thinkingcap; models/thinkingcap/serve*.sh): the same shape, pin and reasoning effort (medium).",
     "RecoverSSM: the TP4 launcher serves --use-replayssm with --enable-prefix-caching on Model Runner V2, block 1024 (--block-size) and chunk 4096 (--max-num-batched-tokens); the 1024-token block and 2,011-block pin are RecoverSSM-on K=4 figures (prefill +0.9 % against the RecoverSSM-off layout; all correctness checks passed)."
    ],
+   "host_sync_env": {
+    "VLLM_DRAFT_BOUNDED_PLAN": "1",
+    "VLLM_GDN_DECODE_FASTPATH": "1",
+    "VLLM_GDN_SHARED_ALIGN_INDEX": "1",
+    "VLLM_TARGET_SEQ_LENS_ASYNC": "1"
+   },
    "launch_shape": "tp4"
   },
   {

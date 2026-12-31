@@ -277,6 +277,64 @@ unsigned long long* ensure_exact_counters(int device_index, cudaStream_t stream)
   return ptr;
 }
 
+// Separate 1-slot counter for NemoChonk sm_86 prefill_hist_topk crowded-bin
+// fallbacks, kept outside kNumTopKExactCounters (11) so existing counter
+// readers and slot-count checks are unaffected.
+std::atomic<unsigned long long*> g_prefill_fb_counter[kMaxCounterDevices] = {};
+std::atomic<int> g_prefill_fb_state[kMaxCounterDevices] = {};
+std::mutex g_prefill_fb_mutex;
+
+unsigned long long* get_prefill_fallback_counter(int device_index) {
+  if (device_index < 0 || device_index >= kMaxCounterDevices) return nullptr;
+  if (g_prefill_fb_state[device_index].load(std::memory_order_acquire) !=
+      kCountersReady) {
+    return nullptr;
+  }
+  return g_prefill_fb_counter[device_index].load(std::memory_order_acquire);
+}
+
+unsigned long long* ensure_prefill_fallback_counter(int device_index,
+                                                    cudaStream_t stream) {
+  if (device_index < 0 || device_index >= kMaxCounterDevices) return nullptr;
+
+  const int state =
+      g_prefill_fb_state[device_index].load(std::memory_order_acquire);
+  if (state == kCountersReady) {
+    return g_prefill_fb_counter[device_index].load(std::memory_order_acquire);
+  }
+  if (state == kCountersFailed) return nullptr;
+
+  std::lock_guard<std::mutex> lock(g_prefill_fb_mutex);
+  const int locked_state =
+      g_prefill_fb_state[device_index].load(std::memory_order_relaxed);
+  if (locked_state != kCountersUninit) {
+    return (locked_state == kCountersReady)
+               ? g_prefill_fb_counter[device_index].load(
+                     std::memory_order_acquire)
+               : nullptr;
+  }
+
+  unsigned long long* ptr = nullptr;
+  if (cudaMalloc(&ptr, sizeof(unsigned long long)) == cudaSuccess &&
+      ptr != nullptr) {
+    if (cudaMemsetAsync(ptr, 0, sizeof(unsigned long long), stream) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      cudaFree(ptr);
+      ptr = nullptr;
+    }
+  } else {
+    ptr = nullptr;
+  }
+  if (ptr == nullptr) cudaGetLastError();
+
+  g_prefill_fb_counter[device_index].store(ptr, std::memory_order_release);
+  g_prefill_fb_state[device_index].store(
+      ptr != nullptr ? kCountersReady : kCountersFailed,
+      std::memory_order_release);
+  return ptr;
+}
+
 // True when the stream is mid-capture, in which case nothing on this path may
 // allocate.  A query failure is treated as "capturing": the conservative
 // direction is to refuse to allocate, not to risk invalidating a capture.
@@ -294,7 +352,7 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
                             const torch::stable::Tensor& lengths,
                             torch::stable::Tensor& output,
                             torch::stable::Tensor& workspace,
-                            int64_t max_seq_len) {
+                            int64_t max_seq_len, bool nemochonk_fast = false) {
   namespace P = merlin::persistent;
 
   const torch::stable::accelerator::DeviceGuard device_guard(
@@ -310,6 +368,21 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     num_sms = device_prop->multiProcessorCount;
     max_smem_per_block = device_prop->sharedMemPerBlockOptin;
   }
+
+  // Strict architecture gate: the NemoChonk fast paths run on sm_86 only.
+  const int cc_device = static_cast<int>(logits.get_device_index());
+  static std::atomic<int> g_is_sm86[kMaxCounterDevices] = {};  // 0=init, 1=sm86, -1=other
+  bool is_sm86 = false;
+  if (nemochonk_fast && cc_device >= 0 && cc_device < kMaxCounterDevices) {
+    int cached = g_is_sm86[cc_device].load(std::memory_order_acquire);
+    if (cached == 0) {
+      const cudaDeviceProp* prop = get_device_prop();
+      cached = (prop->major == 8 && prop->minor == 6) ? 1 : -1;
+      g_is_sm86[cc_device].store(cached, std::memory_order_release);
+    }
+    is_sm86 = (cached == 1);
+  }
+  const bool use_nemochonk_fast = nemochonk_fast && is_sm86;
 
   // Re-emit every row ascending, on the same stream, for the two fallbacks
   // that bypass persistent_topk_kernel. A plain launch with a fixed
@@ -357,6 +430,28 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     STD_TORCH_CHECK(status == cudaSuccess,
                     "FilteredTopK failed: ", cudaGetErrorString(status));
     sorted_emit_fallback_rows();
+  } else if (use_nemochonk_fast && num_rows >= 64) {
+    // Opt-in NemoChonk sm_86 two-pass prefill search (GH #67, brandon-nuttall).
+    report_tie_policy_once();
+    STD_TORCH_CHECK(logits.stride(1) == 1 && stride > 0,
+                    "prefill_hist_topk requires stride(1)==1 and stride(0)>0");
+    unsigned long long* fb_counter =
+        stream_is_capturing(stream)
+            ? get_prefill_fallback_counter(cc_device)
+            : ensure_prefill_fallback_counter(cc_device, stream);
+    const uint32_t row_bound = static_cast<uint32_t>(
+        std::min<int64_t>(stride, std::max<int64_t>(0, max_seq_len)));
+    P::prefill_hist_topk_kernel<TopK>
+        <<<static_cast<unsigned>(num_rows), P::kPrefillThreads, 0, stream>>>(
+            logits.const_data_ptr<float>(), lengths.const_data_ptr<int32_t>(),
+            output.mutable_data_ptr<int32_t>(), static_cast<uint32_t>(stride),
+            row_bound,
+            P::effective_tie_recent(det_ties_enabled(), tie_recent_enabled()),
+            fb_counter);
+    const cudaError_t pf_err = cudaGetLastError();
+    STD_TORCH_CHECK(pf_err == cudaSuccess,
+                    "prefill_hist_topk failed: ", cudaGetErrorString(pf_err));
+    return;
   } else {
     STD_TORCH_CHECK(workspace.is_cuda(), "workspace must be CUDA tensor");
     STD_TORCH_CHECK(
@@ -374,11 +469,6 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
       effective_max_smem = max_smem_per_block;
     }
 
-    size_t available_for_ordered =
-        static_cast<size_t>(effective_max_smem) - P::kFixedSmemLarge;
-    uint32_t max_chunk_elements =
-        static_cast<uint32_t>(available_for_ordered / sizeof(uint32_t));
-
     // Views like x[:, 1:] keep the stride but shift the base.
     const auto base =
         reinterpret_cast<uintptr_t>(logits.const_data_ptr<float>());
@@ -388,75 +478,110 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     else if (stride % 2 == 0 && base % 8 == 0)
       vec_size = 2;
 
-    max_chunk_elements = (max_chunk_elements / vec_size) * vec_size;
-    uint32_t min_chunk = vec_size * P::kThreadsPerBlock;
-    if (max_chunk_elements < min_chunk) max_chunk_elements = min_chunk;
-
-    uint32_t ctas_per_group =
-        (static_cast<uint32_t>(stride) + max_chunk_elements - 1) /
-        max_chunk_elements;
-    uint32_t chunk_size =
-        (static_cast<uint32_t>(stride) + ctas_per_group - 1) / ctas_per_group;
-    chunk_size = ((chunk_size + vec_size - 1) / vec_size) * vec_size;
-    if (chunk_size > max_chunk_elements) chunk_size = max_chunk_elements;
-
-    size_t smem_size = P::kFixedSmemLarge + chunk_size * sizeof(uint32_t);
-    if (smem_size < P::kSmemMedium) smem_size = P::kSmemMedium;
-
-    // Query occupancy for the instantiation that will actually launch;
-    // overestimating it deadlocks the cooperative barrier.
-    int occupancy = 1;
-    cudaError_t occ_err = cudaSuccess;
-    if (vec_size == 4) {
-      occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &occupancy, P::persistent_topk_kernel<TopK, 4>, P::kThreadsPerBlock,
-          smem_size);
-    } else if (vec_size == 2) {
-      occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &occupancy, P::persistent_topk_kernel<TopK, 2>, P::kThreadsPerBlock,
-          smem_size);
-    } else {
-      occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &occupancy, P::persistent_topk_kernel<TopK, 1>, P::kThreadsPerBlock,
-          smem_size);
-    }
-    STD_TORCH_CHECK(occ_err == cudaSuccess,
-                    "persistent_topk occupancy query failed: ",
-                    cudaGetErrorString(occ_err));
-    if (occupancy < 1) occupancy = 1;
-
     // The cooperative spin-wait barrier only runs when at least one row hits
     // the radix path (seq_len > RADIX_THRESHOLD). Below that, non-CTA-0 CTAs
     // early-exit, so oversubscription can't deadlock and headroom is wasted.
     const bool needs_cooperative =
         static_cast<uint32_t>(max_seq_len) > P::RADIX_THRESHOLD;
 
-    const uint32_t hw_resident_cap =
-        static_cast<uint32_t>(num_sms) * static_cast<uint32_t>(occupancy);
-    uint32_t max_resident_ctas = hw_resident_cap;
-    if (needs_cooperative) {
-      // Reserve one CTA per SM when occupancy allows; fall back to a single
-      // CTA when occupancy == 1 (the most deadlock-prone case -- any straggler
-      // kernel that takes the only slot on one SM hangs the barrier). Never
-      // drop below one full group's worth.
-      uint32_t headroom = (occupancy > 1) ? static_cast<uint32_t>(num_sms) : 1u;
-      if (max_resident_ctas >= headroom + ctas_per_group) {
-        max_resident_ctas -= headroom;
+    uint32_t ctas_per_group = 1;
+    uint32_t chunk_size = 0;
+    size_t smem_size = P::kSmemMedium;
+    int occupancy = 1;
+    uint32_t hw_resident_cap = 0;
+    uint32_t num_groups = 1;
+    uint32_t total_ctas = 1;
+    bool overflows_residency = false;
+    bool det_large_fits = false;
+
+    const auto compute_geometry = [&](int smem_budget) {
+      size_t available_for_ordered =
+          static_cast<size_t>(smem_budget) - P::kFixedSmemLarge;
+      uint32_t max_chunk_elements =
+          static_cast<uint32_t>(available_for_ordered / sizeof(uint32_t));
+      max_chunk_elements = (max_chunk_elements / vec_size) * vec_size;
+      uint32_t min_chunk = vec_size * P::kThreadsPerBlock;
+      if (max_chunk_elements < min_chunk) max_chunk_elements = min_chunk;
+
+      ctas_per_group =
+          (static_cast<uint32_t>(stride) + max_chunk_elements - 1) /
+          max_chunk_elements;
+      chunk_size =
+          (static_cast<uint32_t>(stride) + ctas_per_group - 1) / ctas_per_group;
+      chunk_size = ((chunk_size + vec_size - 1) / vec_size) * vec_size;
+      if (chunk_size > max_chunk_elements) chunk_size = max_chunk_elements;
+
+      smem_size = P::kFixedSmemLarge + chunk_size * sizeof(uint32_t);
+      if (smem_size < P::kSmemMedium) smem_size = P::kSmemMedium;
+
+      // Query occupancy for the instantiation that will actually launch;
+      // overestimating it deadlocks the cooperative barrier. On the opt-in
+      // NemoChonk sm_86 path, set the dynamic smem attribute before querying
+      // occupancy when smem_size exceeds the 48 KiB default limit.
+      occupancy = 1;
+      cudaError_t occ_err = cudaSuccess;
+      const auto query_occ = [&](auto kernel) {
+        if (use_nemochonk_fast && smem_size > 48 * 1024) {
+          cudaError_t attr_err = cudaFuncSetAttribute(
+              kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+          STD_TORCH_CHECK(attr_err == cudaSuccess,
+                          "Failed to set escalated smem: ",
+                          cudaGetErrorString(attr_err));
+        }
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occupancy, kernel, P::kThreadsPerBlock, smem_size);
+      };
+      if (vec_size == 4) {
+        occ_err = query_occ(P::persistent_topk_kernel<TopK, 4>);
+      } else if (vec_size == 2) {
+        occ_err = query_occ(P::persistent_topk_kernel<TopK, 2>);
+      } else {
+        occ_err = query_occ(P::persistent_topk_kernel<TopK, 1>);
       }
+      STD_TORCH_CHECK(occ_err == cudaSuccess,
+                      "persistent_topk occupancy query failed: ",
+                      cudaGetErrorString(occ_err));
+      if (occupancy < 1) occupancy = 1;
+
+      hw_resident_cap =
+          static_cast<uint32_t>(num_sms) * static_cast<uint32_t>(occupancy);
+      uint32_t max_resident_ctas = hw_resident_cap;
+      if (needs_cooperative) {
+        // Reserve one CTA per SM when occupancy allows; fall back to a single
+        // CTA when occupancy == 1 (the most deadlock-prone case -- any
+        // straggler kernel that takes the only slot on one SM hangs the
+        // barrier). Never drop below one full group's worth.
+        uint32_t headroom =
+            (occupancy > 1) ? static_cast<uint32_t>(num_sms) : 1u;
+        if (max_resident_ctas >= headroom + ctas_per_group) {
+          max_resident_ctas -= headroom;
+        }
+      }
+      num_groups = std::min(max_resident_ctas / ctas_per_group,
+                            static_cast<uint32_t>(num_rows));
+      if (num_groups == 0) num_groups = 1;
+      total_ctas = num_groups * ctas_per_group;
+      overflows_residency = total_ctas > hw_resident_cap;
+      det_large_fits =
+          4u * ctas_per_group <= static_cast<uint32_t>(P::RADIX);
+    };
+
+    compute_geometry(effective_max_smem);
+    // Opt-in NemoChonk sm_86 path (GH #67, brandon-nuttall): for long-context
+    // small batches (e.g. 1M DCP=1, num_rows <= 8), escalate to the full
+    // opt-in smem budget before falling back to 1-CTA-per-row
+    // exact_rows_topk_kernel so the cooperative persistent kernel stays active.
+    if (use_nemochonk_fast && needs_cooperative &&
+        (overflows_residency || !det_large_fits) &&
+        effective_max_smem < max_smem_per_block) {
+      compute_geometry(max_smem_per_block);
     }
-    uint32_t num_groups = std::min(max_resident_ctas / ctas_per_group,
-                                   static_cast<uint32_t>(num_rows));
-    if (num_groups == 0) num_groups = 1;
-    uint32_t total_ctas = num_groups * ctas_per_group;
 
     // Under det ties, a launch whose cooperative group would not be co-resident,
     // or whose groups overflow the det_large staging row (4 * ctas_per_group
     // <= RADIX, see params.det_large), takes the exact one-CTA-per-row kernel.
     // Both conditions are checked at run time; ordinary long-context shapes
     // need only a few CTAs per group, so this is a safety net.
-    const bool overflows_residency = total_ctas > hw_resident_cap;
-    const bool det_large_fits =
-        4u * ctas_per_group <= static_cast<uint32_t>(P::RADIX);
     if (!allow_atomic_fallbacks && needs_cooperative &&
         (overflows_residency || !det_large_fits)) {
       report_tie_policy_once();
@@ -665,20 +790,120 @@ void persistent_topk(const torch::stable::Tensor& logits,
 
   if (k == 512) {
     launch_persistent_topk<512>(logits, lengths, output, workspace,
-                                max_seq_len);
+                                max_seq_len, /*nemochonk_fast=*/false);
   } else if (k == 1024) {
     launch_persistent_topk<1024>(logits, lengths, output, workspace,
-                                 max_seq_len);
+                                 max_seq_len, /*nemochonk_fast=*/false);
   } else {
     launch_persistent_topk<2048>(logits, lengths, output, workspace,
-                                 max_seq_len);
+                                 max_seq_len, /*nemochonk_fast=*/false);
   }
 #else
   STD_TORCH_CHECK(false, "persistent_topk is not supported on ROCm");
 #endif
 }
 
+void nemochonk_persistent_topk(const torch::stable::Tensor& logits,
+                               const torch::stable::Tensor& lengths,
+                               torch::stable::Tensor& output,
+                               torch::stable::Tensor& workspace, int64_t k,
+                               int64_t max_seq_len) {
+#ifndef USE_ROCM
+  STD_TORCH_CHECK(logits.is_cuda(), "logits must be CUDA tensor");
+  STD_TORCH_CHECK(lengths.is_cuda(), "lengths must be CUDA tensor");
+  STD_TORCH_CHECK(output.is_cuda(), "output must be CUDA tensor");
+  STD_TORCH_CHECK(logits.scalar_type() == torch::headeronly::ScalarType::Float,
+                  "Only float32 supported");
+  STD_TORCH_CHECK(lengths.scalar_type() == torch::headeronly::ScalarType::Int,
+                  "lengths must be int32");
+  STD_TORCH_CHECK(output.scalar_type() == torch::headeronly::ScalarType::Int,
+                  "output must be int32");
+  STD_TORCH_CHECK(logits.dim() == 2, "logits must be 2D");
+  STD_TORCH_CHECK(lengths.dim() == 1 || lengths.dim() == 2,
+                  "lengths must be 1D or 2D");
+  STD_TORCH_CHECK(lengths.is_contiguous(), "lengths must be contiguous");
+  STD_TORCH_CHECK(output.dim() == 2, "output must be 2D");
+  STD_TORCH_CHECK(max_seq_len >= 0, "max_seq_len must be non-negative");
+
+  const int64_t num_rows = logits.size(0);
+
+  STD_TORCH_CHECK(lengths.numel() == num_rows, "lengths size mismatch");
+  STD_TORCH_CHECK(output.size(0) == num_rows && output.size(1) == k,
+                  "output size mismatch");
+  STD_TORCH_CHECK(
+      k == 512 || k == 1024 || k == 2048,
+      "persistent_topk supports k=512, k=1024, or k=2048, got k=", k);
+
+  if (num_rows == 0) return;
+
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      logits.get_device_index());
+
+  if (k == 512) {
+    launch_persistent_topk<512>(logits, lengths, output, workspace,
+                                max_seq_len, /*nemochonk_fast=*/true);
+  } else if (k == 1024) {
+    launch_persistent_topk<1024>(logits, lengths, output, workspace,
+                                 max_seq_len, /*nemochonk_fast=*/true);
+  } else {
+    launch_persistent_topk<2048>(logits, lengths, output, workspace,
+                                 max_seq_len, /*nemochonk_fast=*/true);
+  }
+#else
+  STD_TORCH_CHECK(false, "nemochonk_persistent_topk is not supported on ROCm");
+#endif
+}
+
 }  // namespace merlin::topk
+
+// Read (and optionally reset) the NemoChonk sm_86 prefill_hist_topk
+// crowded-bin exact-fallback counter (1-element contiguous int64 CUDA tensor).
+void nemochonk_topk_prefill_fallbacks(torch::stable::Tensor& out, int64_t reset,
+                                      int64_t sync) {
+#ifndef USE_ROCM
+  STD_TORCH_CHECK(out.is_cuda(), "out must be a CUDA tensor");
+  STD_TORCH_CHECK(out.scalar_type() == torch::headeronly::ScalarType::Long,
+                  "out must be int64");
+  STD_TORCH_CHECK(out.dim() == 1 && out.is_contiguous() && out.numel() == 1,
+                  "out must be a contiguous 1-D int64 tensor of length 1");
+  STD_TORCH_CHECK(reset == 0 || sync != 0,
+                  "nemochonk_topk_prefill_fallbacks: reset requires sync != 0");
+
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      out.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+  STD_TORCH_CHECK(!stream_is_capturing(stream),
+                  "nemochonk_topk_prefill_fallbacks must not be called during "
+                  "cudagraph capture");
+
+  int64_t* dst = out.mutable_data_ptr<int64_t>();
+  unsigned long long* src = ensure_prefill_fallback_counter(
+      static_cast<int>(out.get_device_index()), stream);
+  STD_TORCH_CHECK(src != nullptr,
+                  "nemochonk_topk_prefill_fallbacks: counter unavailable");
+
+  if (sync != 0) {
+    STD_TORCH_CHECK(cudaDeviceSynchronize() == cudaSuccess,
+                    "prefill fallback counter synchronize failed");
+  }
+  STD_TORCH_CHECK(
+      cudaMemcpyAsync(dst, src, sizeof(unsigned long long),
+                      cudaMemcpyDeviceToDevice, stream) == cudaSuccess,
+      "prefill fallback counter read failed");
+  if (reset != 0) {
+    STD_TORCH_CHECK(
+        cudaMemsetAsync(src, 0, sizeof(unsigned long long), stream) ==
+            cudaSuccess,
+        "prefill fallback counter reset failed");
+  }
+  if (sync != 0) {
+    STD_TORCH_CHECK(cudaDeviceSynchronize() == cudaSuccess,
+                    "prefill fallback counter completion synchronize failed");
+  }
+#else
+  STD_TORCH_CHECK(false, "nemochonk_persistent_topk is not supported on ROCm");
+#endif
+}
 
 // Read (and, on first call, allocate) the exact-restart counters; also the
 // pre-capture init path, so call it once per device before any cudagraph

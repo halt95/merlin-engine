@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 # Adapted from
 # https://github.com/huggingface/transformers/blob/19e6e80e10118f855137b90740936c0b11ac397f/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py
@@ -1138,9 +1139,44 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             mm_kwargs={},
         )
 
+    # Closed-form _get_max_video_frames when
+    # get_num_video_tokens scales strictly linearly with
+    # ceil(num_frames / temporal_patch_size).
+    def _supports_closed_form_max_video_frames(
+        self,
+        image_processor: object,
+    ) -> bool:
+        return (
+            type(self)._get_vision_info is Qwen2VLProcessingInfo._get_vision_info
+            and type(self).get_num_video_tokens
+            is Qwen2VLProcessingInfo.get_num_video_tokens
+        )
+
     def _get_max_video_frames(self, max_tokens: int, start_num_frames: int = 1) -> int:
         image_processor = self.get_image_processor()
         target_width, target_height = self.get_image_size_with_most_features()
+
+
+        from vllm.merlin.mm_budget import mm_budget_once
+
+        if mm_budget_once() and self._supports_closed_form_max_video_frames(
+            image_processor
+        ):
+            temporal_patch_size = (
+                self.get_hf_config().vision_config.temporal_patch_size
+            )
+            tokens_per_step = self.get_num_video_tokens(
+                image_width=target_width,
+                image_height=target_height,
+                num_frames=temporal_patch_size,
+                image_processor=image_processor,
+                mm_kwargs={},
+            )
+            if tokens_per_step > 0:
+                return max(
+                    start_num_frames,
+                    (max_tokens // tokens_per_step) * temporal_patch_size,
+                )
 
         num_frames = start_num_frames
 

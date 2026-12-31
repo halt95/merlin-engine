@@ -47,6 +47,7 @@ import torch
 from vllm.config import get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.merlin.nemochonk import mtp_prefill_kv
 from vllm.merlin.nemochonk.dcp_qfuse_sm86 import exchange_for
 from vllm.merlin.nemochonk.dcp_topk_sm86 import (
     MERGE_ROWS,
@@ -78,6 +79,7 @@ logger = init_logger(__name__)
 PERSISTENT_TOPK_KS = (512, 1024, 2048)
 # vllm.model_executor.layers.indexer_topk.RADIX_TOPK_WORKSPACE_SIZE
 TOPK_WORKSPACE_BYTES = 1024 * 1024
+TOPK_FAST_ENV = "MERLIN_NEMOCHONK_TOPK_FAST"
 
 
 @triton.jit
@@ -222,6 +224,63 @@ def _persistent_topk_op(logits: torch.Tensor):
     return getattr(torch.ops._C, "merlin_persistent_topk", None)
 
 
+def _is_sm86_device(device: torch.device) -> bool:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    return tuple(torch.cuda.get_device_capability(device)) == (8, 6)
+
+
+def _select_topk_op(logits: torch.Tensor):
+    """Select the NemoChonk top-k op for this launch.
+
+    With ``MERLIN_NEMOCHONK_TOPK_FAST=0`` (the default), returns
+    ``_C::merlin_persistent_topk`` unchanged. With ``=1``, uses
+    ``_C::merlin_nemochonk_persistent_topk`` only on sm_86 when the op is
+    present; otherwise logs ``stand_down`` once and stays on
+    ``_C::merlin_persistent_topk``.
+    """
+    base_op = _persistent_topk_op(logits)
+    if base_op is None:
+        return None
+    import vllm.envs as envs
+
+    if not envs.MERLIN_NEMOCHONK_TOPK_FAST:
+        return base_op
+    if not _is_sm86_device(logits.device):
+        from vllm.merlin.stand_down import stand_down
+
+        cc = (
+            torch.cuda.get_device_capability(logits.device)
+            if logits.device.type == "cuda" and torch.cuda.is_available()
+            else None
+        )
+        stand_down(
+            logger,
+            TOPK_FAST_ENV,
+            "not an sm_86 GPU",
+            "the stock merlin_persistent_topk path",
+            detail=f"compute capability {cc}" if cc is not None else logits.device.type,
+        )
+        return base_op
+    fast_op = getattr(torch.ops._C, "merlin_nemochonk_persistent_topk", None)
+    if fast_op is None:
+        from vllm.merlin.stand_down import stand_down
+
+        stand_down(
+            logger,
+            TOPK_FAST_ENV,
+            "merlin_nemochonk_persistent_topk is not in this build",
+            "the stock merlin_persistent_topk path",
+        )
+        return base_op
+    logger.info_once(
+        "NemoChonk top-k fast path: ACTIVE on sm_86 "
+        "(MERLIN_NEMOCHONK_TOPK_FAST=1, merlin_nemochonk_persistent_topk)",
+        scope="process",
+    )
+    return fast_op
+
+
 def _cuda_topk_op_available() -> bool:
     return getattr(torch.ops._C, "merlin_persistent_topk", None) is not None
 
@@ -271,7 +330,7 @@ def indexer_topk(
     if logits.shape[0] == 0:
         return
     lengths = lengths.to(torch.int32).reshape(-1).contiguous()
-    op = _persistent_topk_op(logits)
+    op = _select_topk_op(logits)
     if op is not None and topk in PERSISTENT_TOPK_KS:
         if workspace is None:
             from vllm.v1.worker.workspace import current_workspace_manager
@@ -679,6 +738,8 @@ def nemochonk_indexer_sm86(
             k_amax_floor,
         )
     topk_indices_buffer[: hidden_states.shape[0]] = -1
+    if mtp_prefill_kv.active():
+        return topk_indices_buffer  # the keys are written; nothing reads the ids
     q8, w = indexer_q_quant_sm86(q, weights, weights_scale, q_amax_floor)
     dcp = (dcp_rank, dcp_world, dcp_interleave)
     all_gather = dcp_all_gather() if dcp_world > 1 else None

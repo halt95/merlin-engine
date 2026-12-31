@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Opt-in BF16 skinny GEMM for the NemoChonk TP2 draft's dense projections."""
+"""Measured SM86 BF16 CuTe DSL skinny GEMM plans for the NemoChonk TP2 MTP draft.
+
+Credit: brandon-nuttall (GitHub #68, Apache-2.0). TP2-only shapes retained;
+NEMOCHONK_MTP_SKINNY_GEMM stays strictly independent of MERLIN_SM86_SKINNY_GEMM.
+"""
 
 import os
 
@@ -8,8 +12,8 @@ import torch
 
 from vllm import envs
 from vllm.logger import init_logger
-from vllm.merlin.sm86_skinny_gemm import derive_config
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
+    SkinnyGemmConfig,
     row_stride_ok,
     shape_dynamic_skinny_gemm,
 )
@@ -21,28 +25,83 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 _SWITCH = "NEMOCHONK_MTP_SKINNY_GEMM"
-_ROWS = (4, 8)
-# Local (N, K) on PP2xTP2. Each plan is a candidate for the qualification run.
-_SHAPES = (
-    (3072, 3072),  # eagle projection, a row-parallel shard
-    (2560, 3072),  # QKV (including the replicated KV head)
-    (3072, 2048),  # attention output
-    (768, 3072),  # routed expert down projection
-    (3072, 768),  # routed expert up projection
-)
-_PLANS = {
-    (n, k, m): config
-    for n, k in _SHAPES
-    for m in _ROWS
-    if (config := derive_config(n, k, m)) is not None
+# Local TP2-only (N, K, M) plans swept cold-L2 inside CUDA graphs on sm_86.
+# TP1 and TP4 shapes are intentionally excluded.
+# Credit: brandon-nuttall (GitHub #68, Apache-2.0).
+_PLANS: dict[tuple[int, int, int], SkinnyGemmConfig] = {
+    # gdp.o_proj TP2 / moe.up
+    (3072, 768, 1): SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+    (3072, 768, 2): SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+    (3072, 768, 3): SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+    (3072, 768, 4): SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+    (3072, 768, 6): SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+    # dsa.qkv TP2
+    (2560, 3072, 1): SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    (2560, 3072, 2): SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    (2560, 3072, 3): SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    (2560, 3072, 4): SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+    (2560, 3072, 6): SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (2560, 3072, 8): SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    # dsa.o_proj TP2 / shared.w2 TP2
+    (3072, 2048, 1): SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+    (3072, 2048, 2): SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+    (3072, 2048, 3): SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+    (3072, 2048, 4): SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=2048),
+    (3072, 2048, 6): SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=2, static_k=2048),
+    # indexer.wq
+    (512, 3072, 2): SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+    (512, 3072, 3): SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (512, 3072, 4): SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (512, 3072, 6): SkinnyGemmConfig(6, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+    (512, 3072, 8): SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    # indexer.wk_weights_proj
+    (132, 3072, 1): SkinnyGemmConfig(1, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (132, 3072, 2): SkinnyGemmConfig(2, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (132, 3072, 3): SkinnyGemmConfig(3, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (132, 3072, 4): SkinnyGemmConfig(4, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (132, 3072, 6): SkinnyGemmConfig(6, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (132, 3072, 8): SkinnyGemmConfig(8, 192, 2, k_unroll=1, vector_width=8, static_k=3072),
+    (132, 3072, 12): SkinnyGemmConfig(12, 256, 2, k_unroll=1, vector_width=4, static_k=3072),
+    # moe.down
+    (768, 3072, 2): SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+    (768, 3072, 3): SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (768, 3072, 4): SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    (768, 3072, 6): SkinnyGemmConfig(6, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+    (768, 3072, 8): SkinnyGemmConfig(8, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+    # shared.w1 TP2
+    (2048, 3072, 1): SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    (2048, 3072, 2): SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+    (2048, 3072, 3): SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (2048, 3072, 4): SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+    (2048, 3072, 6): SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (2048, 3072, 8): SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    # mtp.eagle TP2
+    (3072, 3072, 1): SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    (3072, 3072, 3): SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    (3072, 3072, 4): SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+    (3072, 3072, 6): SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
 }
+_SHAPES = tuple(dict.fromkeys((n, k) for n, k, _ in _PLANS))
 
 
 def mtp_skinny_enabled() -> bool:
+    """Strict 0/1 NEMOCHONK_MTP_SKINNY_GEMM check (independent of trunk switch)."""
     value = os.environ.get(_SWITCH, "0")
     if value not in ("0", "1"):
         raise ValueError(f"{_SWITCH} must be 0 or 1, got {value!r}")
     return value == "1"
+
+
+def _tp_size_is_2() -> bool:
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+    except Exception:
+        return True
+    if cfg is None:
+        return True
+    return cfg.parallel_config.tensor_parallel_size == 2
 
 
 def _mtp_skinny_linear(
@@ -100,15 +159,19 @@ class _MTPUnquantizedLinearMethod(UnquantizedLinearMethod):
 
 
 def install_mtp_skinny_gemm(*linears: LinearBase) -> None:
-    """Attach the method to selected draft layers with stock CUDA BF16 GEMM."""
+    """Attach measured SM86 TP2 skinny GEMM plans to draft linears and warm them."""
     if not mtp_skinny_enabled():
         return
     if (
-        not current_platform.is_cuda()
+        not _tp_size_is_2()
+        or not current_platform.is_cuda()
         or not current_platform.is_device_capability((8, 6))
         or envs.VLLM_BATCH_INVARIANT
+        or not shape_dynamic_skinny_gemm.is_available()
     ):
         return
+    warmup_configs: list[SkinnyGemmConfig] = []
+    enabled: list[tuple[int, int]] = []
     for layer in linears:
         method = layer.quant_method
         if (
@@ -119,16 +182,21 @@ def install_mtp_skinny_gemm(*linears: LinearBase) -> None:
         ):
             continue
         n, k = layer.weight.shape
-        configs = [_PLANS[n, k, m] for m in _ROWS if (n, k, m) in _PLANS]
+        configs = [cfg for (pn, pk, _m), cfg in _PLANS.items() if (pn, pk) == (n, k)]
         if not configs:
             continue
         new_method = _MTPUnquantizedLinearMethod()
         new_method._gemm_impl = method._gemm_impl
         layer.quant_method = new_method
-        if shape_dynamic_skinny_gemm.is_available():
-            shape_dynamic_skinny_gemm.request_warmup_configs(torch.bfloat16, configs)
-            logger.info_once(
-                "NemoChonk MTP sm86 skinny GEMM enabled for local weight (%d, %d)",
-                n,
-                k,
-            )
+        warmup_configs.extend(configs)
+        enabled.append((n, k))
+    if warmup_configs:
+        unique = list(dict.fromkeys(warmup_configs))
+        shape_dynamic_skinny_gemm.request_warmup_configs(torch.bfloat16, unique)
+        logger.info_once(
+            "NemoChonk MTP SM86 skinny GEMM enabled on %d linears (%d warmup cfgs): %s",
+            len(enabled),
+            len(unique),
+            tuple(sorted(enabled)),
+            scope="process",  # the draft runs on the last stage
+        )

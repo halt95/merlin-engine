@@ -411,6 +411,19 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 class Qwen4ExpMTP(
     LocalArgmaxMixin, nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts
 ):
+
+    _strict_weights_track = True
+
+    @classmethod
+    def map_checkpoint_weight_name(cls, name: str) -> str | None:
+        return _remap_mtp_weight_name(name)
+
+    @classmethod
+    def is_unused_checkpoint_weight(cls, name: str) -> bool:
+        from vllm.merlin.skipped_shards import skip_unused_shards
+
+        return skip_unused_shards() and _remap_mtp_weight_name(name) is None
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],

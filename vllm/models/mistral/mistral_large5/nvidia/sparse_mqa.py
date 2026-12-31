@@ -41,6 +41,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
+from vllm.merlin.nemochonk import mtp_prefill_kv
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
@@ -696,7 +697,9 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("SPARSE_MQA supports no fused output quant")
-        if attn_metadata is None:
+        # An MTP pass that only writes its cache: the K and V are stored,
+        # the output is dropped.
+        if attn_metadata is None or mtp_prefill_kv.active():
             return output.fill_(0)
         num_tokens = attn_metadata.num_actual_tokens
         # Phase A (DCP_COMM=a2a2): the indexer just gathered all of this

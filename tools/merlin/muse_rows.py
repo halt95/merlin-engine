@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
 """Muse Glimmer 1.5's rows for the graphics cards of the Qwen4-35B-A3B lane.
 
-    python tools/merlin/muse_rows.py            # check that profiles/muse-glimmer.json holds these rows
-    python tools/merlin/muse_rows.py --write    # write them
+    python tools/merlin/muse_rows.py            # check that profiles/muse-glimmer.json holds the tested rows as made here
+    python tools/merlin/muse_rows.py --write    # write them; every other row is made when the file is loaded (gpu_plan.py)
     python tools/merlin/muse_rows.py --table    # the pools, one line per row
 
 Every pool is one formula from bytes per card:
@@ -64,7 +64,8 @@ HIDDEN_BY_DRIVER, TEXT, TEXT_LAST_STAGE = GIB // 2, 3 * GIB, GIB // 5
 # parts are alive together: on one card the rotary's FP32 copies of q and k (192 + 192) and qkv (144), on two and four
 # the MLP's input and output of its GELU (2 x 140, 2 x 70). Alive at once: 907, 563 and 423.
 IMAGE_MIB = {1: 1570 + 280, 2: 872 + 140, 4: 540 + 70}
-# Not applied, a second figure per row (capacity.speed_switches): the graphs of the speed switches, calculated, per card.
+# A second figure per row (capacity.speed_switches), applied by muse_speed.graph_mib where a row turns them on: the graphs of
+# the speed switches, calculated, per card.
 SPEED_SWITCHES = int(1.6 * GIB)
 # The largest pin that started with LOADED_PACK: under load; (4, 1) with 8-MP images one by one only.
 READ_PINS = {(2, 1): 4_731_510_784, (4, 1): 12_222_173_184, (2, 2): 14_581_432_320}
@@ -291,7 +292,7 @@ TESTED = frozenset({"muse-glimmer-2x3090", "muse-glimmer-quad-3090"})
 
 def _splits(pp: int, longest: int, left: int = LAYERS):
     if pp == 1:
-        if left <= longest:
+        if LAYERS // 13 <= left <= longest:
             yield (left,)
         return
     for n in range(LAYERS // 13, min(left - 1, longest) + 1):
@@ -303,7 +304,7 @@ def _splits(pp: int, longest: int, left: int = LAYERS):
 def best_split(vram: int, tp: int, pp: int, pack: Pack = ROWS_PACK) -> tuple[int, ...]:
     """The split with the largest pool; of equal pools the one whose longest stage is shortest. The longest stage sets
     the step time, so it has at most two layers more than an even split (as in the Qwen4 rows)."""
-    found = [(s[0], -max(p), p) for p in _splits(pp, cdiv(LAYERS, pp) + 2) if (s := size(vram, tp, p, pack))]
+    found = [(s[0], -max(p), p) for p in _splits(pp, cdiv(LAYERS, pp) + (2 if pp < 5 else 1)) if (s := size(vram, tp, p, pack))]
     return max(found)[2] if found else ()
 
 
@@ -324,9 +325,10 @@ def row(arch: str, cards: int, vram: int, p2p: str, tp: int, pp: int, named: boo
     if loaded:
         pin = start_pin(pid, vram, tp, split, pack)
     read_pin = muse_speed.PINS.get(pid, 0) if switches is None else 0
+    block = max(block_bytes(split, tp))
     if switches is None:
         switches = muse_speed.defaults(pid, arch, tp, pp, p2p == "on")
-    graphs, block = muse_speed.graph_mib(switches), max(block_bytes(split, tp))
+    graphs = muse_speed.graph_mib(switches)
     pin = (read_pin or pin - (graphs << 20)) // block * block
     blocks = pin // block
     length = context_of(blocks, tp, pp)
@@ -352,6 +354,7 @@ def row(arch: str, cards: int, vram: int, p2p: str, tp: int, pp: int, named: boo
         "match": {"arch": [arch], "cards": cards, "vram_gib": vram, "p2p": p2p,
                   **({"tested_gpu_names": ["RTX 3090$"]} if tested else {})},  # not on another 24 GB card of the class
         "launcher": {"path": None},
+        "env": {"MERLIN_PINNED_UVA_EXACT": "1"},
         "layout": {"tp": tp, "pp": pp, "ep": False, "partition": list(split) if pp > 1 else []},
         "serve": {
             "tensor_parallel": tp, "pipeline_parallel": pp, "block_size": BLOCK, "kv_cache_dtype": "fp8_e4m3",
@@ -365,7 +368,7 @@ def row(arch: str, cards: int, vram: int, p2p: str, tp: int, pp: int, named: boo
             "estimate": not tested, "engine_truth_pending": not tested, "kv_blocks": blocks,
             "pool_tokens": int(blocks / request_blocks(length, tp, pp) * length),
             "fit_131k": fit(1 << 17), "fit_262k": fit(1 << 18), "fit_1m": fit(1 << 20),
-            # Not applied: this row with the graphs of the speed switches on every card.
+            # The calculated pool less the graphs of the speed switches; the pin of a calculated row that turns them on.
             "speed_switches": {"gib_per_card": 1.6, "kv_cache_memory": less[1], "max_model_len": context_of(less[0], tp, pp)},
             "basis": (
                 "Read on these cards under load with this pack and the row's speed switches, "
@@ -381,7 +384,9 @@ def row(arch: str, cards: int, vram: int, p2p: str, tp: int, pp: int, named: boo
                 f"{vram} GiB - 0.5 - {max(weights(split, tp, pack)) / GIB:.2f} GiB weights on the fullest card ({pack.text}, "
                 f"embedding in host RAM) - {'3.0 GiB (last stage 3.2)' if pp > 1 else '3.0 GiB'} for text - {IMAGE_MIB[tp]} MiB for images on the first stage"
                 f", in whole KV blocks. Weights and text are fitted to starts on RTX 3090, the images are calculated from the code."
-            ) + (f" {graphs} MiB less for the CUDA graphs and buffers of the row's speed switches." if graphs and not read_pin else ""),
+            ) + ("" if read_pin or not graphs else f" {graphs} MiB less for the drafter's partial CUDA graphs."
+                 if graphs == muse_speed.PARTIAL_DRAFT_MIB else  # no switch of the row has graphs of its own
+                 f" {graphs} MiB less for the CUDA graphs and buffers of the row's speed switches."),
         },
         "evidence": ["Run on these cards for the 3.0.3.2 bench card (benchmarks/2026-12-24/)."] if tested else [],
         "notes": ["Tested on these cards."] if tested else ["Untested: no run with this pool. " + (
@@ -417,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"pool {c['pool_tokens']:>11,} ctx {s['max_model_len']:>9,}")
         return 0
     text = PROFILES.read_text(encoding="utf-8")
-    want = json.dumps({**json.loads(text), "profiles": rows()}, indent=1, ensure_ascii=False) + "\n"
+    want = json.dumps({**json.loads(text), "profiles": [r for r in rows() if r["id"] in TESTED]}, indent=1, ensure_ascii=False) + "\n"
     if a.write:
         PROFILES.write_text(want, encoding="utf-8", newline="\n")
         return 0

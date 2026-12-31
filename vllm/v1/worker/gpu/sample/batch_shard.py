@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -439,8 +440,14 @@ def _shard_grammar_output(
     )
 
 
+# (from GitHub #67, brandon-nuttall, Apache-2.0)
 @triton.jit(
-    do_not_specialize=["max_num_logits_per_req", "num_src_cols", "packed_stride"]
+    do_not_specialize=[
+        "max_num_logits_per_req",
+        "num_src_cols",
+        "packed_stride",
+        "sampled_token_ids_stride",
+    ]
 )
 def _pack_sampler_output_kernel(
     packed_ptr,

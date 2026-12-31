@@ -752,6 +752,7 @@ class AllocFastState:
                 ),
             ),
             request.shared_prefix_boundary,
+            *self._coordinator.prompt_tail_boundaries(request.num_prompt_tokens),
         )
         rid = request.request_id
         for fam in families:
@@ -801,6 +802,7 @@ class AllocFastState:
                 ),
             ),
             request.shared_prefix_boundary,
+            *self._coordinator.prompt_tail_boundaries(request.num_prompt_tokens),
         )
         for mgr in self._coordinator.single_type_managers:
             if not isinstance(mgr, InklingSconvTailManager):
@@ -1254,7 +1256,7 @@ class AllocFastState:
             not self.running_families_supported
             or apply_admission_cap
             or pool != 0
-            or self._coordinator.merlin_pool_of_group is not None
+            or getattr(self._coordinator, "merlin_pool_of_group", None) is not None
             or total_computed_tokens != num_local_computed_tokens
         ):
             return None
@@ -1308,7 +1310,7 @@ class AllocFastState:
         self._last_running_plan = None
         if (
             not self.running_families_supported
-            or self._coordinator.merlin_pool_of_group is not None
+            or getattr(self._coordinator, "merlin_pool_of_group", None) is not None
         ):
             return None
         if (

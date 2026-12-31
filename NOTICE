@@ -1,4 +1,4 @@
-NOTICE — Merlin 3.0.3.3
+NOTICE — Merlin 3.0.3.4
 Copyright 2026 halt95 (Merlin modifications)
 
 Upstream attribution
@@ -49,6 +49,7 @@ Changed upstream paths include:
   vllm/v1/worker/gpu_worker.py
   README.md
   SECURITY.md
+  vllm/third_party/flash_linear_attention/ops/chunk.py
   vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
   vllm/third_party/flash_linear_attention/ops/chunk_o.py
   vllm/third_party/flash_linear_attention/ops/chunk_scaled_dot_kkt.py
@@ -82,7 +83,11 @@ seq_parallel.cu are carried unmodified from #69028 at eb7981b5f9. The Qwen 4 lan
 (the qwen4 config classes under vllm/transformers_utils/configs/, the qwen4 registry
 entries, reasoning and tool parsers and chat template) follows the upstream
 transformers Qwen 4 definition (huggingface/transformers PR 51678, at 386593fb8c,
-Apache-2.0). The paths
+Apache-2.0). The DSpine2 acceptance probe for Qwen 4 (vllm/merlin/dspine2_*.py
+and vllm/model_executor/models/qwen4_dspine2.py) follows the draft maths, weight
+packing and configuration checks of vllm-project/vllm#76908 by lcz479 (Apache-2.0,
+at d9559927a7), which follows Tencent/DSpine (https://github.com/Tencent/DSpine,
+Apache-2.0, at 63d70e56a3). The paths
 above describe the change scope; they are not an exhaustive per-release inventory. For the complete
 added, modified, deleted and renamed file record of a checkout, fetch the upstream
 base and compare:
@@ -91,7 +96,7 @@ base and compare:
   git diff --name-status --no-renames 4cc0dd4cb9 HEAD
   git diff 4cc0dd4cb9 HEAD -- <path>
 
-For the published release, use the merlin-v3.0.3.3 tag in place of HEAD. Source
+For the published release, use the merlin-v3.0.3.4 tag in place of HEAD. Source
 files retain their applicable notices. Each modified upstream file, including
 CMakeLists.txt, carries the line "Modified by the Merlin project; see NOTICE.", except the
 following, which the Merlin project has also modified and which are named here instead:
@@ -122,6 +127,10 @@ https://github.com/sgl-project/sglang), which in turn derives from TileLang
 (MIT, https://github.com/tile-ai/tilelang), and from FlashInfer pull request
 2215 (Apache-2.0, https://github.com/flashinfer-ai/flashinfer). The original
 notices of those projects apply to the adapted portions.
+
+The NemoChonk engine port (vllm/models/mistral/mistral_large5/ and the files
+that name it) is based on mistral/Mistral5-NemoChonk-Preview at 16916ca8d8
+(Apache-2.0), cross-checked against vllm-project/vllm#75326 (Apache-2.0).
 
 Vendored components fetched at build time
 -----------------------------------------
@@ -273,3 +282,10 @@ https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview. Its weights use
 Open-Weight License, a modified MIT licence. A separate commercial licence from Mistral is required to offer the
 model as a hosted service, and for companies with more than 1 billion US dollars of revenue in any 12 months.
 LICENSE.md in that repository is the binding text.
+
+Merlin hat logo
+---------------
+
+The Merlin hat logo was commissioned for the Merlin project and is used with permission. It is not covered by the
+Apache License 2.0. It may be passed on unchanged as part of Merlin. It is in docs/images/merlin-hero.svg
+and docs/images/performance.svg and, smaller, in vllm/merlin/chat_page/hat.png.

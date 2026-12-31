@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified by the Merlin project; see NOTICE.
 import torch
 
+from vllm.merlin.min_p_split import apply_min_p_split, split_on
 from vllm.triton_utils import tl, triton
 
 
@@ -48,6 +50,8 @@ def _min_p_kernel(
 def apply_min_p(
     logits: torch.Tensor, expanded_idx_mapping: torch.Tensor, min_p: torch.Tensor
 ) -> None:
+    if split_on():
+        return apply_min_p_split(logits, expanded_idx_mapping, min_p)
     num_tokens, vocab_size = logits.shape
     BLOCK_SIZE = 1024
     _min_p_kernel[(num_tokens,)](

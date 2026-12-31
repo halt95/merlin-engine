@@ -6,18 +6,27 @@ From GPUs to a running, OpenAI-compatible endpoint. Merlin runs on Linux x86-64 
 
 ```bash
 git clone https://github.com/halt95/merlin-engine.git && cd merlin-engine
-./setup.sh                              # Flash-Next, the recommended default
+./setup.sh                              # asks for the model; Enter takes the one suggested for this PC
 ./setup.sh --model 27b --port 8100      # Qwen3.8-27B
 ./setup.sh --yes --model <name>         # no questions, recommended answers
 ```
 
-Setup checks the host, asks a few questions (Enter takes each recommended answer), shows every download with its size and asks once, then installs into `venv/` and starts the server on `127.0.0.1`. Nothing needs sudo. The server is ready when `merlin: Ready: ...` prints; the first start compiles kernels and takes longer.
+Setup checks the host and asks two things: which model, and whether to download it (Enter takes the recommended answer). The rest takes the recommended value, and each has a flag; `./setup.sh --ask` asks for more of them, such as layout, port and context. Setup shows every download with its size, then installs into `venv/` and starts the server on `127.0.0.1`. Nothing needs sudo. The server is ready when `merlin: Ready: ...` prints; the first start compiles kernels and takes longer.
+
+Then, in a second terminal, ask it something (Flash-Next on port 8000; for another model take its name and port from [Models](#models)):
+
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "flash-next", "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 512}'
+```
+
+If something is in the way, the message says what is wrong and what to do. `venv/bin/merlin doctor` checks this PC at any time, and [When something is wrong](#when-something-is-wrong) lists the common cases.
 
 | Later | Command |
 |---|---|
 | Start again | `./setup.sh` |
 | Update the engine | Ctrl+C, then `git pull && ./setup.sh` |
-| Change your answers | `./setup.sh --reconfigure` |
+| Change your answers | `./setup.sh --ask` |
 | See the plan, change nothing | `./setup.sh --dry-run` |
 | Stop the server | Ctrl+C |
 
@@ -51,8 +60,9 @@ Run from the checkout as `venv/bin/merlin`.
 
 | Command | What it does |
 |---|---|
-| `merlin serve <model> [dir]` | serve on the largest tested layout for the GPUs found |
+| `merlin serve <model> <dir>` | serve the model folder `<dir>` on the largest tested layout for the GPUs found, or the largest untested one if no tested one fits; `MERLIN_CHECKPOINT_DIR` can name the folder instead |
 | `merlin serve <model> --dry-run` | print the profile, cards, environment and command; start nothing |
+| `merlin tune <model> [dir]` | find and check a larger KV size for this PC (up to three starts, several minutes each); `merlin tune --reset` goes back. After `./setup.sh`, plain `merlin tune` is enough; stop the running server first |
 | `merlin list [model]` | every profile: checkpoint, status, hardware, launcher |
 | `merlin pull <model>` | download and verify only |
 | `merlin verify <dir>` | re-hash a checkpoint against its published checksums |
@@ -68,20 +78,33 @@ Run from the checkout as `venv/bin/merlin`.
 | `--instances N` | N servers on separate cards and consecutive ports, in the foreground; if one exits, all stop |
 | `--wait-ready SECONDS` | with `--instances`: wait until every instance answers `/health` |
 | `--context SIZE` | tokens per request (`512k` = 524,288); past 262K adds YaRN ([below](#longer-context-with-yarn-flash-next)) |
-| `--spec mtp\|dflash2` | drafter; DFlash2 is the default on every Qwen4 row |
+| `--spec mtp\|dflash2\|off` | drafter; DFlash2 is the default on every Qwen4 row; `off` serves Hy4 Flash and Hy4.1 Flash without one |
 | `--swarm` | experimental: more concurrent requests ([features](features.md#swarm)) |
+| `--ui` | also serve the [chat page](#the-chat-page) |
 | `--kv-ram-cache SIZE` | experimental: keep evicted prefixes in host RAM ([features](features.md#kv-ram-cache)) |
 | `--kv-disk-cache SIZE --kv-disk-dir PATH` | experimental: a third level on local NVMe ([features](features.md#nvme-kv-cache-experimental)) |
-| `--ple fp8\|int6\|bf16` | Flash-Next and Swift1.5 embedding table (`int6` saves about 9 GiB of host RAM); on a Qwen4 pack `fp8` or `bf16`. With a verified Qwen4 pack installed, the other table's folder is built from it (`--reuse-from DIR`, or `--no-reuse` to download the whole pack; [setup](SETUP.md#switching-the-ple-table-of-a-qwen4-pack)) |
+| `--ple fp8\|int6\|bf16` | Flash-Next and Swift1.5 embedding table (`int6` saves about 9 GiB of host RAM); on a Qwen4 pack `fp8` or `bf16`. Each table of a Qwen4 pack has a folder of its own; [setup](SETUP.md#switching-the-ple-table-of-a-qwen4-pack) makes the second one from the first |
 | `--ple-store ram\|disk` | experimental: keep the embedding table on NVMe; default `ram` (about 2-3 % slower decode on disk) |
 | `--served-suffix` | with `--instances`: append `-<i>` to each served model name |
 | `--dry-run` | print the resolved command and environment; start nothing |
 | `--simulate SPEC` | preflight's hardware spec (for example `4x3090`); with `--dry-run`, shows what would run on that hardware |
 | `-- <vLLM args>` | pass anything after `--` straight to vLLM |
 
-Setup takes the same `--tp`, `--instances`, `--context`, `--spec`, `--swarm`, `--kv-ram-cache`, `--kv-disk-cache`, `--kv-disk-dir`, `--ple` and `--ple-store`, and `--dry-run` and `--simulate`. It adds `--model`, `--models-dir`, `--host`, `--api-key`, `--port`, `--yes`, `--reconfigure`, `--no-prebuild`, `--rehash`, `--reuse-from DIR`, `--no-reuse` and `--from-source`; [SETUP.md](SETUP.md) lists what each one does. It has no `--profile`, `--wait-ready` or `-- <vLLM args>`. Per-model limits of each flag are on the model pages.
+Setup takes the same `--tp`, `--instances`, `--context`, `--spec`, `--swarm`, `--kv-ram-cache`, `--kv-disk-cache`, `--kv-disk-dir`, `--ple` and `--ple-store`, and `--dry-run` and `--simulate`. It adds `--model`, `--models-dir`, `--host`, `--api-key`, `--port`, `--yes`, `--ask` (`--reconfigure` is the same), `--ui` / `--no-ui`, `--vision` / `--no-vision`, `--engram`, `--no-prebuild`, `--rehash`, `--reuse-from DIR`, `--no-reuse` and `--from-source`; [SETUP.md](SETUP.md) lists what each one does. It has no `--profile`, `--wait-ready` or `-- <vLLM args>`. Per-model limits of each flag are on the model pages.
 
 A launcher that refuses a combination on purpose exits with code 78 before anything loads, and says why; fix the command instead of retrying.
+
+### `merlin tune`
+
+The KV size in a profile leaves room for every PC. `merlin tune` looks for a larger one for yours and checks it:
+
+```bash
+venv/bin/merlin tune            # the model you set up; or: merlin tune <model> [dir]
+```
+
+Stop the running server first. It starts the model, sends long texts and large pictures, and reads the free memory of every card. A second start, on an empty compile cache, proves the new size; there are three at most, several minutes each. 524 MiB have to stay free on every card. Two starts never end at exactly the same reading, so a new size also needs a reserve: it is only saved if the second start leaves 662 MiB. How much you gain depends on the model, and some have nothing to gain (Flash-Next on our four RTX 3090, for example); then the usual size stays.
+
+Later starts use the result as long as the model files, profile, settings, cards, driver and engine are the same. `KV_BYTES` wins over it, and `merlin tune --reset` goes back.
 
 ## Environment settings
 
@@ -104,17 +127,18 @@ Set with `VAR=value merlin serve ...`. An exported value wins over the profile's
 | `AUTO_TOPO` | off | `1` orders a multi-GPU group by PCIe topology; `strict` refuses to start instead of guessing |
 | `VLLM_MERLIN_HEALTH_STALL_S` | `120` | `/health` returns 503 after this many seconds without an engine step while requests wait; `0` turns it off |
 | `MERLIN_SPEC_LOOKUP` | on for Qwen4 lanes | lookup drafts ([features](features.md#lookup-drafting)); `=0` turns them off |
-| `MERLIN_QWEN4_HCSP_PREFILL` | on for Qwen4 on 2 RTX 3090 with DFlash2 | long-prompt split over both cards ([features](features.md#prefill-split)); `=0` turns it off |
+| `MERLIN_QWEN4_HCSP_PREFILL` | on for Qwen4 on 2 RTX 3090 with DFlash2 and for Flash-Next on 4 RTX 3090 with P2P | long-prompt split over a card pair ([features](features.md#prefill-split)); `=0` turns it off |
 | `MERLIN_DFLASH_PREFILL_WINDOW` | on | DFlash and DFlash2 skip drafter work on long-prompt rows nothing can read; tokens unchanged; `=0` turns it off |
-| `MERLIN_QWEN4_QSA_SPARSE_PREFILL` | on | grouped-row sparse prefill kernel for Qwen4; `=0` uses the per-row kernel |
-| `MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT` | on | split the Qwen4 indexer across ranks at 65,536 tokens and above; `=0` replicates it |
-| `MERLIN_QWEN4_QSA_GROUPED_LOGICAL_ORDER` | on | long Qwen4 prompts give the same output whatever ran before them; `=0` restores the old order |
+| `MERLIN_QWEN4_QSA_SPARSE_PREFILL` | on | grouped-row sparse prefill kernel for Qwen4; `=0` uses the per-row kernel. Flash-Next uses it only when `=1` is set (measured there: too little gain, and slower on some prompts) |
+| `MERLIN_QWEN4_QSA_INDEXER_TP_SPLIT` | on for Qwen4, and for Flash-Next on 4 RTX 3090 with P2P | split the search in long prompts across a card pair at 65,536 tokens and above; `=0` replicates it |
+| `VLLM_MERLIN_PREFILL_RUNS_IDLE_CHUNK_TOKENS` | `2048` for Flash-Next on 4 RTX 3090 with P2P and the MTP drafter | prompt tokens per step while nobody decodes; a lone request takes such steps from two in a row on (about 4,100 new tokens), else steps of 1,024; `=0` keeps every step at 1,024 |
+| `MERLIN_QWEN4_QSA_GROUPED_LOGICAL_ORDER` | on | a long Qwen4 prompt that runs alone gives the same output whatever ran before it; `=0` restores the old order |
 | `VLLM_HOST_EMBED_TABLE` | on (Qwen4) | Qwen4 token embeddings in host RAM; `=0` opts out |
 | `VLLM_E2_SCHED_MISS_DEFER_S` | `120` | hybrid models under oversubscription: seconds a cold request may wait behind prefix-pinned ones so follow-up turns keep their cache hit; `0` is strict arrival order |
 | `VLLM_E2_SCHED_COHERENT_YIELD` | `1` | under the same load, free blocks from whole sessions instead of one pin at a time; `0` is stock behaviour |
 | `MERLIN_KV_DISK_TIER_GIB`, `MERLIN_KV_DISK_TIER_DIR` | off | what `--kv-disk-cache` and `--kv-disk-dir` set; the rest are in [features](features.md#nvme-kv-cache-experimental) |
 
-The Qwen4 kernel switches that are off by default (`MERLIN_QWEN4_QSA_INDEXER_FUSED_TOPK`, `MERLIN_QWEN4_HC_SM8X_DOWN`, `MERLIN_QWEN4_HC_SM8X_SMALL_M`, `MERLIN_QWEN4_GDN_W8_SMALLM`) are not for normal use: they are slower, unfinished or for later releases.
+The Qwen4 kernel switches that are off by default (`MERLIN_QWEN4_QSA_INDEXER_FUSED_TOPK`, `MERLIN_QWEN4_HC_SM8X_SMALL_M`, `MERLIN_QWEN4_GDN_W8_SMALLM`) are not for normal use: they are slower, unfinished or for later releases.
 
 ### Hosts with more than one NUMA node
 
@@ -140,7 +164,26 @@ venv/bin/merlin serve ~/models/flash-next -- --max-model-len 393216 --hf-overrid
 | 393K | 1.5 | 393216 | 393216 | MTP and DFlash2 |
 | 524K | 2.0 | 524288 | 524288 | MTP |
 
-The drafter keeps its native RoPE, so acceptance can drop past 262K. A context that one request cannot hold in the profile's KV pool is refused, and the message names the largest that fits. On the Flash-Next, Swift1.5 and Huihui quad profiles that can be more than the printed pool (970,752 tokens on `fn-quad-3090`, one such request at a time).
+The drafter keeps its native RoPE, so acceptance can drop past 262K. A context that one request cannot hold in the profile's KV pool is refused, and the message names the largest that fits. On the Qwen3.8 Flash-Next family's quad profiles that can be more than the pool at the usual context (980,346 tokens): `fn-quad-3090` takes up to 1,048,576 tokens, one such request at a time, and so do the Swift1.5 and Huihui ones, not run there. `fn-quad-3090` gives the pool a little less memory with more than 262,144 tokens of context, because long prompts need more beside it: at 1,048,576 tokens of context it is printed as 1,068,360 tokens, room for one such request (one long request needs fewer KV blocks per token than several short ones); `KV_BYTES` sets another size.
+
+## The chat page
+
+After `./setup.sh` for local use, open `http://127.0.0.1:8000/chat` (the port you chose; `http://127.0.0.1:8000` leads there too). On a desktop it opens by itself once the server is ready.
+
+- Answers appear as they are written. The model's thinking is folded above the answer, and Stop ends an answer early.
+- Settings: how hard the model thinks and how long an answer may get. Pictures can be added when the model takes them; they are scaled down to 3 megapixels in the browser.
+- The page is light or dark, as your system is; the sun and moon at the top right switch it, and the browser remembers that. The top line names the model.
+- Chats are saved only in the browser, on that computer and at that address. Delete them on the page or with the browser's site data. Your messages go to the server that runs the model.
+- When the server has an API key, the page asks for it and forgets it when the tab is closed. Over a network without https, the key and your messages travel unencrypted.
+- The page loads nothing from the internet and cannot change what is served.
+
+| Started with | Chat page |
+|---|---|
+| `./setup.sh`, this machine only | on; `--no-ui` turns it off, and setup remembers that |
+| `./setup.sh`, network access | off; `--ui` turns it on, and setup remembers that |
+| `merlin serve`, `vllm serve` | off; `--ui` turns it on |
+
+The server runs on another computer that you reach over SSH? Keep local access and run `ssh -L 8000:127.0.0.1:8000 you@server` on your own computer, then open the address there.
 
 ## Talk to it
 
@@ -160,19 +203,20 @@ reply = client.chat.completions.create(model="flash-next", messages=[{"role": "u
 print(reply.choices[0].message.content)
 ```
 
-Coding agents and chat clients: [clients.md](clients.md).
+To chat in the browser: [the chat page](#the-chat-page). Coding agents and other chat clients: [clients.md](clients.md).
 
-- **Images:** up to 8 MP (Nemotron 3.4 MP, one-card 27B 4 MP). Hy4 Flash and Hy4.1 Flash take them only when switched on ([below](#pictures-on-hy4-flash-and-hy41-flash)). For untrusted clients add `-- --allowed-media-domains <host>`.
+- **Images:** up to 8 MP (one-card 27B 4 MP); Nemotron scales them down to about 3.4 MP, Muse Glimmer to about 3.2 MP and also takes [video](../models/muse-glimmer/README.md). Hy4 Flash and Hy4.1 Flash take them only when switched on ([below](#pictures-on-hy4-flash-and-hy41-flash)), and a request can't raise their pixel limit with `max_pixels`. For untrusted clients add `-- --allowed-media-domains <host>`.
 - **Thinking** is on by default; a short `max_tokens` can end inside the reasoning with empty `content`.
 - A chat request with no tools keeps tool-call markup as literal text on the Qwen and Flash-Next models; `stop_token_ids` takes at most 128 ids.
 
 | Model | Turn thinking off per request |
 |---|---|
 | Qwen3.8 checkpoints | `"chat_template_kwargs": {"enable_thinking": false}` |
-| Qwen4-35B-A3B and its abliterated and ThinkingCap variants | `"reasoning_effort": "off"` |
+| Qwen4 family | `"reasoning_effort": "off"` |
 | Hy4.1 Flash, Hy4 Flash | `"chat_template_kwargs": {"reasoning_effort": "no_think"}` |
 | Inkling 2 Mini | always reasons |
 | Muse Glimmer 1.5 | always reasons; `"reasoning_effort": "low"` is the shortest |
+| NemoChonk | always reasons; `"reasoning_effort"` takes `low`, `high` (default) and `max`; `none` and `chat_template_kwargs` are refused with HTTP 400 |
 
 ### Pictures on Hy4 Flash and Hy4.1 Flash
 
@@ -184,7 +228,7 @@ VISION=1 venv/bin/merlin serve hy4flash ~/models/hy4flash      # or hy4.1flash
 ```
 
 - Up to 8 megapixels per picture (`MAX_PIXELS` lowers the limit), PNG, JPEG or WebP, sent as `image_url` in a chat request.
-- The price: more experts sit in host RAM, so text is slower (about 4 % with one request, about 10 % with eight at once, measured on Hy4.1 Flash).
+- The price: more experts sit in host RAM, so text is slower (about 4 % with one request, 3 to 12 % with eight at once, measured on Hy4.1 Flash).
 - Not together with `--swarm` or the KV RAM cache; at most 8 sessions and 262,144 tokens of context.
 - Large solid block digits can be misread.
 - Without `VISION=1` a request with a picture is refused with HTTP 400 (`... is not a multimodal model`).
@@ -196,7 +240,7 @@ Off by default. If replies in English or another European language come back wit
 
 ## Serve on your network
 
-Answer `network` at the Access question (or pass `--host 0.0.0.0`). Setup generates a key, shows it once and keeps it in `.merlin/api-key`; clients send it as a bearer token:
+Pass `--host 0.0.0.0` to `./setup.sh`. Setup generates a key, shows it once and keeps it in `.merlin/api-key`; clients send it as a bearer token:
 
 ```bash
 export OPENAI_API_KEY="$(cat .merlin/api-key)"
@@ -250,7 +294,7 @@ LimitMEMLOCK=infinity
 
 | Symptom | What to do |
 |---|---|
-| Setup stops with `FAIL` lines | Each line carries its fix; nothing was downloaded. Fix it and run `./setup.sh` again. |
+| Setup stops with `FAIL` lines | Each line carries its fix; neither the engine nor the model was downloaded. Fix it and run `./setup.sh` again. |
 | Unsure the host is ready | `merlin doctor` |
 | Unsure what will start | `merlin serve <model> --dry-run` |
 | First start seems stuck | It compiles kernels first; wait for the `Ready` line. |

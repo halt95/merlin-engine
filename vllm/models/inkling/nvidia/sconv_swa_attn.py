@@ -258,6 +258,7 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             # 0.35 picks the manager from the layer
             # config (ManagerConfig), not from the spec: the sconv_tail ring
             # allocator is InklingSconvTailManager with an sconv_tail param.
+            from vllm.merlin.kv_prompt_tail import conv_tail_boundaries
             from vllm.v1.core.single_type_kv_cache_manager import (
                 InklingSconvTailManager,
             )
@@ -266,6 +267,7 @@ class InklingConvState(nn.Module, AttentionLayerBase):
                 spec,
                 sliding_window=self.sliding_window,
                 sconv_tail=tail,
+                prompt_tail_boundaries=conv_tail_boundaries(cache.block_size),
                 same_step_hits=False,
             )
         return SlidingWindowManager.layer_config(

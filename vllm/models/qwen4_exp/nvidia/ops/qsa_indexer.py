@@ -573,19 +573,25 @@ def _fused_scratch_numel(
 
 
 def _selection_logits(
-    shape: tuple[int, ...], device: torch.device, use_workspace: bool
+    shape: tuple[int, ...],
+    device: torch.device,
+    use_workspace: bool,
+    workspace_in_graph: bool = False,
 ) -> torch.Tensor:
     """fp32 selection logits of ``shape``.
 
-    With ``use_workspace`` (VLLM_MERLIN_QSA_SCRATCH=workspace) a view of the
+    With ``use_workspace`` (VLLM_MERLIN_QSA_SCRATCH=workspace or graph) a view of the
     shared MRV2 workspace that the profile run reserved, when it already holds
     the request and no CUDA graph is being captured; otherwise (and in the
     other modes) a fresh allocation. Same shape, stride and dtype
     either way, so the kernels see identical inputs.
+
+    ``workspace_in_graph`` (mode ``graph``) takes the view during capture
+    as well: the buffer is not grown here and is locked after capture, so the
+    address the graph records stays valid, as for the MoE caches.
     """
-    if use_workspace and not (
-        device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-    ):
+    capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if use_workspace and (workspace_in_graph or not capturing):
         from vllm.v1.worker.workspace import (
             current_workspace_manager,
             is_workspace_manager_initialized,
@@ -594,7 +600,13 @@ def _selection_logits(
         if is_workspace_manager_initialized():
             manager = current_workspace_manager()
             spec = (shape, torch.float32)
-            if manager.fits_without_growth(spec):
+            fits = manager.fits_without_growth(spec)
+            if capturing:  # boot-log proof of mode graph; at most two lines
+                logger.info_once(
+                    "QSA decode logits of captured graphs: %s",
+                    "shared workspace" if fits else "graph pool (they do not fit it)",
+                )
+            if fits:
                 return manager.get_simultaneous(spec)[0]
     return torch.empty(shape, dtype=torch.float32, device=device)
 
@@ -954,6 +966,7 @@ def qsa_select_paged_decode(
     topk_backend: str = "auto",
     *,
     use_workspace: bool = False,
+    workspace_in_graph: bool = False,
 ) -> None:
     """Score and select compressed blocks for a request-major decode batch.
 
@@ -982,7 +995,9 @@ def qsa_select_paged_decode(
     columns = page_table.shape[1] * k_cache.shape[1]
     # Uses the shared workspace when it
     # fits.
-    logits = _selection_logits((q.shape[0], columns), q.device, use_workspace)
+    logits = _selection_logits(
+        (q.shape[0], columns), q.device, use_workspace, workspace_in_graph
+    )
     tiles_per_program = _decode_tiles_per_program(num_requests, columns)
     grid = (
         num_requests,
@@ -1046,6 +1061,8 @@ def qsa_select_paged_prefill(
     # The fused scorer
     # + exact running top-512 (vllm/merlin/qwen4_qsa_prefill.py) when eligible.
     fused_topk: bool = False,
+    # vllm/merlin/qsa_cut_topk.py when eligible.
+    cut_topk: bool = False,
 ) -> None:
     """Score and select compressed prefill blocks in bounded chunks.
 
@@ -1125,6 +1142,21 @@ def qsa_select_paged_prefill(
         max_logits_bytes,
         rows_per_chunk,
     )
+    # Its lists share the scores' buffer
+    cut_plan = None
+    if cut_topk:
+        from vllm.merlin import qsa_cut_topk
+
+        cut_plan = qsa_cut_topk.plan(
+            q.device,
+            token_topk // compress_ratio,
+            logits_width,
+            row_end - row_start,
+            rows_per_chunk,
+            backing_numel,
+        )
+        if cut_plan is not None:
+            backing_numel, rows_per_chunk = cut_plan
     backing = None
     if backing_numel is not None:
         backing = _selection_logits((backing_numel,), q.device, use_workspace)
@@ -1145,6 +1177,11 @@ def qsa_select_paged_prefill(
             num_queries=query_end - query_start,
             backing=backing,
         )
+        if cut_plan is not None:
+            qsa_cut_topk.select(
+                logits, visible_blocks[query_slice], block_indices[query_slice], backing
+            )
+            continue
         _topk(
             logits,
             visible_blocks[query_slice],

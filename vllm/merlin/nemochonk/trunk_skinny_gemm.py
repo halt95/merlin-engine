@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 halt95 (Merlin modifications)
-"""Candidate SM86 BF16 GEMM plans for four-row NemoChonk trunk activations."""
+"""Measured SM86 BF16 CuTe DSL skinny GEMM plans for NemoChonk TP2 trunk linears.
+
+Credit: brandon-nuttall (GitHub #68, Apache-2.0). TP2-only shapes retained.
+"""
 
 from collections import Counter
 
@@ -24,23 +27,96 @@ logger = init_logger(__name__)
 
 _VERIFY_ROWS = 4
 
-# Local (N, K) on TP2, from nemochonk_params.json and the packed projections.
-# Start with the GA102 static-K heuristic, including the 54 MiB GDP projection.
-# Retain a plan only after it beats stock on the RTX 3090.
+# Measured TP2-only local (N, K) plans swept cold-L2 inside CUDA graphs on sm_86.
+# TP1 and TP4 shapes are intentionally excluded. Each entry maps row count M ->
+# SkinnyGemmConfig; a cell must be at least as exact as before (FP64).
+# Credit: brandon-nuttall (GitHub #68, Apache-2.0).
 TRUNK_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
-    (9216, 3072): {4: SkinnyGemmConfig(4, 64, 1, static_k=3072)},  # GDP QKVG
-    (48, 3072): {4: SkinnyGemmConfig(4, 192, 1, static_k=3072)},  # GDP decay/beta
-    (3072, 768): {
-        4: SkinnyGemmConfig(4, 64, 1, vector_width=4, static_k=768),
-    },  # GDP output, MoE latent up
-    (2560, 3072): {4: SkinnyGemmConfig(4, 64, 1, static_k=3072)},  # DSA QKV
-    (3072, 2048): {4: SkinnyGemmConfig(4, 64, 1, static_k=2048)},  # DSA/shared output
-    (512, 3072): {4: SkinnyGemmConfig(4, 128, 1, static_k=3072)},  # DSA indexer Q
-    (132, 3072): {4: SkinnyGemmConfig(4, 192, 1, static_k=3072)},  # DSA indexer K/w
-    (2048, 3072): {4: SkinnyGemmConfig(4, 64, 1, static_k=3072)},  # Shared FFN up
-    (6144, 3072): {4: SkinnyGemmConfig(4, 64, 1, static_k=3072)},  # Dense FFN up
-    (3072, 6144): {4: SkinnyGemmConfig(4, 64, 1, static_k=6144)},  # Dense FFN down
-    (768, 3072): {4: SkinnyGemmConfig(4, 128, 1, static_k=3072)},  # MoE latent down
+    (9216, 3072): {  # gdp.wqkv_gate TP2
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (48, 3072): {  # gdp.w_decay_beta TP2
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        6: SkinnyGemmConfig(6, 192, 2, k_unroll=1, vector_width=8, static_k=3072),
+        8: SkinnyGemmConfig(8, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        12: SkinnyGemmConfig(12, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (3072, 768): {  # gdp.o_proj TP2 / moe.up
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=768),
+    },
+    (2560, 3072): {  # dsa.qkv TP2
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (3072, 2048): {  # dsa.o_proj TP2 / shared.w2 TP2
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=2, static_k=2048),
+    },
+    (512, 3072): {  # indexer.wq
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (132, 3072): {  # indexer.wk_weights_proj
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        6: SkinnyGemmConfig(6, 256, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 192, 2, k_unroll=1, vector_width=8, static_k=3072),
+        12: SkinnyGemmConfig(12, 256, 2, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (768, 3072): {  # moe.down
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 2, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (2048, 3072): {  # shared.w1 TP2
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (6144, 3072): {  # dense.w1 TP2
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=1, vector_width=8, static_k=3072),
+    },
+    (3072, 3072): {  # mtp.eagle TP2
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=3072),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=3072),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=4, static_k=3072),
+    },
+    (3072, 6144): {  # dense.w2 TP2
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=1, vector_width=8, static_k=6144),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=8, static_k=6144),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=1, vector_width=8, static_k=6144),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=4, static_k=6144),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=1, vector_width=8, static_k=6144),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=4, static_k=6144),
+    },
 }
 
 
@@ -112,13 +188,9 @@ class _TrunkUnquantizedLinearMethod(UnquantizedLinearMethod):
 
 
 def install_trunk_skinny_gemm(layers: torch.nn.Module, config: VllmConfig) -> None:
-    """Install on PP-local trunk linears in the SM86 TP2 MTP K=3 lane."""
-    spec = config.speculative_config
+    """Install on PP-local BF16 trunk linears in the SM86 TP2 lane."""
     if (
-        spec is None
-        or spec.method != "mtp"
-        or spec.num_speculative_tokens != _VERIFY_ROWS - 1
-        or config.parallel_config.tensor_parallel_size != 2
+        config.parallel_config.tensor_parallel_size != 2
         or not current_platform.is_cuda()
         or not current_platform.is_device_capability((8, 6))
         or envs.VLLM_BATCH_INVARIANT
@@ -147,12 +219,21 @@ def install_trunk_skinny_gemm(layers: torch.nn.Module, config: VllmConfig) -> No
         shapes[n, k] += 1
 
     if shapes:
+        # Warm EVERY M config for every installed (N, K) so no post-ready
+        # CuTe DSL compilation runs while serving.
+        warmup_configs = list(
+            dict.fromkeys(
+                cfg
+                for shape in shapes
+                for cfg in TRUNK_PLANS[shape].values()
+            )
+        )
         shape_dynamic_skinny_gemm.request_warmup_configs(
-            torch.bfloat16, [TRUNK_PLANS[shape][_VERIFY_ROWS] for shape in shapes]
+            torch.bfloat16, warmup_configs
         )
         logger.info(
-            "NemoChonk trunk SM86 skinny GEMM at M=%d on %d linears by (N, K): %s",
-            _VERIFY_ROWS,
+            "NemoChonk trunk SM86 skinny GEMM enabled on %d linears (%d warmup cfgs) by (N, K): %s",
             sum(shapes.values()),
+            len(warmup_configs),
             dict(sorted(shapes.items())),
         )

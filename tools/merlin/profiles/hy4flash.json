@@ -76,30 +76,6 @@
       "value": "0.7461",
       "why": "191 of each card's 256 experts per layer stay on the card; the freed memory is the 1,542 MiB of the base row's split"
      },
-     "env.MERLIN_COLD_STAGE": {
-      "value": "1",
-      "why": "prompt chunks copy the offloaded experts they use most to the card first"
-     },
-     "env.MERLIN_HY4_INDEXER_TILED_SCORER": {
-      "value": "1",
-      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
-     },
-     "env.MERLIN_HY4_INDEXER_RADIX_SELECT": {
-      "value": "1",
-      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
-     },
-     "env.MERLIN_HY4_PREFILL_ATTN": {
-      "value": "1",
-      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
-     },
-     "env.MERLIN_HY4_OCC_KERNELS": {
-      "value": "1",
-      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
-     },
-     "env.MERLIN_HY4_PREFILL_U16": {
-      "value": "1",
-      "why": "reads long prompts faster; the answers differ in rounding, no worse in a paired quality test against the BF16 original"
-     },
      "serve.kv_tier_seqs": {
       "value": {
        "max_num_seqs": 16,
@@ -190,10 +166,6 @@
      "env.MERLIN_HY4_PAIR_REDUCE": {
       "unset": true,
       "why": "it packs only what the exchange over P2P prepared, so here it never runs and would warn at every start"
-     },
-     "env.MERLIN_PINNED_UVA_EXACT": {
-      "value": "1",
-      "why": "as on quad-3090: without it the eight offloaded layers lock about 10 GiB more host RAM than they need"
      },
      "env.MERLIN_HY4_SPARSE_DECODE": {
       "value": "1",
@@ -351,12 +323,12 @@
     "MERLIN_HY4_E4M3_FOLD": "1",
     "MERLIN_HY4_E4M3_U16": "1",
     "MERLIN_PINNED_UVA_EXACT": "1",
-    "MERLIN_COLD_STAGE": "0",
-    "MERLIN_HY4_INDEXER_TILED_SCORER": "0",
-    "MERLIN_HY4_INDEXER_RADIX_SELECT": "0",
-    "MERLIN_HY4_PREFILL_ATTN": "0",
-    "MERLIN_HY4_OCC_KERNELS": "0",
-    "MERLIN_HY4_PREFILL_U16": "0",
+    "MERLIN_COLD_STAGE": "1",
+    "MERLIN_HY4_INDEXER_TILED_SCORER": "1",
+    "MERLIN_HY4_INDEXER_RADIX_SELECT": "1",
+    "MERLIN_HY4_PREFILL_ATTN": "1",
+    "MERLIN_HY4_OCC_KERNELS": "1",
+    "MERLIN_HY4_PREFILL_U16": "1",
     "MERLIN_HY4_SPARSE_DECODE": "1",
     "MERLIN_HY4_SPARSE_DECODE_GRAPHS": "1",
     "MERLIN_HY4_SPARSE_PREFILL": "1"
@@ -454,7 +426,8 @@
    "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
    "MERLIN_HY4_PAIR_REDUCE": "1",
    "MERLIN_HY4_ROPE_ON_THE_FLY": "1",
-   "MERLIN_HY4_PREFILL_WORKSPACE": "1"
+   "MERLIN_HY4_PREFILL_WORKSPACE": "1",
+   "MERLIN_PINNED_UVA_EXACT": "1"
   }
  },
  {
@@ -701,8 +674,10 @@
    "MERLIN_HY4_ENGRAM_QUERY_PACK": "1",
    "MERLIN_HY4_MLA_OUTPUT_BUFFER": "1",
    "MERLIN_HY4_PAIR_REDUCE": "1",
+   "MERLIN_HY4_ROPE_ON_THE_FLY": "1",
    "MERLIN_HY4_INDEXPAGE": "1",
-   "MERLIN_HY4_PREFILL_WORKSPACE": "1"
+   "MERLIN_HY4_PREFILL_WORKSPACE": "1",
+   "MERLIN_PINNED_UVA_EXACT": "1"
   }
  },
   {
@@ -795,7 +770,8 @@
     "MERLIN_HY4_DCP_IPC": "1",
     "MERLIN_HY4_DCP_IPC_INDEXER": "1",
     "MERLIN_HY4_ENGRAM_QUERY_PACK": "1",
-    "MERLIN_HY4_ROPE_ON_THE_FLY": "1"
+    "MERLIN_HY4_ROPE_ON_THE_FLY": "1",
+    "MERLIN_PINNED_UVA_EXACT": "1"
    }
   },
   {

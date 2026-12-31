@@ -34,14 +34,24 @@ def apply_qsa_rope(
     rotary_emb: nn.Module,
     positions: torch.Tensor,
     tensor: torch.Tensor,
+    fp32: bool = False,
 ) -> torch.Tensor:
-    """Apply the main attention's exact 1D/MRoPE composition to QSA heads."""
+    """Apply the main attention's exact 1D/MRoPE composition to QSA heads.
+
+    ``fp32`` (VLLM_MERLIN_QSA_ROPE_FP32) affects MRoPE only; the 1D path
+    already rotates in FP32.
+    """
     num_tokens, _, head_dim = tensor.shape
     rotary_dim = rotary_emb.rotary_dim
     cache = rotary_emb._match_cos_sin_cache_dtype(tensor)  # noqa: SLF001
     cos_sin = cache[positions]
     cos, sin = cos_sin.chunk(2, dim=-1)
     if positions.ndim == 2:
+        # vllm#73791: triton_mrope computes in the
+        # table dtype, so FP32 tables give FP32 rotary products with one
+        # rounding. The output keeps the tensor dtype.
+        if fp32:
+            cos, sin = cos.float(), sin.float()
         shape = tensor.shape
         tensor, _ = triton_mrope(
             tensor.reshape(num_tokens, -1),
@@ -98,6 +108,9 @@ class QSAIndexer(nn.Module):
     `index_qk_proj`, `q_layernorm` and `k_layernorm` under that prefix.
     """
 
+    # vllm#73791: set from the env in __init__.
+    rope_fp32: bool = False
+
     def __init__(
         self,
         *,
@@ -142,10 +155,39 @@ class QSAIndexer(nn.Module):
             self.index_kv_heads,
             self.compress_ratio,
         )
+        # vllm#73791: off by default. On:
+        # the indexer reads an FP32 copy of the trig table, so the same fused
+        # kernel specialises to FP32 and rounds Q/K once, when storing them.
+        self.rope_fp32 = bool(envs.VLLM_MERLIN_QSA_ROPE_FP32)
+        if self.rope_fp32 and not hasattr(rotary_emb, "cos_sin_cache_fp32"):
+            # One copy on the rotary module, which all layers share. Made at
+            # build time: a lazy copy could first run inside graph capture.
+            rotary_emb.register_buffer(
+                "cos_sin_cache_fp32",
+                rotary_emb.cos_sin_cache.float(),
+                persistent=False,
+            )
+        if self.rope_fp32:
+            from vllm.logger import init_logger
+
+            # Under a fixed --kv-cache-memory the copy comes out of free memory,
+            # not out of the KV cache, so the log says how much it is.
+            init_logger(__name__).info_once(
+                "QSA indexer rotary: FP32 operands, one rounding (VLLM_MERLIN_QSA_ROPE_FP32=1, "
+                "%s path, %d MiB extra per GPU; lower a fixed --kv-cache-memory by that much)",
+                "fused prepare" if self.use_fused_pre_indexer else "unfused",
+                rotary_emb.cos_sin_cache_fp32.numel() * 4 // 2**20,
+            )
         self.prefix = prefix
         # MTP step 0 selects the target-aligned rows; later steps reuse them
         # while continuing to update the QSA indexer cache.
         self.skip_topk = False
+        # Set by a drafter that ranks the selection.
+        self.keep_query = False
+        self.last_query: torch.Tensor | None = None
+        # Set around a step whose
+        # attention output nobody reads: write the caches, select nothing.
+        self.cache_only = False
 
         self.index_qk_proj = ReplicatedLinear(
             int(config.hidden_size),
@@ -241,6 +283,9 @@ class QSAIndexer(nn.Module):
         self._prefill_fused_topk = q4pf.fused_requested()
         self._prefill_digest_dir = q4pf.digest_dir()
         q4pf.log_boot_state(self._prefill_tp_split, self._prefill_fused_topk)
+        from vllm.merlin import qsa_cut_topk
+
+        self._prefill_cut_topk = qsa_cut_topk.requested()
 
     # A port of vllm#60490
     def _init_profile_scratch(
@@ -256,6 +301,9 @@ class QSAIndexer(nn.Module):
         from vllm.v1.kv_cache_interface import get_block_table_width
 
         self._scratch_mode = qsa_scratch.scratch_mode()
+        # Mode graph = workspace + captures
+        self._scratch_shared = qsa_scratch.shares_workspace(self._scratch_mode)
+        self._scratch_in_graphs = qsa_scratch.shares_in_graphs(self._scratch_mode)
         self._scratch_logits_numel = 0
         self._scratch_transient_bytes = 0
         if self._scratch_mode == "off":
@@ -310,8 +358,8 @@ class QSAIndexer(nn.Module):
 
         ``VLLM_MERLIN_QSA_SCRATCH``: ``off`` does nothing; ``reserve`` makes one
         transient allocation of the whole bound (as upstream does);
-        ``workspace`` sizes the shared MRV2 workspace for the logits (serving
-        then slices it) and keeps the top-k workspace and block_indices
+        ``workspace`` and ``graph`` size the shared MRV2 workspace for the logits
+        (serving then slices it) and keep the top-k workspace and block_indices
         transient. Only before the workspace locks (the profile and warm-up
         runs), never during graph capture.
         """
@@ -340,7 +388,7 @@ class QSAIndexer(nn.Module):
             logits_bytes / 2**20,
             self._scratch_transient_bytes / 2**20,
         )
-        if mode == "workspace" and manager is not None:
+        if self._scratch_shared and manager is not None:
             manager.get_simultaneous(((self._scratch_logits_numel,), torch.float32))
             transient = self._scratch_transient_bytes
         else:
@@ -451,7 +499,7 @@ class QSAIndexer(nn.Module):
         # Merlin: the fused pre-indexer runs whenever its shape gate holds; the
         # main attention's QK-norm/RoPE/gate + K/V cache write join the same
         # launch only when the owner allows it (attn.use_fused_qsa_prepare is
-        # never set for SM86 E4M3 layers, which keep the CUDA cache writer).
+        # set for SM86 E4M3 layers only by MERLIN_QWEN4_FUSED_QSA_PREPARE_SM86).
         if self.use_fused_pre_indexer:
             main_kwargs: dict[str, Any] = {}
             if attn.use_fused_qsa_prepare:
@@ -462,8 +510,13 @@ class QSAIndexer(nn.Module):
                     )
                 main_kv_cache = main_kv_cache.transpose(1, 2)
                 if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
-                    # SM89+ only (upstream's native E4M3 write, vllm#55557).
-                    main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
+                    # SM89+: upstream's native E4M3 write (vllm#55557).
+                    # Below it the kernel writes bytes.
+                    from .ops.qsa import qsa_e4m3_uses_native_cast
+
+                    main_kv_cache = main_kv_cache.view(
+                        torch.float8_e4m3fn if qsa_e4m3_uses_native_cast() else torch.uint8
+                    )
                 main_kwargs = dict(
                     main_qkv=qkv[:num_tokens],
                     main_q_norm_weight=attn.q_norm.weight,
@@ -484,7 +537,10 @@ class QSAIndexer(nn.Module):
                 projected_q,
                 raw_keys,
                 positions,
-                self.rotary_emb.cos_sin_cache,
+                # vllm#73791
+                self.rotary_emb.cos_sin_cache_fp32
+                if getattr(self, "rope_fp32", False)
+                else self.rotary_emb.cos_sin_cache,
                 self.q_layernorm.weight,
                 self.k_layernorm.weight,
                 self.q_layernorm.variance_epsilon,
@@ -515,7 +571,13 @@ class QSAIndexer(nn.Module):
             if not self.skip_topk:
                 q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
                 q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape_as(q)
-                q = apply_qsa_rope(self.rotary_emb, positions, q)
+                q = apply_qsa_rope(
+                    self.rotary_emb,
+                    positions,
+                    q,
+                    # vllm#73791
+                    fp32=getattr(self, "rope_fp32", False),
+                )
                 q = q.to(self.indexer_dtype)
 
             raw_key_cache = raw_key_state_cache.key_cache
@@ -551,6 +613,8 @@ class QSAIndexer(nn.Module):
                 self.rotary_emb,
                 first_positions,
                 compressed_keys,
+                # vllm#73791
+                fp32=getattr(self, "rope_fp32", False),
             )
             qsa_store_cache_rows(
                 compressed_key_cache,
@@ -581,7 +645,8 @@ class QSAIndexer(nn.Module):
                     ),
                 )
 
-        if self.skip_topk:
+        # The caches are written
+        if self.skip_topk or self.cache_only:
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
@@ -615,7 +680,9 @@ class QSAIndexer(nn.Module):
                 decode_query_len,
                 block_indices[decode_slice],
                 self.topk_backend,
-                use_workspace=self._scratch_mode == "workspace",
+                # Qsa-graph-scratch
+                use_workspace=self._scratch_shared,
+                workspace_in_graph=self._scratch_in_graphs,
             )
 
         # Prefill requests follow the leading decode rows in the reordered batch.
@@ -646,12 +713,13 @@ class QSAIndexer(nn.Module):
                 block_indices[prefill_slice],
                 compressed_metadata.max_seq_len,
                 self.topk_backend,
-                use_workspace=self._scratch_mode == "workspace",
+                use_workspace=self._scratch_shared,
                 backing_bytes=self._prefill_backing_bytes,
                 # qwen4-qsa-prefill-split / -fused-topk
                 row_start=row_start,
                 row_end=row_end,
                 fused_topk=self._prefill_fused_topk,
+                cut_topk=self._prefill_cut_topk,
             )
             # All-gather
             if split is not None:
@@ -676,6 +744,8 @@ class QSAIndexer(nn.Module):
             self.token_topk,
             out,
         )
+        if self.keep_query:
+            self.last_query = q
         return out, main_outputs
 
 

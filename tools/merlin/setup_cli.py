@@ -7,7 +7,7 @@
              [--kv-disk-cache SIZE --kv-disk-dir PATH [--kv-disk-persist on|off] [--kv-disk-mode rw|ro] [--kv-disk-write-budget SIZE]
               [--kv-disk-write-rate-max SIZE/s] [--kv-disk-cache-prune] [--kv-disk-probe] [--kv-disk-assume-nvme]]
              [--spec mtp|dflash2] [--engram fp8|bf16]
-             [--from-source] [--no-start] [--no-prebuild] [--dry-run] [--reconfigure] [--rehash] [--simulate SPEC]
+             [--ui | --no-ui] [--from-source] [--no-start] [--no-prebuild] [--dry-run] [--reconfigure] [--rehash] [--simulate SPEC]
     merlin pull <model> [--models-dir D] [--ple fp8|int6|bf16] [--spec mtp|dflash2] [--yes] [--dry-run] [--rehash]
                                                            (download + verify only; no GPU needed)
 
@@ -40,7 +40,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fi_prebuild as FP  # noqa: E402
@@ -112,8 +112,8 @@ MIN_GCC_WHEEL = 11
 GCC_CANDIDATES = ("14", "13", "15")  # gcc-N / g++-N looked up on PATH when cc is older than MIN_GCC
 # The release wheel's native libraries need at most GLIBC_2.34 (release/wheel.py's ELF audit); the dependency lock alone
 # resolves on 2.31 (llguidance ships manylinux_2_31 only), the floor a --from-source build has.
-MIN_GLIBC = (2, 34)
-MIN_GLIBC_SOURCE = (2, 31)
+MIN_GLIBC = pf.MIN_GLIBC  # doctor uses the same floors
+MIN_GLIBC_SOURCE = pf.MIN_GLIBC_SOURCE
 RAM_OTHER_WARN_GIB = 32.0  # 27B / Super VL / Ornith: no measured host-RAM floor; below this the load is unproven
 APT = "sudo apt install"
 NOP2P_TP1_WHY = ("P2P is off among these cards: the measured best aggregate without P2P is one single-card server per card "
@@ -142,7 +142,8 @@ class PleTable:
 PLE_TABLES = {
     "fp8": PleTable("fp8", "float8_e4m3fn", pf.FN_PLE_TABLE_GIB, "FP8 (the shipped table)"),
     "int6": PleTable("int6", "int6_g32", 38.74, "INT6 g32 (same quality and speed as FP8 in a side-by-side comparison)"),
-    # Qwen 4 only (--ple bf16, served with PLE_TABLE=bf16): Qwen4-35B-A3B's BF16 table is twice its 19.07 GiB FP8 one
+    # Qwen 4's size (--ple bf16, served with PLE_TABLE=bf16): Qwen4-35B-A3B's BF16 table is twice its 19.07 GiB FP8 one.
+    # Flash-Next's own BF16 table is 95.37 GiB: table_gib()
     "bf16": PleTable("bf16", "bfloat16", 38.14, "BF16 (the Qwen 4 BF16 PLE pack)"),
 }
 PLE_DEFAULT = "fp8"
@@ -153,14 +154,24 @@ PLE_INT6_MODELS = ("flash-next", "swift1.5")
 # INT6 MTP acceptance was 3.253 against FP8's 3.399 on the qualification run, past the -0.10 bar; the pack is unchanged).
 # One table, shared with the launcher, which refuses the same checkpoints.
 PLE_INT6_UNQUALIFIED = L.PLE_INT6_UNQUALIFIED
+PLE_BF16_MODELS = L.PLE_BF16_MODELS  # --ple bf16 lays the family's BF16 PLE pack over them
 # The KV RAM cache = the KV host tier: off unless --kv-ram-cache SIZE, host RAM per server, which merlin serve splits
 # evenly over the server's ranks (TP x PP) into this engine knob (GiB per rank). Setup never exports the knob itself.
 KV_TIER_ENV = L.FN_KV_HOST_TIER
 # The drafter: MTP by default; --spec dflash2 (or the one Drafter question, asked only on
 # Flash-Next rows with a qualified DFlash2 geometry) downloads incoai's DFlash2 drafter and serves with it.
 SPEC_DEFAULT = "mtp"
-DFLASH2_TITLES = {"mtp": "MTP (recommended): bigger pool: 5x131K or 3x262K",
-                  "dflash2": "DFlash2: 8 streams +34 %, 1 stream -5 % vs MTP, 1x262K (2x131K) only; downloads the drafter"}
+
+
+def dflash2_titles(row: dict[str, Any]) -> dict[str, str]:
+    """The two answers of the Drafter question with the figures of the row this layout starts."""
+    mtp, df2 = S.dflash2_fits(row)
+    bigger = "bigger pool: " if row["capacity"]["pool_tokens"] > row["serve"]["dflash2"]["pool_tokens"] else ""
+    speed = "1 stream +3 to +10 %, 8 agents -3 to -4 % vs MTP" if S.dflash2_measured(row) else "untested here, speed against MTP not measured"
+    return {"mtp": f"MTP (recommended): {bigger}{mtp[0]}x131K or {mtp[1]}x262K",
+            "dflash2": f"DFlash2: {speed}, {df2[0]}x131K or {df2[1]}x262K; downloads the drafter"}
+
+
 # Qwen4-35B-A3B: the drafter's two tested 3090 rows, measured on both in the 3.0.3.0 bench
 # (benchmarks/2026-12-14/Qwen4-35B-A3B-BENCH-CARD.md). Both carry
 # serve.default_spec = dflash2: it is the recommended choice there.
@@ -308,14 +319,38 @@ def yarn_family(model: str | None) -> bool:
 
 def swarm_family(model: str | None) -> bool:
     """The models --swarm applies to: the families that carry a swarm cap: Flash-Next, the 27B, Hy4 Flash and Inkling 2 Mini (whose
-    TP2 / TP4 3090 caps are untested, accepted and experimental; every other Inkling row refuses --swarm while its cap is provisional)."""
+    TP2 / TP4 3090 caps are tested, accepted and experimental; every other Inkling row refuses --swarm while its cap is provisional)."""
     return model == NCS.MODEL or H41.is_hy4(model) or (bool(model) and FAMILY.get(model) in S.SWARM_FAMILIES)
 
 
 def is_variant(ple: str | None) -> bool:
-    """The INT6 table, the one PLE choice that is an overlay built over the FP8 checkpoint. (The Qwen 4 BF16 table is a
-    separate pack with its own checksum list, not an overlay.)"""
+    """The INT6 table, the one PLE choice that is an overlay on every model that has it (overlay_kind: BF16 is one on
+    Flash-Next only)."""
     return ple == "int6"
+
+
+def overlay_kind(model: str | None, ple: str | None) -> str | None:
+    """The PLE pack (ple_pack.PACKS key) ``--ple`` lays over ``model``'s FP8 checkpoint: "int6", or "bf16" on the
+    Flash-Next / Swift1.5 checkpoints; None for FP8 and for a Qwen 4 BF16 pack, which is a
+    separate pack with its own checksum list."""
+    if not fn_family(model):
+        return None
+    return "int6" if is_variant(ple) else "bf16" if ple == "bf16" and model in PLE_BF16_MODELS else None
+
+
+def marker_kind(marker: dict[str, Any] | None) -> str:
+    """The PLE pack an overlay's marker names ("int6" when it names none or one this release does not know)."""
+    k = (marker or {}).get("ple")
+    return k if k in PP.PACKS else PP.PACK_KEY
+
+
+def overlay_label(marker: dict[str, Any] | None) -> str:
+    return marker_kind(marker).upper()
+
+
+def table_gib(model: str | None, ple: str | None) -> float:
+    """Host RAM of the table ``ple`` in PLE_TABLES' figures, with Flash-Next's own BF16 table (95.37 GiB, not Qwen 4's)."""
+    return PP.PACKS["bf16"].gib if overlay_kind(model, ple) == "bf16" else PLE_TABLES[ple or PLE_DEFAULT].gib
 
 
 def ck_entry(model: str, table: dict[str, Any]) -> dict[str, Any]:
@@ -368,14 +403,56 @@ def qwen4_bf16_list(model: str, repo: Path = REPO) -> Path:
     return repo / RECIPE[model] / QWEN4_BF16_LIST
 
 
-def pack_entry(table: dict[str, Any]) -> dict[str, Any] | None:
-    """release/download-sizes.json ``ple_packs.int6``: the Flash-Next family's INT6 PLE pack (None when not recorded)."""
-    e = (table.get("ple_packs") or {}).get(PP.PACK_KEY)
+def pack_entry(table: dict[str, Any], kind: str = "int6") -> dict[str, Any] | None:
+    """release/download-sizes.json ``ple_packs.<kind>``: the Flash-Next family's INT6 or BF16 PLE pack (None when not recorded)."""
+    e = (table.get("ple_packs") or {}).get(kind)
     return e if isinstance(e, dict) else None
 
 
-def pack_list(repo: Path = REPO) -> Path:
-    return repo / PP.PACK_LIST
+def pack_list(repo: Path = REPO, kind: str = "int6") -> Path:
+    return repo / PP.PACKS[kind].list_path
+
+
+def pack_pending(entry: dict[str, Any] | None) -> bool:
+    """The pack has no Hub repository to download from: not recorded, marked pending_publication, or a placeholder name."""
+    e = entry or {}
+    return bool(e.get("pending_publication")) or "/" not in str(e.get("repo") or "")
+
+
+def bf16_offered(repo: Path = REPO, table: dict[str, Any] | None = None) -> bool:
+    """True when the family's BF16 PLE pack can be downloaded in this release: setup names --ple bf16 for Flash-Next only then."""
+    try:
+        lst = pack_list(repo, "bf16")
+        return (not pack_pending(pack_entry(table or sizes_table(repo), "bf16")) and lst.is_file()
+                and checksum_list_problem(lst) is None)
+    except (OSError, ValueError, SetupError):
+        return False
+
+
+def bf16_reason(model: str | None, repo: Path = REPO, table: dict[str, Any] | None = None, pack: Path | None = None,
+                served: bool = False) -> str | None:
+    """why the BF16 table cannot be chosen for ``model`` here; None when it can. While the pack has
+    no Hub repository, only a complete local copy in ``pack`` passes. ``served``: an overlay that exists (its base and pack
+    are checked by overlay_reason), so where the pack came from does not matter."""
+    if model not in PLE_BF16_MODELS:
+        return f"the BF16 PLE pack does not cover {model} (it covers {', '.join(PLE_BF16_MODELS)})"
+    lst = pack_list(repo, "bf16")
+    if not lst.is_file() or checksum_list_problem(lst):
+        return "the BF16 PLE table for Flash-Next is not part of this release"
+    ref = fp8_ple_sums("flash-next", repo)
+    if not ref or fp8_ple_sums(model, repo) != ref:
+        return (f"{model}'s FP8 PLE shards ({PP.FP8_SHARD_PREFIX}* in {RECIPE[model]}/checkpoint.sha256) are not the ones the "
+                "pack replaces, so the pack does not apply to it")
+    if not served and pack_pending(pack_entry(table or sizes_table(repo), "bf16")) and (pack is None or checkpoint_missing(pack, lst)):
+        return pack_not_published_msg(pack or Path("~/models") / PP.PACKS["bf16"].dirname, "bf16")
+    return None
+
+
+def overlay_table_reason(a: "Answers", repo: Path = REPO, table: dict[str, Any] | None = None) -> str | None:
+    """Why the PLE pack these answers lay over the FP8 checkpoint cannot be used (int6_reason / bf16_reason)."""
+    if overlay_kind(a.model, a.ple_table) == "bf16":
+        return bf16_reason(a.model, repo, table, a.pack_dir())
+    return int6_reason(a.model, repo, table)
 
 
 def fp8_ple_sums(model: str, repo: Path = REPO) -> dict[str, str]:
@@ -422,12 +499,12 @@ def int6_reason(model: str | None, repo: Path = REPO, table: dict[str, Any] | No
     return None
 
 
-def int6_checkpoint_reason(ckpt_dir: Path) -> str | None:
-    """Why the checkpoint in ``ckpt_dir`` does not carry the INT6 g32 table (None when its config.json says it does)."""
+def int6_checkpoint_reason(ckpt_dir: Path, kind: str = "int6") -> str | None:
+    """Why the checkpoint in ``ckpt_dir`` does not carry the INT6 g32 (or ``kind``'s) table (None when its config.json says it does)."""
     cfg = read_json(ckpt_dir / "config.json") or {}
     dtype = (cfg.get("text_config") or cfg).get("ple_embedding_dtype")
-    if dtype != PLE_TABLES["int6"].dtype:
-        return f"{ckpt_dir} carries the {dtype or 'FP8'} PLE table, not INT6 g32 (ple_embedding_dtype in its config.json)"
+    if dtype != PLE_TABLES[kind].dtype:
+        return f"{ckpt_dir} carries the {dtype or 'FP8'} PLE table, not {'INT6 g32' if kind == 'int6' else 'BF16'} (ple_embedding_dtype in its config.json)"
     return None
 
 
@@ -609,17 +686,18 @@ class Answers:
     models_dir: str | None = None
     host: str = "127.0.0.1"
     api_key: str | None = None  # never saved in setup.json: .merlin/api-key (0600)
+    ui: bool | None = None  # --ui / --no-ui; None = on for local use only
     port: int | None = None
     tp: int | None = None
     instances: int | None = None
     from_source: bool = False
     cc: str | None = None
     cxx: str | None = None
-    ple_table: str | None = None  # Flash-Next family: fp8, int6 with --ple int6, bf16 with --ple bf16 (Qwen 4 only; None elsewhere)
+    ple_table: str | None = None  # Flash-Next family: fp8, int6 with --ple int6, bf16 with --ple bf16 (None elsewhere)
     ple_store: str | None = None  # Flash-Next family: ram, or disk with --ple-store disk (None elsewhere)
     ple_reask: bool = False  # A saved disk answer was dropped to RAM; the store question is asked again (never saved)
     kv_ram_cache_gib: int | None = None  # Flash-Next, 27B, Ornith: --kv-ram-cache, GiB per server, 0 = off (else None)
-    kv_disk_argv: list[str] = field(default_factory=list)  # (KVD-5): the --kv-disk-* flags of this run; never saved
+    kv_disk_argv: list[str] = field(default_factory=list)  # the --kv-disk-* flags of this run; never saved
     spec: str | None = None  # Flash-Next family: the drafter, mtp / dflash2 (None elsewhere: their MTP head)
     swarm: bool | None = None  # Flash-Next, 27B: --swarm, the row's tested high-concurrency cap (False = the default cap; else None)
 
@@ -635,16 +713,17 @@ class Answers:
     ple_moved_from: str | None = None
 
     def base_dir(self) -> Path:
-        """The FP8 checkpoint folder (--models-dir, else ~/models/<model>), with --ple int6 too: the overlay is built
+        """The FP8 checkpoint folder (--models-dir, else ~/models/<model>), with an overlay table too: the overlay is built
         beside it and the base is never written."""
         return Path(self.models_dir or default_dir(self.model)).expanduser()
 
     def checkpoint_dir(self) -> Path:
-        """The folder merlin serve gets: the base checkpoint, or with --ple int6 its overlay ``<base>-int6``."""
-        return PP.overlay_dir(self.base_dir()) if fn_family(self.model) and is_variant(self.ple_table) else self.base_dir()
+        """The folder merlin serve gets: the base checkpoint, or with --ple int6 / bf16 (Flash-Next) its overlay ``<base>-int6`` / ``<base>-bf16``."""
+        kind = overlay_kind(self.model, self.ple_table)
+        return PP.overlay_dir(self.base_dir(), kind) if kind else self.base_dir()
 
     def pack_dir(self) -> Path:
-        return PP.pack_dir(self.base_dir())
+        return PP.pack_dir(self.base_dir(), kind=overlay_kind(self.model, self.ple_table) or "int6")
 
 
 def default_dir(model: str | None) -> str:
@@ -696,6 +775,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-reuse", action="store_true", help="Qwen 4: download the whole pack even when the other PLE table's pack is installed")
     ap.add_argument("--host", help="127.0.0.1 (this machine only, default) or 0.0.0.0 (network: needs --api-key or one is generated)")
     ap.add_argument("--api-key", metavar="KEY", help="bearer key the server requires (stored in .merlin/api-key, 0600)")
+    ap.add_argument("--ui", action=argparse.BooleanOptionalAction, default=None,
+                    help="the built-in chat page: on by default for this machine only (127.0.0.1), off for network access (saved)")
     ap.add_argument("--port", type=int, help="HTTP port (default: the model's, 8000 Flash-Next / Super VL, 8100 27B)")
     ap.add_argument("--tp", type=int, help="pick the layout with this tensor-parallel size")
     ap.add_argument("--instances", type=int, help="start N servers on N disjoint card sets")
@@ -703,6 +784,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"Flash-Next: the PLE table in host RAM, fp8 ({PLE_TABLES['fp8'].gib} GiB, the default) or int6 "
                     f"(INT6 g32, {PLE_TABLES['int6'].gib} GiB): one pack for the family, downloaded once beside the FP8 checkpoint, "
                     "which stays untouched; the served folder is <checkpoint>-int6 (links + a generated config.json and index). "
+                    + (f"bf16 ({PP.PACKS['bf16'].gib} GiB) works the same way, as <checkpoint>-bf16. " if bf16_offered() else "") +
                     "Qwen4 packs: fp8 (the default) or bf16, the BF16 PLE pack; with a verified pack installed the other folder is built "
                     "from it (hard links, only the differing files downloaded; see --reuse-from and --no-reuse)")
     ap.add_argument("--ple-store", choices=PS.STORES, default=None,
@@ -712,7 +794,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kv-ram-cache", metavar="SIZE", help="Flash-Next (experimental; with --spec dflash2 only on a Qwen 4 row qualified for it or on fn-quad-3090, at the qualified size or more), 27B (experimental), Ornith 1.5, Inkling 2 Mini and Hy4 Flash (untested): a host-RAM cache for prefix KV blocks the GPU pool "
                     "evicts (restored instead of recomputed; adds no context and does not change the session cap (--swarm does); host RAM; an optional NVMe level can sit under it (--kv-disk-cache); ~66K tokens/GiB on Flash-Next TP2xPP2; needs memlock: LimitMEMLOCK=infinity or ulimit -l unlimited). SIZE = "
                     "host RAM per server (24g, 24gib or 24 = GiB; 0 = off, the default), split over its TP x PP ranks (rounded down to whole GiB per rank)")
-    KD.add_flags(ap)  # (KVD-5): this run only, never saved
+    KD.add_flags(ap)  # this run only, never saved
     ap.add_argument("--context", type=L.C.parse_size, metavar="SIZE",
                     help="tokens or binary k/m (512k = 524288); default native, auto-YaRN past native")
     ap.add_argument("--swarm", action=argparse.BooleanOptionalAction, default=None,
@@ -721,8 +803,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "qualified at (the row's own size: 48g on Flash-Next 4 x 3090, 48g on the Qwen4-35B-A3B 2 x 3090 rows and 64g on its quad rows, 12g on Hy4 Flash): without --kv-ram-cache the cache is set to that size, a smaller one is refused. Asked once, "
                     "default no, on rows that have a swarm cap; --no-swarm turns a saved one off. An exported SEQS still wins over every cap")
     ap.add_argument("--swarm=24", dest="swarm", action="store_const", const=24,
-                    default=argparse.SUPPRESS, help="Inkling: untested 24-session swarm cap")
-    ap.add_argument("--spec", choices=(*S.SPEC_CHOICES, "off"), help="Hy4 Flash and Hy4.1 Flash: off = serve without the drafter. Flash-Next: the drafter, mtp (default; bigger pool: 5 x 131K or "
+                    default=argparse.SUPPRESS, help="Inkling: 24-session swarm cap (two or four RTX 3090)")
+    ap.add_argument("--spec", choices=(*S.SPEC_CHOICES, "off"), help="Hy4 Flash and Hy4.1 Flash: off = serve without the drafter. Flash-Next: the drafter, mtp (default; bigger pool: 6 x 131K or "
                     f"3 x 262K) or dflash2 ({S.dflash2_why(strict=False).replace(chr(37), chr(37) * 2)}; downloads {S.DFLASH2_REPO}; Qwen4-35B-A3B: "
                     f"{S.QWEN4_DFLASH2_REPO}, the default on every row (--spec mtp keeps the MTP head), measured on the reference host; see models/qwen4-35b-a3b/README.md)")
     ap.add_argument("--engram", choices=list(H.ENGRAMS), default=None,
@@ -735,7 +817,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-start", action="store_true", help="install and download, then stop before `merlin serve`")
     ap.add_argument("--no-prebuild", action="store_true", help="do not build the GPU kernels the first start needs in the background (the first start builds them itself)")
     ap.add_argument("--dry-run", action="store_true", help="print checks, answers, download plan and serve command; download and write nothing")
-    ap.add_argument("--reconfigure", action="store_true", help="ask the questions again (saved answers are the defaults)")
+    ap.add_argument("--ask", "--reconfigure", dest="reconfigure", action="store_true",
+                    help="ask every question, not only the model and the download (saved answers are the defaults)")
     ap.add_argument("--rehash", action="store_true", help="hash every checkpoint file again even when the verified marker is current")
     ap.add_argument("--simulate", metavar="SPEC", help="preflight's hardware spec (4x3090, 2x3090:ram=64, ...): implies --dry-run unless --no-start")
     ap.add_argument("--pull-only", action="store_true", help=argparse.SUPPRESS)  # merlin pull
@@ -797,11 +880,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                          f"{args.model} uses {L.own_drafter(args.model)}", 2)
     if args.model and not fn_family(args.model) and is_variant(args.ple):
         raise SetupError(f"--ple int6 applies to the Flash-Next family only, not {args.model}", 2)
-    if args.model and args.ple == "bf16" and not qwen4_model(args.model):
-        raise SetupError(f"--ple bf16 applies to the Qwen 4 pack ({', '.join(sorted(L.QWEN4_CHECKPOINTS))}) only, not {args.model}", 2)
+    if args.model and args.ple == "bf16" and not qwen4_model(args.model) and args.model not in PLE_BF16_MODELS:
+        raise SetupError(f"--ple bf16 applies to {', '.join(PLE_BF16_MODELS)} and the Qwen 4 packs "
+                         f"({', '.join(sorted(L.QWEN4_CHECKPOINTS))}) only, not {args.model}", 2)
     if args.model and not fn_family(args.model) and not H41.is_hy4(args.model) and args.ple_store == "disk":
         raise SetupError(f"--ple-store disk applies to the Flash-Next family and {H.MODEL} only, not {args.model}", 2)
-    try:  # (KVD-5)
+    try:
         KD.refuse_parked(os.environ)  # fused NVMe restore and GDN compaction knobs are parked
         kv_disk =KD.flags_from_args(args)
         if kv_disk is not None:
@@ -845,8 +929,9 @@ def _valid_saved(saved: dict[str, Any] | None) -> dict[str, Any]:
         out["model"] = saved["model"]
     if _valid_host(saved.get("host")):
         out["host"] = saved["host"]
-    if isinstance(saved.get("from_source"), bool):
-        out["from_source"] = saved["from_source"]
+    for k in ("from_source", "ui"):
+        if isinstance(saved.get(k), bool):
+            out[k] = saved[k]
     for k in ("cc", "cxx"):
         if isinstance(saved.get(k), str) and saved[k]:
             out[k] = saved[k]
@@ -895,7 +980,7 @@ def merge_answers(saved: dict[str, Any] | None, args: argparse.Namespace, key: s
     s = _valid_saved(saved)
     model = args.model or s.get("model")
     block = s["models"].get(model, {}) if model else {}
-    a = Answers(model=model, host=s.get("host", "127.0.0.1"), from_source=s.get("from_source", False), cc=s.get("cc"), cxx=s.get("cxx"))
+    a = Answers(model=model, host=s.get("host", "127.0.0.1"), from_source=s.get("from_source", False), cc=s.get("cc"), cxx=s.get("cxx"), ui=s.get("ui"))
     a.api_key = key
     for k in (*PER_MODEL, *PICTURE_ANSWERS):
         setattr(a, k, block.get(k))
@@ -907,6 +992,8 @@ def merge_answers(saved: dict[str, Any] | None, args: argparse.Namespace, key: s
             setattr(a, k, v)
     if args.from_source:
         a.from_source = True
+    if getattr(args, "ui", None) is not None:
+        a.ui = args.ui
     a.kv_disk_argv = kv_disk_argv(args)
     reuse_flags_check(args, model)
     a.ple_reuse_from = getattr(args, "reuse_from", None)
@@ -939,6 +1026,8 @@ def saved_block(a: Answers) -> dict[str, Any]:
 def save_answers(path: Path, saved: dict[str, Any] | None, a: Answers) -> dict[str, Any]:
     s = _valid_saved(saved)
     s.update({"model": a.model, "host": a.host, "from_source": a.from_source})
+    if a.ui is not None:
+        s["ui"] = a.ui
     for k in ("cc", "cxx"):
         if getattr(a, k):
             s[k] = getattr(a, k)
@@ -1044,16 +1133,7 @@ def gcc_problem(run: Callable[[list[str]], str | None], env: dict[str, str] | No
     return p
 
 
-def glibc_version(read: Callable[[], str | None] | None = None) -> tuple[int, int] | None:
-    """(major, minor) of this host's glibc (``os.confstr("CS_GNU_LIBC_VERSION")``: "glibc 2.35"); None when unknown."""
-    if read is None:
-        def read() -> str | None:
-            try:
-                return os.confstr("CS_GNU_LIBC_VERSION")
-            except (AttributeError, ValueError, OSError):
-                return None
-    m = re.fullmatch(r"\s*glibc\s+(\d+)\.(\d+)(?:\.\d+)*\s*", read() or "")
-    return (int(m.group(1)), int(m.group(2))) if m else None
+glibc_version = pf.glibc_version
 
 
 def glibc_problem(a: Answers | None = None, read: Callable[[], str | None] | None = None,
@@ -1164,7 +1244,7 @@ def ple_table_ram_gib(ple: str | None, model: str | None = None) -> float:
     merlin serve reads from the pack's config.json (19.07 GiB FP8, 38.15 GiB BF16); else Flash-Next's (PLE_TABLES)."""
     if qwen4_model(model):
         return L.QWEN4_BF16_PLE_GIB if ple == "bf16" else pf.QWEN4_PLE_TABLE_GIB
-    return PLE_TABLES[ple or PLE_DEFAULT].gib
+    return table_gib(model, ple)  # Flash-Next's BF16 table is not Qwen 4's
 
 
 def fn_ram_need_gib(ple: str | None, tier_gib: int | None, sizes: list[int], store: str | None = None,
@@ -1243,14 +1323,17 @@ def ram_problem(model: str, inv: pf.Inventory, cards: int, ple: str | None = Non
             fixes.append(f"a smaller KV host tier (--kv-ram-cache {top}g or less)" if top else "the KV host tier off (--kv-ram-cache 0)")
         if ple == "fp8" and int6_why is None and have >= fn_ram_need_gib("int6", tier_gib, sizes, model=model):
             fixes.append(f"the INT6 g32 PLE table (--ple int6, ~{fn_ram_need_gib('int6', tier_gib, sizes, model=model):.0f} GiB)")
+        if overlay_kind(model, ple) == "bf16" and store != "disk" and have >= fn_ram_need_gib("fp8", tier_gib, sizes):
+            fixes.append(f"the FP8 PLE table (--ple fp8, the default, ~{fn_ram_need_gib('fp8', tier_gib, sizes):.0f} GiB)")
         if store != "disk" and disk_why is None and have >= fn_ram_need_gib(ple, tier_gib, sizes, "disk", model):
             fixes.append(f"the PLE table on NVMe, chosen explicitly with --ple-store disk (~{fn_ram_need_gib(ple, tier_gib, sizes, 'disk', model):.0f} GiB; {PS.DISK_COST})")
         fixes += ["add RAM (or raise the container's memory limit)", "choose 27b (--model 27b), which needs no PLE table"]
         return Problem("FAIL", "ram", f"{what} {have:.0f} GiB is below the ~{need:.0f} GiB {who} needs resident here "
                        f"({fn_ram_parts(ple, tier_gib, sizes, store, model)}): the load would be OOM-killed", "; or ".join(fixes))
     if store == "disk":  # the full credit, with a warning below floor + 16 GiB of page cache
-        if have < need + PS.CACHE_WARN_GIB:
-            return Problem("WARN", "ram", f"{what} {have:.0f} GiB leaves under {PS.CACHE_WARN_GIB} GiB of page cache for the PLE table above the "
+        cache = table_gib(model, ple) if overlay_kind(model, ple) == "bf16" else PS.CACHE_WARN_GIB  # as launch.ple_cache_warn_gib
+        if have < need + cache:
+            return Problem("WARN", "ram", f"{what} {have:.0f} GiB leaves under {cache:g} GiB of page cache for the PLE table above the "
                            f"~{need:.0f} GiB {fn_ram_parts(ple, tier_gib, sizes, store, model)} need: decode and prefill slow down")
         return None
     if ple == PLE_DEFAULT and not tier_gib:
@@ -1448,6 +1531,8 @@ def serve_plan(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[S.Plan]
             if plan.vllm is not None:
                 try:
                     flags = L._flag_values(plan.vllm.args + plan.vllm.extra)
+                    if "--kv-cache-memory-bytes" in flags:  # a longer context can have a smaller pool: the one serve checks
+                        flags["--kv-cache-memory-bytes"] = L.pin_at_context(plan.vllm, a.context, flags)
                     plan.notes.append(L.C.pool_note(plan.vllm, a.context, flags))
                 except ValueError as e:
                     raise SetupError(str(e), 2) from None
@@ -1471,7 +1556,9 @@ def serve_env(a: Answers) -> dict[str, str]:
     if fn_family(a.model):
         env["PLE_STORE"] = a.ple_store or "ram"  # the answer, never a stale export
         env["SPEC"] = a.spec or SPEC_DEFAULT  # the resolved choice wins over an ambient SPEC (serve_plan resolves from this env)
-        if qwen4_model(a.model):  # the PLE pack the answers name, never a stale export
+        # the PLE table the answers name, never a stale export. Not on an official Qwen 4 folder, which goes by the flash-next
+        # name too: no answer names its table, so the caller's PLE_TABLE is the only way to serve a BF16 one
+        if qwen4_model(a.model) or (a.model in PLE_BF16_MODELS and not local_qwen4_kind(a.base_dir(), a.model)):
             env.pop(L.PLE_TABLE_ENV, None)
             if a.ple_table == "bf16":
                 env[L.PLE_TABLE_ENV] = "bf16"
@@ -1495,19 +1582,24 @@ def doctor_argv(a: Answers, plans: list[S.Plan]) -> list[str]:
     return argv
 
 
+def ui_argv(a: Any) -> list[str]:
+    """``--ui`` when the server is for this machine only, or as the user said."""
+    return ["--ui"] if (L.is_loopback(a.host) if a.ui is None else a.ui) else []
+
+
 def serve_argv(a: Answers, repo: Path = REPO) -> list[str]:
-    argv = [str(repo / "venv" / "bin" / "python"), str(repo / "merlin_cli.py"), "serve", a.model or "", str(a.checkpoint_dir())]
+    argv = [str(repo / "venv" / "bin" / "python"), str(repo / "merlin_cli.py"), "serve", a.model or "", str(a.checkpoint_dir()), *ui_argv(a)]
     if a.tp:
         argv += ["--tp", str(a.tp)]
     if a.instances and a.instances > 1:
         argv += ["--instances", str(a.instances)]
-    if fn_family(a.model) and is_variant(a.ple_table):
+    if overlay_kind(a.model, a.ple_table):
         argv += ["--ple", a.ple_table]
     if fn_family(a.model) and a.ple_store == "disk":
         argv += ["--ple-store", "disk"]
     if tier_family(a.model) and a.kv_ram_cache_gib:
         argv += ["--kv-ram-cache", f"{a.kv_ram_cache_gib}g"]
-    argv += a.kv_disk_argv  # (KVD-5)
+    argv += a.kv_disk_argv
     if a.context is not None:
         argv += ["--context", str(a.context)]
     if swarm_family(a.model) and a.swarm:
@@ -1738,7 +1830,10 @@ def folder_conflict(ckpt_dir: Path, model: str, repo: Path = REPO, ple: str | No
     if not ckpt_dir.is_dir():
         return None
     if (ckpt_dir / PP.OVERLAY_MARKER).is_file():
-        return "holds an INT6 overlay (links over another folder), not a checkpoint"
+        m = PP.read_overlay_marker(ckpt_dir)
+        a_an = "an INT6" if marker_kind(m) == "int6" else f"a {overlay_label(m)}"
+        base = f"; its FP8 checkpoint is {m['base']}" if m and isinstance(m.get("base"), str) else ""
+        return f"holds {a_an} overlay (links over another folder), not a checkpoint{base}"
     key = model
     m = read_json(ckpt_dir / VERIFIED_MARKER)
     if m and m.get("model") and m["model"] != key:
@@ -2133,34 +2228,39 @@ def _migrate_pack(model: str, folder: Path, ple: str | None, yes: bool, dry_run:
 # --------------------------------------------------------------------------------------------
 # The INT6 PLE pack and the overlay
 # --------------------------------------------------------------------------------------------
-def overlay_sources(model: str, base: Path, pack: Path, repo: Path = REPO) -> PP.Sources:
-    lst, plst = checksum_list(model, repo), pack_list(repo)
+def overlay_sources(model: str, base: Path, pack: Path, repo: Path = REPO, kind: str = "int6") -> PP.Sources:
+    lst, plst = checksum_list(model, repo), pack_list(repo, kind)
     return PP.Sources(model=model, base=base, pack=pack, base_files=sorted(parse_checksums(lst)[0]),
                       base_list_sha256=sha256_file(lst), pack_list_sha256=sha256_file(plst),
-                      pack_files=sorted(parse_checksums(plst)[0]))
+                      pack_files=sorted(parse_checksums(plst)[0]), kind=kind)
 
 
-def pack_marker_ok(pack: Path, repo: Path = REPO) -> bool:
-    plst = pack_list(repo)
-    return plst.is_file() and marker_ok(pack, PP.PACK_MARKER_MODEL, parse_checksums(plst)[0], sha256_file(plst))
+def pack_marker_ok(pack: Path, repo: Path = REPO, kind: str = "int6") -> bool:
+    plst = pack_list(repo, kind)
+    return plst.is_file() and marker_ok(pack, PP.PACKS[kind].marker_model, parse_checksums(plst)[0], sha256_file(plst))
 
 
-def overlay_reason(model: str, out: Path, repo: Path = REPO) -> str | None:
-    """Why the INT6 overlay ``out`` cannot be served as ``model`` (None when it can): not an overlay, built for another
-    model, its base or pack not verified (current marker), or stale against them (ple_pack.overlay_problems)."""
+def overlay_reason(model: str, out: Path, repo: Path = REPO, kind: str | None = None) -> str | None:
+    """Why the PLE overlay ``out`` cannot be served as ``model`` (None when it can): not an overlay (of ``kind``, else the
+    pack its marker names), built for another model, its base or pack not verified (current marker), or stale against them
+    (ple_pack.overlay_problems)."""
     m = PP.read_overlay_marker(out)
-    if m is None:
-        return f"{out} is not an INT6 overlay (no {PP.OVERLAY_MARKER}); setup builds one: ./setup.sh --model {model} --ple int6"
+    if m is None or (kind is not None and marker_kind(m) != kind):
+        want = kind or "int6"
+        a_an = "an INT6" if want == "int6" else f"a {want.upper()}"
+        why = f"no {PP.OVERLAY_MARKER}" if m is None else f"it is the {overlay_label(m)} one"
+        return f"{out} is not {a_an} overlay ({why}); setup builds one: ./setup.sh --model {model} --ple {want}"
+    kind = marker_kind(m)
     if m.get("model") != model:
-        return f"{out} is the INT6 overlay of {m.get('model')}, not {model}"
+        return f"{out} is the {kind.upper()} overlay of {m.get('model')}, not {model}"
     base, pack = Path(str(m.get("base"))), Path(str(m.get("pack")))
-    fix = f"merlin pull {model} --models-dir {shlex.quote(str(base))} --ple int6 rebuilds it"
+    fix = f"merlin pull {model} --models-dir {shlex.quote(str(base))} --ple {kind} rebuilds it"
     lst = checksum_list(model, repo)
     if not marker_ok(base, model, parse_checksums(lst)[0], sha256_file(lst)):
         return f"its FP8 base {base} is not verified as {model} (no current marker); {fix}"
-    if not pack_marker_ok(pack, repo):
-        return f"its INT6 pack {pack} is not verified (no current marker); {fix}"
-    probs = PP.overlay_problems(out, overlay_sources(model, base, pack, repo))
+    if not pack_marker_ok(pack, repo, kind):
+        return f"its {kind.upper()} pack {pack} is not verified (no current marker); {fix}"
+    probs = PP.overlay_problems(out, overlay_sources(model, base, pack, repo, kind))
     if probs:
         return f"{out} is stale ({'; '.join(probs[:3])}); {fix}"
     return None
@@ -2169,14 +2269,15 @@ def overlay_reason(model: str, out: Path, repo: Path = REPO) -> str | None:
 def pack_item(a: Answers, repo: Path, table: dict[str, Any], fetch: Callable[[str], bytes] | None,
               online: bool) -> tuple[Download, bool, int | None]:
     """The pack's plan line: (item, needs download, remaining bytes or None when unknown)."""
-    d, e = a.pack_dir(), pack_entry(table) or {}
-    sums, rev = parse_checksums(pack_list(repo))
+    kind = overlay_kind(a.model, a.ple_table) or "int6"
+    d, e = a.pack_dir(), pack_entry(table, kind) or {}
+    sums, rev = parse_checksums(pack_list(repo, kind))
     missing = [n for n in sums if not (d / n).is_file()]
-    what = "INT6 PLE pack (Flash-Next family)"
+    what = f"{kind.upper()} PLE pack (Flash-Next family)"
     if not missing:
         return Download(what, str(d), 0, "models", "present; verified before the overlay is built"), False, 0
-    if e.get("pending_publication") or not e.get("repo"):
-        return (Download(what, f"local copy only -> {d}", None, "models", pack_not_published_msg(d)), True, None)
+    if pack_pending(e):
+        return (Download(what, f"local copy only -> {d}", None, "models", pack_not_published_msg(d, kind)), True, None)
     rev = rev or e.get("revision")
     present = sum((d / n).stat().st_size for n in sums if (d / n).is_file())
     remaining = max(0, int(e.get("bytes") or 0) - present) if e.get("bytes") else None
@@ -2184,43 +2285,62 @@ def pack_item(a: Answers, repo: Path, table: dict[str, Any], fetch: Callable[[st
     return Download(what, f"hf download {e['repo']} --revision {rev} -> {d}", remaining, "models", note), True, remaining
 
 
-def pack_not_published_msg(d: Path) -> str:
-    return (f"the INT6 PLE pack is not on Hugging Face yet; put a local copy (the files {PP.PACK_LIST} lists) in {d} "
-            f"({PP.PACK_DIR_ENV}=<folder> names another place)")
+def pack_not_published_msg(d: Path, kind: str = "int6") -> str:
+    p = PP.PACKS[kind]
+    return (f"the {kind.upper()} PLE pack is not on Hugging Face yet; put a local copy (the files {p.list_path} lists) in {d} "
+            f"({p.dir_env}=<folder> names another place)")
+
+
+def pack_dir_conflict(d: Path, kind: str) -> str | None:
+    """Why ``d`` must not receive the ``kind`` pack (a *_PACK_DIR naming a folder that is something else): an overlay, a
+    folder verified as another model or pack, or the other pack's files. None when it is missing, empty or this pack's."""
+    if (d / PP.OVERLAY_MARKER).is_file():
+        return f"{d} holds a PLE overlay (links over another folder)"
+    held = (read_json(d / VERIFIED_MARKER) or {}).get("model")
+    if held and held != PP.PACKS[kind].marker_model:
+        return f"{d} holds the verified {held}"
+    other = [p.key for p in PP.PACKS.values() if p.key != kind and (d / p.manifest).is_file()]
+    return f"{d} holds the {other[0].upper()} PLE pack" if other else None
 
 
 def pull_pack(repo: Path, a: Answers, env: dict[str, str], table: dict[str, Any], rehash: bool = False,
               runner: Callable[..., int] | None = None) -> None:
-    """--ple int6: the pack into its shared folder (once), verified against models/flash-next/ple-int6-pack.sha256."""
+    """--ple int6 / bf16 (Flash-Next): the pack into its shared folder (once), verified against models/flash-next/ple-<kind>-pack.sha256."""
     runner = runner or sh
-    d, e, lst = a.pack_dir(), pack_entry(table) or {}, pack_list(repo)
+    kind = overlay_kind(a.model, a.ple_table) or "int6"
+    label = kind.upper()
+    d, e, lst = a.pack_dir(), pack_entry(table, kind) or {}, pack_list(repo, kind)
+    clash = pack_dir_conflict(d, kind)
+    if clash:
+        raise SetupError(f"{clash}, not the {label} PLE pack; nothing downloaded there. Choose another folder with "
+                         f"{PP.PACKS[kind].dir_env}=<folder>")
     if checkpoint_missing(d, lst):
-        if e.get("pending_publication") or not e.get("repo"):
-            raise SetupError(pack_not_published_msg(d))
+        if pack_pending(e):
+            raise SetupError(pack_not_published_msg(d, kind))
         _, rev = parse_checksums(lst)
         rev = rev or e.get("revision")
         if not rev:
-            raise SetupError("the INT6 PLE pack has no pinned revision (record it in release/download-sizes.json); nothing downloaded")
+            raise SetupError(f"the {label} PLE pack has no pinned revision (record it in release/download-sizes.json); nothing downloaded")
         hf = hf_tool(repo, env, runner)
         d.mkdir(parents=True, exist_ok=True)
         rc = hf_download(hf, e["repo"], rev, d, env, runner)
         if rc != 0:
-            raise SetupError(f"hf download of the INT6 PLE pack failed (rc {rc}); run again: finished files stay, partial ones start over")
-    ok, bad = verify_checkpoint(d, lst, model=PP.PACK_MARKER_MODEL, rehash=rehash)
+            raise SetupError(f"hf download of the {label} PLE pack failed (rc {rc}); run again: finished files stay, partial ones start over")
+    ok, bad = verify_checkpoint(d, lst, model=PP.PACKS[kind].marker_model, rehash=rehash)
     if not ok:
-        raise SetupError(f"INT6 PLE pack verification failed in {d}:\n  " + "\n  ".join(bad)
+        raise SetupError(f"{label} PLE pack verification failed in {d}:\n  " + "\n  ".join(bad)
                          + "\n  delete the listed files and run again")
-    print(f"setup: INT6 PLE pack verified in {d}", flush=True)
+    print(f"setup: {label} PLE pack verified in {d}", flush=True)
 
 
 def build_int6_overlay(repo: Path, a: Answers) -> Path:
-    """The overlay ``<base>-int6`` over the verified base and pack (built, rebuilt when stale, or kept when current)."""
-    out = a.checkpoint_dir()
+    """The overlay ``<base>-int6`` (``-bf16``) over the verified base and pack (built, rebuilt when stale, or kept when current)."""
+    out, kind = a.checkpoint_dir(), overlay_kind(a.model, a.ple_table) or "int6"
     try:
-        how = PP.build_overlay(out, overlay_sources(a.model, a.base_dir(), a.pack_dir(), repo))
+        how = PP.build_overlay(out, overlay_sources(a.model, a.base_dir(), a.pack_dir(), repo, kind))
     except PP.PackError as e:
-        raise SetupError(f"--ple int6: {e}; the FP8 checkpoint is unchanged") from None
-    print(f"setup: INT6 overlay {how}: {out} (FP8 {a.base_dir()} + pack {a.pack_dir()})", flush=True)
+        raise SetupError(f"--ple {kind}: {e}; the FP8 checkpoint is unchanged") from None
+    print(f"setup: {kind.upper()} overlay {how}: {out} (FP8 {a.base_dir()} + pack {a.pack_dir()})", flush=True)
     return out
 
 
@@ -2519,12 +2639,13 @@ def download_plan(a: Answers, repo: Path, state: dict[str, Any] | None, commit: 
     plan.need_checkpoint, plan.revision = need, rev
     if need and remaining:
         plan.disk.append(DiskNeed(a.base_dir(), remaining, f"the rest of the {a.model} checkpoint"))
-    if fn_family(a.model) and is_variant(a.ple_table) and not int6_reason(a.model, repo, table):
+    kind = overlay_kind(a.model, a.ple_table)
+    if kind and not overlay_table_reason(a, repo, table):
         item, need, remaining = pack_item(a, repo, table, fetch, online)
         plan.items.append(item)
         if need and remaining:
-            plan.disk.append(DiskNeed(a.pack_dir(), remaining, "the INT6 PLE pack"))
-        plan.items.append(Download("INT6 overlay", f"links -> {a.checkpoint_dir()}", 0, "models",
+            plan.disk.append(DiskNeed(a.pack_dir(), remaining, f"the {kind.upper()} PLE pack"))
+        plan.items.append(Download(f"{kind.upper()} overlay", f"links -> {a.checkpoint_dir()}", 0, "models",
                                    "links to the FP8 checkpoint and the pack + a generated config.json and index; the FP8 files are not changed"))
     if fn_family(a.model) and a.spec == "dflash2":
         d, ck = drafter_dir(a), dflash2_entry(table, a.model)
@@ -2657,16 +2778,56 @@ def default_spec_for(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> str:
     return "dflash2" if plans and all(p.profile_id in rows for p in plans) else SPEC_DEFAULT
 
 
-def dflash2_qualified(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> bool:
-    """A Flash-Next-family layout whose every server row has a qualified DFlash2 geometry (serve.dflash2; Qwen4: serve.qwen4_dflash2)."""
+def dflash2_layout_row(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> dict[str, Any] | None:
+    """The first server's profile on a Flash-Next-family layout whose every server row has a qualified DFlash2 geometry
+    (serve.dflash2; Qwen4: serve.qwen4_dflash2), else None."""
     if not fn_family(a.model):
-        return False
+        return None
     try:
         plans = serve_plan(a, inv, repo)
     except (S.CliError, R.ProfileError):
-        return False
+        return None
     rows = set(dflash2_row_ids(a.model))
-    return bool(plans) and all(p.profile_id in rows for p in plans)
+    if not plans or not all(p.profile_id in rows for p in plans):
+        return None
+    return R.get_profile(R.load_registry("flash-next"), plans[0].profile_id)
+
+
+def dflash2_qualified(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> bool:
+    return dflash2_layout_row(a, inv, repo) is not None
+
+
+MOUNTS = Path("/proc/mounts")
+DISK_FSTYPES = ("ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs")
+
+
+def roomier_folder(needs: list[DiskNeed], free: Callable[[Path], int | None], dev: Callable[[Path], Any]) -> Path | None:
+    """A models folder on another disk this user can write, with room for the checkpoint, when moving the checkpoint there
+    is all it takes: beside the repo or on a mounted local disk, the one with the most room. None when there is none."""
+    ckpt = [n for n in needs if "checkpoint" in n.what]
+    if not ckpt:
+        return None
+    if any(n.path.is_dir() and any(n.path.iterdir()) for n in ckpt):
+        return None  # part of it is already there: another folder needs all of it, not only what is missing
+    moved = sum(n.bytes for n in ckpt)
+    if (free(needs[0].path) or 0) < sum(n.bytes for n in needs) - moved:
+        return None  # the rest alone does not fit where it is
+    try:
+        lines = MOUNTS.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    mounts = [Path(w[1].replace("\\040", " ")) for w in (line.split() for line in lines) if len(w) > 2 and w[2] in DISK_FSTYPES]
+    best: tuple[int, Path] | None = None
+    for p in (REPO.parent, *mounts):
+        try:
+            if not p.is_dir() or str(p).startswith("/boot") or dev(p) == dev(needs[0].path) or not os.access(p, os.W_OK):
+                continue
+            have = free(p)
+        except OSError:
+            continue
+        if have is not None and have >= moved and (best is None or have > best[0]):
+            best = (have, p)
+    return best[1] / "merlin-models" / ckpt[0].path.name if best else None
 
 
 def disk_problems(plan: DownloadPlan, free: Callable[[Path], int | None] | None = None,
@@ -2683,8 +2844,10 @@ def disk_problems(plan: DownloadPlan, free: Callable[[Path], int | None] | None 
         if have is not None and have < total:
             parts = ", ".join(f"{n.what} {gib(n.bytes)}" for n in needs)
             where = sorted({str(nearest_existing(n.path)) for n in needs})
+            other = roomier_folder(needs, free, dev)
             out.append(Problem("FAIL", "disk", f"the filesystem of {' and '.join(where)} has {gib(have)} free; the plan puts {gib(total)} there ({parts})",
-                               "free the space" + (" or choose another models folder (--models-dir)" if any("checkpoint" in n.what for n in needs) else "")))
+                               "free the space" + (" or choose another models folder (--models-dir)" if any("checkpoint" in n.what for n in needs) else "")
+                               + (f"; there is room here: --models-dir {shlex.quote(str(other))}" if other else "")))
     return out
 
 
@@ -2948,6 +3111,17 @@ def servers_locked_out(merlin_dir: Path):
         os.close(fd)  # releases the exclusive hold
 
 
+def check_native(repo: Path, env: dict[str, str], runner: Callable[..., int] = sh) -> None:
+    """A venv that is current is not verified again: load its native libraries before a checkpoint download. A
+    fresh install does this in install-env.sh --verify."""
+    py, script = repo / "venv" / "bin" / "python", repo / "release" / "native_load.py"
+    if not (py.is_file() and script.is_file()):
+        return
+    if runner([str(py), "-I", str(script)], env=env, cwd=repo) != 0:
+        raise SetupError("the installed engine's native libraries do not load (named above); nothing was downloaded. "
+                         f"Move {repo / 'venv'} aside and run ./setup.sh again to reinstall.", 1)
+
+
 def install_engine(repo: Path, a: Answers, env: dict[str, str], runner: Callable[..., int] = sh) -> None:
     """install-env.sh into ``venv`` then ``--verify``, holding ``.merlin/setup.lock`` throughout. An existing venv is
     moved aside first (the editable install binds the venv to its path, so the new one must take that path), and the
@@ -3173,19 +3347,21 @@ def _migrate_default(ui: "Asker") -> str:
 
 def pull_checkpoint(repo: Path, a: Answers, env: dict[str, str], revision: str | None, rehash: bool = False,
                     runner: Callable[..., int] = sh, ui: "Asker | None" = None) -> None:
-    """The FP8 checkpoint (downloaded or reused, verified); with --ple int6 then the pack and the overlay over both."""
+    """The FP8 checkpoint (downloaded or reused, verified); with --ple int6 (or bf16 on Flash-Next) then the pack and the overlay over both."""
     if a.model in SETUP_WITHHELD and not local_qwen4_kind(a.base_dir(), a.model):
         raise SetupError(SETUP_WITHHELD[a.model], 2)
     ckpt_dir = a.base_dir()
-    int6 = fn_family(a.model) and is_variant(a.ple_table)
-    if int6 and int6_reason(a.model, repo):
-        raise SetupError(f"{a.model} with the {a.ple_table} PLE table: {int6_reason(a.model, repo)}; nothing downloaded")
-    if int6 and PP.overlay_conflict(a.checkpoint_dir()):
-        raise SetupError(f"{PP.overlay_conflict(a.checkpoint_dir())}; nothing downloaded. Choose another folder (--models-dir) or remove it.")
+    kind_ = overlay_kind(a.model, a.ple_table)
+    int6 = kind_ is not None  # an overlay table: INT6, or BF16 on Flash-Next
+    why = overlay_table_reason(a, repo) if int6 else None
+    if why:
+        raise SetupError(f"{a.model} with the {a.ple_table} PLE table: {why}; nothing downloaded")
+    if int6 and PP.overlay_conflict(a.checkpoint_dir(), kind_):
+        raise SetupError(f"{PP.overlay_conflict(a.checkpoint_dir(), kind_)}; nothing downloaded. Choose another folder (--models-dir) or remove it.")
     kind = local_qwen4_kind(ckpt_dir, a.model, repo)
     if kind:  # an upstream Qwen 4 folder, which no list names
         if int6:
-            raise SetupError(f"--ple int6 is built from the release's Flash-Next checkpoint, not a Qwen 4 one ({ckpt_dir}); "
+            raise SetupError(f"--ple {kind_} is built from the release's Flash-Next checkpoint, not a Qwen 4 one ({ckpt_dir}); "
                              "use --ple fp8 (the default)")
         print(f"setup: {ckpt_dir}: {local_qwen4_note(ckpt_dir, kind)}", flush=True)
         return
@@ -3232,8 +3408,10 @@ def pull_checkpoint(repo: Path, a: Answers, env: dict[str, str], revision: str |
 # Questions
 # --------------------------------------------------------------------------------------------
 class Asker:
-    def __init__(self, yes: bool, inp: Any = None, out: Any = None):
+    def __init__(self, yes: bool, inp: Any = None, out: Any = None, every: bool = True):
         self.yes = yes
+        self.every = every  # False: only the model and the download are questions (--ask brings the others back)
+        self._yes_given = yes
         self.inp = inp or sys.stdin
         self.out = out or sys.stdout
         try:
@@ -3247,6 +3425,21 @@ class Asker:
         self.width = max(60, min(WIDTH, shutil.get_terminal_size((WIDTH, 24)).columns)) if tty else WIDTH
         self.prose = self.width if tty else 0
         self._blank = True  # the last line written was blank (or nothing is written yet): gap() adds none
+
+    @property
+    def brief(self) -> bool:
+        """A normal setup: the model and the download are asked, the rest takes the recommended answer."""
+        return not self._yes_given and not self.every
+
+    @contextlib.contextmanager
+    def recommended(self) -> Iterator[None]:
+        """The questions inside take their recommended answer, as under --yes, unless every question is wanted."""
+        was = self.yes
+        self.yes = was or not self.every
+        try:
+            yield
+        finally:
+            self.yes = was
 
     def say(self, text: str = "") -> None:
         self.out.write(text + "\n")
@@ -3333,27 +3526,28 @@ def ask_questions(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Names
         a = _ask_model(a, inv, ui, args, table, saved)
         if a.model in (*H41.CHECKPOINTS, *LANES):
             return a
-    if want("layout"):
-        a = _ask_layout(a, inv, ui, args, repo)
-    a = normalize_fn(a)  # the PLE table and the KV tier are flags only (--ple, --kv-ram-cache): never asked
-    if want("drafter"):
-        a = _ask_spec(a, inv, ui, args, repo)
-    if want("swarm"):
-        a = _ask_swarm(a, inv, ui, args, repo)
-    if want("folder") and args.models_dir is None:
-        a.models_dir = ui.ask("Models folder (an existing download is reused)", a.models_dir or default_dir(a.model))
-    if want("folder") and not ui.yes:  # --yes: the folder is in the answers block below
-        ui.say(f"  checkpoint -> {a.checkpoint_dir()}")
-    if want("folder"):
-        a = _ask_ple_store(a, inv, ui, args, repo)
-    if want("access"):
-        a = _ask_access(a, ui, args, key_path)
-    if want("port") and args.port is None:
-        a.port = _read_port(ui, str(a.port or default_port(a.model)))
-    if want("context"):
-        a = _ask_context(a, inv, ui, args, repo)
-    if ui.yes:
-        answers_block(a, inv, ui, "Answers", repo=repo)
+    with ui.recommended():
+        if want("layout"):
+            a = _ask_layout(a, inv, ui, args, repo)
+        a = normalize_fn(a)  # the PLE table and the KV tier are flags only (--ple, --kv-ram-cache): never asked
+        if want("drafter"):
+            a = _ask_spec(a, inv, ui, args, repo)
+        if want("swarm"):
+            a = _ask_swarm(a, inv, ui, args, repo)
+        if want("folder") and args.models_dir is None:
+            a.models_dir = ui.ask("Models folder (an existing download is reused)", a.models_dir or default_dir(a.model))
+        if want("folder") and not ui.yes:  # --yes: the folder is in the answers block below
+            ui.say(f"  checkpoint -> {a.checkpoint_dir()}")
+        if want("folder"):
+            a = _ask_ple_store(a, inv, ui, args, repo)
+        if want("access"):
+            a = _ask_access(a, ui, args, key_path)
+        if want("port") and args.port is None:
+            a.port = _read_port(ui, str(a.port or free_port(default_port(a.model), a, inv, ui, args)))
+        if want("context"):
+            a = _ask_context(a, inv, ui, args, repo)
+        if ui.yes:
+            answers_block(a, inv, ui, "Answers", BRIEF_HINT if ui.brief else "", repo=repo)
     return a
 
 
@@ -3361,7 +3555,7 @@ def ple_store_reason(a: Answers) -> str | None:
     """Why setup does not offer NVMe for the table these answers read; None when it does. INT6 reads the pack, which
     MERLIN_PLE_PACK_DIR can put on another disk, whether or not the overlay is built yet. The Qwen 4 BF16 table is read
     from its own pack folder, the checkpoint folder."""
-    return PS.offer_reason(a.pack_dir() if is_variant(a.ple_table) else a.checkpoint_dir())
+    return PS.offer_reason(a.pack_dir() if overlay_kind(a.model, a.ple_table) else a.checkpoint_dir())
 
 
 def ple_disk_refusal(a: Answers, inv: pf.Inventory, repo: Path) -> str | None:
@@ -3395,10 +3589,11 @@ def ple_disk_fix(a: Answers, inv: pf.Inventory, repo: Path) -> str | None:
 
 def reconcile_ple_store(a: Answers, args: argparse.Namespace, ui: Asker) -> Answers:
     """RAM is the default and NVMe only an explicit choice of this run (--ple-store disk, or the answer to the question).
-    A disk answer saved by an earlier setup is not kept: --yes falls back to RAM with one line, otherwise it is asked again."""
+    A disk answer saved by an earlier setup is not kept: it falls back to RAM with one line under --yes and in a normal setup,
+    and is asked again only with --ask."""
     if fn_family(a.model) and args.ple_store is None and a.ple_store == "disk":
         a.ple_store, a.ple_reask = "ram", True
-        if ui.yes:
+        if ui.yes or ui.brief:
             ui.say("  PLE store: RAM; an NVMe answer saved by an earlier setup is not kept (--ple-store disk chooses NVMe)")
     return a
 
@@ -3420,7 +3615,7 @@ def _ask_ple_store(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Name
     ui.section("PLE table", "(Enter = RAM)")
     if a.ple_reask:
         ui.para("An earlier setup saved NVMe; RAM is the default, so it is asked again.", "  ")
-    gib = 19.07 if a.model in L.QWEN4_CHECKPOINTS and t.key == "fp8" else t.gib  # Qwen4-35B-A3B's own table, not Flash-Next's 47.68
+    gib = 19.07 if a.model in L.QWEN4_CHECKPOINTS and t.key == "fp8" else table_gib(a.model, t.key)  # Qwen4-35B-A3B's own table, not Flash-Next's 47.68
     ui.para(f"RAM holds the table in host memory (~{gib:.1f} GiB). NVMe (experimental) reads its rows from the model files and frees "
             f"that memory, at a cost: {PS.DISK_COST}.", "  ")
     answer = ui.ask("PLE table: RAM or NVMe? (ram/nvme)", "ram", ["ram", "nvme"])
@@ -3445,11 +3640,44 @@ def _ask_context(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namesp
     for size, factor in ((393216, 1.5), (524288, 2.0), (1048576, 4.0)):
         label = L.C.qualification(a.model, profile, a.spec or "mtp", factor)
         ui.say(f"  {size}: YaRN {factor:g}, {label}")
-    ui.say("  1M needs a pool that fits it; current Flash-Next 4x3090 pins do not.")
+    ui.say("  1M needs a pool that fits it; of the Flash-Next 4x3090 profiles, fn-quad-3090 has one.")
     return _read_context(a, ui)
 
 
 ONE_TOKEN_CONTEXT = "a context of 1 token holds no prompt and no reply; give at least 2"
+
+
+BRIEF_HINT = "(recommended answers; ./setup.sh --ask asks each one)"
+
+
+def free_port(port: int, a: Any, inv: pf.Inventory, ui: Asker, args: argparse.Namespace) -> int:
+    """For the first setup of this checkout: ``port``, or the next one up when another program holds it (every port of
+    --instances N). --port, a saved port, --yes, --simulate and an existing install are never moved (a second model
+    takes the first one's place on the cards); the start reports a busy port."""
+    if args.yes or inv.source != "probe" or (REPO / ".merlin" / SETUP_JSON).is_file():
+        return port
+    n = a.instances or 1
+    try:
+        for p in range(port, min(port + 20, 65537 - n)):
+            if all(L.port_free(a.host, p + i) for i in range(n)):
+                if p != port:
+                    ui.note("NOTE", f"port {port} is in use by another program, so the server gets port {p} (--port picks another)")
+                return p
+    except (L.LaunchError, OSError):
+        pass  # an address this machine cannot bind: the start says so
+    return port
+
+
+def fits_instead(model: str | None, inv: pf.Inventory) -> str:
+    """The command for the recommended model when it is another one and is expected to run, else ""."""
+    rec, why = recommend(inv)
+    return f"./setup.sh --model {rec} fits this PC" if rec and rec != model and "expect an OOM" not in why else ""
+
+
+def proceed_question(plan: DownloadPlan) -> str:
+    total = plan.known_total()
+    size = f", {'at least ' if plan.unknown() else ''}{gib(total)} in total" if total else ""
+    return f"Proceed with the downloads above{size}? (y/n)"
 
 
 def _read_port(ui: Asker, default: str) -> int:
@@ -3529,7 +3757,8 @@ def _ask_spec(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespace
     --spec; elsewhere MTP (the only drafter there)."""
     if not fn_family(a.model) or args.spec is not None:
         return a
-    qualified = dflash2_qualified(a, inv, repo)
+    row = dflash2_layout_row(a, inv, repo)
+    qualified = row is not None
     # On a row whose default is DFlash2 the default is DFlash2 whatever a
     # saved answer says (an earlier run saved the then-default mtp); --spec mtp keeps the MTP head
     default = default_spec_for(a, inv, repo) if qualified else SPEC_DEFAULT
@@ -3537,9 +3766,10 @@ def _ask_spec(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespace
         a.spec = "dflash2" if qualified and (a.spec == "dflash2" or default == "dflash2") else SPEC_DEFAULT  # a saved DFlash2 answer stays where it can run
         return a
     ui.section("Drafter", "(Enter = recommended)")
+    titles = DFLASH2_TITLES_QWEN4 if qwen4_model(a.model) else dflash2_titles(row)
     for i, k in enumerate(S.SPEC_CHOICES, 1):
         first = f"  {i}) {k:<8} "
-        ui.para((DFLASH2_TITLES_QWEN4 if qwen4_model(a.model) else DFLASH2_TITLES)[k], first, " " * len(first))
+        ui.para(titles[k], first, " " * len(first))
     a.spec = ui.ask("Drafter", default if default == "dflash2" else (a.spec or SPEC_DEFAULT), list(S.SPEC_CHOICES))
     return a
 
@@ -3583,6 +3813,18 @@ def _ask_swarm(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespac
     return a
 
 
+def _spec_hint(spec: str | None, row: dict[str, Any] | None) -> str:
+    """What the other drafter of the row offers; nothing where it has none."""
+    if row is None:
+        return ""
+    mtp, df2 = S.dflash2_fits(row)
+    if spec != "dflash2":
+        return f"--spec dflash2 for faster decode ({df2[1]}x262K)" if S.dflash2_measured(row) else f"--spec dflash2 (untested here, {df2[1]}x262K)"
+    if row["capacity"]["pool_tokens"] > row["serve"]["dflash2"]["pool_tokens"]:
+        return f"--spec mtp for the bigger pool ({mtp[0]}x131K)"
+    return "--spec mtp for the MTP head"
+
+
 def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[str, str, str]]:
     """The Flash-Next answers set by flags (or the Drafter question): (name, value, the flag that changes it); for the
     27B and Ornith 1.5 only the KV RAM cache, and only when it is on (untested)."""
@@ -3599,10 +3841,8 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
     if qwen4_model(a.model):  # Qwen4's MTP pool is the smaller one (card section 6): no pool hint, only the drafter
         spec_hint = ("--spec mtp for the MTP head (K=3, no drafter download)" if a.spec == "dflash2"
                      else "--spec dflash2 for faster decode (the default)" if dflash2_qualified(a, inv, repo) else "")
-    elif a.spec == "dflash2":
-        spec_hint = "--spec mtp for the bigger pool (5x131K)"
     else:
-        spec_hint = "--spec dflash2 for faster decode (1x262K)" if dflash2_qualified(a, inv, repo) else ""
+        spec_hint = _spec_hint(a.spec, dflash2_layout_row(a, inv, repo))
     if a.kv_ram_cache_gib:
         row = swarm_row(a, inv, repo)
         tested = S.kv_ram_cache_tested_gib(row[0], int(row[0]["match"]["cards"])) if row else S.KV_RAM_CACHE_TESTED_GIB
@@ -3623,7 +3863,9 @@ def flag_rows(a: Answers, inv: pf.Inventory, repo: Path = REPO) -> list[tuple[st
     ple = "INT6 g32" if is_variant(a.ple_table) else "BF16" if a.ple_table == "bf16" else "FP8"
     store = ("NVMe (experimental)", "--ple-store ram") if a.ple_store == "disk" else ("RAM", "--ple-store disk")
     return [("Drafter", spec, spec_hint), ("KV RAM cache", cache, cache_hint), *swarm_rows,
-            ("PLE table", ple, "--ple fp8 for the FP8 table" if is_variant(a.ple_table) or a.ple_table == "bf16" else ""),
+            ("PLE table", ple, "--ple fp8 for the FP8 table" if is_variant(a.ple_table) or a.ple_table == "bf16" else
+             f"--ple bf16 for the BF16 table (~{table_gib(a.model, 'bf16'):.0f} GiB of host RAM)" if a.model in PLE_BF16_MODELS and bf16_offered(repo)
+             else ""),
             ("PLE store", *store)]
 
 
@@ -3644,6 +3886,8 @@ def answers_block(a: Answers, inv: pf.Inventory, ui: Asker, title: str, hint: st
     rows = [("model", a.model), ("layout", layout_label(a))]
     rows += [("folder", str(a.checkpoint_dir())), ("access", access + (", API key" if a.api_key else "")), ("port", str(a.port))]
     for k, v in rows:
+        if ui.brief and v == "default layout":
+            continue  # says nothing
         ui.row(f"  {k}", v or "", 14 if fn_family(a.model) else 9)
     say_flag_rows(a, inv, ui, repo)
 
@@ -3699,8 +3943,9 @@ def _ask_layout(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespa
         labels = [o.label for o in opts]
         rec_opt = next(o for o in opts if o.recommended)
         if ui.yes:
-            ui.row("Layout", f"{rec_opt.label}: {rec_opt.text} ({rec_opt.why}"
-                   + (f"; {len(opts) - 1} other option(s) with --reconfigure)" if len(opts) > 1 else ")"))
+            if not ui.brief:  # a normal setup: the answers block names the layout, the serve command its row
+                ui.row("Layout", f"{rec_opt.label}: {rec_opt.text} ({rec_opt.why}"
+                       + (f"; {len(opts) - 1} other option(s) with --reconfigure)" if len(opts) > 1 else ")"))
         else:
             ui.section("Layout", "(Enter = recommended)")
             lw, iw = max(len(o.label) for o in opts), len(f"{len(opts)})")
@@ -3714,7 +3959,8 @@ def _ask_layout(a: Answers, inv: pf.Inventory, ui: Asker, args: argparse.Namespa
         a.tp, a.instances = chosen.tp, chosen.instances
     elif args.tp is not None or args.instances is not None:
         ui.row("Layout", f"{layout_label(a)} (flags)")
-    notes = [n for n in layout_notes(a, inv, repo) if n.startswith("P2P is off")]  # the selector's measured note
+    # the selector's measured note; a normal setup prints it once, under the serve command
+    notes = [] if ui.brief else [n for n in layout_notes(a, inv, repo) if n.startswith("P2P is off")]
     if notes:  # every note repeats under the serve command
         ui.gap()
     for note in notes:
@@ -3886,8 +4132,9 @@ def ple_tier_problems(a: Answers, args: argparse.Namespace, repo: Path, table: d
             out.append(Problem("FAIL", "ple", f"--ple int6: the INT6 g32 PLE table cannot be served here: {why}",
                                "--ple fp8 (the default; it also drops a saved int6)"))
     if a.ple_table == "bf16" and not qwen4_model(a.model):
-        out.append(Problem("FAIL", "ple", f"--ple bf16 applies to the Qwen 4 pack only, not {a.model}",
-                           "--ple fp8 (the default; it also drops a saved bf16)"))
+        why = bf16_reason(a.model, repo, table, a.pack_dir())
+        if why:
+            out.append(Problem("FAIL", "ple", f"--ple bf16: {why}", "--ple fp8 (the default; it also drops a saved bf16)"))
     qualified = dflash2_row_ids(a.model)
     if a.spec == "dflash2" and not all(r in qualified for r in rows or []):
         out.append(Problem("FAIL", "spec", f"--spec dflash2: {', '.join(rows or [])} has no qualified DFlash2 geometry (its KV pin "
@@ -3915,7 +4162,7 @@ def ple_tier_problems(a: Answers, args: argparse.Namespace, repo: Path, table: d
 
 
 def kv_disk_problems(a: Answers, args: argparse.Namespace, sizes: list[int]) -> list[Problem]:
-    """(KVD-5). ``--kv-disk-cache`` (this run's flags) refused before anything downloads: no KV RAM cache
+    """``--kv-disk-cache`` (this run's flags) refused before anything downloads: no KV RAM cache
     under it, a refused lane, or a folder that is not local NVMe with room and a working O_DIRECT. Never offered unasked: the NVMe
     KV cache is experimental and stays a flag."""
     try:
@@ -4029,7 +4276,8 @@ def report_problems(problems: list[Problem], ui: Asker) -> bool:
     return any(p.level == "FAIL" for p in problems)
 
 
-def prebuild_row(ui: Asker, args: argparse.Namespace, repo: Path, env: dict[str, str], inv: pf.Inventory, plans: list[S.Plan]) -> None:
+def prebuild_row(ui: Asker, args: argparse.Namespace, repo: Path, env: dict[str, str], inv: pf.Inventory,
+                 plans: list[S.Plan] | list[L.Plan]) -> None:
     """One line of the summary: the GPU kernels the first start needs are built while the model downloads."""
     if args.simulate:
         return
@@ -4040,8 +4288,8 @@ def prebuild_row(ui: Asker, args: argparse.Namespace, repo: Path, env: dict[str,
     ui.row("GPU kernels", FP.summary_line(names, archs, why), 12)
 
 
-def start_prebuild(args: argparse.Namespace, repo: Path, env: dict[str, str], inv: pf.Inventory, plans: list[S.Plan],
-                   ui: Asker) -> FP.Prebuild | None:
+def start_prebuild(args: argparse.Namespace, repo: Path, env: dict[str, str], inv: pf.Inventory,
+                   plans: list[S.Plan] | list[L.Plan], ui: Asker) -> FP.Prebuild | None:
     """Start the FlashInfer prebuild in the background once the venv is ready. Never raises, never blocks."""
     if getattr(args, "no_prebuild", False) or args.simulate:
         return None
@@ -4090,7 +4338,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     repo = REPO
     merlin_dir = repo / ".merlin"
     key_path = merlin_dir / KEY_FILE
-    ui = Asker(args.yes, inp, out)
+    ui = Asker(args.yes, inp, out, every=args.reconfigure)
     table = sizes_table(repo)
     saved = read_json(merlin_dir / SETUP_JSON)
     a = merge_answers(saved, args, args.api_key or read_key(key_path))
@@ -4106,10 +4354,15 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     if bad_host and ui.yes:
         raise SetupError(f"{merlin_dir / SETUP_JSON} has host {bad_host}, which is not an IP address; give --host "
                          "(127.0.0.1 for this machine only, 0.0.0.0 for the network, or the address to bind)", 2)
+    ui.every = ui.every or bool(bad_host)  # a broken saved address: the bind is asked, never picked
     inv = host_inventory(args.simulate)
     ui.say(ui.style(f"Merlin {release_version(repo)} setup") + " (by Halt95)")
     ui.row("  repo", str(repo), 10)
     host_report(inv, ui)
+    busy = [str(g.index) for g in inv.gpus if (g.mem_used_mib or 0) > pf.BUSY_MIB]
+    if busy:
+        ui.note("WARN", f"GPU {', '.join(busy)}: more than 1 GiB is already in use. Before the server starts, stop the "
+                        "program that uses it (nvidia-smi names it)")
 
     # Host checks that cost no download.
     env = dict(os.environ)
@@ -4152,7 +4405,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
             return hy4_main(args, a, inv, ui, repo, table, key_path, run, env)
         if a.model in LANES:
             return LANES[a.model].setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
-        if not ui.yes:
+        if not ui.yes and ui.every:
             a = review_answers(a, inv, ui, args, repo, table, saved, key_path)
             spec_off_check(args, a.model)
             if H41.is_hy4(a.model):  # changed to it in the review
@@ -4161,8 +4414,6 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
                 return LANES[a.model].setup_main(sys.modules[__name__], args, a, inv, ui, repo, table, key_path, run, env)
         asked = True
     else:
-        if a.ple_reask:
-            a = _ask_ple_store(a, inv, ui, args, repo)
         answers_block(a, inv, ui, "Saved answers", "(from .merlin/setup.json; --reconfigure asks again)", repo)
     if a.port is None:
         a.port = default_port(a.model)
@@ -4183,15 +4434,16 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
                else "./setup.sh --reconfigure picks a layout for the hardware found now")
         disk_fix = ple_disk_fix(a, inv, repo)
         ram_short = " (" + qwen4_ram_note(a) + ")" if qwen4_model(a.model) and "resident floor" in str(e) else ""
+        other = fits_instead(a.model, inv)
         report_problems([Problem("FAIL", "layout", f"{a.model} with {layout_label(a)} does not fit this host: {e}{ram_short}",
-                                 f"{fix}; or {disk_fix}" if disk_fix else fix)], ui)
+                                 "; or ".join(x for x in (other, fix, disk_fix) if x))], ui)
         return 3
     cards = len(plans[0].cards)
     sizes = [len(p.cards) for p in plans]  # one table and one tier arena per server
     a_run = effective_answers(a, plans, sizes, args)  # --swarm without --kv-ram-cache: the cache sized for the cap
     swarm_probs = swarm_problems(a, plans, sizes, args)
     flag_problems = ple_tier_problems(a, args, repo, table, sizes, [p.profile_id for p in plans]) + swarm_probs
-    flag_problems += kv_disk_problems(a, args, sizes)  # (KVD-5)
+    flag_problems += kv_disk_problems(a, args, sizes)
     per_rank = kv_ram_cache_per_rank(a_run, sizes, [p.profile_id for p in plans])
     ram = ram_problem(a.model, inv, cards, a.ple_table, per_rank, sizes,
                       int6_why=int6_reason(a.model, repo, table) if fn_family(a.model) else None,
@@ -4215,8 +4467,9 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     if conflict:
         more.append(Problem("FAIL", "folder", f"{a.base_dir()} {conflict}; nothing is downloaded over another checkpoint",
                             "choose another folder (--models-dir, or --reconfigure) or remove that one"))
-    if fn_family(a.model) and is_variant(a.ple_table) and PP.overlay_conflict(a.checkpoint_dir()):
-        more.append(Problem("FAIL", "folder", f"--ple int6: {PP.overlay_conflict(a.checkpoint_dir())}",
+    kind = overlay_kind(a.model, a.ple_table)
+    if kind and PP.overlay_conflict(a.checkpoint_dir(), kind):
+        more.append(Problem("FAIL", "folder", f"--ple {kind}: {PP.overlay_conflict(a.checkpoint_dir(), kind)}",
                             "move that folder away, or choose another FP8 checkpoint folder (--models-dir)"))
     commit = head_commit(repo, run)
     state = read_json(merlin_dir / STATE_JSON)
@@ -4249,7 +4502,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
     if fn_family(a.model) and a.spec == "dflash2":
         where = S.dflash2_location(a.base_dir(), model=a.model)[1]
         notes.append(f"--spec dflash2: drafter {S.dflash2_repo(a.model)} -> {drafter_dir(a)} "
-                     f"({where}); {S.dflash2_why(model=a.model)}")
+                     f"({where}); {S.dflash2_why(model=a.model, row=plans[0].vllm.profile if plans and plans[0].vllm is not None else None)}")
     if notes:
         ui.gap()
     for n in notes:
@@ -4271,7 +4524,7 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         ui.say("Dry run: nothing downloaded, nothing installed, nothing written, nothing started.")
         return 0
     # Confirmation: once, after the questions; a saved re-run asks nothing (--yes neither).
-    if asked and plan.pending() and ui.ask("Proceed with the downloads above? (y/n)", "y", ["y", "n", "yes", "no"]) in ("n", "no"):
+    if asked and plan.pending() and ui.ask(proceed_question(plan), "y", ["y", "n", "yes", "no"]) in ("n", "no"):
         ui.say("setup: stopped; nothing downloaded and nothing saved.")
         return 1
     # An install takes its locks (another ./setup.sh, a running server) before the answers or the key are written, so
@@ -4296,6 +4549,8 @@ def _main(argv: list[str], inp: Any, out: Any, run: Callable[[list[str]], str | 
         else:
             ui.gap()
             ui.para("Engine: venv is current (wheel + lock + commit unchanged since the last install); nothing to install.")
+            if plan.pending():
+                check_native(repo, env)
     # The migration's plan, question and --yes come from this ui
     mui = Asker(False, ui.inp, ui.out) if getattr(args, "migrate_ask", False) else ui
     prebuild = start_prebuild(args, repo, compiler_env(a, dict(os.environ)), inv, plans, ui)  # beside the downloads
@@ -4426,7 +4681,7 @@ def hy4_words(
         pre.append(f"{L.SWARM_ENV}=1")
     pre += [f"{k}={v}" for k, v in hy4_picture_env(a).items()]
     pre += [f"{k}={shlex.quote(v)}" for k, v in (knobs or {}).items()]
-    argv = H.launcher_argv(repo, profile_id, a.base_dir())
+    argv = [*H.launcher_argv(repo, profile_id, a.base_dir()), *ui_argv(a)]
     return with_key(a, repo, pre + [shlex.quote(x) for x in argv])
 
 
@@ -4454,9 +4709,12 @@ def hy4_main(
     except L.LaunchError as e:
         raise SetupError(str(e), e.code) from None
     # the flag, else an exported SWARM, else the saved answer: a bare ./setup.sh keeps --swarm
-    if args.swarm is None and (env.get(L.SWARM_ENV) or "").strip():
-        a.swarm = L.swarm_requested(env)
     a.swarm = bool(a.swarm)
+    chosen: dict[str, Any] = {}  # what is saved where an export counts for this run only
+    if args.swarm is None and (env.get(L.SWARM_ENV) or "").strip():
+        chosen["swarm"], a.swarm = a.swarm, L.swarm_requested(env)
+    if args.vision is None and (env.get(L.HY4_VISION_ENV) or "").strip():  # hy4_pictures takes it below
+        chosen["vision"] = a.vision
     merlin_dir = repo / ".merlin"
     model = a.model if H41.is_hy4(a.model) else H.MODEL  # the version asked for or saved
     if model == H41.CHECKPOINT and getattr(args, "engram", None) not in (None, *H41.ENGRAMS):
@@ -4464,14 +4722,15 @@ def hy4_main(
     title = H41.title(model)
     reg = H.registry(model)
     a.model = model
-    if args.models_dir is None and not ui.yes:
-        a.models_dir = ui.ask(
-            "Models folder (an existing verified download is reused)",
-            a.models_dir or default_dir(a.model),
-        )
-    a = _ask_access(a, ui, args, key_path)
-    if args.port is None and not ui.yes:
-        a.port = _read_port(ui, str(a.port or reg["launch"]["port"]))
+    with ui.recommended():
+        if args.models_dir is None and not ui.yes:
+            a.models_dir = ui.ask(
+                "Models folder (an existing verified download is reused)",
+                a.models_dir or default_dir(a.model),
+            )
+        a = _ask_access(a, ui, args, key_path)
+        if args.port is None:
+            a.port = _read_port(ui, str(a.port or free_port(int(reg["launch"]["port"]), a, inv, ui, args)))
     a.port = a.port or int(reg["launch"]["port"])
     dest = a.base_dir()
     # The pack: FP8 Engram tables unless --engram bf16
@@ -4489,9 +4748,9 @@ def hy4_main(
            + ("; on disk (--ple-store disk, experimental)" if store == "disk" else ""))
     choice = H.select_row(inv, reg)
     if choice.profile is None:
-        report_problems([Problem("FAIL", "row", choice.why, "")], ui)
+        report_problems([Problem("FAIL", "row", choice.why, fits_instead(model, inv))], ui)
         ui.gap()
-        ui.say(f"setup: {title} has no row for this hardware; nothing was downloaded.")
+        ui.say(f"setup: {title} does not run on this hardware; nothing was downloaded.")
         return 3
     prof = choice.profile
     n_ranks = H.ranks(prof)
@@ -4530,18 +4789,22 @@ def hy4_main(
                 "a larger --kv-ram-cache, or 0 (off)",
             )
         )
-    hy4_pictures(a, args, ui, prof, env, per_rank)
+    with ui.recommended():  # pictures: --vision / --no-vision; the row below says which it is
+        hy4_pictures(a, args, ui, prof, env, per_rank)
     pictures_on = prof["serve"].get("vision") is True if a.vision is None else a.vision
     ui.row("Pictures", L.hy4_pictures_line(prof["serve"], pictures_on).removeprefix("pictures: "))
+    if ui.brief and not ((read_json(merlin_dir / SETUP_JSON) or {}).get("models") or {}).get(model):
+        ui.say("  " + BRIEF_HINT)
     have, what = ram_budget(inv)
     checks = (
-        H.ram_check(have, what, per_rank * n_ranks, len(inv.gpus), engram, store),
+        H.ram_check(have, what, per_rank * n_ranks, len(inv.gpus), engram, store, H41.title(model)),
         H.memlock_check(*H.memlock_limit(inv), per_rank, engram, store),
         H.store_check(dest, store),
     )
     for c in checks:
         if c:
-            problems.append(Problem(*c))
+            other = fits_instead(model, inv) if c[:2] == ("FAIL", "ram") else ""
+            problems.append(Problem(*c[:3], "; or ".join(x for x in (other, c[3]) if x)))
     conflict = H.folder_conflict(dest, model)
     if conflict:
         problems.append(
@@ -4642,7 +4905,7 @@ def hy4_main(
     failed = report_problems(problems, ui)
     ui.gap()
     ui.say(render_plan(plan, args.dry_run, ui.color, ui.width).rstrip("\n"))
-    prebuild_row(ui, args, repo, run_env, inv, [])
+    prebuild_row(ui, args, repo, run_env, inv, [lplan] if lplan else [])
     ui.section("Serve", f"(launch.py --profile; merlin serve {model} starts the same row)")
     for line in shell_wrap(hy4_words(a, repo, prof["id"], per_rank, engram, store, knobs), ui.width):
         ui.say(line)
@@ -4652,7 +4915,7 @@ def hy4_main(
             "Launcher plan",
             "(launch.py resolves this from the row; nothing here is setup's own)",
         )
-        for line in shell_wrap([shlex.quote(x) for x in lplan.argv()], ui.width):
+        for line in shell_wrap([shlex.quote(x) for x in (*lplan.argv(), *ui_argv(a))], ui.width):
             ui.say(line)
         levels = ("note", "warning", "WARNING")
         notes += [
@@ -4688,7 +4951,7 @@ def hy4_main(
         )
         return 0
     yes_no = ["y", "n", "yes", "no"]
-    ask = "Proceed with the downloads above? (y/n)"
+    ask = proceed_question(plan)
     if not ui.yes and plan.pending() and ui.ask(ask, "y", yes_no) in ("n", "no"):
         ui.say("setup: stopped; nothing downloaded and nothing saved.")
         return 1
@@ -4704,7 +4967,7 @@ def hy4_main(
         if a.api_key and (not L.is_loopback(a.host) or args.api_key):  # an explicit key is kept, as for every model
             write_private(key_path, a.api_key + "\n", 0o600)
         if not bad_saved_host(read_json(merlin_dir / SETUP_JSON), args):  # the model and its answers, as every model saves them
-            save_answers(merlin_dir / SETUP_JSON, read_json(merlin_dir / SETUP_JSON), a)
+            save_answers(merlin_dir / SETUP_JSON, read_json(merlin_dir / SETUP_JSON), replace(a, **chosen))
         env["PATH"] = f"{merlin_dir / 'bin'}:{env.get('PATH', '')}"
         if plan.need_install:
             install_engine(repo, a, env)
@@ -4718,7 +4981,9 @@ def hy4_main(
                 "Engine: venv is current (wheel + lock + commit unchanged since the "
                 "last install); nothing to install."
             )
-    prebuild = start_prebuild(args, repo, run_env, inv, [], ui)  # unknown lane: the two modules every lane showed
+            if plan.pending():
+                check_native(repo, env)
+    prebuild = start_prebuild(args, repo, run_env, inv, [lplan] if lplan else [], ui)
     try:
         if not local and (not verified or args.rehash):
             if hf_repo is None:
@@ -4758,7 +5023,7 @@ def hy4_main(
         return 0
     print_endpoint(a, ui, key_path)
     sys.stdout.flush()
-    argv = H.launcher_argv(repo, prof["id"], dest)
+    argv = [*H.launcher_argv(repo, prof["id"], dest), *ui_argv(a)]
     os.execvpe(argv[0], argv, run_env)
     return 0  # pragma: no cover
 
@@ -4841,10 +5106,11 @@ def pull_main(args: argparse.Namespace, a: Answers, repo: Path, table: dict[str,
                                   "choose another folder (--models-dir) or remove that one")] if conflict else [])
                         + ([reuse_why] if reuse_why else []), ui)
         return 1
-    if fn_family(a.model) and is_variant(a.ple_table):
-        why = int6_reason(a.model, repo, table) or PP.overlay_conflict(ckpt_dir)
+    kind = overlay_kind(a.model, a.ple_table)
+    if kind:
+        why = overlay_table_reason(a, repo, table) or PP.overlay_conflict(ckpt_dir, kind)
         if why:
-            report_problems([Problem("FAIL", "ple", f"--ple int6: {why}", "--ple fp8 (the default)")], ui)
+            report_problems([Problem("FAIL", "ple", f"--ple {kind}: {why}", "--ple fp8 (the default)")], ui)
             return 1
     plan = download_plan(a, repo, None, None, table=table, engine=False)
     failed = report_problems(disk_problems(plan), ui)
@@ -4889,8 +5155,17 @@ def print_endpoint(a: Answers, ui: Asker, key_path: Path) -> None:
     ports = ", ".join(str(a.port + i) for i in range(n))
     body = json.dumps({"model": served_name(a.model), "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 32})
     ui.gap()
+    if ui_argv(a):
+        ssh = os.environ.get("SSH_CONNECTION", "").split()
+        opens = "; on a desktop it opens by itself" if L.is_loopback(a.host) and n == 1 and not ssh else ""  # as launch.open_chat_page
+        ui.para(f"http://{host}:{a.port}/chat  (open it in a browser once the log says `Ready`{opens})", "Chat page ", head=True)
+        if len(ssh) == 4 and L.is_loopback(a.host):
+            door = "" if ssh[3] == "22" else f"-p {ssh[3]} "
+            ui.para(f"You are connected over SSH: run `ssh {door}-L {a.port}:{host}:{a.port} {os.environ.get('USER', '<user>')}@{ssh[2]}` "
+                    "on your own computer, then open the address there.", " " * 10)
     ui.para(f"http://{host}:{a.port}/v1  (OpenAI-compatible; /v1/messages for /v1/messages clients)"
             + (f"; instances on ports {ports}" if n > 1 else ""), "Endpoint  ", head=True)
+    # The chat page's address is printed here, under Endpoint (every model's setup ends in this function)
     if a.host in ("0.0.0.0", "::"):
         ui.para(f"reachable from the network on every address of this machine, port {a.port}; the API key is in {key_path} (0600)",
                 " " * 10)

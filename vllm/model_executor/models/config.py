@@ -1781,6 +1781,11 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 "checkpoint, the DFlash drafter and linear n-gram proposers"
             )
 
+        if spec_config is not None and spec_config.method == "dflash":
+            verify_engine = getattr(spec_config.speculator_config, "verify_engine", None)
+            if verify_engine is not None:
+                verify_engine(vllm_config)
+
 
 class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
     """Apply the attention contract declared by a ColQwen3.5 checkpoint."""
