@@ -37,14 +37,17 @@ NUM_RESIDUAL_STREAMS_KEY = "hidden_states"
 # The admitted PP/EP layouts; anything else stays refused (MERLIN_NEMOCHONK_PP_EP=1
 # admits it for a validation row only). TP2 x PP2 is the 4-card lane; TP2 x PP4
 # and TP4 x PP2 are Flash-Next's octo (8-card) layouts, 4 and 2 stages, EP on
-# each stage's whole TP group. TP1 x PP3 is three cards: expert parallel is a
-# size-1 group at TP1, so it is the same layout with or without the switch.
+# each stage's whole TP group. TP1 x PP3 is three cards and TP1 x PP4 is four:
+# expert parallel is a size-1 group at TP1, so each is the same layout with or
+# without the switch.
 ADMITTED_PP_EP_LAYOUTS = (
     (2, 2, True),
     (2, 4, True),
     (4, 2, True),
     (1, 3, False),
     (1, 3, True),
+    (1, 4, False),
+    (1, 4, True),
 )  # (tp, pp, expert_parallel)
 # Block counts per stage, by PP size: the split with the lightest heaviest card
 # (header sizes, pp_ep.stage_memory_plan; searched over every split): 20+20
@@ -117,8 +120,8 @@ def check_layout(tp: int, pp: int, ep: bool) -> str | None:
 
     Tensor parallel alone (PP1, no EP) is the validated text path at any TP
     that divides the heads (1, 2, 4, 8). The PP/EP layouts implemented are
-    ``ADMITTED_PP_EP_LAYOUTS`` (TP2 x PP2, TP2 x PP4, TP4 x PP2, each + EP, and
-    TP1 x PP3); PP without EP at TP2 and up, EP without PP and other sizes stay refused until they have
+    ``ADMITTED_PP_EP_LAYOUTS`` (TP2 x PP2, TP2 x PP4, TP4 x PP2, each + EP, plus
+    TP1 x PP3 and TP1 x PP4); PP without EP at TP2 and up, EP without PP and other sizes stay refused until they have
     their own box rows.
     """
     key = layout_key(tp, pp, ep)
@@ -137,7 +140,7 @@ def check_layout(tp: int, pp: int, ep: bool) -> str | None:
     return (
         f"{' + '.join(what)} at TP{tp} is not validated; the implemented "
         "PP/EP layouts are TP2 x PP2, TP2 x PP4 and TP4 x PP2, each + EP, "
-        "and TP1 x PP3"
+        "plus TP1 x PP3 and TP1 x PP4"
     )
 
 

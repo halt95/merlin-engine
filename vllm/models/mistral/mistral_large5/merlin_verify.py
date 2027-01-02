@@ -46,7 +46,7 @@ FP8_KV_DTYPE = "fp8_ds_mla"
 def check_parallel(vllm_config: "VllmConfig", allow_pp_ep: bool) -> None:
     """Admit TP-only (TP 1, 2, 4, 8) and the PP/EP layouts of
     ``pp_ep.ADMITTED_PP_EP_LAYOUTS`` (TP2 x PP2 the default lane, TP1 x PP3 for
-    three cards, TP2 x PP4 and TP4 x PP2 for eight); refuse other layouts unless
+    three cards, TP1 x PP4 for four, TP2 x PP4 and TP4 x PP2 for eight); refuse other layouts unless
     ``MERLIN_NEMOCHONK_PP_EP=1``.
 
     For PP the block partition (``VLLM_PP_LAYER_PARTITION``, counted in the 40
@@ -71,7 +71,7 @@ def check_parallel(vllm_config: "VllmConfig", allow_pp_ep: bool) -> None:
             raise NotImplementedError(
                 f"NemoChonk: {what} is not validated at TP{tp} x PP{pp}"
                 f"{' + EP' if ep else ''} ({reason}). Use tensor parallel only "
-                "(TP 1, 2, 4, 8), TP1 x PP3, TP2 x PP2 + EP, TP2 x PP4 + EP or "
+                "(TP 1, 2, 4, 8), TP1 x PP3, TP1 x PP4, TP2 x PP2 + EP, TP2 x PP4 + EP or "
                 "TP4 x PP2 + EP, or set MERLIN_NEMOCHONK_PP_EP=1 for a validation row."
             )
         logger.warning(

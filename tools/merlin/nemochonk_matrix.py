@@ -18,7 +18,7 @@ BEGIN = "<!-- BEGIN nemochonk (generated: tools/merlin/nemochonk_matrix.py --wri
 END = "<!-- END nemochonk -->"
 CONTEXT = {1048576: "1M", 524288: "512K", 262144: "262K", 131072: "131K", 65536: "64K", 32768: "32K"}
 NOTE_PREFIX = "Table note: "  # a row note that starts with this is shown in the table's Note column (tests/merlin_cpu/nemochonk_rows_gen.py writes them)
-LAYOUT = {(1, 1): "TP1", (2, 1): "TP2", (1, 3): "TP1 x PP3", (2, 2): "TP2 x PP2 + EP", (2, 4): "TP2 x PP4 + EP", (4, 2): "TP4 x PP2 + EP"}
+LAYOUT = {(1, 1): "TP1", (2, 1): "TP2", (1, 3): "TP1 x PP3", (1, 4): "TP1 x PP4", (2, 2): "TP2 x PP2 + EP", (2, 4): "TP2 x PP4 + EP", (4, 2): "TP4 x PP2 + EP"}
 
 
 def _pool(p):
