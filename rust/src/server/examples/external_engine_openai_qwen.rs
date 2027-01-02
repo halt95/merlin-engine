@@ -79,9 +79,14 @@ async fn main() -> Result<()> {
         default_chat_template_kwargs: None,
         reasoning_effort_map: HashMap::new(),
         trust_request_chat_template: false,
+        sanitize_control_tokens: true,
+        extra_control_tokens: Vec::new(),
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
+        max_image_pixels: None,
+        strict_ws_cap: None,
+        qwen3_literal_spans: false,
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions::default(),
@@ -117,6 +122,7 @@ async fn main() -> Result<()> {
         disable_request_id_randomization: false,
         manages_engine: false,
         profiler: None,
+        health_stall_timeout: None,
     };
 
     let bind_address = format!("127.0.0.1:{port}");

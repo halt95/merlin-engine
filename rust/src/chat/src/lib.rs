@@ -10,6 +10,7 @@
 //! blocks. It is closer to vLLM's internal chat-rendering flow than to a full
 //! OpenAI-compatible surface.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Once};
 
 pub use backend::hf::HfChatBackend;
@@ -36,7 +37,7 @@ pub use parser::reasoning::{
 pub use parser::tool::{ToolParser, ToolParserError, ToolParserFactory};
 pub use parser::{ParserSelection, ToolStrictLevel, validate_parser_overrides};
 pub use reasoning::EffortValue;
-pub use renderer::hf::ChatTemplateContentFormatOption;
+pub use renderer::hf::{ChatTemplateContentFormatOption, parse_extra_control_tokens};
 pub use renderer::{
     ChatRenderer, DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer,
     DynChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer, KimiK3Variant,
@@ -96,6 +97,28 @@ pub struct ChatRequestProcessor {
     /// `--mm-processor-cache-type shm`. Only requests submitted to that
     /// engine use it, since only its workers consume the shm handles.
     mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
+    /// Optional cap on consecutive whitespace runs in strict tool structural
+    /// tags (`VLLM_MERLIN_STRICT_WS_CAP`).
+    strict_ws_cap: Option<i32>,
+    /// Whether Qwen3/Qwen4 tool parsers apply Merlin literal-span rules
+    /// (`MERLIN_QWEN3_LITERAL_SPANS`).
+    qwen3_literal_spans: bool,
+}
+
+/// Sum multimodal placeholder token counts per modality for
+/// `prompt_tokens_details.multimodal_tokens`.
+fn multimodal_tokens_from_features(
+    mm_features: Option<&MmFeatures>,
+) -> Option<BTreeMap<String, usize>> {
+    let features = mm_features?;
+    let mut counts = BTreeMap::new();
+    for feature in features {
+        if feature.mm_position.length > 0 {
+            *counts.entry(feature.modality.as_str().to_string()).or_default() +=
+                feature.mm_position.length;
+        }
+    }
+    (!counts.is_empty()).then_some(counts)
 }
 
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
@@ -117,7 +140,23 @@ impl ChatRequestProcessor {
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
             mm_processor_cache: None,
+            strict_ws_cap: None,
+            qwen3_literal_spans: false,
         }
+    }
+
+    /// Configure the whitespace-run cap for strict tool structural tags
+    /// (`VLLM_MERLIN_STRICT_WS_CAP`).
+    pub fn with_strict_ws_cap(mut self, strict_ws_cap: Option<i32>) -> Self {
+        self.strict_ws_cap = strict_ws_cap;
+        self
+    }
+
+    /// Configure Merlin literal-span rules on Qwen3/Qwen4 tool parsers
+    /// (`MERLIN_QWEN3_LITERAL_SPANS`).
+    pub fn with_qwen3_literal_spans(mut self, enabled: bool) -> Self {
+        self.qwen3_literal_spans = enabled;
+        self
     }
 
     /// Configure the server-side floor for tool-call structural tags, or
@@ -345,11 +384,14 @@ impl ChatRequestProcessor {
                     &mut request,
                     NewChatOutputProcessorOptions {
                         tool_strict_level: self.tool_strict_level,
+                        strict_ws_cap: self.strict_ws_cap,
+                        qwen3_literal_spans: self.qwen3_literal_spans,
                     },
                 )
             })
             .collect::<Result<Vec<_>>>()?;
         let (mut text_request, prompt_text) = self.prepare_text_request(request, mm_cache).await?;
+        let multimodal_tokens = multimodal_tokens_from_features(text_request.mm_features.as_ref());
 
         // Initialize the output processors from the final prompt token IDs and
         // apply the output grammar to the request, if any. The processors of
@@ -380,6 +422,7 @@ impl ChatRequestProcessor {
             text_request,
             output_processors,
             prompt_text,
+            multimodal_tokens,
         })
     }
 }
@@ -393,6 +436,8 @@ pub struct PreparedChatRequest {
     /// The rendered prompt text, when the request asked for it and the
     /// renderer produced text.
     pub prompt_text: Option<String>,
+    /// Per-modality multimodal placeholder token counts from the prompt.
+    pub multimodal_tokens: Option<BTreeMap<String, usize>>,
 }
 
 /// Structured chat facade above [`TextLlm`].
@@ -434,6 +479,20 @@ impl ChatLlm {
     /// the tool parser's default level.
     pub fn with_tool_strict_level(mut self, tool_strict_level: Option<ToolStrictLevel>) -> Self {
         self.processor.tool_strict_level = tool_strict_level;
+        self
+    }
+
+    /// Set the whitespace-run cap for strict tool structural tags
+    /// (`VLLM_MERLIN_STRICT_WS_CAP`).
+    pub fn with_strict_ws_cap(mut self, strict_ws_cap: Option<i32>) -> Self {
+        self.processor.strict_ws_cap = strict_ws_cap;
+        self
+    }
+
+    /// Set whether Qwen3/Qwen4 tool parsers apply Merlin literal-span rules
+    /// (`MERLIN_QWEN3_LITERAL_SPANS`).
+    pub fn with_qwen3_literal_spans(mut self, enabled: bool) -> Self {
+        self.processor.qwen3_literal_spans = enabled;
         self
     }
 
@@ -552,6 +611,7 @@ impl ChatLlm {
             text_request,
             output_processors,
             prompt_text,
+            multimodal_tokens,
         } = self.processor.prepare(request, n, self.text.request_processor()).await?;
         METRICS.renderer.observe_request_render_duration(
             self.served_model_name(),
@@ -567,8 +627,31 @@ impl ChatLlm {
             .into_iter()
             .zip(decoded_streams)
             .map(|(output_processor, decoded_stream)| {
-                let structured_stream =
+                let mut structured_stream =
                     output_processor.process(decoded_stream.map_err(Error::from).boxed())?;
+                if let Some(mm_tokens) = multimodal_tokens.clone() {
+                    structured_stream = structured_stream
+                        .map(move |item| {
+                            if let Ok(ChatEvent::Done { mut usage, message, timestamps, first_content_token_ts, spec_decode_metrics, finish_reason, kv_transfer_params, ec_transfer_params, weight_versions, routed_experts }) = item {
+                                usage.multimodal_tokens = Some(mm_tokens.clone());
+                                Ok(ChatEvent::Done {
+                                    message,
+                                    usage,
+                                    timestamps,
+                                    first_content_token_ts,
+                                    spec_decode_metrics,
+                                    finish_reason,
+                                    kv_transfer_params,
+                                    ec_transfer_params,
+                                    weight_versions,
+                                    routed_experts,
+                                })
+                            } else {
+                                item
+                            }
+                        })
+                        .boxed();
+                }
                 Ok(
                     ChatEventStream::new(request_id.clone(), sampling, structured_stream)
                         .with_prompt_text(prompt_text.clone()),
@@ -631,7 +714,7 @@ mod tests {
         )
         .unwrap_err();
 
-        expect_test::expect!["tool parser `definitely_missing_tool_parser` is not registered (choose from: beam, deepseek_v3, deepseek_v31, deepseek_v32, deepseek_v4, deepseek_v41, gemma4, glm45, glm47, granite4, hermes, hf, hy_v3, hy_v4, inkling, internlm, kimi_k2, kimi_k3, llama3_json, llama4_json, mimo, minimax_m2, minimax_m3, mistral, muse, musespark, qwen3_coder, qwen3_json, qwen3_xml, seed_oss, step5)"].assert_eq(&error.to_report_string());
+        expect_test::expect!["tool parser `definitely_missing_tool_parser` is not registered (choose from: beam, deepseek_v3, deepseek_v31, deepseek_v32, deepseek_v4, deepseek_v41, gemma4, glm45, glm47, granite4, hermes, hf, hy_v3, hy_v4, inkling, internlm, kimi_k2, kimi_k3, llama3_json, llama4_json, mimo, minimax_m2, minimax_m3, mistral, muse, musespark, qwen3_coder, qwen3_json, qwen3_xml, qwen4, seed_oss, step5)"].assert_eq(&error.to_report_string());
     }
 
     #[test]
@@ -642,6 +725,46 @@ mod tests {
         )
         .unwrap_err();
 
-        expect_test::expect!["reasoning parser `definitely_missing_reasoning_parser` is not registered (choose from: beam, cohere_cmd, deepseek_r1, deepseek_v3, deepseek_v4, deepseek_v41, gemma4, glm45, glm47, hf, hy_v3, hy_v4, inkling, kimi, kimi_k2, kimi_k3, mimo, minimax_m2, minimax_m3, mistral, muse, musespark, nemotron_v3, qwen3, seed_oss, step3, step3p5, step5)"].assert_eq(&error.to_report_string());
+        expect_test::expect!["reasoning parser `definitely_missing_reasoning_parser` is not registered (choose from: beam, cohere_cmd, deepseek_r1, deepseek_v3, deepseek_v4, deepseek_v41, gemma4, glm45, glm47, hf, hy_v3, hy_v4, inkling, kimi, kimi_k2, kimi_k3, mimo, minimax_m2, minimax_m3, mistral, muse, musespark, nemotron_v3, qwen3, qwen4, seed_oss, step3, step3p5, step5)"].assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn multimodal_tokens_from_features_sums_per_modality() {
+        use std::collections::BTreeMap;
+
+        use vllm_engine_core_client::protocol::multimodal::{
+            MmFeatureSpec, MmModality, PlaceholderRange,
+        };
+
+        use super::multimodal_tokens_from_features;
+
+        assert_eq!(multimodal_tokens_from_features(None), None);
+        let empty = Vec::new();
+        assert_eq!(multimodal_tokens_from_features(Some(&empty)), None);
+
+        let spec = |modality, length| MmFeatureSpec {
+            data: None,
+            modality,
+            identifier: "id".to_string(),
+            mm_position: PlaceholderRange {
+                offset: 0,
+                length,
+                is_embed: None,
+            },
+            mm_hash: None,
+        };
+        let features = vec![
+            spec(MmModality::Image, 64),
+            spec(MmModality::Video, 128),
+            spec(MmModality::Image, 32),
+            spec(MmModality::Audio, 0),
+        ];
+        assert_eq!(
+            multimodal_tokens_from_features(Some(&features)),
+            Some(BTreeMap::from([
+                ("image".to_string(), 96),
+                ("video".to_string(), 128),
+            ]))
+        );
     }
 }

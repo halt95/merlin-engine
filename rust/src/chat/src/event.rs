@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -130,13 +131,16 @@ impl [AssistantContentBlock] {
 /// Extends the engine-level [`TokenUsage`] with reasoning attribution measured
 /// by the chat output pipeline. [`TokenUsage`] itself stays engine-level and
 /// is not touched by parsing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatTokenUsage {
     /// Engine-level token usage.
     pub engine: TokenUsage,
     /// Number of generated tokens attributed to reasoning; 0 when the
     /// configured parser has no reasoning channel.
     pub reasoning_tokens: usize,
+    /// Per-modality multimodal token counts from the prompt (`image`, `video`,
+    /// `audio`), reported under `prompt_tokens_details.multimodal_tokens`.
+    pub multimodal_tokens: Option<BTreeMap<String, usize>>,
 }
 
 impl From<TokenUsage> for ChatTokenUsage {
@@ -144,6 +148,7 @@ impl From<TokenUsage> for ChatTokenUsage {
         Self {
             engine,
             reasoning_tokens: 0,
+            multimodal_tokens: None,
         }
     }
 }

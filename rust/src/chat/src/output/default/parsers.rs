@@ -210,8 +210,13 @@ impl ResolvedParsers {
         }
     }
 
-    /// Build the parser for one request, given its tools.
-    pub(super) fn create(&self, request: &ChatRequest) -> Result<Box<dyn UnifiedParser>> {
+    /// Build the parser for one request with explicit Merlin Qwen3/Qwen4
+    /// literal-span mode (`MERLIN_QWEN3_LITERAL_SPANS`).
+    pub(super) fn create_with_options(
+        &self,
+        request: &ChatRequest,
+        qwen3_literal_spans: bool,
+    ) -> Result<Box<dyn UnifiedParser>> {
         match &self.parsers {
             Parsers::Unified(name) => UnifiedParserFactory::global().create(
                 name,
@@ -220,7 +225,8 @@ impl ResolvedParsers {
                 &self.response_template,
             ),
             Parsers::Split { tool, reasoning } => {
-                let tool_parser = self.create_tool_parser(tool, &request.tool_context)?;
+                let tool_parser =
+                    self.create_tool_parser(tool, &request.tool_context, qwen3_literal_spans)?;
                 let reasoning_parser = reasoning
                     .as_deref()
                     .map(|name| {
@@ -245,6 +251,7 @@ impl ResolvedParsers {
         &self,
         tool_parsing: &ToolParsing,
         tool_context: &ResolvedToolContext,
+        qwen3_literal_spans: bool,
     ) -> Result<Option<Box<dyn ToolParser>>> {
         let tools = &tool_context.effective_tools;
         if tools.is_empty() {
@@ -262,7 +269,12 @@ impl ResolvedParsers {
             }
         };
         ToolParserFactory::global()
-            .create(parser_name, tools, self.tokenizer.clone())
+            .create_with_options(
+                parser_name,
+                tools,
+                self.tokenizer.clone(),
+                qwen3_literal_spans,
+            )
             .map(Some)
     }
 }

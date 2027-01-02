@@ -7,7 +7,7 @@ mod parsers;
 mod unified;
 
 use futures::StreamExt as _;
-use vllm_parser::output_grammar::{BuiltOutputGrammar, OutputGrammarContext};
+use vllm_parser::output_grammar::{BuiltOutputGrammar, OutputGrammarContext, apply_strict_ws_cap};
 use vllm_parser::unified::{CombinedParser, UnifiedParser};
 use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::Format;
@@ -48,6 +48,9 @@ struct GrammarInputs {
     /// into the output grammar. The original stays on the request until an
     /// output grammar replaces it.
     answer: Option<Format>,
+    /// Optional cap on consecutive whitespace runs in strict tool structural
+    /// tags (`VLLM_MERLIN_STRICT_WS_CAP`).
+    strict_ws_cap: Option<i32>,
 }
 
 impl DefaultChatOutputProcessor {
@@ -63,7 +66,19 @@ impl DefaultChatOutputProcessor {
         parsers: &ResolvedParsers,
         tool_strict_level: Option<ToolStrictLevel>,
     ) -> ChatResult<Self> {
-        let parser = parsers.create(request)?;
+        Self::new_with_options(request, parsers, tool_strict_level, None, false)
+    }
+
+    /// Build the default output processor with explicit Merlin grammar and
+    /// Qwen3/Qwen4 literal-span options.
+    pub fn new_with_options(
+        request: &mut ChatRequest,
+        parsers: &ResolvedParsers,
+        tool_strict_level: Option<ToolStrictLevel>,
+        strict_ws_cap: Option<i32>,
+        qwen3_literal_spans: bool,
+    ) -> ChatResult<Self> {
+        let parser = parsers.create_with_options(request, qwen3_literal_spans)?;
 
         if parser.preserve_special_tokens() {
             request.decode_options.skip_special_tokens = Some(false);
@@ -80,6 +95,7 @@ impl DefaultChatOutputProcessor {
                 tool_strict_level,
                 parallel_tool_calls: request.parallel_tool_calls(),
                 answer: request.sampling_params.structured_outputs.as_ref().and_then(answer_format),
+                strict_ws_cap,
             }),
         })
     }
@@ -111,7 +127,8 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
         let Some(inputs) = &self.grammar_inputs else {
             return Ok(None);
         };
-        self.parser
+        let mut grammar = self
+            .parser
             .build_output_grammar(&OutputGrammarContext {
                 tools: &inputs.tools,
                 tool_choice: &inputs.tool_choice,
@@ -121,7 +138,16 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
             })
             .map_err(|error| Error::OutputGrammar {
                 error: Box::new(error),
-            })
+            })?;
+        if let Some(cap) = inputs.strict_ws_cap
+            && let Some(built) = grammar.as_mut()
+            && !inputs.tools.is_empty()
+            && (inputs.tool_strict_level >= ToolStrictLevel::Parameter
+                || inputs.tools.iter().any(|t| t.strict == Some(true)))
+        {
+            apply_strict_ws_cap(&mut built.format, cap);
+        }
+        Ok(grammar)
     }
 
     /// Transforms a raw generate-output token stream into structured chat
@@ -668,5 +694,57 @@ mod tests {
 
         expect_test::expect!["unified parsing requires the tool and reasoning selections to resolve to the same parser; resolved tool=hf, reasoning=none"]
             .assert_eq(&format!("{error}"));
+    }
+
+    #[test]
+    fn strict_ws_cap_applies_only_to_strict_tool_grammars() {
+        let search_tool = |strict| ChatTool {
+            name: "search".to_string(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            }),
+            strict,
+            defer_loading: None,
+        };
+        let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
+        let build = |strict: Option<bool>, level: ToolStrictLevel, cap: Option<i32>| {
+            let mut request = ChatRequest::for_test();
+            let tool = search_tool(strict);
+            request.tool_context = ResolvedToolContext {
+                initial_tools: vec![tool.clone()],
+                effective_tools: vec![tool],
+                tool_choice: ChatToolChoice::Required,
+                parallel_tool_calls: false,
+            };
+            let parsers = ResolvedParsers::with_response_template(
+                "Qwen/Qwen3-Coder",
+                tokenizer.clone(),
+                &Err(HfTemplateError::Missing),
+                &ParserSelection::Explicit("qwen3_coder".to_string()),
+                &ParserSelection::None,
+            )
+            .unwrap();
+            let processor = DefaultChatOutputProcessor::new_with_options(
+                &mut request,
+                &parsers,
+                Some(level),
+                cap,
+                false,
+            )
+            .unwrap();
+            processor.build_output_grammar().unwrap().unwrap()
+        };
+
+        let strict_capped = format!("{:?}", build(Some(true), ToolStrictLevel::Parameter, Some(32)));
+        assert!(strict_capped.contains("max_whitespace_cnt: Some(32)"), "{strict_capped}");
+
+        let strict_auto_tool = format!("{:?}", build(Some(true), ToolStrictLevel::Auto, Some(16)));
+        assert!(strict_auto_tool.contains("max_whitespace_cnt: Some(16)"), "{strict_auto_tool}");
+
+        let non_strict = format!("{:?}", build(Some(false), ToolStrictLevel::Auto, Some(32)));
+        assert!(!non_strict.contains("max_whitespace_cnt: Some(32)"), "{non_strict}");
     }
 }

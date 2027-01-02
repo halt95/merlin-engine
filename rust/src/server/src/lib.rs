@@ -34,10 +34,13 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
 pub use config::{
-    AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
+    AccessLogConfig, AnthropicDisabledThinkingEffort, ApiServerOptions, CoordinatorMode,
+    CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_LOG_STATS_INTERVAL,
+    DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
+    DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_ITEMS, DEFAULT_MERLIN_GENERATIVE_SCORING_MAX_TOKENS,
+    DEFAULT_MERLIN_STRICT_WS_CAP, DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy,
+    DefaultMmLoras, EngineCoreConfig, HttpListenerMode, LoraModulePath, OutputLogConfig,
+    OutputLogging, ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
@@ -146,6 +149,8 @@ async fn build_state(
             language_model_only: config.language_model_only,
             chat_template: config.chat_template.clone(),
             trust_request_chat_template: config.trust_request_chat_template,
+            sanitize_control_tokens: config.sanitize_control_tokens,
+            extra_control_tokens: config.extra_control_tokens.clone(),
             chat_template_content_format: config.chat_template_content_format,
             default_chat_template_kwargs: config
                 .default_chat_template_kwargs
@@ -153,6 +158,7 @@ async fn build_state(
                 .unwrap_or_default(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+            max_image_pixels: config.max_image_pixels,
         },
     )
     .await
@@ -191,6 +197,8 @@ async fn build_state(
 
     let chat = ChatLlm::new(text, chat_backend)
         .with_tool_strict_level(config.tool_strict_level)
+        .with_strict_ws_cap(config.strict_ws_cap)
+        .with_qwen3_literal_spans(config.qwen3_literal_spans)
         .with_reasoning_effort_map(
             config
                 .reasoning_effort_map
@@ -265,6 +273,7 @@ async fn connect_engine_core(
         model_name: metrics_model_name,
         client_index: 0,
         engine_stats_enabled: !engine_core.disable_log_stats,
+        health_stall_timeout: engine_core.health_stall_timeout,
     })
     .await
     .context("failed to connect to engine core")?;

@@ -60,11 +60,65 @@ impl ReasoningParser for Qwen3ReasoningParser {
     }
 }
 
+/// Reasoning parser for the Qwen4 family.
+///
+/// Shares the Qwen3 `<think>...</think>` framing, while preserving tokenizer
+/// special tokens because Qwen4 checkpoints mark `<think>` and `</think>` as
+/// `special = true`.
+pub struct Qwen4ReasoningParser {
+    inner: Qwen3ReasoningParser,
+}
+
+impl Qwen4ReasoningParser {
+    /// Create a Qwen4 reasoning parser.
+    pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
+        Ok(Self {
+            inner: Qwen3ReasoningParser::new(tokenizer)?,
+        })
+    }
+}
+
+impl ReasoningParser for Qwen4ReasoningParser {
+    fn create(tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
+    where
+        Self: Sized + 'static,
+    {
+        Ok(Box::new(Self::new(tokenizer)?))
+    }
+
+    fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
+        self.inner.initialize(prompt_token_ids)
+    }
+
+    /// Qwen4 checkpoints mark `<think>` and `</think>` as tokenizer special
+    /// tokens (`special = true`), which `skip_special_tokens = true` would drop
+    /// before the parser sees them.
+    fn preserve_special_tokens(&self) -> bool {
+        true
+    }
+
+    fn wrap_visible_format(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+        visible: &Format,
+    ) -> output_grammar::Result<Option<Format>> {
+        self.inner.wrap_visible_format(ctx, visible)
+    }
+
+    fn push(&mut self, delta: DecodedText) -> Result<ReasoningDelta> {
+        self.inner.push(delta)
+    }
+
+    fn finish(&mut self) -> Result<ReasoningDelta> {
+        self.inner.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use super::Qwen3ReasoningParser;
+    use super::{Qwen3ReasoningParser, Qwen4ReasoningParser};
     use crate::reasoning::ReasoningParser;
     use crate::reasoning::tests::{
         SPECIAL_BOUNDARY_ID, THINK_END_ID, THINK_START_ID, content_str, fake_tokenizer, push_str,
@@ -117,6 +171,21 @@ mod tests {
 
         let delta = push_str(&mut parser, "answer");
         assert_eq!(delta.reasoning, None);
+        assert_eq!(content_str(&delta), Some("answer"));
+    }
+
+    #[test]
+    fn qwen4_preserves_special_tokens_and_splits_reasoning() {
+        let tokenizer = Arc::new(fake_tokenizer());
+        let qwen3 = Qwen3ReasoningParser::new(tokenizer.clone()).unwrap();
+        let mut qwen4 = Qwen4ReasoningParser::new(tokenizer).unwrap();
+
+        assert!(!qwen3.preserve_special_tokens());
+        assert!(qwen4.preserve_special_tokens());
+
+        qwen4.initialize(&[THINK_START_ID]).unwrap();
+        let delta = push_str(&mut qwen4, "reason</think>answer");
+        assert_eq!(reasoning_str(&delta), Some("reason"));
         assert_eq!(content_str(&delta), Some("answer"));
     }
 }

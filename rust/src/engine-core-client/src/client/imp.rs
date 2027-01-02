@@ -19,6 +19,7 @@ use zeromq::RouterSendHalf;
 
 use crate::client::health::HealthProbes;
 use crate::client::readiness::{Readiness, RecheckGuard};
+use crate::client::stall::StallWatch;
 use crate::client::state::{
     OutputReceiver, OutputSender, RequestObserver, RequestRegistry, UtilityReceiver,
     UtilityRegistry,
@@ -68,6 +69,9 @@ pub(crate) struct ClientInner {
     // probe) and track the same control-call epochs.
     /// Generation readiness probes, one in flight per engine at most.
     health_probes: HealthProbes,
+    /// Step-progress stall watchdog (`VLLM_MERLIN_HEALTH_STALL_S`), present
+    /// only when enabled for a single engine that reports every step (stats on).
+    stall_watch: Option<Arc<StallWatch>>,
 }
 
 impl ClientInner {
@@ -111,7 +115,21 @@ impl ClientInner {
             health_tx: watch::Sender::new(true),
             readiness: Arc::new(Readiness::new()),
             health_probes: HealthProbes::new(engines),
+            stall_watch: None,
         }
+    }
+
+    /// Enable the step-progress stall watchdog when `timeout` is positive,
+    /// there is exactly one connected engine, and stats logging is enabled
+    /// (so every engine step emits an `EngineCoreOutputs` batch).
+    pub fn with_stall_watch(mut self, timeout: Option<std::time::Duration>) -> Self {
+        if let Some(timeout) = timeout.filter(|d| !d.is_zero())
+            && self.engine_ids.len() == 1
+            && self.engine_stats_enabled
+        {
+            self.stall_watch = Some(Arc::new(StallWatch::new(timeout)));
+        }
+        self
     }
 
     /// Get the model name associated with this client used for metrics
@@ -146,6 +164,7 @@ impl ClientInner {
         if registry.is_closed() {
             return Err(self.closed_error());
         }
+        let was_idle = registry.is_empty();
         let registered = registry.register(
             request_id.clone(),
             lora_name,
@@ -154,6 +173,10 @@ impl ClientInner {
         )?;
         if let Some(observer) = observer {
             registry.observe(&request_id, observer);
+        }
+        drop(registry);
+        if let Some(stall) = &self.stall_watch {
+            stall.admit(was_idle);
         }
         Ok(registered)
     }
@@ -270,6 +293,28 @@ impl ClientInner {
     /// Return whether the client still considers the engine healthy.
     pub fn is_healthy(&self) -> bool {
         self.health_error.load().is_none()
+    }
+
+    /// Check liveness for `/health`, including the step-progress stall watchdog
+    /// when enabled.
+    pub async fn check_health(self: &Arc<Self>) -> bool {
+        if !self.is_healthy() {
+            return false;
+        }
+        let Some(stall) = self.stall_watch.clone() else {
+            return true;
+        };
+        let busy = !self.request_reg.lock().is_empty();
+        let inner = Arc::clone(self);
+        let engine_id = self.engine_ids[0].clone();
+        stall
+            .check(busy, move || async move {
+                let _: Vec<bool> = inner
+                    .call_utility_on(&[engine_id], "is_sleeping", (), None)
+                    .await?;
+                Ok(())
+            })
+            .await
     }
 
     /// Subscribe to engine health changes. The current value is `true` while
@@ -616,6 +661,9 @@ pub(crate) async fn run_output_dispatcher_loop(
 
             match outputs {
                 EngineCoreOutputs::RequestBatch(batch) => {
+                    if let Some(stall) = &inner.stall_watch {
+                        stall.progress();
+                    }
                     let has_outputs = !batch.outputs.is_empty();
                     let mut iteration_tokens: u64 =
                         batch.outputs.iter().map(output_iteration_tokens).sum();
@@ -820,5 +868,32 @@ mod tests {
             inner.health_error().as_deref(),
             Some(Error::EngineCoreDead)
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stall_watch_enables_only_for_single_engine_with_stats_and_positive_timeout() {
+        use std::time::Duration;
+
+        // Enabled for single engine + stats on + positive timeout.
+        let enabled = test_inner().await.with_stall_watch(Some(Duration::from_secs(1)));
+        assert!(enabled.stall_watch.is_some());
+
+        // Disabled when timeout is None or zero.
+        let none = test_inner().await.with_stall_watch(None);
+        assert!(none.stall_watch.is_none());
+        let zero = test_inner().await.with_stall_watch(Some(Duration::ZERO));
+        assert!(zero.stall_watch.is_none());
+
+        // Disabled when stats logging is off.
+        let mut no_stats = test_inner().await;
+        no_stats.engine_stats_enabled = false;
+        let no_stats = no_stats.with_stall_watch(Some(Duration::from_secs(1)));
+        assert!(no_stats.stall_watch.is_none());
+
+        // Disabled with multiple engines.
+        let mut multi = test_inner().await;
+        multi.engine_ids.push(EngineId::from_engine_index(1));
+        let multi = multi.with_stall_watch(Some(Duration::from_secs(1)));
+        assert!(multi.stall_watch.is_none());
     }
 }

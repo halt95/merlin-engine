@@ -15,6 +15,8 @@ const STEP5_CONFIG: QwenCoderConfig = QwenCoderConfig {
     next_tool_call_start: "<tool_call>",
     tool_call_end: "</tool_call>",
     trim_parameter_newlines: true,
+    lenient_inner_tags: false,
+    literal_spans: false,
 };
 
 /// Step-5 uses Qwen Coder's inner XML grammar with bare tool-call boundaries.

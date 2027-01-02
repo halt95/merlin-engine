@@ -75,6 +75,15 @@ pub enum Error {
     RustFrontendUnsupportedModality { modality: &'static str },
     #[error("At most {limit} {modality}(s) may be provided in one prompt.")]
     MmLimitExceeded { modality: String, limit: usize },
+    #[error(
+        "Image dimensions {width}x{height} ({pixels} pixels) exceed the maximum of {max} pixels. Set VLLM_MAX_IMAGE_PIXELS to increase this limit."
+    )]
+    ImagePixelsExceeded {
+        width: u32,
+        height: u32,
+        pixels: u64,
+        max: u64,
+    },
     #[error("invalid inline multimodal features: {message}")]
     InvalidPreprocessedMultimodal { message: String },
     /// The prompt has no placeholder left for some media items: the request's
@@ -239,6 +248,7 @@ impl Error {
             | Self::UnsupportedModality { .. }
             | Self::RustFrontendUnsupportedModality { .. }
             | Self::MmLimitExceeded { .. }
+            | Self::ImagePixelsExceeded { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {

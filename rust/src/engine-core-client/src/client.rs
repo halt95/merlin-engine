@@ -32,10 +32,12 @@ mod health;
 pub(crate) mod imp;
 mod output_channel;
 mod readiness;
+mod stall;
 mod state;
 mod stream;
 
 pub use health::NotReady;
+pub use stall::DEFAULT_HEALTH_STALL_TIMEOUT_S;
 pub use state::RequestObserver;
 pub use stream::{EngineCoreOutputStream, EngineCoreStreamDelivery, EngineCoreStreamOutput};
 
@@ -196,6 +198,9 @@ pub struct EngineCoreClientConfig {
     /// `SchedulerStats` nor request lifecycle events, so frontend metrics
     /// derived from them are not exported.
     pub engine_stats_enabled: bool,
+    /// Step-progress stall watchdog timeout for `/health`
+    /// (`VLLM_MERLIN_HEALTH_STALL_S`). `None` or zero disables the watchdog.
+    pub health_stall_timeout: Option<Duration>,
 }
 
 impl EngineCoreClientConfig {
@@ -217,7 +222,14 @@ impl EngineCoreClientConfig {
             model_name: String::new(),
             client_index: 0,
             engine_stats_enabled: true,
+            health_stall_timeout: None,
         }
+    }
+
+    /// Set the step-progress stall watchdog timeout for `/health`.
+    pub fn with_health_stall_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.health_stall_timeout = timeout;
+        self
     }
 
     /// Validate the client topology before opening any transport sockets.
@@ -430,14 +442,17 @@ impl EngineCoreClient {
         let (output_tx, output_rx) = mpsc::channel(64);
         let (abort_tx, abort_rx) = mpsc::unbounded_channel();
         let engines = connected.engines;
-        let inner = Arc::new(ClientInner::new(
-            connected.input_send,
-            runtime.handle().clone(),
-            config.model_name.clone(),
-            config.client_index,
-            config.engine_stats_enabled,
-            &engines,
-        ));
+        let inner = Arc::new(
+            ClientInner::new(
+                connected.input_send,
+                runtime.handle().clone(),
+                config.model_name.clone(),
+                config.client_index,
+                config.engine_stats_enabled,
+                &engines,
+            )
+            .with_stall_watch(config.health_stall_timeout),
+        );
         let input_watch_task =
             AbortOnDropHandle::new(runtime.spawn(transport::run_input_watch_loop(
                 connected.input_recv,
@@ -676,6 +691,12 @@ impl EngineCoreClient {
     /// Return whether the client still considers the engine healthy.
     pub fn is_healthy(&self) -> bool {
         self.inner.is_healthy()
+    }
+
+    /// Check liveness for `/health`, including the step-progress stall watchdog
+    /// when enabled.
+    pub async fn check_health(&self) -> bool {
+        self.inner.check_health().await
     }
 
     /// Subscribe to engine health changes. The current value is `true` while

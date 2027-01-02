@@ -60,6 +60,14 @@ pub async fn generative_scoring(
     if request.items.is_empty() {
         bail_invalid_request!(param = "items", "items must contain at least one item.");
     }
+    let max_items = state.api_server_options.merlin_generative_scoring_max_items;
+    if request.items.len() > max_items {
+        bail_invalid_request!(
+            param = "items",
+            "items exceeds MERLIN_GENERATIVE_SCORING_MAX_ITEMS ({max_items})."
+        );
+    }
+    let max_tokens = state.api_server_options.merlin_generative_scoring_max_tokens;
 
     let request_id = ctx.request_id.clone();
     let request_span = tracing::info_span!("generative_scoring", request_id = %request_id);
@@ -85,6 +93,9 @@ pub async fn generative_scoring(
         Prompt::TokenIds(token_ids) => Ok(token_ids),
     };
     let query_token_ids = tokenize(query, add_special_tokens)?;
+    // Count the repeated query and one output token per item before truncation.
+    let mut total_tokens = (query_token_ids.len() + 1).saturating_mul(items.len());
+    check_scoring_tokens(total_tokens, max_tokens)?;
     let sampling_params = label_read_sampling_params(&label_token_ids);
 
     // Prepare every item before submitting any, so a request that fails
@@ -95,6 +106,8 @@ pub async fn generative_scoring(
         .map(|(index, item)| {
             // Don't add special tokens for items to avoid duplicate BOS/EOS.
             let item_token_ids = tokenize(item, false)?;
+            total_tokens = total_tokens.saturating_add(item_token_ids.len());
+            check_scoring_tokens(total_tokens, max_tokens)?;
             let prompt_token_ids = if item_first {
                 [&item_token_ids[..], &query_token_ids].concat()
             } else {
@@ -228,6 +241,15 @@ pub(super) fn label_logprobs(
         .collect()
 }
 
+fn check_scoring_tokens(total_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
+    if total_tokens > max_tokens {
+        bail_invalid_request!(
+            "Request exceeds MERLIN_GENERATIVE_SCORING_MAX_TOKENS ({max_tokens})."
+        );
+    }
+    Ok(())
+}
+
 /// The probability of the first label token: normalized over the distinct
 /// label tokens with `apply_softmax`, otherwise the model's probability over
 /// the full vocabulary.
@@ -253,7 +275,7 @@ fn score(label_token_ids: &[u32], label_logprobs: &[f64], apply_softmax: bool) -
 
 #[cfg(test)]
 mod tests {
-    use super::score;
+    use super::{check_scoring_tokens, score};
 
     #[test]
     fn score_is_first_label_probability() {
@@ -265,5 +287,13 @@ mod tests {
         // A repeated label counts once: 0.25 / (0.25 + 0.5).
         let repeated = [0.25_f64.ln(), 0.5_f64.ln(), 0.25_f64.ln()];
         assert!((score(&[1, 2, 1], &repeated, true) - 0.25 / 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn check_scoring_tokens_enforces_exact_cap() {
+        assert!(check_scoring_tokens(32, 32).is_ok());
+        let err = check_scoring_tokens(33, 32).unwrap_err();
+        let response = axum::response::IntoResponse::into_response(err);
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 }

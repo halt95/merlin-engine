@@ -341,7 +341,7 @@ mod tests {
                       "vocab": {"[CLS]": 0, "[SEP]": 1, "[UNK]": 2, "a": 3, "process": 4, "and": 5, "thread": 6}}
         });
         TokenizerKind::Local(Box::new(
-            tokenizers::Tokenizer::from_str(&json.to_string()).unwrap(),
+            tokenizers::from_str(&json.to_string()).unwrap(),
         ))
     }
 

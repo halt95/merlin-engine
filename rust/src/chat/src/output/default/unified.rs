@@ -289,6 +289,7 @@ pub(crate) async fn unified_event_stream(
                         usage: ChatTokenUsage {
                             engine: finished.usage,
                             reasoning_tokens: state.reasoning_tokens,
+                            multimodal_tokens: None,
                         },
                         timestamps: finished.timestamps,
                         first_content_token_ts,
@@ -521,6 +522,7 @@ mod tests {
         ChatTokenUsage {
             engine: vllm_llm::TokenUsage::default(),
             reasoning_tokens,
+            multimodal_tokens: None,
         }
     }
 

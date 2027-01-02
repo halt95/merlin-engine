@@ -203,6 +203,7 @@ fn interrupted_analysis_message_is_preserved() {
                     prompt_cache_usage: Default::default(),
                 },
                 reasoning_tokens: 1,
+                multimodal_tokens: None,
             },
             timestamps: Default::default(),
             first_content_token_ts: None,

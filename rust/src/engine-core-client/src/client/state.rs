@@ -213,6 +213,11 @@ impl RequestRegistry {
         Ok((engine_id, rx))
     }
 
+    /// Return whether no requests are currently tracked as active.
+    pub fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
     /// Attach an observer to a request just registered. It sees the request's
     /// outputs and is dropped when the request leaves the registry.
     pub fn observe(&mut self, request_id: &str, observer: Box<dyn RequestObserver>) {

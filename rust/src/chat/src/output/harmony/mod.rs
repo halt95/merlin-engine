@@ -443,6 +443,7 @@ async fn harmony_assistant_event_stream(
                         usage: ChatTokenUsage {
                             engine: finished.usage,
                             reasoning_tokens: state.reasoning_tokens,
+                            multimodal_tokens: None,
                         },
                         timestamps: finished.timestamps,
                         first_content_token_ts,

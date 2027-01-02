@@ -103,6 +103,13 @@ pub trait Llm: Any + Send + Sync {
         *self.subscribe_health().borrow()
     }
 
+    /// Check liveness for `/health`. Defaults to [`Self::is_healthy`];
+    /// [`EngineCoreLlm`] additionally runs the step-progress stall watchdog
+    /// when enabled (`VLLM_MERLIN_HEALTH_STALL_S`).
+    async fn check_health(&self) -> bool {
+        self.is_healthy()
+    }
+
     /// Check that this `Llm` can run the model now, for a generation
     /// readiness probe, waiting at most `timeout` for an answer.
     // TODO: unify with `subscribe_readiness`: both report whether this `Llm`
@@ -453,6 +460,10 @@ impl Llm for EngineCoreLlm {
 
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.client.subscribe_readiness()
+    }
+
+    async fn check_health(&self) -> bool {
+        self.client.check_health().await
     }
 
     async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady> {

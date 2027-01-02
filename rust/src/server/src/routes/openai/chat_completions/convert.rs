@@ -592,6 +592,25 @@ mod tests {
     }
 
     #[test]
+    fn chat_http_reasoning_effort_accepts_off() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "reasoning_effort": "off",
+        }))
+        .expect("off reasoning_effort should deserialize");
+        let prepared = prepare_chat_request(
+            request,
+            &served(&["test-model"]),
+            request_context(&HeaderMap::new(), None),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(prepared.chat_request.chat_options.reasoning_effort).unwrap(),
+            json!("off")
+        );
+    }
+
+    #[test]
     fn chat_http_request_rejects_zero_stream_interval() {
         let request = json!({
             "messages": [{"role": "user", "content": "hello"}],

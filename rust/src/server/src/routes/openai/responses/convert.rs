@@ -1017,6 +1017,7 @@ mod tests {
                 },
             },
             reasoning_tokens: 2,
+            multimodal_tokens: None,
         });
 
         assert_eq!(usage.input_tokens_details.cached_tokens, 3);
