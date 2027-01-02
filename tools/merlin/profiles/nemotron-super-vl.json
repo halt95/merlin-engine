@@ -123,7 +123,8 @@
    },
    "p2p": "For hosts without peer-to-peer: the launcher runs P2P=off (NCCL through host memory, custom all-reduce off), as on the Ada rows.",
    "evidence": [
-    "None on RTX 3090s without P2P. The same layout and per-card pin ran with P2P off on 4 x RTX 4090 (measured 2026-10-18 and 2026-10-20: every check passed, pool 1,392,275 tokens, 5 x 262K and 9 x 131K resident, needles exact)."
+    "The same layout and per-card pin ran with P2P off on 4 x RTX 4090 (measured 2026-10-18 and 2026-10-20: every check passed, pool 1,392,275 tokens, 5 x 262K and 9 x 131K resident, needles exact).",
+    "Measured by the community on Merlin 3.0.3.4, not by the maintainers (2027-01-02): two hosts with 2 x RTX 3090 24 GB each, FDR InfiniBand between them, P2P off. The engine printed 1,856,367 tokens at this row's pin, the figure above; one request 109.3 tok/s at 4K, eight 207 tok/s in total; a cold prompt of 131K tokens read in 44.1 s; at least 1,340 MiB free. The RecoverSSM commit-graph and uniform-verify switches were on. No stress run on this layout."
    ],
    "notes": [
     "Checkpoint: halt95/Nemotron-3.5-Super-VL-120B-A12B-W4A16-Merlin (W4A16 rtn-g128 routed experts, INT4 MTP head).",
@@ -682,6 +683,67 @@
     "sm_80 80 GB row: untested / community-validated; the KV pin is a estimate (KV_BYTES overrides it)."
    ],
    "cuda_visible_devices": "0,1,2,3"
+  },
+  {
+   "id": "svl-quad-3090-nop2p-pp4",
+   "title": "Nemotron Super VL 120B-A12B (W4A16 + INT4 MTP head) on 4 x RTX 3090 24 GB without P2P (PP4 x TP1, named alternative)",
+   "status": "untested",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "off"
+   },
+   "launcher": {
+    "path": null,
+    "note": "no shim pins this row; it runs only by name (--profile svl-quad-3090-nop2p-pp4)"
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     21,
+     24,
+     24,
+     19
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 4,
+    "max_num_seqs": 16,
+    "max_num_batched_tokens": 2256,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 3435973836,
+    "spec_k": 3,
+    "recoverssm": true,
+    "block_size": 64
+   },
+   "capacity": {
+    "estimate": false,
+    "pool_tokens": 1980643,
+    "fit_1m": 1,
+    "fit_262k": 7,
+    "fit_131k": 15,
+    "basis": "Community measurement, 2027-01-02: the engine printed 1,980,643 tokens at the 3,435,973,836-byte pin. At least 580 MiB free on the fullest card under 32 requests at once (two cold prompts of about 258K tokens, six 4 MP pictures, 24 short ones). The fits are pool ratios."
+   },
+   "p2p": "For hosts without peer-to-peer: the launcher runs P2P=off (NCCL through host memory, custom all-reduce off), as on the Ada rows.",
+   "cuda_visible_devices": "0,1,2,3",
+   "evidence": [
+    "Measured by the community on Merlin 3.0.3.4, not by the maintainers (2027-01-02): two hosts with 2 x RTX 3090 24 GB each, FDR InfiniBand between them, P2P off. One request 72.8 tok/s at 4K, eight 172 and sixteen 229 tok/s in total; a cold prompt of 131K tokens read in 26.8 s and one of 250K in 59 s. Twelve short questions, a tool call, a picture and the needles in the long prompts were answered correctly; 0 errors under 32 requests at once (two cold prompts of about 258K tokens, six 4 MP pictures, 24 short ones).",
+    "Same hosts and day, svl-quad-3090-nop2p (TP2 x PP2): one request 109.3 tok/s, eight 207 tok/s in total, the cold 131K prompt in 44.1 s."
+   ],
+   "notes": [
+    "For long prompts: no tensor-parallel all-reduce, and a prompt is read in chunks that fill all four stages. One request and eight short ones are faster on svl-quad-3090-nop2p.",
+    "Layer split 21,24,24,19.",
+    "Measured across two hosts. On one host the hand-off between stages goes through host memory instead of InfiniBand; that has not been run.",
+    "Measured with these set on top of the launcher's own: MERLIN_CAUSAL_CONV1D_NOSPEC=1 MERLIN_HOST_METADATA_REUSE=1 MERLIN_MAMBA2_COMMIT_GRAPH=1 MERLIN_NEMOTRON_UNIFORM_VERIFY=1 MERLIN_PREFILL_JIT_WARMUP=1 MERLIN_SPEC_COUNTS_ON_HOST=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VLLM_MERLIN_PREFILL_RUNS=1 VLLM_MERLIN_PREFILL_RUNS_CHUNK_TOKENS=2192 VLLM_MERLIN_PREFILL_RUNS_DECODE_SHARE=0.30 VLLM_RECOVERSSM_COMMIT_AFTER_PROPOSE=1 VLLM_RECOVERSSM_COMMIT_GRAPH=graph VLLM_RECOVERSSM_PP_SPLIT_RECV=1. CUDA graphs were captured at 1,2,3,4,6,8,12,16,24,32,40,48 rows (--compilation-config). The 2,192-token chunk went straight to the engine; the launcher takes whole 64-token blocks only, so 2,176 is the closest it accepts (not run)."
+   ],
+   "auto_select": false,
+   "named_only": true
   }
  ],
  "launch": {

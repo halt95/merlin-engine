@@ -175,6 +175,70 @@
    "evidence": ["3090 weight ledger and no-P2P reference pool. No Ada qualification."],
    "notes": ["Eight admitted sequences. The 8 MP image headroom needs an Ada boot."],
    "cuda_visible_devices": "0,1,2,3"
+  },
+  {
+   "id": "ornith-quad-3090-nop2p-pp4",
+   "title": "Ornith 1.5 122B-A10B (W4A16 + INT4 MTP experts) on 4 x RTX 3090 24 GB without P2P (PP4 x TP1, named alternative)",
+   "status": "untested",
+   "match": {
+    "arch": [
+     "sm_86"
+    ],
+    "cards": 4,
+    "vram_gib": 24,
+    "p2p": "off"
+   },
+   "launcher": {
+    "path": null,
+    "note": "no shim pins this row; it runs only by name (--profile ornith-quad-3090-nop2p-pp4)"
+   },
+   "layout": {
+    "tp": 1,
+    "pp": 4,
+    "ep": false,
+    "partition": [
+     12,
+     13,
+     13,
+     10
+    ]
+   },
+   "serve": {
+    "tensor_parallel": 1,
+    "pipeline_parallel": 4,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 1280,
+    "kv_cache_dtype": "fp8_e4m3",
+    "kv_cache_memory": 5100273664,
+    "spec_k": 3,
+    "recoverssm": true,
+    "block_size": 4608,
+    "prefix_match_unit": 64,
+    "image_max_pixels": 8388608,
+    "uniform_verify": true
+   },
+   "capacity": {
+    "estimate": false,
+    "pool_tokens": 1072407,
+    "fit_262k": 4,
+    "fit_131k": 8,
+    "basis": "Community measurement, 2027-01-02: the engine printed 1,072,407 tokens at the 5,100,273,664-byte pin. At least 540 MiB free on the fullest card under 32 requests at once (two cold prompts of about 258K tokens, six 4 MP pictures, 24 short ones). The fits are pool ratios."
+   },
+   "p2p": "For hosts without peer-to-peer: the launcher sets NCCL_P2P_DISABLE=1 and keeps custom all-reduce off.",
+   "cuda_visible_devices": "0,1,2,3",
+   "evidence": [
+    "Measured by the community on Merlin 3.0.3.4, not by the maintainers (2027-01-02): two hosts with 2 x RTX 3090 24 GB each, FDR InfiniBand between them, P2P off. One request 68.1 tok/s at 4K, eight 160 and sixteen 248 tok/s in total; a cold prompt of 131K tokens read in 37.5 s. Twelve short questions, a tool call, a picture and the needles in the long prompts were answered correctly; 0 errors under 32 requests at once (two cold prompts of about 258K tokens, six 4 MP pictures, 24 short ones).",
+    "Same hosts and day, ornith-quad-3090-nop2p (TP2 x PP2): one request 89.8 tok/s, eight 217 tok/s in total, the cold 131K prompt in 54.3 s."
+   ],
+   "notes": [
+    "For long prompts: no tensor-parallel all-reduce, and a prompt is read in chunks that fill all four stages. One request and eight short ones are faster on ornith-quad-3090-nop2p.",
+    "Layer split 12,13,13,10.",
+    "The row starts with 8 seats like the other Ornith rows; the figures were measured with SEQS=32, which also captures the CUDA graphs for 32 seats.",
+    "Measured across two hosts. On one host the hand-off between stages goes through host memory instead of InfiniBand; that has not been run.",
+    "Measured with these set on top of the launcher's own: MERLIN_HOST_METADATA_REUSE=1 MERLIN_MOE_DRAFT_SEQ_LENS_NOSYNC=1 MERLIN_MOE_PLAN_CACHE=1 MERLIN_MOE_TARGET_SEQ_LENS_ASYNC=1 MERLIN_PREFILL_JIT_WARMUP=1 MERLIN_SPEC_COUNTS_ON_HOST=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VLLM_DRAFT_SEQ_LENS_NOSYNC=1 VLLM_FLASHINFER_PLAN_CACHE=1 VLLM_MERLIN_PREFILL_RUNS=1 VLLM_MERLIN_PREFILL_RUNS_CHUNK_TOKENS=1152 VLLM_MERLIN_PREFILL_RUNS_DECODE_SHARE=0.30 VLLM_RECOVERSSM_COMMIT_AFTER_PROPOSE=1 VLLM_RECOVERSSM_COMMIT_GRAPH=graph VLLM_RECOVERSSM_PP_SPLIT_RECV=1 VLLM_TARGET_SEQ_LENS_ASYNC=1 VLLM_TARGET_SEQ_LENS_ASYNC_PP=1."
+   ],
+   "auto_select": false,
+   "named_only": true
   }
  ]
 }

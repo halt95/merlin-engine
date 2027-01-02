@@ -32,6 +32,7 @@ Links: [Hugging Face](https://huggingface.co/halt95/Ornith-1.5-122B-A10B-W4A16-M
 |---|---|---|
 | `ornith-quad-3090` | 4 × RTX 3090 with P2P | tested |
 | `ornith-quad-3090-nop2p` | 4 × RTX 3090 without P2P | tested |
+| `ornith-quad-3090-nop2p-pp4` | 4 × RTX 3090 without P2P, TP1 × PP4 for long prompts; only by name (`--profile`) | ⚫ untested by us, measured by the community |
 | `ornith-quad-sm89-48g` | 4 × 48 GB Ada (RTX 6000 Ada, L40S, 4090 48 GB); est. pool 6,339,087 tokens (19 × 262K) | ⚫ untested |
 
 `serve.sh` reads the cards' peer access and serves the matching 3090 row (unreadable: refused, set `P2P`).
@@ -51,7 +52,7 @@ Extra arguments go to `vllm serve` after the launcher's flags; later flags win.
 | `CHUNK`, `SEQS`, `MAXLEN` | `1024`, `8`, `262144` |
 | `BLOCK_SIZE` | `4608` (at least 4608) |
 | `LPT` | unset (no long-prefill threshold) |
-| `PP_PARTITION` | `25,23` (two counts summing to 48; empty = even split) |
+| `PP_PARTITION` | `25,23` (one count per pipeline stage, summing to 48; empty = even split) |
 | `MAX_PIXELS` | `8388608` (at least 8,388,608) |
 | `UV` | `1` uniform verify on; `0` off |
 | `--kv-ram-cache SIZE` (`merlin serve`) | host-RAM KV cache, GiB per server (`48g` = 12 GiB per rank), minimum `4g`; untested on Ornith; see [features](../../docs/features.md) |

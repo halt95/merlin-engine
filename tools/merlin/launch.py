@@ -5093,7 +5093,7 @@ def _build_svl(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
     args = [
         "--served-model-name", served, "--trust-remote-code",
         "--tensor-parallel-size", str(p["layout"]["tp"]), "--pipeline-parallel-size", str(p["layout"]["pp"]),
-        "--enable-expert-parallel",
+        *(["--enable-expert-parallel"] if p["layout"].get("ep") else []),
         "--max-model-len", maxlen, "--max-num-seqs", seqs, "--max-num-batched-tokens", chunk, *lpt_flags,
         "--kv-cache-dtype", L["kv_cache_dtype_flag"] if srv.get("kv_cache_dtype", "fp8_e4m3") == "fp8_e4m3" else srv["kv_cache_dtype"],
         "--kv-cache-memory-bytes", kv_bytes, "--gpu-memory-utilization", "0.96",
@@ -5161,8 +5161,11 @@ def _build_ornith(reg, p, checkpoint, ckpt, env, extra, repo: Path) -> Plan:
         raise ConfigRefusal(f"KV_BYTES must be integer bytes >= 1 GiB (never a util fraction): {kv_bytes}")
     if block is None or int(block) < 4608:
         raise ConfigRefusal(f"BLOCK_SIZE must be >= 4608 (the engine needs >= 4512 at fp32 SSM state) (got {block})")
-    if partition and not (re.fullmatch(r"[1-9][0-9]*,[1-9][0-9]*", partition) and sum(map(int, partition.split(","))) == 48):
-        raise ConfigRefusal(f"PP_PARTITION must be empty or two layer counts that sum to 48, e.g. 25,23 (got '{partition}')")
+    stages = p["layout"]["pp"]
+    if partition and not (re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", partition) and partition.count(",") == stages - 1
+                          and sum(map(int, partition.split(","))) == 48):
+        raise ConfigRefusal(f"PP_PARTITION must be empty or {'two' if stages == 2 else stages} layer counts that sum to 48, "
+                            f"e.g. {','.join(map(str, p['layout']['partition']))} (got '{partition}')")
     if uv not in ("0", "1"):
         raise ConfigRefusal(f"UV must be 1 or 0 (got '{uv}')")
     for _sw in (
