@@ -55,6 +55,14 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
     ):
         return tokenizer
 
+    from vllm.merlin.rust_tokenizer import is_rust_tokenizer
+
+    if is_rust_tokenizer(tokenizer):
+        # `_TokenizerV1Shim` wraps an immutable lock-free hybrid Rust backend
+        # with thread-local mutable flags, so concurrent threads can share one
+        # instance with zero deep-copy overhead.
+        return tokenizer
+
     og_tokenizer = copy.copy(tokenizer)
 
     tokenizer_pool: queue.Queue[TokenizersBackend] = queue.Queue()
