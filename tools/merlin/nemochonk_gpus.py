@@ -45,12 +45,12 @@ REPLAY_BASIS = "engine replay only, not measured"
 # Standard served contexts, largest first: a row serves the largest one its replayed pool holds (at least one request).
 CONTEXTS = (1048576, 524288, 262144, 131072, 65536, 32768)
 # Layouts the engine admits today with no engine change (pp_ep.check_layout): TP-only, and TP2 x PP2 + EP.
-ADMITTED = ((1, 1, False), (2, 1, False), (4, 1, False), (2, 2, True), (1, 3, False), (2, 4, True), (4, 2, True))
+ADMITTED = ((1, 1, False), (2, 1, False), (4, 1, False), (2, 2, True), (1, 3, False), (1, 4, False), (2, 4, True), (4, 2, True))
 # DCP2 is the default where the engine admits it (merlin_verify.DCP_LAYOUTS: TP2 x PP2 + EP, TP2 x PP4 + EP, TP2 x PP1 with EP off);
 # TP4 x PP2 would be DCP4, which stays refused (the fused select sorts 8,192 keys in registers; the IPC combine is two-rank).
 DCP_DEFAULT_LAYOUTS = ((2, 2, True), (2, 4, True), (2, 1, False))
 # The stage split each layout's rows name (the "21,19" split is the measured 4 x 3090 row's and belongs to TP2 x PP2 only).
-PARTITIONS = {(2, 2, True): ("20,20", "21,19"), (1, 3, False): ("14,14,12",), (2, 4, True): ("10,10,10,10",), (4, 2, True): ("20,20",)}
+PARTITIONS = {(2, 2, True): ("20,20", "21,19"), (1, 3, False): ("14,14,12",), (1, 4, False): ("10,10,11,9",), (2, 4, True): ("10,10,10,10",), (4, 2, True): ("20,20",)}
 BLOCK_TOKENS = 896
 
 
