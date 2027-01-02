@@ -139,53 +139,9 @@
       "value": "0.7461",
       "why": "as on quad-3090: the same card memory spread over more layers, by the counts of this checkpoint"
      },
-     "env.MERLIN_COLD_STAGE": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
-     "env.MERLIN_HY4_INDEXER_TILED_SCORER": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
-     "env.MERLIN_HY4_INDEXER_RADIX_SELECT": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
-     "env.MERLIN_HY4_PREFILL_ATTN": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
-     "env.MERLIN_HY4_OCC_KERNELS": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
-     "env.MERLIN_HY4_PREFILL_U16": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
      "env.MERLIN_HY4_PAIR_REDUCE": {
       "unset": true,
       "why": "it packs only what the exchange over P2P prepared, so here it never runs and would warn at every start"
-     },
-     "env.MERLIN_HY4_SPARSE_DECODE": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
-     "env.MERLIN_HY4_SPARSE_DECODE_GRAPHS": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
-     "env.MERLIN_HY4_SPARSE_PREFILL": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
-     "env.MERLIN_HY4_E4M3_FOLD": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
-     },
-     "env.MERLIN_HY4_E4M3_U16": {
-      "value": "1",
-      "why": "as on quad-3090: it works inside one card, so P2P makes no difference"
      },
      "serve.kv_tier_seqs.max_num_seqs": {
       "value": 16,
@@ -394,7 +350,8 @@
   },
   "evidence": [
    "Not tested by us: no boot of ours with P2P off. The pin, pool and fit are hy4flash-quad-3090's (measured 2026-11-20/21 with P2P on, pool 609,398 tokens at 1,600,000,000 B, floor 578 MiB on PP0 at idle and at the warm-up peak): the engine's KV pool is a function of the pin and the layout, not of the interconnect. We have no P2P-off reading of the floor or the decode.",
-    "Measured by the community on Merlin 3.0.3.0, not by the maintainers (GitHub PR #47, brandon-nuttall, 2026-12-17): 3 x RTX 3090 + 1 x RTX 3090 Ti at 225 W with P2P off, at 1,600,000,000 B (the same 6,351 blocks as this row's pin): pool 609,398 tokens, 5/5 smoke, 2 x 260K at once and a 260K needle passed, at least 598 MiB free; one request 71.8 / 64.0 / 63.1 tok/s at 4K / 32K / 131K, eight requests 264.9 / 302.3 tok/s. The run had switches on that this row does not set: MERLIN_HY4_SPARSE_DECODE, _SPARSE_DECODE_GRAPHS, _SPARSE_PREFILL and _E4M3_FOLD."
+   "Measured by the community on Merlin 3.0.3.0, not by the maintainers (GitHub PR #47, brandon-nuttall, 2026-12-17): 3 x RTX 3090 + 1 x RTX 3090 Ti at 225 W with P2P off, at 1,600,000,000 B (the same 6,351 blocks as this row's pin): pool 609,398 tokens, 5/5 smoke, 2 x 260K at once and a 260K needle passed, at least 598 MiB free; one request 71.8 / 64.0 / 63.1 tok/s at 4K / 32K / 131K, eight requests 264.9 / 302.3 tok/s. The run had switches on that this row did not set until now: MERLIN_HY4_SPARSE_DECODE, _SPARSE_DECODE_GRAPHS, _SPARSE_PREFILL and _E4M3_FOLD.",
+   "Measured by the community on Merlin 3.0.3.4, not by the maintainers (2027-01-02): two hosts with 2 x RTX 3090 24 GB each, FDR InfiniBand between them, P2P off. With the switches this row sets now: pool 609,398 tokens; one request 61.7 tok/s at 4K, eight requests 90.1 tok/s in total; cold prompts of 130,708 and 249,732 tokens read in 77.6 and 146.4 s. Without them: 58.1 and 77.0 tok/s, 113.3 and 228.0 s. One run each; the first also had MERLIN_PREFILL_JIT_WARMUP=1 and PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True. At least 836 MiB free with two cold prompts of about 258K tokens and 24 short requests at once."
   ],
   "notes": [
    "P2P off: the same layout, partition, pin, chunk, cold experts and speed words as hy4flash-quad-3090 except the three that ride CUDA IPC peer buffers (MERLIN_LATENT_IPC, MERLIN_HY4_DCP_IPC and MERLIN_HY4_DCP_IPC_INDEXER): the LatentMoE latent all-reduce, the DCP2 query gather and combine and the indexer's candidate gather run on NCCL (NCCL_P2P_DISABLE=1), which the P2P row's notes call bit-identical, so a serial token compare against hy4flash-quad-3090 is expected to match. P2P=on on this row is refused: use the P2P row.",
@@ -427,7 +384,18 @@
    "MERLIN_HY4_PAIR_REDUCE": "1",
    "MERLIN_HY4_ROPE_ON_THE_FLY": "1",
    "MERLIN_HY4_PREFILL_WORKSPACE": "1",
-   "MERLIN_PINNED_UVA_EXACT": "1"
+   "MERLIN_PINNED_UVA_EXACT": "1",
+   "MERLIN_HY4_E4M3_FOLD": "1",
+   "MERLIN_HY4_E4M3_U16": "1",
+   "MERLIN_COLD_STAGE": "1",
+   "MERLIN_HY4_INDEXER_TILED_SCORER": "1",
+   "MERLIN_HY4_INDEXER_RADIX_SELECT": "1",
+   "MERLIN_HY4_PREFILL_ATTN": "1",
+   "MERLIN_HY4_OCC_KERNELS": "1",
+   "MERLIN_HY4_PREFILL_U16": "1",
+   "MERLIN_HY4_SPARSE_DECODE": "1",
+   "MERLIN_HY4_SPARSE_DECODE_GRAPHS": "1",
+   "MERLIN_HY4_SPARSE_PREFILL": "1"
   }
  },
  {

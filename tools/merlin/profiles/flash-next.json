@@ -4654,7 +4654,8 @@
     ]
    },
    "evidence": [
-    "None: Qwen4-35B-A3B has not run on this hardware (the Flash-Next row fn-quad-3090-nop2p-pp4 is tested)."
+    "Measured by the community on Merlin 3.0.3.4, not by the maintainers (2027-01-02): two hosts with 2 x RTX 3090 24 GB each, FDR InfiniBand between them, P2P off. DFlash2 at this row's split, seats and KV pin: the engine printed 2,575,179 tokens, the replay's figure; one request 99.5 tok/s at 4K, eight 343 and sixteen 449 tok/s in total; a cold prompt of 131K tokens read in 9.1 s and one of 500K in 39.7 s; at least 1,896 MiB free. No stress run with DFlash2.",
+    "Same hosts, MTP with SPEC=mtp PP_PARTITION=11,11,11,7 KV_BYTES=16428249907 CHUNK=1152: pool 4,800,756 tokens; the ThinkingCap and abliterated checkpoints gave 92.3 and 98.9 tok/s for one request, 420 and 485 for eight and 653 and 665 for sixteen; a cold prompt of 131K tokens read in 9.7 and 9.6 s; at least 560 MiB free under 32 requests at once (two cold prompts of about 258K tokens, six 4 MP pictures, 24 short ones). Also on: a 64 GiB KV RAM tier per rank, VLLM_MERLIN_PREFILL_RUNS=1 with 1,024-token chunks and the MERLIN_QWEN4_FINAL_LAYER_KV, _GDN_BA_OVERLAP and _PLE_GPU_READY switches. This row's own MTP pin and split were not run."
    ],
    "notes": [
     "Qwen4-35B-A3B (official Qwen 4 MoE: 40 layers, 256 experts top-8, PLE on one layer with an FP8 n-gram table of ~19.07 GiB host RAM, MTP one layer) on fn-quad-3090-nop2p-pp4's hardware, layout and interconnect, with its own KV pin; reasoning effort high by default.",
